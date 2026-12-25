@@ -51,6 +51,7 @@ import { pathToFileURL } from "node:url";
 import { createTui, type TuiDriver } from "./tui";
 import { createUi, type UiDriver } from "./ui";
 import { resolveBrowser, type BrowserPlan } from "./browser";
+import { startMockModel, type MockModelScript, type MockModelServer } from "./mockModel";
 
 // ---------------------------------------------------------------------------
 // small utilities
@@ -667,6 +668,12 @@ export interface TestkitOptions {
   chrome?: string;
   /** Verbose harness logging. */
   verbose?: boolean;
+  /**
+   * Scripted loopback mock model: installs a custom OpenAI-compatible provider
+   * in the isolated engine's config and makes it the default model unless
+   * `model` is also given. Additive — callers without it are unchanged.
+   */
+  mockModel?: MockModelScript;
   timeouts?: { engineMs?: number; proxyMs?: number; extMs?: number };
 }
 
@@ -700,6 +707,8 @@ export interface TestkitHandle {
   env: Record<string, string>;
   /** True when provider creds were copied in (model steps are runnable). */
   providerCreds: boolean;
+  /** The scripted mock model when `start({ mockModel })` was used. */
+  mockModel?: MockModelServer;
   /** Install an extension folder and wait until every stratum is live. */
   install(extDir: string): Promise<{ id: string }>;
   /** Restart the isolated engine (same dirs/port/password). */
@@ -795,8 +804,17 @@ function readConfigPluginList(configFile: string): string[] {
   return [];
 }
 
-function writeConfig(configFile: string, pluginPaths: string[], model?: string): void {
-  const cfg: Record<string, unknown> = { $schema: "https://opencode.ai/config.json", plugin: pluginPaths };
+function writeConfig(
+  configFile: string,
+  pluginPaths: string[],
+  model?: string,
+  extra?: Record<string, unknown>,
+): void {
+  const cfg: Record<string, unknown> = {
+    $schema: "https://opencode.ai/config.json",
+    plugin: pluginPaths,
+    ...(extra ?? {}),
+  };
   if (model) cfg.model = model;
   writeFileSync(configFile, JSON.stringify(cfg, null, 2));
 }
@@ -850,7 +868,15 @@ export async function start(opts: TestkitOptions = {}): Promise<TestkitHandle> {
 
   // --- engine config -------------------------------------------------------
   const configFile = join(paths.config, "opencode", "opencode.jsonc");
-  writeConfig(configFile, [], opts.model);
+  let mockModel: MockModelServer | undefined;
+  const configExtra: Record<string, unknown> = {};
+  if (opts.mockModel) {
+    mockModel = startMockModel(opts.mockModel);
+    Object.assign(configExtra, mockModel.providerConfig());
+    log(`mock model at ${mockModel.url} (${mockModel.model})`);
+  }
+  const configuredModel = opts.model ?? mockModel?.model;
+  writeConfig(configFile, [], configuredModel, configExtra);
 
   let engineLog = "";
   let proxyLog = "";
@@ -909,6 +935,7 @@ export async function start(opts: TestkitOptions = {}): Promise<TestkitHandle> {
     // own pids (which also ends the pump() readers) and remove the scratch dir.
     if (proxyProc?.pid) await killPid(proxyProc.pid);
     if (engineProc?.pid) await killPid(engineProc.pid);
+    mockModel?.stop();
     if (!opts.keep && process.env.TESTKIT_KEEP !== "1") rmSync(paths.root, { recursive: true, force: true });
     throw err instanceof Error ? err : new Error(String(err));
   };
@@ -985,6 +1012,7 @@ export async function start(opts: TestkitOptions = {}): Promise<TestkitHandle> {
       XDG_DATA_HOME: paths.data,
     },
     providerCreds,
+    ...(mockModel ? { mockModel } : {}),
 
     waitFor,
 
@@ -1075,7 +1103,7 @@ export async function start(opts: TestkitOptions = {}): Promise<TestkitHandle> {
         const list = readConfigPluginList(configFile);
         if (!list.includes(pluginPath)) {
           list.push(pluginPath);
-          writeConfig(configFile, list, opts.model);
+          writeConfig(configFile, list, configuredModel, configExtra);
         }
         await handle.restartEngine();
         await waitFor(async () => {
@@ -1145,6 +1173,7 @@ export async function start(opts: TestkitOptions = {}): Promise<TestkitHandle> {
         /* best-effort */
       }
       client.events.stop();
+      mockModel?.stop();
       if (proxyProc?.pid) await killPid(proxyProc.pid);
       if (engineProc?.pid) await killPid(engineProc.pid);
       if (!opts.keep && process.env.TESTKIT_KEEP !== "1") {
