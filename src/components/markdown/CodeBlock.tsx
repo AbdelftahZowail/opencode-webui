@@ -10,7 +10,7 @@
  * matching the preview blocks' chrome. `pre > code` is preserved inside the
  * highlighted and plain paths, so existing DOM selectors keep finding code.
  */
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { copyText } from "./clipboard";
 import { useHighlightedHtml } from "../../lib/markdown/useShiki";
@@ -18,8 +18,9 @@ import { useHighlightedHtml } from "../../lib/markdown/useShiki";
 const PLAIN_PRE =
   "m-0 max-w-full overflow-x-auto p-3 font-mono text-xs leading-relaxed whitespace-pre text-[var(--text-base)]";
 
-export function CodeBlock({ code, lang }: { code: string; lang?: string }) {
+export const CodeBlock = memo(function CodeBlock({ code, lang }: { code: string; lang?: string }) {
   const html = useHighlightedHtml(code, lang);
+  const highlighted = useMemo(() => (html ? { __html: html } : undefined), [html]);
   const [copied, setCopied] = useState(false);
 
   const onCopy = () => {
@@ -35,10 +36,10 @@ export function CodeBlock({ code, lang }: { code: string; lang?: string }) {
       data-oc-code-block
       className="group relative my-2 max-w-full overflow-hidden rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-inset-base)]"
     >
-      {html ? (
+      {highlighted ? (
         <div
           className="[&_pre]:m-0 [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_pre]:bg-transparent [&_pre]:p-3 [&_pre]:font-mono [&_pre]:text-xs [&_pre]:leading-relaxed"
-          dangerouslySetInnerHTML={{ __html: html }}
+          dangerouslySetInnerHTML={highlighted}
         />
       ) : (
         <pre className={PLAIN_PRE}>
@@ -58,4 +59,4 @@ export function CodeBlock({ code, lang }: { code: string; lang?: string }) {
       </div>
     </div>
   );
-}
+});
