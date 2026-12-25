@@ -1,17 +1,34 @@
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Columns2, Menu, Plus } from "lucide-react";
-import { CommandPalette } from "./components/CommandPalette";
-import { HelpDialog } from "./components/HelpDialog";
-import { SearchPanel } from "./components/SearchPanel";
-import { ShellPanel } from "./components/ShellPanel";
-import { SplitPicker } from "./components/SplitPicker";
-import { ActivityStrip } from "./components/ActivityStrip";
-import { CommandKeybinds } from "./components/CommandKeybinds";
-import { Toasts } from "./components/Toasts";
 import { ImageViewer } from "./components/ImageViewer";
 import { ConnectDialog } from "./components/ConnectDialog";
-import { ShelfPage } from "./components/shelf/ShelfPage";
 import { openSettings } from "./components/settings/SettingsDialog";
+
+const CommandPalette = lazy(() =>
+  import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })),
+);
+const HelpDialog = lazy(() =>
+  import("./components/HelpDialog").then((m) => ({ default: m.HelpDialog })),
+);
+const SearchPanel = lazy(() =>
+  import("./components/SearchPanel").then((m) => ({ default: m.SearchPanel })),
+);
+const ShellPanel = lazy(() =>
+  import("./components/ShellPanel").then((m) => ({ default: m.ShellPanel })),
+);
+const SplitPicker = lazy(() =>
+  import("./components/SplitPicker").then((m) => ({ default: m.SplitPicker })),
+);
+const ActivityStrip = lazy(() =>
+  import("./components/ActivityStrip").then((m) => ({ default: m.ActivityStrip })),
+);
+const CommandKeybinds = lazy(() =>
+  import("./components/CommandKeybinds").then((m) => ({ default: m.CommandKeybinds })),
+);
+const Toasts = lazy(() => import("./components/Toasts").then((m) => ({ default: m.Toasts })));
+const ShelfPage = lazy(() =>
+  import("./components/shelf/ShelfPage").then((m) => ({ default: m.ShelfPage })),
+);
 import { copyText } from "./components/markdown/clipboard";
 import { api } from "./api/client";
 import type { MessageInfo } from "./api/types";
@@ -131,6 +148,7 @@ export default function App() {
   );
   const sessions = useStore((s) => s.sessions);
   const isPanelOpen = useStore((s) => s.runsPanelOpen);
+  const splitPickerOpen = useStore((s) => s.splitPickerOpen);
   // Live for the tab dot: the focused session itself OR any of its active
   // subagent children (running OR queued — the site-wide "live" idiom).
   const live = useStore((s) => sessionOrSubagentsLive(s, sessionID));
@@ -365,7 +383,9 @@ export default function App() {
             ) : shelfRoute ? (
               // Native file-shelf page: full-page surface replacing the
               // conversation pane; the shell around it stays exactly as-is.
-              <ShelfPage />
+              <Suspense fallback={null}>
+                <ShelfPage />
+              </Suspense>
             ) : extPageID ? (
               // Extension page: full-page surface replacing the conversation
               // pane; the shell around it stays exactly as-is.
@@ -426,17 +446,35 @@ export default function App() {
       {/* Mobile keyboard: the activity strip docks away while typing — only
           the input box rides above the keyboard. Desktop unaffected. */}
       <div className={kbOpen ? "hidden sm:block" : ""}>
-        <ActivityStrip />
+        <Suspense fallback={null}>
+          <ActivityStrip />
+        </Suspense>
       </div>
       <ForeignPendingChip />
-      <SplitPicker />
-      <CommandPalette />
-      <SearchPanel open={searchOpen} onClose={() => setSearchOpen(false)} />
-      <CommandKeybinds />
-      <Toasts />
+      {splitPickerOpen && (
+        <Suspense fallback={null}>
+          <SplitPicker />
+        </Suspense>
+      )}
+      <Suspense fallback={null}>
+        <CommandPalette />
+      </Suspense>
+      {searchOpen && (
+        <Suspense fallback={null}>
+          <SearchPanel open={searchOpen} onClose={() => setSearchOpen(false)} />
+        </Suspense>
+      )}
+      <Suspense fallback={null}>
+        <CommandKeybinds />
+      </Suspense>
+      <Suspense fallback={null}>
+        <Toasts />
+      </Suspense>
       <ImageViewer />
       <ConnectDialog />
-      <HelpDialog />
+      <Suspense fallback={null}>
+        <HelpDialog />
+      </Suspense>
       <DiffViewerHost />
       <TimelineHost />
       {/* R11 overlays: reconnect scrim, error details, debug, pairing, update. */}
@@ -451,7 +489,9 @@ export default function App() {
       {/* The app's ONLY ShellPanel instance: trigger-less (hidden-span
           trigger), opened by requestShellPanel() ticks from the runs panel /
           composer chips — the sidebar no longer hosts one. */}
-      <ShellPanel trigger={<span className="hidden" />} />
+      <Suspense fallback={null}>
+        <ShellPanel trigger={<span className="hidden" />} />
+      </Suspense>
     </div>
   );
 }
