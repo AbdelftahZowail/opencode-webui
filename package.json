@@ -43,6 +43,8 @@
     "check:setup": "bun run scripts/uitest/setup-check.ts",
     "check:setup:engine": "bun run scripts/uitest/setup-engine-check.ts",
     "check:config": "bun run scripts/uitest/config-check.ts",
+    "check:static": "bun run scripts/uitest/static-encoding-check.ts",
+    "check:lazy-dom": "bun run scripts/uitest/lazy-load-dom-check.ts",
     "check:telemetry": "bun run scripts/uitest/telemetry-check.ts",
     "check:telemetry:live": "bun run scripts/uitest/telemetry-live.ts",
     "check:notices": "bun run scripts/uitest/notices-check.ts",
