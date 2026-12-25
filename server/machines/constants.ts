@@ -1,0 +1,14 @@
+export const PROTOCOL_VERSION = 1;
+
+export const MAX_BINARY_PAYLOAD = 64 * 1024;
+export const MAX_CONTROL_BYTES = 1024 * 1024;
+export const STREAM_WINDOW = 1024 * 1024;
+export const MAX_STREAMS = 256;
+
+export const PING_INTERVAL_MS = 25_000;
+export const DEAD_AFTER_MS = 60_000;
+
+export const MAX_WS_MESSAGE_BYTES = 1024 * 1024;
+export const MAX_WS_TEXT_BYTES = 512 * 1024;
+
+export const INVITE_TTL_MS = 10 * 60_000;
