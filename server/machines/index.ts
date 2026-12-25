@@ -1,0 +1,1746 @@
+/**
+ * Multi-machine coordination for the webui proxy.
+ *
+ * Identity + paired peers live in one 0600 state file. Pairing is an invite
+ * code (hashed in memory, single use, 10 min) exchanged over a transport the
+ * rules in transport.ts allow. The joining side dials a WebSocket link,
+ * mutually authenticates with HMAC-SHA256 over nonces from both sides, and
+ * both sides multiplex HTTP/SSE/WebSocket streams over that one connection.
+ * A paired machine is fully trusted except for an explicit deny list.
+ */
+
+import type { Server, ServerWebSocket } from "bun";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { networkInterfaces } from "node:os";
+import {
+  clearAuthFailures,
+  hostnameOf,
+  isLoopbackHostname,
+  isWildcardHostname,
+  peerIP,
+  rateLimitStatus,
+  recordAuthFailure,
+} from "../auth";
+import { INVITE_TTL_MS, PROTOCOL_VERSION } from "./constants";
+import {
+  Link,
+  type IncomingHttpRequest,
+  type IncomingWsRequest,
+  type LinkHandlers,
+  type LinkSocket,
+  type WsConn,
+  type WsHandlers,
+} from "./link";
+import {
+  MACHINE_ID_RE,
+  loadMachineState,
+  saveMachineState,
+  type MachineState,
+  type PeerRecord,
+} from "./state";
+import {
+  checkPeerUrl,
+  decodeInvite,
+  encodeInvite,
+  filterLinkHeaders,
+  filterResponseHeaders,
+  hashInviteCode,
+  linkProof,
+  proofEquals,
+  readBodyLimited,
+  requestTransportEncrypted,
+  toWsUrl,
+} from "./transport";
+
+type BunServer = Server<Record<string, unknown>>;
+type BunWs = ServerWebSocket<Record<string, unknown>>;
+
+export interface MachinesDeps {
+  stateFile: string;
+  selfInfo: { version: string; platform: string; home: string };
+  publicUrl: string | null;
+  bindHost: string;
+  port: number;
+  trustProxy: boolean;
+  inviteTtlMs?: number;
+  handleRequest: (
+    req: Request,
+    server: BunServer,
+    opts: { trusted: boolean },
+  ) => Promise<Response | undefined> | Response | undefined;
+  openEngineWebSocket: (path: string, headers: Record<string, string>) => Promise<WebSocket>;
+  emitEvent: (event: { type: string; data?: unknown }) => void;
+  forwardRemoteEvent: (machineId: string, event: Record<string, unknown>) => void;
+  hasBrowserClients: () => boolean;
+}
+
+export interface MachinesManager {
+  handlePublicRoute: (req: Request, url: URL, server: BunServer) => Promise<Response | undefined | null> | Response | undefined | null;
+  handleAuthedRoute: (
+    req: Request,
+    url: URL,
+    server: BunServer,
+    trusted: boolean,
+  ) => Promise<Response | undefined | null> | Response | undefined | null;
+  onLinkOpen: (ws: BunWs) => void;
+  onLinkMessage: (ws: BunWs, data: unknown) => void;
+  onLinkClose: (ws: BunWs) => void;
+  onMachineWsOpen: (ws: BunWs) => void;
+  onMachineWsMessage: (ws: BunWs, data: unknown) => void;
+  onMachineWsClose: (ws: BunWs) => void;
+  onBrowserClientsChanged: () => void;
+  setServer: (server: BunServer) => void;
+}
+
+interface InviteEntry {
+  key: string;
+  hash: Buffer;
+  expiresAt: number;
+}
+
+interface PeerInfo {
+  name: string | null;
+  version: string | null;
+  platform: string | null;
+  home: string | null;
+}
+
+interface IncomingConn {
+  ws: BunWs;
+  socket: LinkSocket;
+  peerId: string | null;
+  secret: string | null;
+  nonceC: string | null;
+  expectedProof: string | null;
+  helloInfo: PeerInfo | null;
+  link: Link | null;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+interface RelayedPeer {
+  id: string;
+  name: string;
+  online: boolean;
+}
+
+interface BrowserWsBridge {
+  ws: BunWs;
+  targetId: string;
+  path: string;
+  headers: Record<string, string>;
+  closed: boolean;
+  queue: Array<{ kind: "text"; text: string } | { kind: "binary"; data: Uint8Array }>;
+  conn?: WsConn;
+  engine?: WebSocket;
+}
+
+export function isDeniedOverLink(method: string, path: string): boolean {
+  const m = method.toUpperCase();
+  if (path === "/api/webui/settings" && m === "PUT") return true;
+  if (path === "/api/webui/settings/restart") return true;
+  if (path === "/login" || path.startsWith("/api/auth/")) return true;
+  if (path === "/api/webui/update" && m === "POST") return true;
+  if (path === "/api/webui/telemetry" && m === "PUT") return true;
+  if (path === "/api/webui/machines" || path.startsWith("/api/webui/machines/")) return true;
+  return false;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function validNonce(v: unknown): v is string {
+  if (typeof v !== "string" || v.length < 16 || v.length > 128) return false;
+  try {
+    const b = Buffer.from(v, "base64url");
+    return b.length >= 16 && b.length <= 64;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeWsData(data: unknown): unknown {
+  if (typeof data === "string") return data;
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return data;
+}
+
+function asBytes(data: unknown): Uint8Array | null {
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return null;
+}
+
+function parsePeerInfo(raw: Record<string, unknown>): PeerInfo {
+  const str = (v: unknown, max: number): string | null => {
+    if (typeof v !== "string") return null;
+    const trimmed = v.trim();
+    if (trimmed.length === 0 || trimmed.length > max) return null;
+    return trimmed;
+  };
+  return {
+    name: str(raw.name, 100),
+    version: str(raw.appVersion ?? raw.version, 100),
+    platform: str(raw.platform, 100),
+    home: str(raw.home, 512),
+  };
+}
+
+function applyPeerInfo(peer: PeerRecord, info: PeerInfo): boolean {
+  let changed = false;
+  if (info.name && peer.name !== info.name) {
+    peer.name = info.name;
+    changed = true;
+  }
+  if (info.version && peer.version !== info.version) {
+    peer.version = info.version;
+    changed = true;
+  }
+  if (info.platform && peer.platform !== info.platform) {
+    peer.platform = info.platform;
+    changed = true;
+  }
+  if (info.home && peer.home !== info.home) {
+    peer.home = info.home;
+    changed = true;
+  }
+  return changed;
+}
+
+function wrapServerWs(ws: BunWs): LinkSocket {
+  return {
+    send(data) {
+      try {
+        ws.send(data);
+      } catch {
+        /* socket closed */
+      }
+    },
+    close(code, reason) {
+      try {
+        ws.close(code, reason);
+      } catch {
+        /* already closed */
+      }
+    },
+  };
+}
+
+function wrapClientWs(ws: WebSocket): LinkSocket {
+  return {
+    send(data) {
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(data as unknown as ArrayBuffer);
+        } catch {
+          /* socket closed */
+        }
+      }
+    },
+    close(code, reason) {
+      try {
+        ws.close(code, reason);
+      } catch {
+        /* already closed */
+      }
+    },
+  };
+}
+
+export function createMachines(deps: MachinesDeps): MachinesManager {
+  const state: MachineState = loadMachineState(deps.stateFile);
+  const inviteTtlMs = deps.inviteTtlMs && deps.inviteTtlMs > 0 ? deps.inviteTtlMs : INVITE_TTL_MS;
+
+  const invites = new Map<string, InviteEntry>();
+  const linksByPeer = new Map<string, Link>();
+  const relayedVia = new Map<string, Map<string, RelayedPeer>>();
+  const incomingConns = new Map<object, IncomingConn>();
+  const dialLoops = new Set<string>();
+  const remoteSubs = new Map<string, { controller: AbortController; link: Link; target?: string }>();
+  const browserWs = new Map<object, BrowserWsBridge>();
+  let server: BunServer | null = null;
+  let disposed = false;
+  let lastMachinesJSON = "";
+
+  const selfInfo = () => {
+    return {
+      id: state.self.id,
+      name: state.self.name,
+      version: deps.selfInfo.version,
+      platform: deps.selfInfo.platform,
+      home: deps.selfInfo.home,
+    };
+  };
+
+  function save(): void {
+    saveMachineState(deps.stateFile, state);
+  }
+
+  function notifyChanged(): void {
+    const json = JSON.stringify(listPayload());
+    if (json === lastMachinesJSON) return;
+    lastMachinesJSON = json;
+    deps.emitEvent({ type: "webui.machines.changed", data: {} });
+  }
+
+  function relayedMachines(): Map<string, RelayedPeer & { via: string }> {
+    const out = new Map<string, RelayedPeer & { via: string }>();
+    for (const [via, map] of relayedVia) {
+      if (!linksByPeer.has(via)) continue;
+      for (const [id, p] of map) {
+        if (id === state.self.id || state.peers[id]) continue;
+        const prev = out.get(id);
+        if (!prev) out.set(id, { ...p, via });
+        else if (p.online && !prev.online) out.set(id, { ...p, via });
+      }
+    }
+    return out;
+  }
+
+  function listPayload() {
+    const machines: Array<Record<string, unknown>> = [];
+    for (const peer of Object.values(state.peers)) {
+      const online = linksByPeer.has(peer.id);
+      machines.push({
+        id: peer.id,
+        name: peer.name,
+        online,
+        via: null,
+        encrypted: peer.encrypted,
+        version: peer.version,
+        platform: peer.platform,
+        home: peer.home,
+        lastSeen: peer.lastSeen,
+      });
+    }
+    for (const p of relayedMachines().values()) {
+      machines.push({
+        id: p.id,
+        name: p.name,
+        online: p.online,
+        via: p.via,
+        encrypted: false,
+        version: null,
+        platform: null,
+        home: null,
+        lastSeen: null,
+      });
+    }
+    machines.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    return { self: selfInfo(), machines };
+  }
+
+  function broadcastPeersToAll(): void {
+    for (const link of linksByPeer.values()) {
+      const list = Object.values(state.peers)
+        .filter((p) => p.id !== link.peerId)
+        .map((p) => ({ id: p.id, name: p.name, online: linksByPeer.has(p.id) }));
+      link.sendControl({ t: "peers", list });
+    }
+  }
+
+  function sendSelfUpdateToAll(): void {
+    const msg = {
+      t: "self",
+      id: state.self.id,
+      name: state.self.name,
+      appVersion: deps.selfInfo.version,
+      platform: deps.selfInfo.platform,
+      home: deps.selfInfo.home,
+    };
+    for (const link of linksByPeer.values()) link.sendControl(msg);
+  }
+
+  function resolveMachine(
+    id: string,
+  ):
+    | { kind: "unknown" }
+    | { kind: "offline" }
+    | { kind: "self" }
+    | { kind: "direct"; link: Link }
+    | { kind: "relay"; link: Link; target: string } {
+    if (id === state.self.id) return { kind: "self" };
+    if (state.peers[id]) {
+      const link = linksByPeer.get(id);
+      return link ? { kind: "direct", link } : { kind: "offline" };
+    }
+    const relayed = relayedMachines().get(id);
+    if (relayed) {
+      const link = linksByPeer.get(relayed.via);
+      if (link && relayed.online) return { kind: "relay", link, target: id };
+      return { kind: "offline" };
+    }
+    return { kind: "unknown" };
+  }
+
+  // ---- Link lifecycle ------------------------------------------------------
+
+  const linkHandlers: LinkHandlers = {
+    onClosed: (link) => handleLinkClosed(link),
+    onHttpRequest: (link, req) => onIncomingHttp(link, req),
+    onWsOpen: (link, req) => onIncomingWs(link, req),
+    onControl: (link, msg) => onAppControl(link, msg),
+  };
+
+  function activateLink(peerId: string, role: "client" | "server", socket: LinkSocket, info: PeerInfo): Link {
+    const old = linksByPeer.get(peerId);
+    const link = new Link({ role, peerId, socket, handlers: linkHandlers });
+    linksByPeer.set(peerId, link);
+    link.start();
+    if (old && old !== link) old.close(4000, "replaced");
+    const peer = state.peers[peerId];
+    if (peer) {
+      applyPeerInfo(peer, info);
+      peer.lastSeen = Date.now();
+      save();
+    }
+    broadcastPeersToAll();
+    notifyChanged();
+    reconcileRemoteSubs();
+    return link;
+  }
+
+  function handleLinkClosed(link: Link): void {
+    if (linksByPeer.get(link.peerId) !== link) return;
+    linksByPeer.delete(link.peerId);
+    const peer = state.peers[link.peerId];
+    if (peer) {
+      peer.lastSeen = Date.now();
+      save();
+    }
+    relayedVia.delete(link.peerId);
+    broadcastPeersToAll();
+    notifyChanged();
+    reconcileRemoteSubs();
+  }
+
+  function onAppControl(link: Link, msg: Record<string, unknown>): void {
+    const t = msg.t;
+    if (t === "peers") {
+      if (!Array.isArray(msg.list)) return;
+      const next = new Map<string, RelayedPeer>();
+      for (const item of msg.list) {
+        if (!item || typeof item !== "object") continue;
+        const p = item as Record<string, unknown>;
+        if (typeof p.id !== "string" || !MACHINE_ID_RE.test(p.id)) continue;
+        if (typeof p.name !== "string" || p.name.trim().length === 0) continue;
+        if (p.id === state.self.id || p.id === link.peerId || state.peers[p.id]) continue;
+        if (next.has(p.id)) continue;
+        next.set(p.id, { id: p.id, name: p.name.slice(0, 100), online: p.online === true });
+      }
+      const prev = relayedVia.get(link.peerId);
+      const nextJson = JSON.stringify([...next.values()].sort((a, b) => a.id.localeCompare(b.id)));
+      const prevJson = prev
+        ? JSON.stringify([...prev.values()].sort((a, b) => a.id.localeCompare(b.id)))
+        : "";
+      relayedVia.set(link.peerId, next);
+      if (prevJson !== nextJson) {
+        notifyChanged();
+        reconcileRemoteSubs();
+      }
+      return;
+    }
+    if (t === "self") {
+      const peer = state.peers[link.peerId];
+      if (!peer) return;
+      const info = parsePeerInfo(msg);
+      const changed = applyPeerInfo(peer, info);
+      if (changed) {
+        save();
+        broadcastPeersToAll();
+        notifyChanged();
+      }
+      return;
+    }
+    if (t === "unpair") {
+      removePeer(link.peerId, false);
+      return;
+    }
+  }
+
+  function forgetPeerLocal(peerId: string): void {
+    const peer = state.peers[peerId];
+    if (peer) {
+      delete state.peers[peerId];
+      save();
+    }
+    relayedVia.delete(peerId);
+    const link = linksByPeer.get(peerId);
+    if (link) {
+      linksByPeer.delete(peerId);
+      link.close(4002, "unpaired");
+    }
+    broadcastPeersToAll();
+    notifyChanged();
+    reconcileRemoteSubs();
+  }
+
+  function removePeer(peerId: string, tell: boolean): boolean {
+    const peer = state.peers[peerId];
+    if (!peer) return false;
+    const link = linksByPeer.get(peerId);
+    if (link) {
+      linksByPeer.delete(peerId);
+      if (tell) {
+        link.sendControl({ t: "unpair" });
+        const timer = setTimeout(() => link.close(4002, "unpaired"), 150);
+        timer.unref?.();
+      } else {
+        link.close(4002, "unpaired");
+      }
+    }
+    delete state.peers[peerId];
+    save();
+    relayedVia.delete(peerId);
+    broadcastPeersToAll();
+    notifyChanged();
+    reconcileRemoteSubs();
+    return true;
+  }
+
+  // ---- Handshake + dialing -------------------------------------------------
+
+  function handleIncomingHandshake(conn: IncomingConn, data: unknown): void {
+    if (typeof data !== "string") {
+      conn.socket.close(1008, "expected JSON");
+      return;
+    }
+    let msg: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(data);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("shape");
+      msg = parsed as Record<string, unknown>;
+    } catch {
+      conn.socket.close(1008, "bad JSON");
+      return;
+    }
+    if (!conn.peerId) {
+      if (msg.t !== "hello" || msg.v !== PROTOCOL_VERSION) {
+        conn.socket.close(1008, "expected hello");
+        return;
+      }
+      if (msg.target !== state.self.id) {
+        conn.socket.close(1008, "wrong target");
+        return;
+      }
+      const clientId = msg.id;
+      const nonceC = msg.nonce;
+      if (typeof clientId !== "string" || !MACHINE_ID_RE.test(clientId) || !validNonce(nonceC)) {
+        conn.socket.close(1008, "bad hello");
+        return;
+      }
+      const peer = state.peers[clientId];
+      if (!peer) {
+        conn.socket.send(JSON.stringify({ t: "unpaired", id: state.self.id }));
+        conn.socket.close(4004, "unpaired");
+        return;
+      }
+      let secret: Buffer;
+      try {
+        secret = Buffer.from(peer.secret, "base64url");
+      } catch {
+        conn.socket.close(1008, "bad peer");
+        return;
+      }
+      if (secret.length < 16) {
+        conn.socket.close(1008, "bad peer");
+        return;
+      }
+      const nonceS = randomBytes(32).toString("base64url");
+      conn.peerId = clientId;
+      conn.secret = peer.secret;
+      conn.nonceC = nonceC;
+      conn.expectedProof = linkProof(secret, "client", nonceC, nonceS, clientId, state.self.id);
+      conn.helloInfo = parsePeerInfo(msg);
+      const proof = linkProof(secret, "server", nonceC, nonceS, clientId, state.self.id);
+      conn.socket.send(
+        JSON.stringify({
+          t: "challenge",
+          v: PROTOCOL_VERSION,
+          id: state.self.id,
+          nonce: nonceS,
+          proof,
+          appVersion: deps.selfInfo.version,
+          name: state.self.name,
+          platform: deps.selfInfo.platform,
+          home: deps.selfInfo.home,
+        }),
+      );
+      return;
+    }
+    if (msg.t !== "auth" || typeof msg.proof !== "string" || !conn.expectedProof || !proofEquals(msg.proof, conn.expectedProof)) {
+      conn.socket.close(1008, "auth failed");
+      return;
+    }
+    const peer = conn.peerId ? state.peers[conn.peerId] : undefined;
+    if (!conn.peerId || !peer || peer.secret !== conn.secret) {
+      conn.socket.close(4002, "unpaired");
+      return;
+    }
+    if (conn.timer) {
+      clearTimeout(conn.timer);
+      conn.timer = null;
+    }
+    conn.socket.send(JSON.stringify({ t: "ready", v: PROTOCOL_VERSION }));
+    conn.link = activateLink(conn.peerId, "server", conn.socket, conn.helloInfo ?? { name: null, version: null, platform: null, home: null });
+  }
+
+  function dialOnce(peerId: string, peer: PeerRecord): Promise<Link | null> {
+    return new Promise<Link | null>((resolve) => {
+      const dialUrl = peer.dialUrl;
+      if (!dialUrl) {
+        resolve(null);
+        return;
+      }
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(toWsUrl(dialUrl) + "/api/webui/machines/link");
+        ws.binaryType = "arraybuffer";
+      } catch {
+        resolve(null);
+        return;
+      }
+      const socket = wrapClientWs(ws);
+      let link: Link | null = null;
+      let settled = false;
+      let nonceC = "";
+      const serverInfo: PeerInfo = { name: null, version: null, platform: null, home: null };
+
+      const timer = setTimeout(() => fail("handshake timeout"), 12_000);
+      timer.unref?.();
+
+      const fail = (reason: string): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!link) {
+          try {
+            ws.close(1008, reason);
+          } catch {
+            /* ignore */
+          }
+        }
+        resolve(null);
+      };
+
+      ws.addEventListener("open", () => {
+        nonceC = randomBytes(32).toString("base64url");
+        socket.send(
+          JSON.stringify({
+            t: "hello",
+            v: PROTOCOL_VERSION,
+            id: state.self.id,
+            target: peerId,
+            nonce: nonceC,
+            appVersion: deps.selfInfo.version,
+            name: state.self.name,
+            platform: deps.selfInfo.platform,
+            home: deps.selfInfo.home,
+          }),
+        );
+      });
+
+      ws.addEventListener("message", (ev: MessageEvent) => {
+        const data = normalizeWsData(ev.data);
+        if (link) {
+          link.handleMessage(data);
+          return;
+        }
+        if (typeof data !== "string") {
+          fail("unexpected binary frame during handshake");
+          return;
+        }
+        let msg: Record<string, unknown>;
+        try {
+          const parsed: unknown = JSON.parse(data);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("shape");
+          msg = parsed as Record<string, unknown>;
+        } catch {
+          fail("bad JSON");
+          return;
+        }
+        const current = state.peers[peerId];
+        if (!current || current.dialUrl !== dialUrl) {
+          fail("peer gone");
+          return;
+        }
+        if (msg.t === "unpaired") {
+          if (msg.id === peerId) forgetPeerLocal(peerId);
+          fail("unpaired");
+          return;
+        }
+        if (msg.t === "challenge") {
+          if (msg.v !== PROTOCOL_VERSION || msg.id !== peerId || !validNonce(msg.nonce)) {
+            fail("bad challenge");
+            return;
+          }
+          let secret: Buffer;
+          try {
+            secret = Buffer.from(current.secret, "base64url");
+          } catch {
+            fail("bad secret");
+            return;
+          }
+          const nonceS = msg.nonce;
+          const expected = linkProof(secret, "server", nonceC, nonceS, state.self.id, peerId);
+          if (!proofEquals(msg.proof, expected)) {
+            fail("bad server proof");
+            return;
+          }
+          const info = parsePeerInfo(msg);
+          serverInfo.name = info.name;
+          serverInfo.version = info.version;
+          serverInfo.platform = info.platform;
+          serverInfo.home = info.home;
+          const proofC = linkProof(secret, "client", nonceC, nonceS, state.self.id, peerId);
+          socket.send(JSON.stringify({ t: "auth", proof: proofC }));
+          return;
+        }
+        if (msg.t === "ready") {
+          if (msg.v !== PROTOCOL_VERSION) {
+            fail("bad ready");
+            return;
+          }
+          const nowPeer = state.peers[peerId];
+          if (!nowPeer || nowPeer.secret !== peer.secret) {
+            fail("peer changed");
+            return;
+          }
+          clearTimeout(timer);
+          settled = true;
+          link = activateLink(peerId, "client", socket, serverInfo);
+          resolve(link);
+          return;
+        }
+        fail("unexpected handshake message");
+      });
+
+      ws.addEventListener("close", () => {
+        clearTimeout(timer);
+        if (link) link.handleSocketClose();
+        else fail("closed");
+      });
+      ws.addEventListener("error", () => {
+        if (!link) fail("connect error");
+      });
+    });
+  }
+
+  function startDial(peerId: string): void {
+    const peer = state.peers[peerId];
+    if (!peer?.dialUrl || dialLoops.has(peerId)) return;
+    dialLoops.add(peerId);
+    void (async () => {
+      let failures = 0;
+      while (!disposed) {
+        const current = state.peers[peerId];
+        if (!current?.dialUrl) break;
+        const active = linksByPeer.get(peerId);
+        if (active) {
+          await active.whenClosed();
+          failures = 0;
+        } else {
+          const link = await dialOnce(peerId, current);
+          if (link) {
+            failures = 0;
+            await link.whenClosed();
+          } else {
+            failures++;
+          }
+        }
+        if (disposed) break;
+        const after = state.peers[peerId];
+        if (!after?.dialUrl) break;
+        const base = Math.min(60_000, 1_000 * 2 ** Math.min(failures, 6));
+        const delay = Math.max(1_000, Math.min(60_000, base * (0.75 + Math.random() * 0.5)));
+        await sleep(delay);
+      }
+      dialLoops.delete(peerId);
+    })();
+  }
+
+  // ---- Remote event subscriptions -----------------------------------------
+
+  function reconcileRemoteSubs(): void {
+    const want = new Map<string, { link: Link; target?: string }>();
+    if (deps.hasBrowserClients()) {
+      for (const peer of Object.values(state.peers)) {
+        const link = linksByPeer.get(peer.id);
+        if (link) want.set(peer.id, { link });
+      }
+      for (const p of relayedMachines().values()) {
+        if (!p.online || want.has(p.id)) continue;
+        const link = linksByPeer.get(p.via);
+        if (link) want.set(p.id, { link, target: p.id });
+      }
+    }
+    for (const [id, sub] of remoteSubs) {
+      const w = want.get(id);
+      if (!w || w.link !== sub.link || w.target !== sub.target) {
+        sub.controller.abort();
+        remoteSubs.delete(id);
+      }
+    }
+    for (const [id, w] of want) {
+      if (remoteSubs.has(id)) continue;
+      const controller = new AbortController();
+      const sub = { controller, link: w.link, target: w.target };
+      remoteSubs.set(id, sub);
+      void runRemoteSub(id, w.link, w.target, controller).finally(() => {
+        if (remoteSubs.get(id)?.controller === controller) remoteSubs.delete(id);
+      });
+    }
+  }
+
+  async function runRemoteSub(machineId: string, link: Link, target: string | undefined, controller: AbortController): Promise<void> {
+    while (!controller.signal.aborted && !disposed) {
+      if (!link.isOpen) break;
+      try {
+        const res = await link.openHttp({
+          ...(target ? { target } : {}),
+          method: "GET",
+          path: "/api/event?scope=local",
+          headers: { accept: "text/event-stream" },
+          signal: controller.signal,
+        });
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let dataLines: string[] = [];
+        const flush = (): void => {
+          if (dataLines.length === 0) return;
+          const payload = dataLines.join("");
+          dataLines = [];
+          try {
+            const parsed: unknown = JSON.parse(payload);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              deps.forwardRemoteEvent(machineId, parsed as Record<string, unknown>);
+            }
+          } catch {
+            /* malformed SSE payload */
+          }
+        };
+        for (;;) {
+          if (controller.signal.aborted) break;
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (trimmed === "") {
+              flush();
+              continue;
+            }
+            if (trimmed.startsWith(":")) continue;
+            if (trimmed.startsWith("data:")) dataLines.push(trimmed.slice(5).trimStart());
+          }
+        }
+        if (controller.signal.aborted) {
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+      } catch {
+        if (controller.signal.aborted) break;
+      }
+      if (controller.signal.aborted || disposed) break;
+      if (!link.isOpen) break;
+      if (remoteSubs.get(machineId)?.controller !== controller) break;
+      await sleep(1_000);
+    }
+  }
+
+  // ---- Incoming HTTP / WebSocket over a link -------------------------------
+
+  function onIncomingHttp(link: Link, incoming: IncomingHttpRequest): void {
+    if (incoming.target && incoming.target !== state.self.id) {
+      if (incoming.target === link.peerId) {
+        incoming.respondJson(503, { error: "relay loop prevented" });
+        return;
+      }
+      const peer = state.peers[incoming.target];
+      const targetLink = peer ? linksByPeer.get(incoming.target) : undefined;
+      if (!targetLink) {
+        incoming.respondJson(503, { error: "machine offline", offline: true });
+        return;
+      }
+      void (async () => {
+        try {
+          const res = await targetLink.openHttp({
+            method: incoming.method,
+            path: incoming.path,
+            headers: incoming.headers,
+            body: incoming.body,
+            signal: incoming.signal,
+          });
+          incoming.respond(res.status, res.statusText, res.headers, res.body);
+        } catch (err) {
+          incoming.respondJson(503, {
+            error: err instanceof Error ? err.message : "relay failed",
+            offline: true,
+          });
+        }
+      })();
+      return;
+    }
+    void handleLocalLinkHttp(incoming);
+  }
+
+  async function handleLocalLinkHttp(incoming: IncomingHttpRequest): Promise<void> {
+    if (!server) {
+      incoming.respondJson(503, { error: "server not ready" });
+      return;
+    }
+    try {
+      const method = incoming.method.toUpperCase();
+      const headers = filterLinkHeaders(incoming.headers);
+      const hasBody = method !== "GET" && method !== "HEAD";
+      const url = `http://localhost${incoming.path.startsWith("/") ? incoming.path : `/${incoming.path}`}`;
+      const init: RequestInit = {
+        method,
+        headers,
+        signal: incoming.signal,
+      };
+      if (hasBody) {
+        init.body = incoming.body;
+        (init as RequestInit & { duplex?: string }).duplex = "half";
+      }
+      const req = new Request(url, init);
+      const res = await deps.handleRequest(req, server, { trusted: true });
+      if (!res) {
+        incoming.respondJson(500, { error: "no response" });
+        return;
+      }
+      const resHeaders = filterResponseHeaders(res.headers);
+      const onAbort = (): void => {
+        void res.body?.cancel().catch(() => undefined);
+      };
+      if (incoming.signal.aborted) onAbort();
+      else incoming.signal.addEventListener("abort", onAbort, { once: true });
+      incoming.respond(res.status, res.statusText, resHeaders, res.body ?? null);
+    } catch (err) {
+      incoming.respondJson(502, { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  function onIncomingWs(link: Link, req: IncomingWsRequest): void {
+    const pathname = req.path.split("?")[0] ?? req.path;
+    if (req.target && req.target !== state.self.id) {
+      if (req.target === link.peerId) {
+        req.reject(503, "relay loop prevented");
+        return;
+      }
+      const peer = state.peers[req.target];
+      const targetLink = peer ? linksByPeer.get(req.target) : undefined;
+      if (!targetLink) {
+        req.reject(503, "machine offline");
+        return;
+      }
+      void (async () => {
+        let inbound: WsConn | null = null;
+        let closed = false;
+        try {
+          const out = await targetLink.openWs(undefined, req.path, req.headers, {
+            onText: (t) => {
+              if (!closed) inbound?.sendText(t);
+            },
+            onBinary: (b) => {
+              if (!closed) inbound?.sendBinary(b);
+            },
+            onClose: (c, r) => {
+              if (closed) return;
+              closed = true;
+              inbound?.close(c, r);
+            },
+          });
+          inbound = req.accept({
+            onText: (t) => {
+              if (!closed) out.sendText(t);
+            },
+            onBinary: (b) => {
+              if (!closed) out.sendBinary(b);
+            },
+            onClose: (c, r) => {
+              if (closed) return;
+              closed = true;
+              out.close(c, r);
+            },
+          });
+        } catch (err) {
+          req.reject(503, err instanceof Error ? err.message : "relay failed");
+        }
+      })();
+      return;
+    }
+    if (isDeniedOverLink("GET", pathname)) {
+      req.reject(403, "forbidden over machine link");
+      return;
+    }
+    if (!req.path.startsWith("/api")) {
+      req.reject(404, "unknown websocket path");
+      return;
+    }
+    void (async () => {
+      let engineWs: WebSocket;
+      try {
+        engineWs = await deps.openEngineWebSocket(req.path, filterLinkHeaders(req.headers));
+      } catch (err) {
+        req.reject(502, err instanceof Error ? err.message : "engine websocket failed");
+        return;
+      }
+      let closed = false;
+      let conn: WsConn | null = null;
+      const pending: Array<{ kind: "text"; text: string } | { kind: "binary"; data: Uint8Array }> = [];
+      const flush = (): void => {
+        const items = pending.splice(0, pending.length);
+        for (const item of items) {
+          if (closed) return;
+          if (item.kind === "text") engineWs.send(item.text);
+          else engineWs.send(item.data as unknown as ArrayBuffer);
+        }
+      };
+      conn = req.accept({
+        onText: (text) => {
+          if (closed) return;
+          if (engineWs.readyState === WebSocket.OPEN) engineWs.send(text);
+          else pending.push({ kind: "text", text });
+        },
+        onBinary: (data) => {
+          if (closed) return;
+          if (engineWs.readyState === WebSocket.OPEN) engineWs.send(data as unknown as ArrayBuffer);
+          else pending.push({ kind: "binary", data: data.slice() });
+        },
+        onClose: (code, reason) => {
+          if (closed) return;
+          closed = true;
+          try {
+            engineWs.close(code, reason);
+          } catch {
+            /* ignore */
+          }
+        },
+      });
+      if (engineWs.readyState === WebSocket.OPEN) flush();
+      engineWs.addEventListener("message", (ev: MessageEvent) => {
+        if (closed) return;
+        const data = ev.data;
+        if (typeof data === "string") conn?.sendText(data);
+        else {
+          const bytes = asBytes(data);
+          if (bytes) conn?.sendBinary(bytes);
+        }
+      });
+      engineWs.addEventListener("close", (ev: CloseEvent) => {
+        if (closed) return;
+        closed = true;
+        conn?.close(ev.code || 1000, ev.reason || "");
+      });
+      engineWs.addEventListener("error", () => {
+        if (closed) return;
+        closed = true;
+        conn?.close(1011, "engine websocket error");
+      });
+    })();
+  }
+
+  // ---- Browser-facing WS bridge -------------------------------------------
+
+  function sendBrowserText(bridge: BrowserWsBridge, text: string): void {
+    if (bridge.closed) return;
+    try {
+      bridge.ws.send(text);
+    } catch {
+      /* browser gone */
+    }
+  }
+
+  function sendBrowserBinary(bridge: BrowserWsBridge, data: Uint8Array): void {
+    if (bridge.closed) return;
+    try {
+      bridge.ws.send(data);
+    } catch {
+      /* browser gone */
+    }
+  }
+
+  function finishBridge(bridge: BrowserWsBridge, code: number, reason: string): void {
+    if (bridge.closed) return;
+    bridge.closed = true;
+    bridge.queue = [];
+    browserWs.delete(bridge.ws);
+    try {
+      bridge.ws.close(code, reason);
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (bridge.conn) bridge.conn.close(code, reason);
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (bridge.engine) bridge.engine.close(code === 1000 ? 1000 : code, reason);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function bridgeSendText(bridge: BrowserWsBridge, text: string): void {
+    if (bridge.closed) return;
+    if (bridge.conn) bridge.conn.sendText(text);
+    else if (bridge.engine && bridge.engine.readyState === WebSocket.OPEN) bridge.engine.send(text);
+    else bridge.queue.push({ kind: "text", text });
+  }
+
+  function bridgeSendBinary(bridge: BrowserWsBridge, data: Uint8Array): void {
+    if (bridge.closed) return;
+    if (bridge.conn) bridge.conn.sendBinary(data);
+    else if (bridge.engine && bridge.engine.readyState === WebSocket.OPEN) bridge.engine.send(data as unknown as ArrayBuffer);
+    else bridge.queue.push({ kind: "binary", data: data.slice() });
+  }
+
+  function flushBridgeQueue(bridge: BrowserWsBridge): void {
+    const items = bridge.queue.splice(0, bridge.queue.length);
+    for (const item of items) {
+      if (bridge.closed) return;
+      if (item.kind === "text") {
+        if (bridge.conn) bridge.conn.sendText(item.text);
+        else if (bridge.engine?.readyState === WebSocket.OPEN) bridge.engine.send(item.text);
+      } else {
+        if (bridge.conn) bridge.conn.sendBinary(item.data);
+        else if (bridge.engine?.readyState === WebSocket.OPEN) bridge.engine.send(item.data as unknown as ArrayBuffer);
+      }
+    }
+  }
+
+  async function connectBrowserBridge(bridge: BrowserWsBridge): Promise<void> {
+    const target = resolveMachine(bridge.targetId);
+    if (target.kind === "unknown" || target.kind === "offline") {
+      finishBridge(bridge, 1011, "machine offline");
+      return;
+    }
+    if (target.kind === "self") {
+      let engine: WebSocket;
+      try {
+        engine = await deps.openEngineWebSocket(bridge.path, bridge.headers);
+      } catch (err) {
+        finishBridge(bridge, 1011, err instanceof Error ? err.message : "engine websocket failed");
+        return;
+      }
+      if (bridge.closed) {
+        try {
+          engine.close();
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+      bridge.engine = engine;
+      flushBridgeQueue(bridge);
+      engine.addEventListener("message", (ev: MessageEvent) => {
+        if (bridge.closed) return;
+        const data = ev.data;
+        if (typeof data === "string") sendBrowserText(bridge, data);
+        else {
+          const bytes = asBytes(data);
+          if (bytes) sendBrowserBinary(bridge, bytes);
+        }
+      });
+      engine.addEventListener("close", (ev: CloseEvent) => {
+        if (bridge.closed) return;
+        finishBridge(bridge, ev.code || 1000, ev.reason || "");
+      });
+      engine.addEventListener("error", () => {
+        if (bridge.closed) return;
+        finishBridge(bridge, 1011, "engine websocket error");
+      });
+      return;
+    }
+    const handlers: WsHandlers = {
+      onText: (text) => sendBrowserText(bridge, text),
+      onBinary: (data) => sendBrowserBinary(bridge, data),
+      onClose: (code, reason) => {
+        if (bridge.closed) return;
+        finishBridge(bridge, code || 1000, reason || "");
+      },
+    };
+    try {
+      const conn = await target.link.openWs(
+        target.kind === "relay" ? bridge.targetId : undefined,
+        bridge.path,
+        bridge.headers,
+        handlers,
+      );
+      if (bridge.closed) {
+        conn.close(1000, "");
+        return;
+      }
+      bridge.conn = conn;
+      flushBridgeQueue(bridge);
+    } catch (err) {
+      finishBridge(bridge, 1011, err instanceof Error ? err.message : "websocket failed");
+    }
+  }
+
+  // ---- Pairing -------------------------------------------------------------
+
+  function pruneInvites(now = Date.now()): void {
+    for (const [key, inv] of invites) {
+      if (inv.expiresAt <= now) invites.delete(key);
+    }
+  }
+
+  async function handlePair(req: Request, srv: BunServer): Promise<Response> {
+    const ip = peerIP(req, srv);
+    const limit = rateLimitStatus(ip);
+    if (limit.limited) {
+      return Response.json(
+        { error: `Too many attempts — try again in ${limit.retryAfter}s.` },
+        { status: 429, headers: { "retry-after": String(limit.retryAfter) } },
+      );
+    }
+    const fail = (): Response => {
+      recordAuthFailure(ip);
+      return Response.json({ error: "pairing failed" }, { status: 403 });
+    };
+    const body = await readBodyLimited(req, 16 * 1024);
+    if (!body.ok) return fail();
+    let parsed: Record<string, unknown>;
+    try {
+      const raw: unknown = JSON.parse(body.text);
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fail();
+      parsed = raw as Record<string, unknown>;
+    } catch {
+      return fail();
+    }
+    const code = parsed.code;
+    const id = parsed.id;
+    const name = parsed.name;
+    if (typeof code !== "string" || typeof id !== "string" || typeof name !== "string") return fail();
+    if (!MACHINE_ID_RE.test(id) || id === state.self.id || name.trim().length === 0 || name.length > 100) return fail();
+
+    const now = Date.now();
+    const hash = hashInviteCode(code);
+    let match: InviteEntry | null = null;
+    for (const [key, inv] of invites) {
+      if (inv.expiresAt <= now) {
+        invites.delete(key);
+        continue;
+      }
+      if (inv.hash.length === hash.length && timingSafeEqual(inv.hash, hash)) match = inv;
+    }
+    if (!match) return fail();
+    invites.delete(match.key);
+
+    const url = new URL(req.url);
+    const secret = randomBytes(32).toString("base64url");
+    const peer: PeerRecord = {
+      id,
+      name: name.trim().slice(0, 100),
+      secret,
+      dialUrl: null,
+      encrypted: requestTransportEncrypted(req, url, deps.trustProxy),
+      addedAt: Date.now(),
+      lastSeen: null,
+      version: null,
+      platform: null,
+      home: null,
+    };
+    state.peers[id] = peer;
+    save();
+    clearAuthFailures(ip);
+    broadcastPeersToAll();
+    notifyChanged();
+    return Response.json({ id: state.self.id, name: state.self.name, secret });
+  }
+
+  function requestOrigin(req: Request, url: URL): string | null {
+    const origin = req.headers.get("origin");
+    if (origin && origin !== "null") {
+      try {
+        const u = new URL(origin);
+        if (u.protocol === "http:" || u.protocol === "https:") return u.origin;
+      } catch {
+        /* fall through */
+      }
+    }
+    const proto = deps.trustProxy
+      ? req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() || url.protocol.replace(/:$/, "")
+      : url.protocol.replace(/:$/, "");
+    const host = deps.trustProxy
+      ? req.headers.get("x-forwarded-host")?.split(",")[0]?.trim() || req.headers.get("host") || url.host
+      : req.headers.get("host") || url.host;
+    try {
+      const u = new URL(`${proto}://${host}`);
+      if (u.protocol === "http:" || u.protocol === "https:") return u.origin;
+    } catch {
+      /* ignore */
+    }
+    return url.origin;
+  }
+
+  function collectUrls(req: Request, url: URL): string[] {
+    const out: string[] = [];
+    const add = (u: string | null | undefined): void => {
+      if (!u) return;
+      const normalized = u.replace(/\/+$/, "");
+      if (normalized.length > 0 && !out.includes(normalized)) out.push(normalized);
+    };
+    add(deps.publicUrl);
+    add(requestOrigin(req, url));
+    const bind = hostnameOf(deps.bindHost);
+    const wildcard = isWildcardHostname(deps.bindHost) || isWildcardHostname(bind);
+    const loopbackBind = isLoopbackHostname(bind);
+    if (!loopbackBind || wildcard) {
+      const ifaces = networkInterfaces();
+      for (const entries of Object.values(ifaces)) {
+        if (!entries) continue;
+        for (const entry of entries) {
+          if (entry.internal) continue;
+          const addr = entry.address;
+          if (addr === "127.0.0.1" || addr === "::1" || addr.startsWith("127.")) continue;
+          if (!wildcard && addr.toLowerCase() !== bind.toLowerCase()) continue;
+          if (entry.family === "IPv6") {
+            if (wildcard && bind === "0.0.0.0") continue;
+            add(`http://[${addr}]:${deps.port}`);
+          } else {
+            add(`http://${addr}:${deps.port}`);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  function handleInvite(req: Request, url: URL): Response {
+    pruneInvites();
+    const code = randomBytes(16).toString("hex");
+    const hash = hashInviteCode(code);
+    const key = hash.toString("hex");
+    const expiresAt = Date.now() + inviteTtlMs;
+    invites.set(key, { key, hash, expiresAt });
+    const invite = encodeInvite({
+      v: 1,
+      id: state.self.id,
+      name: state.self.name,
+      urls: collectUrls(req, url),
+      code,
+    });
+    return Response.json({ invite, expiresAt });
+  }
+
+  async function handleJoin(req: Request): Promise<Response> {
+    const body = await readBodyLimited(req, 64 * 1024);
+    if (!body.ok) {
+      return Response.json({ error: body.tooLarge ? "request body too large" : "invalid request body" }, { status: 400 });
+    }
+    let parsed: Record<string, unknown>;
+    try {
+      const raw: unknown = JSON.parse(body.text);
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("shape");
+      parsed = raw as Record<string, unknown>;
+    } catch {
+      return Response.json({ error: "invalid JSON body" }, { status: 400 });
+    }
+    if (typeof parsed.invite !== "string") return Response.json({ error: "invite (string) required" }, { status: 400 });
+    const invite = decodeInvite(parsed.invite);
+    if (!invite) return Response.json({ error: "invalid invite" }, { status: 400 });
+    if (!MACHINE_ID_RE.test(invite.id)) return Response.json({ error: "invalid invite machine id" }, { status: 400 });
+    if (invite.id === state.self.id) return Response.json({ error: "cannot pair a machine with itself" }, { status: 400 });
+    if (typeof invite.code !== "string" || invite.code.length < 8) {
+      return Response.json({ error: "invalid invite code" }, { status: 400 });
+    }
+
+    const errors: string[] = [];
+    const candidates: Array<{ url: string; encrypted: boolean }> = [];
+    for (const raw of invite.urls) {
+      const check = checkPeerUrl(raw);
+      if (check.ok && check.url) candidates.push({ url: check.url, encrypted: check.encrypted === true });
+      else if (!check.ok && check.error) errors.push(check.error);
+    }
+    if (candidates.length === 0) {
+      return Response.json({ error: `could not pair: ${errors.join("; ") || "invite has no usable addresses"}` }, { status: 400 });
+    }
+
+    for (const cand of candidates) {
+      try {
+        const res = await fetch(`${cand.url}/api/webui/machines/pair`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ code: invite.code, id: state.self.id, name: state.self.name }),
+          signal: AbortSignal.timeout(8_000),
+          redirect: "manual",
+        });
+        if (!res.ok) {
+          errors.push(`${cand.url}: HTTP ${res.status}`);
+          continue;
+        }
+        const data = (await res.json()) as Record<string, unknown>;
+        if (
+          data.id !== invite.id ||
+          typeof data.name !== "string" ||
+          typeof data.secret !== "string" ||
+          data.secret.length < 16
+        ) {
+          errors.push(`${cand.url}: unexpected pair response`);
+          continue;
+        }
+        const existing = state.peers[invite.id];
+        const oldLink = linksByPeer.get(invite.id);
+        const peer: PeerRecord = {
+          id: invite.id,
+          name: data.name.trim().slice(0, 100) || invite.name,
+          secret: data.secret,
+          dialUrl: cand.url,
+          encrypted: cand.encrypted,
+          addedAt: existing?.addedAt ?? Date.now(),
+          lastSeen: null,
+          version: existing?.version ?? null,
+          platform: existing?.platform ?? null,
+          home: existing?.home ?? null,
+        };
+        state.peers[peer.id] = peer;
+        save();
+        if (oldLink) {
+          linksByPeer.delete(peer.id);
+          oldLink.close(4002, "re-paired");
+        }
+        notifyChanged();
+        startDial(peer.id);
+        return Response.json({ ok: true, machine: { id: peer.id, name: peer.name } });
+      } catch (err) {
+        errors.push(`${cand.url}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return Response.json({ error: `could not pair: ${errors.join("; ")}` }, { status: 502 });
+  }
+
+  function handlePatchSelf(req: Request): Promise<Response> | Response {
+    return (async () => {
+      const body = await readBodyLimited(req, 4 * 1024);
+      if (!body.ok) {
+        return Response.json({ error: body.tooLarge ? "request body too large" : "invalid request body" }, { status: 400 });
+      }
+      let parsed: Record<string, unknown>;
+      try {
+        const raw: unknown = JSON.parse(body.text);
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("shape");
+        parsed = raw as Record<string, unknown>;
+      } catch {
+        return Response.json({ error: "invalid JSON body" }, { status: 400 });
+      }
+      if (typeof parsed.name !== "string") return Response.json({ error: "name (string) required" }, { status: 400 });
+      const name = parsed.name.trim();
+      if (name.length === 0 || name.length > 100) {
+        return Response.json({ error: "name must be 1-100 characters" }, { status: 400 });
+      }
+      state.self.name = name;
+      save();
+      sendSelfUpdateToAll();
+      notifyChanged();
+      return Response.json({ ok: true, self: selfInfo() });
+    })();
+  }
+
+  // ---- Since self-loop + machine requests ---------------------------------
+
+  function headersFromEntries(entries: Array<[string, string]>): Headers {
+    const out = new Headers();
+    for (const [k, v] of entries) out.append(k, v);
+    return out;
+  }
+
+  async function routeMachineHttp(req: Request, url: URL, srv: BunServer, machineId: string, restPath: string, trusted: boolean): Promise<Response> {
+    const target = resolveMachine(machineId);
+    if (target.kind === "unknown") return Response.json({ error: `unknown machine: ${machineId}` }, { status: 404 });
+    if (target.kind === "offline") return Response.json({ error: `machine ${machineId} is offline`, offline: true }, { status: 503 });
+    const fullPath = restPath.startsWith("/") ? restPath : `/${restPath}`;
+    const pathWithQuery = fullPath + url.search;
+    if (target.kind === "self") {
+      const rewritten = new URL(pathWithQuery, url.origin);
+      const method = req.method.toUpperCase();
+      const hasBody = method !== "GET" && method !== "HEAD";
+      const init: RequestInit = {
+        method,
+        headers: new Headers(req.headers),
+        signal: req.signal,
+      };
+      if (hasBody) {
+        init.body = req.body;
+        (init as RequestInit & { duplex?: string }).duplex = "half";
+      }
+      const selfReq = new Request(rewritten, init);
+      return (await deps.handleRequest(selfReq, srv, { trusted })) ?? Response.json({ error: "no response" }, { status: 500 });
+    }
+    const headers = filterLinkHeaders(req.headers);
+    const method = req.method.toUpperCase();
+    const hasBody = method !== "GET" && method !== "HEAD";
+    let res;
+    try {
+      res = await target.link.openHttp({
+        ...(target.kind === "relay" ? { target: machineId } : {}),
+        method,
+        path: pathWithQuery,
+        headers,
+        body: hasBody ? req.body : null,
+        signal: req.signal,
+      });
+    } catch (err) {
+      return Response.json(
+        { error: err instanceof Error ? err.message : String(err), offline: true },
+        { status: 503 },
+      );
+    }
+    const responseHeaders = headersFromEntries(res.headers);
+    const noBody = method === "HEAD" || res.status === 204 || res.status === 304 || res.status < 200;
+    if (noBody) {
+      void res.body.cancel().catch(() => undefined);
+      return new Response(null, { status: res.status, statusText: res.statusText, headers: responseHeaders });
+    }
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers: responseHeaders });
+  }
+
+  function routeMachineWs(req: Request, srv: BunServer, machineId: string, restPath: string): Response | undefined {
+    const target = resolveMachine(machineId);
+    if (target.kind === "unknown") return Response.json({ error: `unknown machine: ${machineId}` }, { status: 404 });
+    if (target.kind === "offline") return Response.json({ error: `machine ${machineId} is offline`, offline: true }, { status: 503 });
+    const fullPath = restPath.startsWith("/") ? restPath : `/${restPath}`;
+    const pathWithQuery = fullPath + new URL(req.url).search;
+    const ok = srv.upgrade(req, {
+      data: {
+        kind: "machine-ws",
+        targetId: machineId,
+        path: pathWithQuery,
+        headers: filterLinkHeaders(req.headers),
+      },
+    });
+    if (!ok) return Response.json({ error: "websocket upgrade failed" }, { status: 400 });
+    return undefined;
+  }
+
+  function parseMachineRoute(path: string): { id: string; rest: string } | null {
+    if (path === "/api/webui/m") return { id: "", rest: "" };
+    if (!path.startsWith("/api/webui/m/")) return null;
+    const tail = path.slice("/api/webui/m/".length);
+    const slash = tail.indexOf("/");
+    const rawId = slash === -1 ? tail : tail.slice(0, slash);
+    const rest = slash === -1 ? "/" : tail.slice(slash);
+    let id: string;
+    try {
+      id = decodeURIComponent(rawId);
+    } catch {
+      return null;
+    }
+    if (!id) return null;
+    return { id, rest };
+  }
+
+  // ---- Public + authed route entrypoints -----------------------------------
+
+  function handlePublicRoute(req: Request, url: URL, srv: BunServer): Promise<Response | undefined | null> | Response | undefined | null {
+    if (url.pathname === "/api/webui/machines/pair") {
+      if (req.method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+      return handlePair(req, srv);
+    }
+    if (url.pathname === "/api/webui/machines/link") {
+      if (req.method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const upgrade = (req.headers.get("upgrade") ?? "").toLowerCase();
+      if (upgrade !== "websocket") return Response.json({ error: "websocket required" }, { status: 426 });
+      const ok = srv.upgrade(req, { data: { kind: "machine-link" } });
+      if (!ok) return Response.json({ error: "websocket upgrade failed" }, { status: 400 });
+      return undefined;
+    }
+    return null;
+  }
+
+  async function handleAuthedRoute(
+    req: Request,
+    url: URL,
+    srv: BunServer,
+    trusted: boolean,
+  ): Promise<Response | undefined | null> {
+    const path = url.pathname;
+    const method = req.method.toUpperCase();
+    if (path === "/api/webui/machines") {
+      if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      return Response.json(listPayload());
+    }
+    if (path === "/api/webui/machines/invite") {
+      if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+      return handleInvite(req, url);
+    }
+    if (path === "/api/webui/machines/join") {
+      if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+      return handleJoin(req);
+    }
+    if (path === "/api/webui/machines/self") {
+      if (method !== "PATCH") return Response.json({ error: "method not allowed" }, { status: 405 });
+      return handlePatchSelf(req);
+    }
+    if (path.startsWith("/api/webui/machines/")) {
+      const rawId = path.slice("/api/webui/machines/".length);
+      if (!rawId.includes("/")) {
+        let id: string;
+        try {
+          id = decodeURIComponent(rawId);
+        } catch {
+          return Response.json({ error: "invalid machine id" }, { status: 400 });
+        }
+        if (method !== "DELETE") return Response.json({ error: "method not allowed" }, { status: 405 });
+        if (id === state.self.id) return Response.json({ error: "cannot unpair self" }, { status: 400 });
+        if (state.peers[id]) {
+          removePeer(id, true);
+          return Response.json({ ok: true });
+        }
+        if (relayedMachines().has(id)) {
+          return Response.json(
+            { error: "machine is reached through a relay; unpair it on the relay machine" },
+            { status: 409 },
+          );
+        }
+        return Response.json({ error: `unknown machine: ${id}` }, { status: 404 });
+      }
+    }
+    const route = parseMachineRoute(path);
+    if (route) {
+      if (!route.id) return Response.json({ error: "unknown machine" }, { status: 404 });
+      const upgrade = (req.headers.get("upgrade") ?? "").toLowerCase();
+      if (upgrade === "websocket") {
+        return routeMachineWs(req, srv, route.id, route.rest);
+      }
+      return routeMachineHttp(req, url, srv, route.id, route.rest, trusted);
+    }
+    return null;
+  }
+
+  // ---- WebSocket hooks from server/index.ts --------------------------------
+
+  function onLinkOpen(ws: BunWs): void {
+    const socket = wrapServerWs(ws);
+    const conn: IncomingConn = {
+      ws,
+      socket,
+      peerId: null,
+      secret: null,
+      nonceC: null,
+      expectedProof: null,
+      helloInfo: null,
+      link: null,
+      timer: null,
+    };
+    conn.timer = setTimeout(() => {
+      if (!conn.link) {
+        try {
+          socket.close(1008, "handshake timeout");
+        } catch {
+          /* ignore */
+        }
+      }
+    }, 12_000);
+    conn.timer.unref?.();
+    incomingConns.set(ws, conn);
+  }
+
+  function onLinkMessage(ws: BunWs, data: unknown): void {
+    const conn = incomingConns.get(ws);
+    if (!conn) return;
+    if (conn.link) conn.link.handleMessage(data);
+    else handleIncomingHandshake(conn, data);
+  }
+
+  function onLinkClose(ws: BunWs): void {
+    const conn = incomingConns.get(ws);
+    if (!conn) return;
+    if (conn.timer) clearTimeout(conn.timer);
+    if (conn.link) conn.link.handleSocketClose();
+    incomingConns.delete(ws);
+  }
+
+  function onMachineWsOpen(ws: BunWs): void {
+    const data = ws.data as unknown as {
+      kind?: string;
+      targetId?: string;
+      path?: string;
+      headers?: Record<string, string>;
+    };
+    if (data.kind !== "machine-ws" || typeof data.targetId !== "string" || typeof data.path !== "string") {
+      try {
+        ws.close(1011, "bad machine websocket request");
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    const bridge: BrowserWsBridge = {
+      ws,
+      targetId: data.targetId,
+      path: data.path,
+      headers: data.headers ?? {},
+      closed: false,
+      queue: [],
+    };
+    browserWs.set(ws, bridge);
+    void connectBrowserBridge(bridge);
+  }
+
+  function onMachineWsMessage(ws: BunWs, data: unknown): void {
+    const bridge = browserWs.get(ws);
+    if (!bridge || bridge.closed) return;
+    if (typeof data === "string") bridgeSendText(bridge, data);
+    else {
+      const bytes = asBytes(data);
+      if (bytes) bridgeSendBinary(bridge, bytes);
+    }
+  }
+
+  function onMachineWsClose(ws: BunWs): void {
+    const bridge = browserWs.get(ws);
+    if (!bridge) return;
+    browserWs.delete(ws);
+    if (bridge.closed) return;
+    bridge.closed = true;
+    bridge.queue = [];
+    try {
+      bridge.conn?.close(1000, "");
+    } catch {
+      /* ignore */
+    }
+    try {
+      bridge.engine?.close(1000, "");
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function onBrowserClientsChanged(): void {
+    reconcileRemoteSubs();
+  }
+
+  function setServer(srv: BunServer): void {
+    server = srv;
+  }
+
+  // Initial announcements/state snapshot (no event until a real change).
+  lastMachinesJSON = JSON.stringify(listPayload());
+  for (const peer of Object.values(state.peers)) {
+    if (peer.dialUrl) startDial(peer.id);
+  }
+
+  return {
+    handlePublicRoute,
+    handleAuthedRoute,
+    onLinkOpen,
+    onLinkMessage,
+    onLinkClose,
+    onMachineWsOpen,
+    onMachineWsMessage,
+    onMachineWsClose,
+    onBrowserClientsChanged,
+    setServer,
+  };
+}

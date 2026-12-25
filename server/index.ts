@@ -100,6 +100,10 @@ import {
   startExtModules,
 } from "./ext/registry";
 import { resolveEngineOverride } from "./ext/engine";
+import { createMachines, isDeniedOverLink, type MachinesManager } from "./machines/index";
+import { machineStatePath } from "./machines/state";
+import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager } from "./readState";
+import { readBodyLimited } from "./machines/transport";
 
 // `sandbox` argv — one command, every runtime: `bun run sandbox` (repo, the
 // script adds Vite), `bunx opencode-webui sandbox`, `./opencode-webui sandbox`
@@ -339,14 +343,30 @@ const recorderSeenIds = new Set<string>();
 // and pulls `/api/webui/replay` for the gap. Replay is id-deduped downstream,
 // so an unnecessary release is harmless.
 
-type EventClient = { enqueue: (chunk: string) => void; close: () => void };
+type EventClient = { enqueue: (chunk: string) => void; close: () => void; localOnly: boolean };
 const eventClients = new Set<EventClient>();
+let machines: MachinesManager | null = null;
+let readState: ReadStateManager | null = null;
 
 /** Push one engine `data:` payload to every attached browser. */
 function broadcastEngineLine(payload: string) {
   if (eventClients.size === 0) return;
   const chunk = `data: ${payload}\n\n`;
   for (const client of eventClients) client.enqueue(chunk);
+}
+
+/** Remote-machine events go only to full browser streams, never scope=local. */
+function broadcastBrowserLine(payload: string) {
+  if (eventClients.size === 0) return;
+  const chunk = `data: ${payload}\n\n`;
+  for (const client of eventClients) {
+    if (!client.localOnly) client.enqueue(chunk);
+  }
+}
+
+function hasBrowserEventClients(): boolean {
+  for (const client of eventClients) if (!client.localOnly) return true;
+  return false;
 }
 
 /** Release every attached browser so each reconnects (and pulls replay). */
@@ -367,6 +387,12 @@ function serveEventStream(req: Request): Response {
   const encoder = new TextEncoder();
   let client: EventClient | null = null;
   let heartbeat: ReturnType<typeof setInterval> | null = null;
+  let localOnly = false;
+  try {
+    localOnly = new URL(req.url).searchParams.get("scope") === "local";
+  } catch {
+    /* keep full stream */
+  }
 
   const cleanup = () => {
     if (heartbeat) {
@@ -374,8 +400,9 @@ function serveEventStream(req: Request): Response {
       heartbeat = null;
     }
     if (client) {
-      eventClients.delete(client);
+      const existed = eventClients.delete(client);
       client = null;
+      if (existed) machines?.onBrowserClientsChanged();
     }
   };
 
@@ -389,6 +416,7 @@ function serveEventStream(req: Request): Response {
         }
       };
       client = {
+        localOnly,
         enqueue,
         // Release through cleanup() so the heartbeat interval is cleared and
         // the client leaves the fan-out set even when the close is driven by
@@ -405,6 +433,7 @@ function serveEventStream(req: Request): Response {
         },
       };
       eventClients.add(client);
+      machines?.onBrowserClientsChanged();
       // Mirror the engine's connect banner and warm the client's byte-age
       // clock immediately. The manifest hello rides the same stream, so every
       // (re)connect re-syncs extension state without a second EventSource.
@@ -1305,19 +1334,11 @@ const engineDeadline = new Promise<null>((resolve) => setTimeout(() => resolve(n
 const engineEndpoint = await Promise.race([engineAttempt, engineDeadline]);
 if (engineEndpoint) ENGINE_LINE = `[webui] engine: opencode service at ${engineEndpoint.url}`;
 
-const server: Server<Record<string, unknown>> = Bun.serve({
-  port: PROXY_PORT,
-  hostname: BIND_HOST,
-  // Bun's default idleTimeout (10s) kills any socket silent for 10s. The
-  // engine heartbeats /api/event every 15s, so an idle session's connection
-  // is guaranteed to die before the next heartbeat — that WAS the "SSE
-  // wedge" (instrumented 2026-08-31: bun c#N killed exactly 10s after the
-  // last byte, vite never told, browser fuse fired at 20s). It also broke
-  // the session.wait long-polls (silent for minutes). Liveness here is
-  // owned by engine heartbeats + browser fuse + req.signal aborts — not a
-  // socket timer — so disable it.
-  idleTimeout: 0,
-  async fetch(req, bunServer) {
+async function handleRequest(
+  req: Request,
+  bunServer: Server<Record<string, unknown>>,
+  opts: { trusted?: boolean } = {},
+): Promise<Response | undefined> {
     // A malformed Host that passes the loopback guard can still make
     // `new URL(req.url)` throw (e.g. `localhost:99999`); an unhandled throw
     // here renders Bun's error page WITH the server source — never leak it.
@@ -1329,17 +1350,29 @@ const server: Server<Record<string, unknown>> = Bun.serve({
     }
     const method = req.method;
     const path = url.pathname;
+    const trusted = opts.trusted === true;
 
     // DNS-rebinding + cross-origin guard — before ANY route, login included.
-    const guarded = guardRequest(req, HOST, ALLOWED_HOSTS, CONFIG.trustProxy);
-    if (guarded) return guarded;
+    // Link requests arrive already authenticated by the mutual HMAC handshake;
+    // they are checked against the over-link deny list instead.
+    if (!trusted) {
+      const guarded = guardRequest(req, HOST, ALLOWED_HOSTS, CONFIG.trustProxy);
+      if (guarded) return guarded;
+    } else if (isDeniedOverLink(method, path)) {
+      return Response.json({ error: "forbidden over machine link" }, { status: 403 });
+    }
 
-    // The unauthenticated surface: login page, login POST, logout.
+    // The unauthenticated surface: login page, login POST, logout, machine
+    // pairing and the machine link WebSocket (both authenticate themselves).
     if (method === "GET" && path === "/login") return loginPageResponse(url);
     if (method === "POST" && path === "/api/auth/login") {
       return handleLogin(req, peerIP(req, bunServer), SECRET, AUTH.digest);
     }
     if (method === "GET" && path === "/api/auth/logout") return logoutResponse();
+    if (machines) {
+      const publicRes = await machines.handlePublicRoute(req, url, bunServer);
+      if (publicRes !== null) return publicRes;
+    }
 
     // Everything below — /api/* (JSON 401), pages, dist/ static, SSE, and
     // WebSocket upgrades — requires a valid session cookie. A SANDBOX
@@ -1347,12 +1380,18 @@ const server: Server<Record<string, unknown>> = Bun.serve({
     // shell is exempt: Chrome fetches the manifest/icons without credentials,
     // so gating them reads as "not installable" (see isPublicPwaAsset).
     if (
+      !trusted &&
       AUTH.mode !== "none" &&
       !SANDBOX() &&
       !isAuthed(req, SECRET) &&
       !((method === "GET" || method === "HEAD") && isPublicPwaAsset(path))
     ) {
       return unauthorizedResponse(url);
+    }
+
+    if (machines) {
+      const machineRes = await machines.handleAuthedRoute(req, url, bunServer, trusted);
+      if (machineRes !== null) return machineRes;
     }
 
     if (method === "GET" && path === "/api/webui/status") {
@@ -1370,6 +1409,36 @@ const server: Server<Record<string, unknown>> = Bun.serve({
     // Proxy metadata: app version + where to report issues.
     if (method === "GET" && path === "/api/webui/config") {
       return Response.json({ version: PKG_VERSION, reportRepo: REPORT_REPO, build: getBuildInfo() });
+    }
+
+    // Shared read markers (sessionID -> last-read engine ms). Cookie-gated
+    // like every other /api route; a changed POST is pushed to attached
+    // browsers as a webui.readState event.
+    if (method === "GET" && path === "/api/webui/read-state") {
+      return Response.json({ markers: readState?.getMarkers() ?? {} });
+    }
+    if (method === "POST" && path === "/api/webui/read-state") {
+      const body = await readBodyLimited(req, 256 * 1024);
+      if (!body.ok) {
+        return Response.json(
+          { error: body.tooLarge ? "request body too large" : "invalid request body" },
+          { status: body.tooLarge ? 413 : 400 },
+        );
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(body.text);
+      } catch {
+        return Response.json({ error: "invalid JSON body" }, { status: 400 });
+      }
+      const validated = parseMarkersBody(parsed);
+      if (!validated.ok) return Response.json({ error: validated.error }, { status: 400 });
+      if (!readState) return Response.json({ markers: {} });
+      const { changed, current } = readState.applyMarkers(validated.markers);
+      if (Object.keys(changed).length > 0) {
+        broadcastBrowserLine(JSON.stringify({ type: "webui.readState", data: { markers: changed } }));
+      }
+      return Response.json({ markers: current });
     }
 
     // Serve/security settings — one file, edited by this UI and the CLI.
@@ -1619,7 +1688,7 @@ const server: Server<Record<string, unknown>> = Bun.serve({
         try {
           const ep = await serviceEndpoint();
           const headers = Service.headers(ep);
-          const upgraded = server.upgrade(req, {
+          const upgraded = bunServer.upgrade(req, {
             data: { url: `${ep.url}${path}${url.search}`, headers },
           });
           dbg("ws upgrade:", path);
@@ -1758,9 +1827,123 @@ const server: Server<Record<string, unknown>> = Bun.serve({
       `webui dev server: open the UI at vite (port ${process.env.WEBUI_VITE_PORT ?? 5173})`,
       { status: 200, headers: { "content-type": "text/plain" } },
     );
+}
+
+async function openEngineWebSocket(path: string, headers: Record<string, string>): Promise<WebSocket> {
+  const ep = await serviceEndpoint();
+  const url = ep.url.replace(/^http/, "ws") + path;
+  const merged: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const name = k.toLowerCase();
+    if (
+      name === "host" ||
+      name === "connection" ||
+      name === "upgrade" ||
+      name === "cookie" ||
+      name === "authorization" ||
+      name === "content-length" ||
+      name.startsWith("sec-websocket") ||
+      name.startsWith("x-forwarded-") ||
+      name.startsWith("x-opencode-")
+    ) {
+      continue;
+    }
+    merged[name] = v;
+  }
+  for (const [k, v] of Object.entries((Service.headers(ep) ?? {}) as Record<string, string>)) {
+    merged[k.toLowerCase()] = v;
+  }
+  return await new Promise<WebSocket>((resolve, reject) => {
+    let settled = false;
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(url, { headers: merged } as unknown as string[]);
+      ws.binaryType = "arraybuffer";
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        ws.close();
+      } catch {
+        /* ignore */
+      }
+      reject(new Error("engine websocket connect timeout"));
+    }, 10_000);
+    timer.unref?.();
+    ws.addEventListener("open", () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ws);
+    });
+    ws.addEventListener("error", () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error("engine websocket connect failed"));
+    });
+    ws.addEventListener("close", () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error("engine websocket closed"));
+    });
+  });
+}
+
+machines = createMachines({
+  stateFile: machineStatePath(SANDBOX(), PROXY_PORT),
+  selfInfo: { version: PKG_VERSION, platform: process.platform, home: homedir() },
+  publicUrl: CONFIG.publicUrl,
+  bindHost: HOST,
+  port: PROXY_PORT,
+  trustProxy: CONFIG.trustProxy,
+  inviteTtlMs: (() => {
+    const raw = process.env.WEBUI_MACHINES_INVITE_TTL_MS;
+    if (!raw) return undefined;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+  })(),
+  handleRequest: (r, s, o) => handleRequest(r, s, o),
+  openEngineWebSocket,
+  emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
+  forwardRemoteEvent: (machineId, event) => {
+    broadcastBrowserLine(JSON.stringify({ ...event, machine: machineId }));
+  },
+  hasBrowserClients: hasBrowserEventClients,
+});
+readState = createReadState({ stateFile: readStatePath(SANDBOX(), PROXY_PORT) });
+
+const server: Server<Record<string, unknown>> = Bun.serve({
+  port: PROXY_PORT,
+  hostname: BIND_HOST,
+  // Bun's default idleTimeout (10s) kills any socket silent for 10s. The
+  // engine heartbeats /api/event every 15s, so an idle session's connection
+  // is guaranteed to die before the next heartbeat — that WAS the "SSE
+  // wedge" (instrumented 2026-08-31: bun c#N killed exactly 10s after the
+  // last byte, vite never told, browser fuse fired at 20s). It also broke
+  // the session.wait long-polls (silent for minutes). Liveness here is
+  // owned by engine heartbeats + browser fuse + req.signal aborts — not a
+  // socket timer — so disable it.
+  idleTimeout: 0,
+  fetch(req, bunServer) {
+    return handleRequest(req, bunServer, { trusted: false });
   },
   websocket: {
     open(ws) {
+      const kind = (ws.data as { kind?: string } | undefined)?.kind;
+      if (kind === "machine-link") {
+        machines?.onLinkOpen(ws);
+        return;
+      }
+      if (kind === "machine-ws") {
+        machines?.onMachineWsOpen(ws);
+        return;
+      }
       const data = ws.data as unknown as { url: string; headers: Record<string, string>; upstream?: WebSocket; pending?: unknown[] };
       try {
         const upstream = new WebSocket(data.url, { headers: data.headers } as unknown as string[]);
@@ -1786,17 +1969,36 @@ const server: Server<Record<string, unknown>> = Bun.serve({
       }
     },
     message(ws, msg) {
+      const kind = (ws.data as { kind?: string } | undefined)?.kind;
+      if (kind === "machine-link") {
+        machines?.onLinkMessage(ws, msg);
+        return;
+      }
+      if (kind === "machine-ws") {
+        machines?.onMachineWsMessage(ws, msg);
+        return;
+      }
       const data = ws.data as unknown as { upstream?: WebSocket; pending?: unknown[] };
       const upstream = data.upstream;
       if (upstream?.readyState === WebSocket.OPEN) upstream.send(msg);
       else if (upstream && upstream.readyState === WebSocket.CONNECTING) data.pending!.push(msg);
     },
-    close(ws) {
+    close(ws, code, reason) {
+      const kind = (ws.data as { kind?: string } | undefined)?.kind;
+      if (kind === "machine-link") {
+        machines?.onLinkClose(ws);
+        return;
+      }
+      if (kind === "machine-ws") {
+        machines?.onMachineWsClose(ws);
+        return;
+      }
       const data = ws.data as unknown as { upstream?: WebSocket };
-      data.upstream?.close();
+      data.upstream?.close(code, reason);
     },
   },
 });
+machines.setServer(server);
 
 // Operator-visible access summary: who the Host guard lets in, so a 403 is
 // never a mystery. Loopback + bind host are always allowed; the rest comes

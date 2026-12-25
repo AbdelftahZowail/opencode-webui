@@ -43,7 +43,7 @@ const rateBuckets = new Map<string, { count: number; windowStart: number }>();
 // Secrets
 // ---------------------------------------------------------------------------
 
-function stateBaseDir(): string {
+export function stateBaseDir(): string {
   return process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
 }
 

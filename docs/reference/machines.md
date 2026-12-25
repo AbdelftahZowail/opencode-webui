@@ -1,0 +1,205 @@
+# Machines — several webui proxies, one hub
+
+A webui proxy can be paired with other webui proxies. Each paired machine is
+listed by every other paired machine, can be controlled through one proxy's
+API (including relaying through one intermediate machine), and contributes its
+events to the browser's single `/api/event` stream, tagged with its machine id.
+There is no central server and no account system: pairing is a one-time code
+exchange, and Tailscale is optional.
+
+## Identity and state
+
+The first boot creates a random machine id (`mch_` + 26 base32 characters, 128
+bits) and a name (the hostname by default, editable with
+`PATCH /api/webui/machines/self`). Identity and paired peers (id, name, shared
+secret, dial URL, transport classification, last-seen, advertised metadata)
+live together in one `0600` JSON file under the proxy's state directory:
+
+```
+$XDG_STATE_HOME/opencode-webui/machines.json     # default: ~/.local/state/...
+$XDG_STATE_HOME/opencode-webui/machines.sandbox-<port>.json   # sandbox mode
+```
+
+Writes are atomic (temp file + rename). Setting a separate `XDG_STATE_HOME`
+makes a test instance completely independent; sandboxes always use their own
+per-port file.
+
+## Pairing
+
+1. On the inviting machine, `POST /api/webui/machines/invite` (cookie auth)
+   returns `{ invite, expiresAt }`. `invite` is
+   `"ocm1." + base64url(JSON({ v: 1, id, name, urls, code }))`. `code` is 128
+   random bits, single use, valid for 10 minutes, and is kept in memory only
+   as a SHA-256 hash. `urls` are candidates: the configured `publicUrl`, the
+   origin the invite request came in on, and non-loopback interface addresses
+   with the port when the proxy is bound to them.
+2. On the joining machine, `POST /api/webui/machines/join { invite }` (cookie
+   auth) decodes the invite and tries each candidate URL's
+   `POST <url>/api/webui/machines/pair { code, id, name }`. The pair endpoint:
+   - is public (no login cookie), next to the login route after the Host/origin
+     guard;
+   - validates the invite code against the in-memory hash in constant time;
+   - uses the existing per-IP failed-attempt rate limit (five failures/min,
+     then 429 + `Retry-After`);
+   - caps the body at 16 KB;
+   - answers every failure (bad body, wrong/expired/reused code) as the same
+     403 `{ error: "pairing failed" }`.
+
+   On success it returns `{ id, name, secret }`, where `id`/`name` identify
+   the inviting machine and `secret` is a random 32-byte shared secret. Both
+   sides store the secret; neither side ever sends it on the link.
+3. The joining side immediately dials `ws(s)://<url>/api/webui/machines/link`
+   and keeps it open. Reconnect back-off starts at 1 s, doubles and is jittered
+   up to 60 s. The link pings every 25 s and is considered dead after 60 s of
+   silence.
+
+### Transport rules
+
+`urls` candidates are checked before any code is sent:
+
+| Candidate | Allowed | `encrypted` |
+| --- | --- | --- |
+| `https://` / `wss://` | yes | true |
+| `http://` loopback (`localhost`, `127.0.0.0/8`, `::1`) | yes | true |
+| `http://` Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`) | yes | true |
+| `http://` private LAN (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `fc00::/7`, `fe80::/10`, `*.local`) | yes | false |
+| plain `http://` to anything else | refused with a clear message | — |
+
+Plain HTTP to a private LAN address is allowed but reported as
+`encrypted: false` in the machine list. A machine behind NAT (for example a
+laptop dialing a server) works because the joining side always makes the
+outbound connection; the accepting side never needs to reach back.
+
+## Link authentication and protocol
+
+The joining side is the WebSocket client (stream ids odd), the accepting side
+is the server (stream ids even). One link exists per pair; a newer
+authenticated link replaces the older one.
+
+Handshake (JSON text frames, protocol version `v: 1`, app versions exchanged):
+
+1. Client sends `hello` with its machine id, target machine id, a fresh 32-byte
+   nonce, protocol version and app version/name/platform/home.
+2. Server looks up the peer by id. If it has no record for that id it answers
+   `{ t: "unpaired", id: <server id> }` and closes (the dialing side then
+   forgets the pair). Otherwise it sends `challenge` with its own nonce and
+   `HMAC-SHA256(secret, "ocm-link-v1|server|<nonceC>|<nonceS>|<clientId>|<serverId>")`.
+3. Client verifies the server proof, then sends
+   `auth` with the matching `"client"` proof.
+4. Server verifies the client proof (constant-time), sends `ready`, and both
+   sides consider the link authenticated. The secret itself is never
+   transmitted.
+
+After authentication both sides may open streams on the single connection:
+
+- **JSON text frames** are control messages.
+- **Binary frames** are `[uint32 big-endian stream id][payload]` with payload
+  up to 64 KB. A binary frame belongs to the stream's body direction in flight.
+- Stream limit: 256 active streams per link. Control frames are capped at
+  1 MB; text WebSocket messages at 512 KB; binary WebSocket messages at 1 MB.
+- Per-stream credit flow control: each body sender starts with a 1 MB window;
+  the receiver returns `{ t: "flow", sid, bytes }` as its consumer pulls data.
+  A slow reader therefore applies backpressure instead of growing memory.
+
+Control messages:
+
+| Message | Purpose |
+| --- | --- |
+| `http.req { sid, method, path, headers, target? }` | request head; `target` names a direct peer for one-hop relay |
+| `http.res { sid, status, statusText, headers }` | response head (headers as `[name, value][]`) |
+| `http.end { sid }` | body end in the sender's direction |
+| `http.cancel { sid }` | abort/cancel in either direction (aborts the other side's fetch/signal) |
+| `flow { sid, bytes }` | body credit |
+| `ws.open { sid, path, headers, target? }`, `ws.open.ok`, `ws.open.err` | WebSocket stream open/ack |
+| `ws.text { sid, data }` | text message |
+| `ws.bin { sid, len }` followed by binary frames | binary message of `len` bytes |
+| `ws.close { sid, code, reason }` | close/echo close |
+| `ping` / `pong` | link keepalive |
+| `peers { list: [{ id, name, online }] }` | direct peers announced to a link |
+| `self { id, name, appVersion, platform, home }` | self metadata update |
+| `unpair` | tell the other side to forget this pair now |
+
+## Trust model — paired means fully trusted
+
+Pairing is a mutual trust decision. Over a link, a paired machine may call any
+route and stream it back, including shell/PTY WebSockets, file APIs, sessions,
+and raw engine passthrough. **It sees everything the proxy can see.** The
+explicit deny list is the only exception, and these routes return 403:
+
+- `PUT /api/webui/settings`
+- `/api/webui/settings/restart`
+- `/login` and everything under `/api/auth/` (login/logout/password)
+- `POST /api/webui/update`
+- `PUT /api/webui/telemetry`
+- `/api/webui/machines` and `/api/webui/machines/*` (the peer-facing
+  `/pair` and `/link` routes are public entrypoints for a new pairing, not
+  callable over an existing link)
+
+Link requests are stripped of hop-by-hop headers, `cookie`, `authorization`,
+`x-forwarded-*`, `x-opencode-*`, and `host` before reaching the route/engine.
+They run through the same route handler without a login cookie (`trusted`
+mode). Remote events are forwarded only to browser event streams and never
+enter the recorder/replay buffer, the extension event tap, or local state.
+
+## Relay and machine list
+
+Each link announces the machine's **other directly paired machines** as
+`{ id, name, online }`. Receivers expose those as one-hop relay targets
+(`via: <relay machine id>`); relay announcements are not re-announced, so
+there is never more than one hop and no loops. A direct link always wins over
+a relayed entry for the same machine id.
+
+`GET /api/webui/machines` (cookie auth) returns:
+
+```json
+{
+  "self": { "id": "mch_…", "name": "…", "version": "…", "platform": "…", "home": "…" },
+  "machines": [
+    { "id": "mch_…", "name": "…", "online": true, "via": null, "encrypted": true,
+      "version": "…", "platform": "…", "home": "…", "lastSeen": 1730000000000 }
+  ]
+}
+```
+
+Relayed entries carry `via: <id>`; their metadata (`version`, `platform`,
+`home`, `lastSeen`) is null and `encrypted` is false because the end-to-end
+path is not verified.
+
+Other browser-facing routes (cookie auth):
+
+- `POST /api/webui/machines/invite` → `{ invite, expiresAt }`
+- `POST /api/webui/machines/join { invite }` → `{ ok, machine: { id, name } }`
+- `PATCH /api/webui/machines/self { name }` → `{ ok, self }`
+- `DELETE /api/webui/machines/<id>` → unpairs a direct peer (`{ ok: true }`);
+  the other side is told immediately when online, and when offline it is
+  rejected on its next connect and forgets the pair. Relayed machines cannot
+  be unpaired here (409) — unpair at the machine they are directly paired
+  with.
+- `ANY /api/webui/m/<machineId>/<path...>` forwards to that machine. The path
+  after the id is the target's own absolute path (`/api/…`), with the query
+  string preserved. The self id loops back locally. Streaming, SSE, HEAD,
+  cancellation and WebSocket upgrades all work. Unknown id → 404
+  `{ error }`; paired-but-offline → 503 `{ error, offline: true }` immediately
+  (without trying to connect).
+
+## Events
+
+The browser keeps one `GET /api/event` stream. While at least one browser
+stream is attached, each proxy subscribes over a link to
+`GET /api/event?scope=local` on every online machine (direct or relayed) and
+forwards every parsed event to full browser streams with an extra top-level
+`machine: "<id>"` field. Local events have no `machine` field. `scope=local`
+serves only that machine's own events, so remote forwards can never loop back.
+
+Remote events never enter the recorder/replay buffer or the extension event
+tap. A `{"type":"webui.machines.changed","data":{}}` event is emitted to
+browser streams whenever the machine list, a name, or an online state changes.
+
+## Extensions
+
+Extension sharing is not implemented here. `GET /api/webui/extensions` through
+`/api/webui/m/<id>/` returns that machine's manifest (including its bundle
+URLs), and fetching the `bundle.js` / `dom.js` URL through the same route
+returns that machine's built bundles — the same routes a local browser uses.
+Loading or syncing those bundles into another machine's page is UI work left
+to a later change.
