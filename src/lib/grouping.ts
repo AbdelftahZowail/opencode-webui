@@ -81,14 +81,13 @@ export function groupParts(content: AssistantPart[], messageID: string): PartGro
     const part = content[i]!;
 
     if (part.type === "reasoning") {
-      const first = i;
       const entries: PartEntry<ReasoningPart>[] = [];
       while (i < content.length && content[i]!.type === "reasoning") {
         const p = content[i] as ReasoningPart;
         entries.push({ part: p, index: i, key: partKey(messageID, p, ordinal) });
         i++;
       }
-      groups.push({ kind: "reasoning", key: `${messageID}:reasoning-group:${first}`, entries });
+      groups.push({ kind: "reasoning", key: entries[0]!.key, entries });
       continue;
     }
 
@@ -278,6 +277,79 @@ export function lastAssistantResponseText(messages: MessageInfo[]): string {
     if (text) parts.unshift(text);
   }
   return parts.join("\n\n");
+}
+
+// ---------------------------------------------------------------------------
+// Transcript content fingerprint
+// ---------------------------------------------------------------------------
+
+const messageFingerprintCache = new WeakMap<object, string>();
+
+function fingerprintLen(v: unknown): number {
+  if (v == null) return 0;
+  if (typeof v === "string") return v.length;
+  try {
+    return JSON.stringify(v)?.length ?? 0;
+  } catch {
+    return -1;
+  }
+}
+
+/**
+ * Cheap content identity for one message row. Cached per message object: the
+ * store replaces objects on change (never mutates in place), so a WeakMap hit
+ * is exact and a streaming delta only fingerprints the live row.
+ */
+export function messageFingerprint(message: MessageInfo): string {
+  const cached = messageFingerprintCache.get(message);
+  if (cached !== undefined) return cached;
+  const parts: (string | number)[] = [message.id, message.type];
+  if (message.type === "assistant") {
+    parts.push(message.agent ?? "");
+    parts.push(
+      message.model
+        ? `${message.model.providerID}/${message.model.id}${message.model.variant ? `#${message.model.variant}` : ""}`
+        : "",
+    );
+    parts.push(message.finish ?? "", message.cost ?? "");
+    parts.push(
+      message.tokens
+        ? `${message.tokens.input}:${message.tokens.cache.read}:${message.tokens.cache.write}:${message.tokens.output}:${message.tokens.reasoning}`
+        : "",
+    );
+    parts.push(
+      message.error
+        ? `${message.error.type}:${message.error.message}:${message.error.status ?? ""}`
+        : "",
+    );
+    parts.push(message.time.created ?? "", message.time.streamed ?? "", message.time.completed ?? "");
+    parts.push(message.content.length);
+    for (const p of message.content) {
+      if (p.type === "tool") {
+        const st = p.state;
+        parts.push(`t${p.id}:${p.name}:${p.executed ? 1 : 0}:${st.status}:`);
+        if (st.status === "streaming") {
+          parts.push(st.input.length);
+        } else {
+          parts.push(fingerprintLen(st.input));
+          if ("metadata" in st) parts.push(fingerprintLen(st.metadata));
+          if ("content" in st && st.content) parts.push(st.content.length);
+          if (st.status === "error") parts.push(fingerprintLen(st.error));
+        }
+        parts.push(p.time.created ?? "", p.time.ran ?? "", p.time.completed ?? "");
+      } else {
+        parts.push(`${p.type}:${p.text.length}`);
+      }
+    }
+  } else if ("text" in message && typeof message.text === "string") {
+    parts.push(message.text.length);
+    if ("files" in message && Array.isArray(message.files)) parts.push(message.files.length);
+  } else {
+    parts.push(fingerprintLen(message));
+  }
+  const fp = parts.join("|");
+  messageFingerprintCache.set(message, fp);
+  return fp;
 }
 
 // ---------------------------------------------------------------------------

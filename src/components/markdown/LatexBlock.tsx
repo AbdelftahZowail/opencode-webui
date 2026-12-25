@@ -5,12 +5,14 @@
  * keyword, and the raw source are all hidden. Malformed math falls back to the
  * plain source so a bad formula cannot blank the transcript.
  */
+import { memo, useMemo } from "react";
 import { useLatex } from "../../lib/markdown/useLatex";
 import { registerCodeBlockRenderer } from "../../lib/markdown/codeBlockRenderers";
 import { FenceFallback } from "./BlockBoundary";
 
-export function LatexBlock({ source }: { source: string }) {
+export const LatexBlock = memo(function LatexBlock({ source }: { source: string }) {
   const { html, failed } = useLatex(source);
+  const inner = useMemo(() => (html ? { __html: html } : undefined), [html]);
 
   if (failed) return <FenceFallback source={source} label="Math unavailable" />;
 
@@ -22,10 +24,10 @@ export function LatexBlock({ source }: { source: string }) {
     <div
       data-oc-latex
       className="my-2 max-w-full overflow-x-auto text-[var(--text-strong)] [&_.katex-display]:my-0"
-      dangerouslySetInnerHTML={{ __html: html }}
+      dangerouslySetInnerHTML={inner}
     />
   );
-}
+});
 
 // Dogfood the public seam (R14): the built-in LaTeX renderer is one
 // "markdown.codeBlock" contribution. Order 100 is the default; a lower order

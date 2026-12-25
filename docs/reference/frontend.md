@@ -115,8 +115,29 @@ lifecycle and keeps an ordered live projection:
 
 ## Rendering (live vs history)
 
-- `Conversation` renders all live assistants in ONE growing block, ALWAYS
-  below the entire persisted transcript.
+- `Conversation` renders live assistants BELOW the entire persisted
+  transcript; each live assistant is its OWN `MessageScrollerItem<MessageItem>`
+  row with the same key (`assistant.id`) and component tree as its persisted
+  message (a synthetic `AssistantMessage` built from the live parts via
+  `liveToolPart`), so stream end reconciles the live row into history in place.
+  Live entries whose id already exists in `messages` are dropped defensively.
+- **Stable markdown**: `Markdown` keeps one module-level react-markdown
+  component map; raw text, rendering-enabled and the registry version travel
+  through context, so streaming deltas update in place instead of remounting
+  fences/tables/previews. A fence still unclosed in the source is flagged;
+  mermaid keeps its last good render (or plain source before the first) and
+  never flips to an error while incomplete. A closed `~~~` preview iframe is
+  not reloaded by text appended after its fence.
+- **Reasoning disclosure**: reasoning groups are keyed by their first part's
+  key (same live and finished); an open/closed override is remembered across
+  re-renders and the live→history settle. Only an actual change of the
+  `showReasoning` preference resets it (other preference changes do not).
+- **Render cost**: transcript fingerprints cache a per-message fingerprint in a
+  `WeakMap` keyed by the message object (the store replaces objects, never
+  mutates them), and `MessageItem` is memoized on that fingerprint plus its
+  other props, so finished rows do not re-render while a live row streams.
+  The mounted row window includes a newly persisted row in the same commit
+  that retires its live entry.
 - **Ghost live GC**: a live assistant that never persisted and whose
   session is idle is retired after ~30s.
 - Consecutive assistant messages render compact (header only on the first

@@ -26,6 +26,8 @@ export interface FencedBlockInfo {
   info: string;
   /** Raw fence body, without the trailing newline. */
   source: string;
+  /** False while the closing fence has not appeared in the source yet. */
+  closed: boolean;
 }
 
 /** Tilde-fence language tags that trigger LIVE inline rendering. */
@@ -115,7 +117,13 @@ export function getFencedBlock(source: string, offset: number | undefined): Fenc
   const close = marker === "~" ? /(?:^|\n)(~{3,})[ \t]*(?:\r?\n|$)/ : /(?:^|\n)(`{3,})[ \t]*(?:\r?\n|$)/;
   const closeMatch = close.exec(body);
   const value = closeMatch ? body.slice(0, closeMatch.index === 0 ? 0 : closeMatch.index + 1) : body;
-  return { marker, lang, info, source: value.replace(/\r?\n$/, "") };
+  return {
+    marker,
+    lang,
+    info,
+    source: value.replace(/\r?\n$/, ""),
+    closed: Boolean(closeMatch),
+  };
 }
 
 /**
