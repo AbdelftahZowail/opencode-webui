@@ -81,14 +81,13 @@ export function groupParts(content: AssistantPart[], messageID: string): PartGro
     const part = content[i]!;
 
     if (part.type === "reasoning") {
-      const first = i;
       const entries: PartEntry<ReasoningPart>[] = [];
       while (i < content.length && content[i]!.type === "reasoning") {
         const p = content[i] as ReasoningPart;
         entries.push({ part: p, index: i, key: partKey(messageID, p, ordinal) });
         i++;
       }
-      groups.push({ kind: "reasoning", key: `${messageID}:reasoning-group:${first}`, entries });
+      groups.push({ kind: "reasoning", key: entries[0]!.key, entries });
       continue;
     }
 

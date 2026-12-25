@@ -967,11 +967,16 @@ export function MessagePart({
   return <Target id="message.markdown" text={part.text} messageID={messageID} partIndex={partIndex} message={message} />;
 }
 
-const disclosureState = new Map<string, boolean>();
+interface ReasoningDisclosure {
+  open: boolean;
+  showReasoning: boolean;
+}
 
-function rememberDisclosure(key: string, value: boolean) {
+const disclosureState = new Map<string, ReasoningDisclosure>();
+
+function rememberDisclosure(key: string, open: boolean, showReasoning: boolean) {
   disclosureState.delete(key);
-  disclosureState.set(key, value);
+  disclosureState.set(key, { open, showReasoning });
   while (disclosureState.size > 2_000) {
     const oldest = disclosureState.keys().next().value;
     if (!oldest) break;
@@ -994,17 +999,21 @@ function ReasoningGroup({
   entries: PartEntry<ReasoningPart>[];
 }) {
   const [showReasoning, setShowReasoning] = useState(getPrefs().showReasoning);
-  const [manualOpen, setManualOpen] = useState<boolean | null>(
-    () => disclosureState.get(groupKey) ?? null,
-  );
-  useEffect(
-    () =>
-      subscribePrefs(() => {
-        setShowReasoning(getPrefs().showReasoning);
-        setManualOpen(null);
-      }),
-    [],
-  );
+  const [manualOpen, setManualOpen] = useState<boolean | null>(() => {
+    const pinned = disclosureState.get(groupKey);
+    if (!pinned || pinned.showReasoning !== getPrefs().showReasoning) return null;
+    return pinned.open;
+  });
+  useEffect(() => {
+    let lastShow = getPrefs().showReasoning;
+    return subscribePrefs(() => {
+      const nextShow = getPrefs().showReasoning;
+      if (nextShow === lastShow) return;
+      lastShow = nextShow;
+      setShowReasoning(nextShow);
+      setManualOpen(null);
+    });
+  }, []);
   const open = manualOpen ?? showReasoning;
   const text = entries
     .map((e) => e.part.text)
@@ -1022,7 +1031,7 @@ function ReasoningGroup({
         onClick={() => {
           const next = !open;
           setManualOpen(next);
-          rememberDisclosure(groupKey, next);
+          rememberDisclosure(groupKey, next, getPrefs().showReasoning);
         }}
         className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-[var(--text-weak)] transition-colors hover:text-[var(--text-base)]"
       >
