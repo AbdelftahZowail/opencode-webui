@@ -24,7 +24,7 @@ import type { Server } from "bun";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, watch, appendFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { appendFile } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
@@ -59,6 +59,7 @@ import {
 import { createEngineResolver } from "./engineResolver";
 import { discoverEngine } from "./engineDiscovery";
 import { handleShelfRequest } from "./shelf";
+import { compressionSkipFor, maybeCompressJson, serveStaticRequest } from "./staticFiles";
 import {
   appVersionString,
   enabled as telemetryEnabled,
@@ -1432,7 +1433,7 @@ const server: Server<Record<string, unknown>> = Bun.serve({
     // the machine. Never gated on the telemetry opt-out (a security notice must
     // reach a telemetry-off user).
     if (method === "GET" && path === "/api/webui/notices") {
-      return Response.json(await getNotices());
+      return maybeCompressJson(req, Response.json(await getNotices()), { skip: compressionSkipFor(req, bunServer) });
     }
     // R11b update check — proxy-local (no engine route). Probes the npm registry
     // for the latest published version and reports the running channel. A failed
@@ -1477,7 +1478,7 @@ const server: Server<Record<string, unknown>> = Bun.serve({
         if (idx >= 0) events = events.slice(idx + 1);
       }
       dbg("replay:", sessionID, `${events.length} event(s)`);
-      return Response.json({ data: events });
+      return maybeCompressJson(req, Response.json({ data: events }), { skip: compressionSkipFor(req, bunServer) });
     }
 
     // Extension manifest — folder entries (user > project > shipped) plus
@@ -1688,13 +1689,14 @@ const server: Server<Record<string, unknown>> = Bun.serve({
         }
         dbg("proxy:", method, path, "->", upstream.status, `${Date.now() - t0}ms`);
         // Proxy-stratum response middleware (spec §8): uniform rewriting.
-        return await applyExtResponseMiddleware(
+        const proxied = await applyExtResponseMiddleware(
           new Response(upstream.body, {
             status: upstream.status,
             headers: responseHeaders,
           }),
           req,
         );
+        return await maybeCompressJson(req, proxied, { skip: compressionSkipFor(req, bunServer) });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         // A client disconnect is not an engine failure — the memo stays valid.
@@ -1714,42 +1716,8 @@ const server: Server<Record<string, unknown>> = Bun.serve({
     const hasDist = existsSync(join(DIST_DIR, "index.html"));
     if (Bun.env.NODE_ENV === "production" || (hasDist && !IS_DEV)) {
       if (method === "GET" || method === "HEAD") {
-        // decodeURIComponent throws on malformed escapes (e.g. "/%") — 400,
-        // never an unhandled throw.
-        let filePath: string;
-        try {
-          filePath = decodeURIComponent(path);
-        } catch {
-          return new Response("bad request", { status: 400 });
-        }
-        if (filePath === "/") filePath = "/index.html";
-        // The release-baked telemetry ingest key lives in dist/ for the SERVER to
-        // read. It is packed into the tarball by design, but it is not a browser
-        // asset — never hand it out over HTTP.
-        if (filePath === "/telemetry-key.json") return new Response("not found", { status: 404 });
-        // Confine to dist/: a decoded "/..%2f" must not escape the static
-        // root (arbitrary file read = secret.key = cookie forgery).
-        const resolved = resolve(DIST_DIR, "." + filePath);
-        if (!resolved.startsWith(resolve(DIST_DIR))) {
-          return new Response("not found", { status: 404 });
-        }
-        const file = Bun.file(resolved);
-        if (await file.exists()) {
-          // Hashed assets are immutable; anything NOT hash-named (index.html,
-          // SPA fallbacks, favicon) must be revalidated — a cached index.html
-          // pins the browser to a stale bundle after every update.
-          const immutable = /-[A-Za-z0-9_-]{8}\.[a-z0-9]+$/.test(filePath);
-          const headers: Record<string, string> = {
-            "cache-control": immutable ? "public, max-age=31536000, immutable" : "no-store",
-          };
-          // Bun's MIME guess doesn't cover .webmanifest on every platform;
-          // Chrome ignores a manifest served as octet-stream.
-          if (filePath.endsWith(".webmanifest")) headers["content-type"] = "application/manifest+json";
-          return new Response(file, { headers });
-        }
-        const index = Bun.file(DIST_DIR + "index.html");
-        if (await index.exists())
-          return new Response(index, { headers: { "cache-control": "no-store" } });
+        const served = await serveStaticRequest(req, path, method, { distDir: DIST_DIR });
+        if (served) return served;
       }
       return new Response("not found", { status: 404 });
     }

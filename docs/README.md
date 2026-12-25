@@ -42,6 +42,7 @@ it. `skills/webui/SKILL.md` and `skills/testkit/SKILL.md` are generated from
 | `reference/setup.md` | First-run setup: the global command + the three managed engine plugins. |
 | `reference/telemetry.md` | Anonymous usage telemetry: privacy posture, wire contract, gating, the hub dependency. |
 | `reference/notices.md` | Product notices: the hub announcement + version feeds, the transient card + the permanent Settings › About home, fail-open, dismissal. |
+| `reference/performance.md` | Measured public/local/VPS paths, slow-network and phone timings, static/API compression, lazy chunks, attribution and budgets. |
 | `reference/openapi.json` | Generated OpenAPI snapshot. **Path is hard-coded in `scripts/*-openapi.ts` — do not move.** |
 | `operations.md` | Deployment: reverse proxy (Caddy/nginx), env vars, auth/exposure, serve/security config. |
 | `when.md` | Conditional TODOs: trigger → task. |

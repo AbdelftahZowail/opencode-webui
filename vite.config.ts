@@ -1,9 +1,10 @@
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath, URL } from "node:url";
+import { brotliCompress, constants as zlibConstants, gzip } from "node:zlib";
 import { defineConfig, type Plugin, type ViteDevServer } from "vite";
 
 /**
@@ -101,8 +102,74 @@ function coalesceFullReload(): Plugin {
   };
 }
 
+/**
+ * Build-time precompression: next to every text asset over 1 KB write `.br`
+ * (brotli quality 11) and `.gz` (level 9). server/staticFiles.ts serves them by
+ * Accept-Encoding; the compiled binary embeds them like any dist file.
+ */
+function precompressDist(): Plugin {
+  let outDir = "dist";
+  const COMPRESSIBLE = /\.(?:js|mjs|cjs|css|html|svg|json|webmanifest|wasm|ttf)$/i;
+  const brotli = (buf: Buffer) =>
+    new Promise<Buffer>((res, rej) =>
+      brotliCompress(
+        buf,
+        {
+          params: {
+            [zlibConstants.BROTLI_PARAM_QUALITY]: 11,
+            [zlibConstants.BROTLI_PARAM_SIZE_HINT]: buf.length,
+          },
+        },
+        (err, out) => (err ? rej(err) : res(out)),
+      ),
+    );
+  const gzip9 = (buf: Buffer) =>
+    new Promise<Buffer>((res, rej) =>
+      gzip(buf, { level: 9 }, (err, out) => (err ? rej(err) : res(out))),
+    );
+  return {
+    name: "webui:precompress-dist",
+    apply: "build",
+    configResolved(config) {
+      outDir = resolve(config.root, config.build.outDir);
+    },
+    async closeBundle() {
+      if (!existsSync(outDir)) return;
+      const files: string[] = [];
+      const walk = (dir: string) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) {
+            walk(full);
+            continue;
+          }
+          if (entry.name.endsWith(".br") || entry.name.endsWith(".gz")) continue;
+          if (entry.name === "telemetry-key.json" || entry.name.startsWith("telemetry-key.json.")) continue;
+          if (!COMPRESSIBLE.test(entry.name)) continue;
+          if (statSync(full).size <= 1024) continue;
+          files.push(full);
+        }
+      };
+      walk(outDir);
+      let next = 0;
+      const worker = async () => {
+        for (;;) {
+          const i = next++;
+          const full = files[i];
+          if (!full) return;
+          const src = readFileSync(full);
+          const [br, gz] = await Promise.all([brotli(src), gzip9(src)]);
+          writeFileSync(full + ".br", br);
+          writeFileSync(full + ".gz", gz);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, files.length) }, () => worker()));
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), coalesceFullReload()],
+  plugins: [react(), tailwindcss(), coalesceFullReload(), precompressDist()],
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),
