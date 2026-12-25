@@ -29,6 +29,8 @@ import { useSyncExternalStore } from "react";
 
 const KEY = "webui.sessionActivity";
 const CHANNEL = "webui.sessionActivity";
+const SERVER_ROUTE = "/api/webui/read-state";
+const UPLOAD_DEBOUNCE_MS = 300;
 /**
  * Ignore re-stamps of the SAME session inside this window.
  *
@@ -68,6 +70,12 @@ let channel: BroadcastChannel | null = null;
 let wired = false;
 let lastWrite = 0;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+/** Last engine `updated` observed per session — the marker value we stamp. */
+const lastUpdated = new Map<string, number>();
+let serverSyncStarted = false;
+let uploadedExisting = false;
+let pendingUpload: Record<string, number> = {};
+let uploadTimer: ReturnType<typeof setTimeout> | null = null;
 
 function parse(raw: string | null): OpenedMemory {
   try {
@@ -185,9 +193,92 @@ function applyRemote(remote: OpenedMemory | null): void {
   schedulePersist();
 }
 
+function mergeServerMarkers(markers: unknown): void {
+  if (!markers || typeof markers !== "object" || Array.isArray(markers)) return;
+  const mem = load();
+  let changed = false;
+  for (const [id, at] of Object.entries(markers as Record<string, unknown>)) {
+    if (!id || typeof at !== "number" || !Number.isFinite(at) || at <= 0) continue;
+    if (at > (mem.opened[id] ?? 0)) {
+      mem.opened[id] = at;
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  prune(mem.opened);
+  notify();
+  schedulePersist();
+}
+
+/** Merge markers pushed/returned by the server (max-merge, never backwards). */
+export function applyServerReadState(markers: unknown): void {
+  mergeServerMarkers(markers);
+}
+
+function queueUpload(markers: Record<string, number>): void {
+  if (typeof fetch !== "function" || typeof location === "undefined") return;
+  let added = false;
+  for (const [id, at] of Object.entries(markers)) {
+    if (!id || typeof at !== "number" || !Number.isFinite(at) || at <= 0) continue;
+    if (at > (pendingUpload[id] ?? 0)) {
+      pendingUpload[id] = at;
+      added = true;
+    }
+  }
+  if (!added || uploadTimer != null) return;
+  uploadTimer = setTimeout(() => {
+    uploadTimer = null;
+    void flushUpload();
+  }, UPLOAD_DEBOUNCE_MS);
+}
+
+async function flushUpload(): Promise<void> {
+  const batch = pendingUpload;
+  pendingUpload = {};
+  if (Object.keys(batch).length === 0) return;
+  try {
+    const res = await fetch(SERVER_ROUTE, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ markers: batch }),
+    });
+    if (!res.ok) throw new Error(`read-state ${res.status}`);
+    const body = (await res.json().catch(() => null)) as { markers?: unknown } | null;
+    if (body && body.markers) mergeServerMarkers(body.markers);
+  } catch {
+    // Route failed: keep local state; retry on the next local change.
+    for (const [id, at] of Object.entries(batch)) {
+      if (at > (pendingUpload[id] ?? 0)) pendingUpload[id] = at;
+    }
+  }
+}
+
+function initServerSync(): void {
+  if (serverSyncStarted) return;
+  if (typeof document === "undefined" || typeof location === "undefined" || typeof fetch !== "function") return;
+  serverSyncStarted = true;
+  const localSnapshot = { ...load().opened };
+  void (async () => {
+    try {
+      const res = await fetch(SERVER_ROUTE, { headers: { accept: "application/json" } });
+      if (res.ok) {
+        const body = (await res.json()) as { markers?: unknown };
+        if (body && body.markers) mergeServerMarkers(body.markers);
+      }
+    } catch {
+      /* route unavailable — local cache still works */
+    }
+    if (!uploadedExisting) {
+      uploadedExisting = true;
+      if (Object.keys(localSnapshot).length > 0) queueUpload(localSnapshot);
+    }
+  })();
+}
+
 function ensureWired(): void {
   if (wired || typeof window === "undefined") return;
   wired = true;
+  initServerSync();
   try {
     if (typeof BroadcastChannel !== "undefined") {
       channel = new BroadcastChannel(CHANNEL);
@@ -219,15 +310,28 @@ function ensureWired(): void {
 export function markSessionOpened(id: string): void {
   if (!id) return;
   const mem = load();
-  const now = Date.now();
-  if (now - (mem.opened[id] ?? 0) < STAMP_THROTTLE_MS) return;
-  mem.opened[id] = now;
+  const existing = mem.opened[id] ?? 0;
+  const engineUpdated = lastUpdated.get(id) ?? 0;
+  let marker: number;
+  if (engineUpdated > 0) {
+    marker = engineUpdated;
+    // Engine time vs engine time: a marker at or ahead of the session's own
+    // updated time already covers this read (max-merge never goes backwards).
+    if (marker <= existing) return;
+  } else {
+    const now = Date.now();
+    if (existing > 0 && now - existing < STAMP_THROTTLE_MS) return;
+    marker = now;
+    if (marker <= existing) return;
+  }
+  mem.opened[id] = marker;
   prune(mem.opened);
   notify();
   // Reads are rare and are exactly the cross-tab event people care about
   // ("opened here, cleared there"), so announce it without the write throttle.
   lastWrite = 0;
   persist();
+  queueUpload({ [id]: marker });
 }
 
 /**
@@ -240,11 +344,20 @@ export function baselineOpened(ids: readonly string[]): void {
   if (mem.baselined) return;
   const now = Date.now();
   mem.baselined = now;
-  for (const id of ids) if (id) mem.opened[id] = now;
+  const uploaded: Record<string, number> = {};
+  for (const id of ids) {
+    if (!id) continue;
+    const marker = lastUpdated.get(id) ?? now;
+    if (marker > (mem.opened[id] ?? 0)) {
+      mem.opened[id] = marker;
+      uploaded[id] = marker;
+    }
+  }
   prune(mem.opened);
   notify();
   lastWrite = 0;
   persist();
+  if (Object.keys(uploaded).length > 0) queueUpload(uploaded);
 }
 
 /**
@@ -284,6 +397,9 @@ export function resetOpenedMemory(): void {
  */
 export function isSessionUnseen(id: string, updated: number): boolean {
   if (!id || !updated) return false;
+  if (typeof updated === "number" && Number.isFinite(updated) && updated > 0) {
+    if (updated > (lastUpdated.get(id) ?? 0)) lastUpdated.set(id, updated);
+  }
   const opened = load().opened[id] ?? 0;
   if (updated <= opened + SETTLE_SLOP_MS) return false;
   return Date.now() - updated <= UNSEEN_TTL_MS;
@@ -316,3 +432,5 @@ export function useActivityVersion(): number {
 export function subscribeActivity(cb: () => void): () => void {
   return subscribe(cb);
 }
+
+initServerSync();

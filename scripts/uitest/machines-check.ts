@@ -14,10 +14,13 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { chromium } from "playwright-core";
 import { checkPeerUrl } from "../../server/machines/transport";
+import { createReadState } from "../../server/readState";
 
 const ROOT = join(import.meta.dir, "..", "..");
 const SCRATCH = mkdtempSync(join(tmpdir(), "webui-machines-check-"));
+const EVIDENCE_DIR = "/tmp/opencode/evidence/machines";
 
 let passed = 0;
 let failed = 0;
@@ -540,6 +543,223 @@ async function openSse(url: string, init?: RequestInit): Promise<SseReader> {
       void reader.cancel().catch(() => undefined);
     },
   };
+}
+
+async function chromeExecutable(): Promise<string> {
+  const candidates = [process.env.CHROME, process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"];
+  for (const c of candidates) if (c && existsSync(c)) return c;
+  try {
+    return chromium.executablePath();
+  } catch {
+    throw new Error("no Chromium executable found for read-state browser check");
+  }
+}
+
+async function runReadStateBrowserCheck(aBase: string, remoteIdB: string, updated: number): Promise<void> {
+  mkdirSync(EVIDENCE_DIR, { recursive: true });
+  const fixtureDir = mkdtempSync(join(ROOT, ".uitest-machines-readstate-"));
+  let fixtureServer: ReturnType<typeof Bun.serve> | null = null;
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | null = null;
+  try {
+    const entry = join(fixtureDir, "entry.tsx");
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>read state check</title>
+<style>
+body{margin:0;padding:24px;font:14px system-ui,sans-serif;background:#f6f7f9;color:#111}
+#row{display:flex;align-items:center;gap:10px;padding:12px 14px;border:1px solid #d4d8df;border-radius:10px;max-width:420px;background:#fff}
+.session-unseen{display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:999px;background:#fde8a8;color:#7a5200;font-size:10px;font-weight:700;text-transform:uppercase}
+#read{margin-left:auto;padding:5px 10px;border:1px solid #c5cad3;border-radius:6px;background:#fff;cursor:pointer}
+</style></head><body><div id="root"></div><script type="module" src="/fixture.js"></script></body></html>`;
+    await Bun.write(
+      entry,
+      `
+import { createRoot } from "react-dom/client";
+import { TooltipProvider } from ${JSON.stringify(join(ROOT, "src/components/ui/tooltip.tsx"))};
+import { SessionUnseenBadge } from ${JSON.stringify(join(ROOT, "src/components/SessionUnseenBadge.tsx"))};
+import { useSessionUnseen, markSessionOpened } from ${JSON.stringify(join(ROOT, "src/lib/sessionActivity.ts"))};
+import { handleEvent } from ${JSON.stringify(join(ROOT, "src/store.ts"))};
+import { connectEvents } from ${JSON.stringify(join(ROOT, "src/api/events.ts"))};
+
+const SESSION_ID = "ses_read_demo";
+const params = new URLSearchParams(location.search);
+const updated = Number(params.get("updated"));
+
+function Demo() {
+  const unseen = useSessionUnseen(SESSION_ID, updated);
+  return (
+    <TooltipProvider>
+      <div id="row" data-state={unseen ? "unseen" : "read"}>
+        <span>Demo session</span>
+        {unseen ? <SessionUnseenBadge updated={updated} /> : null}
+        <button id="read" onClick={() => markSessionOpened(SESSION_ID)}>open</button>
+      </div>
+    </TooltipProvider>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(<Demo />);
+(window as unknown as { __connected: boolean }).__connected = false;
+void connectEvents(
+  (env) => {
+    try {
+      handleEvent(env.data);
+    } catch (err) {
+      console.error("handleEvent failed", err);
+    }
+  },
+  { onOpen: () => { (window as unknown as { __connected: boolean }).__connected = true; } },
+);
+`,
+    );
+    const built = await Bun.build({
+      entrypoints: [entry],
+      outdir: fixtureDir,
+      naming: "fixture.[ext]",
+      target: "browser",
+      format: "esm",
+    });
+    if (!built.success) {
+      throw new Error(`read-state fixture build failed: ${built.logs.map((l) => String(l)).join("\n").slice(0, 800)}`);
+    }
+    if (!existsSync(join(fixtureDir, "fixture.js"))) throw new Error("read-state fixture bundle missing");
+
+    fixtureServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      idleTimeout: 0,
+      fetch: async (req) => {
+        const u = new URL(req.url);
+        if (u.pathname.startsWith("/api/")) {
+          const headers = new Headers(req.headers);
+          headers.delete("host");
+          headers.delete("origin");
+          headers.delete("referer");
+          headers.delete("content-length");
+          headers.delete("accept-encoding");
+          let body: ArrayBuffer | undefined;
+          if (req.method !== "GET" && req.method !== "HEAD") body = await req.arrayBuffer();
+          try {
+            const up = await fetch(`${aBase}${u.pathname}${u.search}`, {
+              method: req.method,
+              headers,
+              body,
+              signal: req.signal,
+              redirect: "manual",
+            });
+            const rh = new Headers(up.headers);
+            rh.delete("content-length");
+            rh.delete("transfer-encoding");
+            rh.delete("connection");
+            return new Response(up.body, { status: up.status, statusText: up.statusText, headers: rh });
+          } catch (err) {
+            return Response.json({ error: String(err) }, { status: 502 });
+          }
+        }
+        if (u.pathname === "/" || u.pathname === "/fixture") {
+          return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+        }
+        if (u.pathname === "/fixture.js") {
+          const file = Bun.file(join(fixtureDir, "fixture.js"));
+          if (await file.exists()) return new Response(file, { headers: { "content-type": "text/javascript" } });
+          return new Response("not found", { status: 404 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const fixtureBase = `http://127.0.0.1:${fixtureServer.port}`;
+    const exe = await chromeExecutable();
+    browser = await chromium.launch({
+      executablePath: exe,
+      headless: true,
+      args: ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
+    });
+    const ctxA = await browser.newContext({ viewport: { width: 520, height: 220 } });
+    const ctxB = await browser.newContext({ viewport: { width: 520, height: 220 } });
+    const pageA = await ctxA.newPage();
+    const pageB = await ctxB.newPage();
+    const errors: string[] = [];
+    pageA.on("pageerror", (err) => errors.push(`A: ${err.message}`));
+    pageB.on("pageerror", (err) => errors.push(`B: ${err.message}`));
+    const url = `${fixtureBase}/?updated=${updated}`;
+    await pageA.goto(url);
+    await pageB.goto(url);
+    await pageA.waitForSelector('[data-oc-session-unseen="true"]', { timeout: 10_000 });
+    await pageB.waitForSelector('[data-oc-session-unseen="true"]', { timeout: 10_000 });
+    await pageA.waitForFunction(() => (window as unknown as { __connected?: boolean }).__connected === true, undefined, { timeout: 10_000 });
+    await pageB.waitForFunction(() => (window as unknown as { __connected?: boolean }).__connected === true, undefined, { timeout: 10_000 });
+    await pageA.screenshot({ path: join(EVIDENCE_DIR, "read-state-before-A.png") });
+    await pageB.screenshot({ path: join(EVIDENCE_DIR, "read-state-before-B.png") });
+
+    // The two contexts are isolated: B has its own localStorage and still sees unread.
+    const bSeenBefore = await pageB.evaluate(() => document.querySelectorAll('[data-oc-session-unseen="true"]').length);
+
+    // Loading a paired machine's extension bundle through /api/webui/m/<id>/ in a real page.
+    const extLoad = await pageA.evaluate(async (path: string) => {
+      try {
+        await import(path);
+        return (globalThis as unknown as { __machineExtLoaded?: boolean }).__machineExtLoaded === true;
+      } catch (err) {
+        return `error: ${String(err)}`;
+      }
+    }, `/api/webui/m/${remoteIdB}/api/webui/extensions/machine-ext/bundle.js?v=${Date.now()}`);
+
+    await pageA.click("#read");
+    await pageA.waitForSelector('[data-oc-session-unseen="true"]', { state: "detached", timeout: 5000 });
+    await pageB.waitForSelector('[data-oc-session-unseen="true"]', { state: "detached", timeout: 8000 });
+    await pageB.waitForFunction(
+      () => (localStorage.getItem("webui.sessionActivity") ?? "").includes("ses_read_demo"),
+      undefined,
+      { timeout: 3000 },
+    );
+
+    const stateA = await pageA.evaluate(() => ({
+      state: document.getElementById("row")?.getAttribute("data-state"),
+      badge: document.querySelectorAll('[data-oc-session-unseen="true"]').length,
+    }));
+    const stateB = await pageB.evaluate(() => ({
+      state: document.getElementById("row")?.getAttribute("data-state"),
+      badge: document.querySelectorAll('[data-oc-session-unseen="true"]').length,
+      storage: localStorage.getItem("webui.sessionActivity"),
+    }));
+    await pageA.screenshot({ path: join(EVIDENCE_DIR, "read-state-after-A.png") });
+    await pageB.screenshot({ path: join(EVIDENCE_DIR, "read-state-after-B.png") });
+
+    const serverState = await jsonGet<{ markers: Record<string, number> }>(`${aBase}/api/webui/read-state`);
+    check(
+      "read-state UI: reading in context A clears the badge in isolated context B via server push",
+      bSeenBefore === 1 &&
+        stateA.state === "read" &&
+        stateA.badge === 0 &&
+        stateB.state === "read" &&
+        stateB.badge === 0 &&
+        (stateB.storage ?? "").includes("ses_read_demo") &&
+        serverState.body.markers.ses_read_demo === updated &&
+        errors.length === 0,
+      `beforeB=${bSeenBefore} A=${JSON.stringify(stateA)} B=${JSON.stringify(stateB)} marker=${serverState.body.markers.ses_read_demo} errors=${errors.join(" | ")}`,
+    );
+    check(
+      "extensions: paired machine bundle executes in Chromium through /api/webui/m/<id>/",
+      extLoad === true,
+      `extLoad=${String(extLoad)}`,
+    );
+    await ctxA.close();
+    await ctxB.close();
+  } finally {
+    try {
+      await browser?.close();
+    } catch {
+      /* ignore */
+    }
+    try {
+      fixtureServer?.stop(true);
+    } catch {
+      /* ignore */
+    }
+    try {
+      rmSync(fixtureDir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1226,6 +1446,94 @@ async function run(): Promise<void> {
     check("WebSocket: text + binary echo through a direct link", directWs.textOk && directWs.binaryOk, JSON.stringify(directWs));
     const relayWs = await wsEcho(`ws://127.0.0.1:${portB}/api/webui/m/${idC}/api/ws`, "relay");
     check("WebSocket: text + binary echo through one relay hop", relayWs.textOk && relayWs.binaryOk, JSON.stringify(relayWs));
+  }
+
+  // ---- 9b. read-state: server API, file, browser contexts, remote ext load --
+  {
+    // Unit: max-merge, prune to 5000 newest, debounced atomic 0600 write.
+    const unitFile = join(SCRATCH, "readstate-unit.json");
+    const unit = createReadState({ stateFile: unitFile, debounceMs: 50 });
+    const bulk: Record<string, number> = {};
+    for (let i = 0; i < 5001; i++) bulk[`ses_${i}`] = i + 1;
+    const firstApply = unit.applyMarkers(bulk);
+    const kept = unit.getMarkers();
+    const lower = unit.applyMarkers({ ses_5000: 1 });
+    const higher = unit.applyMarkers({ ses_5000: 9000 });
+    await sleep(150);
+    const fileOk = existsSync(unitFile) && (statSync(unitFile).mode & 0o777) === 0o600;
+    const parsed = fileOk ? (JSON.parse(readFileSync(unitFile, "utf8")) as Record<string, number>) : {};
+    check(
+      "read-state unit: max-merge never backwards, prune to 5000 newest, debounced 0600 JSON",
+      Object.keys(kept).length === 5000 &&
+        !("ses_0" in kept) &&
+        kept.ses_5000 === 5001 &&
+        Object.keys(firstApply.changed).length === 5001 &&
+        Object.keys(lower.changed).length === 0 &&
+        unit.getMarkers().ses_5000 === 9000 &&
+        higher.changed.ses_5000 === 9000 &&
+        parsed.ses_5000 === 9000 &&
+        Object.keys(parsed).length === 5000,
+      `kept=${Object.keys(kept).length} file=${fileOk}`,
+    );
+
+    const initial = await jsonGet<{ markers?: Record<string, number> }>(`${A.base}/api/webui/read-state`);
+    const base = Date.now() - 60_000;
+    const sseRead = await openSse(`${A.base}/api/event`);
+    sseReaders.push(sseRead);
+    const postHigh = await jsonGet<{ markers?: Record<string, number> }>(`${A.base}/api/webui/read-state`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ markers: { ses_api_read: base } }),
+    });
+    const pushed = await sseRead.waitFor((e) => e.type === "webui.readState" && (e.data as { markers?: Record<string, number> })?.markers?.ses_api_read === base, 5000);
+    const pushesBefore = sseRead.events.filter((e) => e.type === "webui.readState").length;
+    const postLower = await jsonGet<{ markers?: Record<string, number> }>(`${A.base}/api/webui/read-state`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ markers: { ses_api_read: base - 5000 } }),
+    });
+    await sleep(350);
+    const pushesAfter = sseRead.events.filter((e) => e.type === "webui.readState").length;
+    const postHigher = await jsonGet<{ markers?: Record<string, number> }>(`${A.base}/api/webui/read-state`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ markers: { ses_api_read: base + 5000 } }),
+    });
+    const gotAfter = await jsonGet<{ markers?: Record<string, number> }>(`${A.base}/api/webui/read-state`);
+    const invalid = await jsonGet<{ error?: string }>(`${A.base}/api/webui/read-state`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ markers: { ses_bad: "not-a-number" } }),
+    });
+    const big = await jsonGet<{ error?: string }>(`${A.base}/api/webui/read-state`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ markers: { ses_big: base }, pad: "x".repeat(300 * 1024) }),
+    });
+    const rsFile = join(A.env.XDG_STATE_HOME!, "opencode-webui", `read-state.sandbox-${portA}.json`);
+    await sleep(400);
+    const rsFileMode = existsSync(rsFile) ? statSync(rsFile).mode & 0o777 : 0;
+    check(
+      "read-state API: GET/POST {markers}, max-merge, change-only push, validation + body cap, 0600 file",
+      initial.status === 200 &&
+        !!initial.body.markers &&
+        Object.keys(initial.body.markers).length === 0 &&
+        postHigh.status === 200 &&
+        postHigh.body.markers?.ses_api_read === base &&
+        !!pushed &&
+        postLower.body.markers?.ses_api_read === base &&
+        pushesAfter === pushesBefore &&
+        postHigher.body.markers?.ses_api_read === base + 5000 &&
+        gotAfter.body.markers?.ses_api_read === base + 5000 &&
+        invalid.status === 400 &&
+        big.status === 413 &&
+        rsFileMode === 0o600,
+      `initial=${initial.status} pushed=${!!pushed} noPushLower=${pushesAfter === pushesBefore} invalid=${invalid.status} big=${big.status} file=${rsFileMode.toString(8)}`,
+    );
+
+    // Real browser: two isolated contexts against A; reading in A clears B.
+    const readUpdated = Date.now() - 30_000;
+    await runReadStateBrowserCheck(A.base, idB, readUpdated);
   }
 
   // ---- 10. offline 503 + reconnect after killing either side ---------------

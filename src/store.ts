@@ -28,7 +28,7 @@ import { VCS_DIFF_CONTEXT_LINES, type DiffSource } from "./lib/sessionDiff";
 import { getDismissedUpdateVersion } from "./lib/updateNotice";
 import { listStash, pushStash, removeStash, type StashEntry } from "./lib/stash";
 import { recordModelUsed, resolveNewSessionModel } from "./lib/modelMemory";
-import { isSessionUnseen } from "./lib/sessionActivity";
+import { applyServerReadState, isSessionUnseen } from "./lib/sessionActivity";
 import {
   buildPinRefs,
   buildTabRefs,
@@ -2399,6 +2399,11 @@ export function handleEvent(event: V2Event) {
   publishEvent(type, { sessionID: eventSessionID, payload: data, created: event.created });
 
   switch (type) {
+    case "webui.readState": {
+      applyServerReadState((data as unknown as { markers?: unknown }).markers);
+      break;
+    }
+
     case "session.created":
     case "session.renamed":
     case "session.deleted":

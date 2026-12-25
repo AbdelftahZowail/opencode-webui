@@ -102,6 +102,8 @@ import {
 import { resolveEngineOverride } from "./ext/engine";
 import { createMachines, isDeniedOverLink, type MachinesManager } from "./machines/index";
 import { machineStatePath } from "./machines/state";
+import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager } from "./readState";
+import { readBodyLimited } from "./machines/transport";
 
 // `sandbox` argv — one command, every runtime: `bun run sandbox` (repo, the
 // script adds Vite), `bunx opencode-webui sandbox`, `./opencode-webui sandbox`
@@ -344,6 +346,7 @@ const recorderSeenIds = new Set<string>();
 type EventClient = { enqueue: (chunk: string) => void; close: () => void; localOnly: boolean };
 const eventClients = new Set<EventClient>();
 let machines: MachinesManager | null = null;
+let readState: ReadStateManager | null = null;
 
 /** Push one engine `data:` payload to every attached browser. */
 function broadcastEngineLine(payload: string) {
@@ -1408,6 +1411,36 @@ async function handleRequest(
       return Response.json({ version: PKG_VERSION, reportRepo: REPORT_REPO, build: getBuildInfo() });
     }
 
+    // Shared read markers (sessionID -> last-read engine ms). Cookie-gated
+    // like every other /api route; a changed POST is pushed to attached
+    // browsers as a webui.readState event.
+    if (method === "GET" && path === "/api/webui/read-state") {
+      return Response.json({ markers: readState?.getMarkers() ?? {} });
+    }
+    if (method === "POST" && path === "/api/webui/read-state") {
+      const body = await readBodyLimited(req, 256 * 1024);
+      if (!body.ok) {
+        return Response.json(
+          { error: body.tooLarge ? "request body too large" : "invalid request body" },
+          { status: body.tooLarge ? 413 : 400 },
+        );
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(body.text);
+      } catch {
+        return Response.json({ error: "invalid JSON body" }, { status: 400 });
+      }
+      const validated = parseMarkersBody(parsed);
+      if (!validated.ok) return Response.json({ error: validated.error }, { status: 400 });
+      if (!readState) return Response.json({ markers: {} });
+      const { changed, current } = readState.applyMarkers(validated.markers);
+      if (Object.keys(changed).length > 0) {
+        broadcastBrowserLine(JSON.stringify({ type: "webui.readState", data: { markers: changed } }));
+      }
+      return Response.json({ markers: current });
+    }
+
     // Serve/security settings — one file, edited by this UI and the CLI.
     // A dangerous change (unauthenticated + reachable) needs explicit confirm.
     if (method === "GET" && path === "/api/webui/settings") {
@@ -1883,6 +1916,7 @@ machines = createMachines({
   },
   hasBrowserClients: hasBrowserEventClients,
 });
+readState = createReadState({ stateFile: readStatePath(SANDBOX(), PROXY_PORT) });
 
 const server: Server<Record<string, unknown>> = Bun.serve({
   port: PROXY_PORT,

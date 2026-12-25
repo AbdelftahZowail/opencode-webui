@@ -789,6 +789,15 @@ const apiRaw = {
       `/api/webui/replay?sessionID=${encodeURIComponent(sessionID)}${since ? `&since=${encodeURIComponent(since)}` : ""}`,
     ),
 
+  /** Shared session read markers (sessionID -> last-read engine ms). */
+  webuiReadState: () => request<{ markers: Record<string, number> }>("/api/webui/read-state"),
+  webuiReadStateUpdate: (markers: Record<string, number>) =>
+    request<{ markers: Record<string, number> }>("/api/webui/read-state", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ markers }),
+    }),
+
   listSessions: (opts: { limit?: number; cursor?: string | null; search?: string } = {}) => {
     const params = new URLSearchParams();
     params.set("limit", String(opts.limit ?? 50));
