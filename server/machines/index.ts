@@ -22,6 +22,7 @@ import {
   recordAuthFailure,
 } from "../auth";
 import { INVITE_TTL_MS, PROTOCOL_VERSION } from "./constants";
+import { createMoves, type MovesManager } from "./move";
 import {
   Link,
   type IncomingHttpRequest,
@@ -264,6 +265,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   let server: BunServer | null = null;
   let disposed = false;
   let lastMachinesJSON = "";
+  let moves: MovesManager | null = null;
 
   const selfInfo = () => {
     return {
@@ -1447,6 +1449,118 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     })();
   }
 
+  // ---- Move feature peer bridge --------------------------------------------
+
+  function requestBodyStream(body: BodyInit | null | undefined): ReadableStream<Uint8Array> | null {
+    if (body == null) return null;
+    if (body instanceof ReadableStream) return body as ReadableStream<Uint8Array>;
+    if (typeof body === "string") {
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(body));
+          controller.close();
+        },
+      });
+    }
+    if (body instanceof Uint8Array) {
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(body);
+          controller.close();
+        },
+      });
+    }
+    if (body instanceof ArrayBuffer) {
+      const bytes = new Uint8Array(body);
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes);
+          controller.close();
+        },
+      });
+    }
+    if (ArrayBuffer.isView(body)) {
+      const bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes);
+          controller.close();
+        },
+      });
+    }
+    if (typeof Blob !== "undefined" && body instanceof Blob) return body.stream();
+    return null;
+  }
+
+  async function peerFetch(machineId: string, path: string, init: RequestInit = {}): Promise<Response> {
+    const target = resolveMachine(machineId);
+    if (target.kind === "unknown") {
+      return Response.json({ error: `unknown machine: ${machineId}` }, { status: 404 });
+    }
+    if (target.kind === "offline") {
+      return Response.json({ error: `machine ${machineId} is offline`, offline: true }, { status: 503 });
+    }
+    const method = (init.method ?? "GET").toUpperCase();
+    const hasBody = method !== "GET" && method !== "HEAD" && init.body != null;
+    if (target.kind === "self") {
+      if (!server) return Response.json({ error: "server not ready" }, { status: 503 });
+      const headers = new Headers(init.headers);
+      const reqInit: RequestInit = { method, headers, signal: init.signal };
+      if (hasBody) {
+        (reqInit as RequestInit & { duplex?: string }).body = requestBodyStream(init.body);
+        (reqInit as RequestInit & { duplex?: string }).duplex = "half";
+      }
+      const req = new Request(`http://localhost${path}`, reqInit);
+      return (await deps.handleRequest(req, server, { trusted: true })) ?? Response.json({ error: "no response" }, { status: 500 });
+    }
+    const headerRecord: Record<string, string> = {};
+    if (init.headers) {
+      new Headers(init.headers).forEach((v, k) => {
+        headerRecord[k] = v;
+      });
+    }
+    const filtered = filterLinkHeaders(headerRecord);
+    try {
+      const res = await target.link.openHttp({
+        ...(target.kind === "relay" ? { target: machineId } : {}),
+        method,
+        path,
+        headers: filtered,
+        body: hasBody ? requestBodyStream(init.body) : null,
+        signal: init.signal ?? undefined,
+      });
+      const responseHeaders = new Headers();
+      for (const [k, v] of res.headers) responseHeaders.append(k, v);
+      return new Response(res.body, { status: res.status, statusText: res.statusText, headers: responseHeaders });
+    } catch (err) {
+      return Response.json(
+        { error: err instanceof Error ? err.message : "machine unreachable", offline: true },
+        { status: 503 },
+      );
+    }
+  }
+
+  function localRequest(path: string, init: RequestInit = {}): Promise<Response> {
+    if (!server) return Promise.reject(new Error("server not ready"));
+    const method = (init.method ?? "GET").toUpperCase();
+    const hasBody = method !== "GET" && method !== "HEAD" && init.body != null;
+    const headers = new Headers(init.headers);
+    const reqInit: RequestInit = { method, headers, signal: init.signal };
+    if (hasBody) {
+      (reqInit as RequestInit & { duplex?: string }).body = requestBodyStream(init.body);
+      (reqInit as RequestInit & { duplex?: string }).duplex = "half";
+    }
+    const req = new Request(`http://localhost${path}`, reqInit);
+    return Promise.resolve(deps.handleRequest(req, server, { trusted: true })).then(
+      (res) => res ?? Response.json({ error: "no response" }, { status: 500 }),
+    );
+  }
+
+  function machineEncrypted(machineId: string): boolean {
+    const peer = state.peers[machineId];
+    return peer?.encrypted === true && linksByPeer.has(machineId);
+  }
+
   // ---- Since self-loop + machine requests ---------------------------------
 
   function headersFromEntries(entries: Array<[string, string]>): Headers {
@@ -1542,7 +1656,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   // ---- Public + authed route entrypoints -----------------------------------
 
-  function handlePublicRoute(req: Request, url: URL, srv: BunServer): Promise<Response | undefined | null> | Response | undefined | null {
+  async function handlePublicRoute(req: Request, url: URL, srv: BunServer): Promise<Response | undefined | null> {
+    if (moves && url.pathname.startsWith("/api/webui/move/agent/")) {
+      const moveRes = await moves.handlePublicRoute(req, url, srv);
+      if (moveRes !== null) return moveRes;
+    }
     if (url.pathname === "/api/webui/machines/pair") {
       if (req.method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
       return handlePair(req, srv);
@@ -1566,6 +1684,17 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   ): Promise<Response | undefined | null> {
     const path = url.pathname;
     const method = req.method.toUpperCase();
+    const movePath =
+      path.startsWith("/api/webui/move/") ||
+      path === "/api/webui/machines/move" ||
+      path.startsWith("/api/webui/machines/moves") ||
+      path === "/api/webui/machines/moved" ||
+      path.startsWith("/api/webui/machines/moved/") ||
+      /^\/api\/session\/[^/]+\/prompt$/.test(path);
+    if (moves && movePath) {
+      const moveRes = await moves.handleAuthedRoute(req, url, srv, trusted);
+      if (moveRes !== null) return moveRes;
+    }
     if (path === "/api/webui/machines") {
       if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
       return Response.json(listPayload());
@@ -1724,6 +1853,23 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   function setServer(srv: BunServer): void {
     server = srv;
   }
+
+  moves = createMoves({
+    sandbox: deps.stateFile.includes("machines.sandbox-"),
+    port: deps.port,
+    self: () => ({
+      id: state.self.id,
+      name: state.self.name,
+      home: deps.selfInfo.home,
+      version: deps.selfInfo.version,
+      platform: deps.selfInfo.platform,
+    }),
+    machineList: () => listPayload(),
+    machineEncrypted,
+    localRequest,
+    peerFetch,
+    emitEvent: (event) => deps.emitEvent(event),
+  });
 
   // Initial announcements/state snapshot (no event until a real change).
   lastMachinesJSON = JSON.stringify(listPayload());

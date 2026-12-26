@@ -195,6 +195,148 @@ Remote events never enter the recorder/replay buffer or the extension event
 tap. A `{"type":"webui.machines.changed","data":{}}` event is emitted to
 browser streams whenever the machine list, a name, or an online state changes.
 
+## Moving work
+
+A paired machine that owns a session can move the session transcript (with
+all subagent children) plus its uncommitted working files to another paired
+machine, continue it there, and move it back later under the same session id.
+The source copy stays in place as a marked source; the destination copy is
+marked as moved-from. Nothing on the destination is overwritten: existing
+repositories/checkouts are never reset or cleaned, existing session copies are
+replaced only when they were previously marked as moved away to this machine,
+and an existing target directory is given a suffixed name instead.
+
+### Browser API (cookie auth)
+
+- `POST /api/webui/machines/move`
+  `{ sessionID, to, continue?: boolean, instruction?: string, by?: "user" | "agent" }`
+  → `{ moveID }`. Starts an async move on the machine that owns the session.
+  `by` defaults to `user`; `continue` defaults to `false`. If the session is
+  running, the move waits in step `waiting` until its current turn ends.
+- `GET /api/webui/machines/moves` → `{ moves: [...] }` — recent moves (newest
+  first, up to 50) with `moveID`, `sessionID`, `from`, `to`, `fromName`,
+  `toName`, `step`, `progress`, `error?`, `by`, `continue`, `instruction?`,
+  `startedAt`, `updatedAt`, `cancelable`, `role?`.
+- `POST /api/webui/machines/moves/<moveID>/cancel` → `{ ok, canceling, moveID }`.
+  Allowed through `waiting`, `preflight`, `files`, and before the destination
+  import begins; once import has started it returns 409. Cancelling cleans up
+  anything the move created on the destination and leaves the source usable
+  and unmarked.
+- `GET /api/webui/machines/moved` → `{ moved: { <sessionID>: { movedTo?,
+  movedFrom?, at } } }` — the durable mark map. Source marks carry
+  `{ movedTo, at }`; destination marks carry `{ movedFrom, at }`. Marks are
+  stored in `moved.json` (or `moved.sandbox-<port>.json`) in the proxy state
+  directory. Move records/journals live beside it in
+  `moves.json` / `moves.sandbox-<port>.json`.
+- `POST /api/webui/machines/moved/<sessionID>/reclaim` → `{ ok, reclaimed,
+  movedTo, destinationUpdated }`. Clears a moved-away mark so this machine can
+  take the session back; when the destination is online it is told to mark its
+  copy `{ movedTo: <this machine>, at }` so its prompts are blocked too.
+- `POST /api/session/<sessionID>/prompt` to a session marked as moved away is
+  rejected by the proxy with `409 { error, movedTo }` until reclaimed.
+
+Every move step change emits `{ "type": "webui.move", "data": { moveID,
+sessionID, from, to, step, by, progress, error? } }` to attached browser event
+streams on both machines (`from`/`to` are machine ids).
+
+### Steps and failure cleanup
+
+Steps are `waiting` → `preflight` (destination online, protocol version,
+destination engine reachable, disk space) → `files` → `session` → `mark` →
+`continue` → `done` (or `failed` / `cancelled`). Any failure leaves the source
+fully usable and unmarked and removes only what this move created on the
+destination (new worktrees/new repos/non-git directories, imported sessions
+and restored older copies, marks and notes on temporary destination records,
+staging files). Protocol version is `1`.
+
+### Files
+
+When the session directory is inside a git repository:
+
+- The same repository is matched on the destination by root commit id plus
+  normalized remote URL among the destination's known project directories
+  (then the same home-relative repository path). If none matches, a new
+  repository is created at the same home-relative path from a git bundle; an
+  existing non-empty directory there is never used (a suffixed name is).
+- Missing commits are sent as a bundle built from a throwaway bare repo
+  (objects written to a temporary object directory with the source repo as an
+  alternate), so the source's index, HEAD, branches, stash, and object store
+  stay untouched. Uncommitted changes are snapshotted into synthetic commits
+  with a temporary `GIT_INDEX_FILE`: a working-tree tree (staged, unstaged,
+  untracked, deletions, binary and mode changes) and a staged tree.
+- If the matching destination checkout is clean, on the same branch, and its
+  HEAD is an ancestor of or equal to the source's HEAD, it is fast-forwarded
+  and used. Otherwise a new git worktree is created beside it as
+  `<repo>-<branch>-<short id>`, with a new branch if the branch is checked out
+  or diverged. Uncommitted changes are restored as uncommitted (index set to
+  the staged tree, working tree patched, exact file modes restored).
+- Submodules and Git LFS objects are detected and reported as not moved.
+- Ignored files (`.env*` and other ignored files, each up to 1 MB and 20 MB in
+  total) are included only over a link marked encrypted; dependency/build/cache
+  directories (`node_modules`, `dist`, `build`, `target`, `.venv`,
+  `__pycache__`, `.next`, `.cache` and similar) are excluded. Every ignored
+  file not sent is listed with its reason.
+
+Outside a git repository, the session directory is copied to the same
+home-relative path (suffixed if that path already exists), with a 500 MB limit
+and the same dependency/build/cache directory exclusions. `.env*` files still
+require an encrypted link. A session directory equal to the home directory or
+`/` moves no files.
+
+Every incoming archive path is validated entry by entry: absolute paths, `..`,
+symlink escapes, special files and overwrites are rejected; modes are
+preserved; git runs with hooks disabled (`-c core.hooksPath=/dev/null`) and no
+shell. Staging uploads are capped per kind and removed on finish/cleanup.
+
+### Session, marks, and notes
+
+The session is exported through the engine's export API with all subagent
+children (parents before children) and imported on the destination with the
+new directory as its location. If the destination already has one of those
+session ids, it is replaced only when its copy is marked as moved away to the
+source machine (`{ movedTo: <source id> }`; a child of a moved root inherits
+that rule); otherwise the move fails with a clear 409 message.
+
+At the mark step both sessions get a synthetic message (added with the
+engine's synthetic-message API without starting a turn): from where to where,
+when, who moved it (user or agent), the new directory, and what was and was
+not transferred. The destination note also says old paths, services and tool
+results belong to the previous machine and must be re-checked, and that
+`machine_get_files` can fetch more local-only files while the other machine is
+online. The source gets `{ movedTo, at }` and the destination `{ movedFrom,
+at }` in the same step. Moving back replaces the older marked copy and
+updates the marks to point at the new active machine.
+
+With `continue: true`, the destination posts a prompt on the moved session:
+the supplied instruction, or `Briefly say what was in flight, then continue.`
+
+### Agent tools
+
+`server/machineEnginePlugin.ts` is the managed OpenCode engine plugin
+(`opencode-webui-machines`) that registers:
+
+- `machines_list` — this machine plus paired machines (ids, online, encrypted,
+  via, home, version).
+- `session_move { to, instruction? }` — moves the calling session
+  (`context.sessionID`) after its turn ends with `by: "agent"` and
+  `continue: true`; never silently, both sides record it as agent-made.
+- `machine_get_files { from, paths, destination }` — fetches files or
+  directories from a paired machine into a NEW path under the calling
+  session's directory. Paths on the source are absolute or home-relative;
+  existing destination paths and escapes are refused. `.env` and other ignored
+  files travel only over an encrypted link and are otherwise skipped and
+  reported.
+
+The plugin reads a loopback URL and random bearer token from the `0600` state
+file `move-agent.json` (`<state>/opencode-webui/move-agent.json`, rotated each
+proxy boot; token sent via `Authorization: Bearer`). It calls the agent routes
+under `/api/webui/move/agent/` — `machines`, `session-move`, `get-files` — which
+are accepted only from loopback and only for those operations. Destination
+and source internals run over `/api/webui/move/dest/*` and
+`/api/webui/move/peer/*` over the paired link; the setup plugin installer must
+install `MACHINE_ENGINE_PLUGIN_SOURCE` / `MACHINE_ENGINE_PLUGIN_PACKAGE_JSON`
+under `opencode-webui-machines` like the shelf and preview plugins.
+
 ## Extensions
 
 Extension sharing is not implemented here. `GET /api/webui/extensions` through

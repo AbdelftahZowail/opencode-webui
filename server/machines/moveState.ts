@@ -1,0 +1,189 @@
+/**
+ * Persistent move records, destination journals, and session move marks.
+ * Lives in the proxy state directory beside the machine identity file; sandbox
+ * instances get their own per-port files like machines.sandbox-<port>.json.
+ */
+
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { dirname, join } from "node:path";
+import { stateBaseDir } from "../auth";
+
+export type MoveStep =
+  | "waiting"
+  | "preflight"
+  | "files"
+  | "session"
+  | "mark"
+  | "continue"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export interface MoveRecord {
+  moveID: string;
+  sessionID: string;
+  from: string;
+  to: string;
+  fromName: string;
+  toName: string;
+  by: "user" | "agent";
+  continue: boolean;
+  instruction?: string;
+  step: MoveStep;
+  progress: number;
+  error?: string;
+  startedAt: number;
+  updatedAt: number;
+  importStarted?: boolean;
+  role?: "source" | "destination";
+}
+
+export interface MoveMark {
+  movedTo?: string;
+  movedFrom?: string;
+  at: number;
+}
+
+export interface MovesFile {
+  version: 1;
+  moves: MoveRecord[];
+  incoming: Record<string, unknown>;
+}
+
+export interface MarksFile {
+  version: 1;
+  marks: Record<string, MoveMark>;
+}
+
+export function moveStateDir(): string {
+  return join(stateBaseDir(), "opencode-webui");
+}
+
+function instanceName(base: string, sandbox: boolean, port: number): string {
+  return sandbox ? `${base}.sandbox-${port}.json` : `${base}.json`;
+}
+
+export function movesFilePath(sandbox: boolean, port: number): string {
+  return join(moveStateDir(), instanceName("moves", sandbox, port));
+}
+
+export function marksFilePath(sandbox: boolean, port: number): string {
+  return join(moveStateDir(), instanceName("moved", sandbox, port));
+}
+
+export function moveAgentFilePath(): string {
+  return join(moveStateDir(), "move-agent.json");
+}
+
+function ensureStateDir(): void {
+  try {
+    mkdirSync(moveStateDir(), { recursive: true, mode: 0o700 });
+    chmodSync(moveStateDir(), 0o700);
+  } catch {
+    /* best effort */
+  }
+}
+
+export function writeJsonAtomic(path: string, data: unknown): void {
+  ensureStateDir();
+  try {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  } catch {
+    /* best effort */
+  }
+  const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+    try {
+      chmodSync(tmp, 0o600);
+    } catch {
+      /* best effort */
+    }
+    renameSync(tmp, path);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+    console.error("[webui] could not write move state:", err instanceof Error ? err.message : err);
+  }
+}
+
+export function loadMovesFile(path: string): MovesFile {
+  let parsed: unknown = null;
+  try {
+    if (existsSync(path)) parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    /* corrupt or unreadable — start fresh */
+  }
+  const root = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  const moves: MoveRecord[] = [];
+  if (Array.isArray(root.moves)) {
+    for (const raw of root.moves) {
+      const m = validMoveRecord(raw);
+      if (m) moves.push(m);
+    }
+  }
+  const incoming: Record<string, unknown> = {};
+  if (root.incoming && typeof root.incoming === "object" && !Array.isArray(root.incoming)) {
+    for (const [k, v] of Object.entries(root.incoming as Record<string, unknown>)) {
+      if (v && typeof v === "object") incoming[k] = v;
+    }
+  }
+  return { version: 1, moves, incoming };
+}
+
+function validMoveRecord(raw: unknown): MoveRecord | null {
+  if (!raw || typeof raw !== "object") return null;
+  const m = raw as Record<string, unknown>;
+  if (typeof m.moveID !== "string" || typeof m.sessionID !== "string") return null;
+  if (typeof m.from !== "string" || typeof m.to !== "string") return null;
+  if (typeof m.step !== "string") return null;
+  const step = m.step as MoveStep;
+  if (!["waiting", "preflight", "files", "session", "mark", "continue", "done", "failed", "cancelled"].includes(step)) {
+    return null;
+  }
+  const by = m.by === "agent" ? "agent" : "user";
+  return {
+    moveID: m.moveID,
+    sessionID: m.sessionID,
+    from: m.from,
+    to: m.to,
+    fromName: typeof m.fromName === "string" ? m.fromName : "",
+    toName: typeof m.toName === "string" ? m.toName : "",
+    by,
+    continue: m.continue === true,
+    ...(typeof m.instruction === "string" ? { instruction: m.instruction } : {}),
+    step,
+    progress: typeof m.progress === "number" && Number.isFinite(m.progress) ? m.progress : 0,
+    ...(typeof m.error === "string" ? { error: m.error } : {}),
+    startedAt: typeof m.startedAt === "number" ? m.startedAt : Date.now(),
+    updatedAt: typeof m.updatedAt === "number" ? m.updatedAt : Date.now(),
+    ...(m.importStarted === true ? { importStarted: true } : {}),
+    ...(m.role === "source" || m.role === "destination" ? { role: m.role } : {}),
+  };
+}
+
+export function loadMarksFile(path: string): MarksFile {
+  let parsed: unknown = null;
+  try {
+    if (existsSync(path)) parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    /* corrupt — start fresh */
+  }
+  const root = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  const marks: Record<string, MoveMark> = {};
+  if (root.marks && typeof root.marks === "object" && !Array.isArray(root.marks)) {
+    for (const [id, raw] of Object.entries(root.marks as Record<string, unknown>)) {
+      if (!raw || typeof raw !== "object") continue;
+      const r = raw as Record<string, unknown>;
+      const mark: MoveMark = { at: typeof r.at === "number" ? r.at : Date.now() };
+      if (typeof r.movedTo === "string" && r.movedTo.length > 0) mark.movedTo = r.movedTo;
+      if (typeof r.movedFrom === "string" && r.movedFrom.length > 0) mark.movedFrom = r.movedFrom;
+      if (mark.movedTo || mark.movedFrom) marks[id] = mark;
+    }
+  }
+  return { version: 1, marks };
+}
