@@ -36,6 +36,7 @@ it. `skills/webui/SKILL.md` and `skills/testkit/SKILL.md` are generated from
 | `runbooks/add-extension.md` | **When you touch the extension system.** Contract ids, version bump, docs/skill/battery sweep in one commit. |
 | `runbooks/add-ui-surface.md` | **When you add a core component.** Self-register, `<Target>` call site, anchors, slots, tokens, store-only-state. |
 | `runbooks/agent-testing.md` | **When you test a plugin/extension end-to-end.** Boot an isolated instance, drive the real webui + TUI, assert rendered evidence. |
+| `runbooks/parity-check.md` | **When verifying webui/TUI parity.** Repeatable checklist for compaction, indicators, timestamps, commands, search and multi-client sync, plus the automated testkit check and known gaps. |
 | `reference/coverage.md` | The route map: have / client-only (with reason) / genuine gap / experimental. |
 | `reference/extension-system-spec.md` | The extension-system contract (strata, kinds, precedence, deletions, acceptance). |
 | `reference/engine-payload-convention.md` | The `engine/` stratum convention + the verified minimal fixture + the agent-testing runbook. |
