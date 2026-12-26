@@ -886,9 +886,14 @@ function updateSessionHistory(sessionID: string | null, mode: "push" | "replace"
 // ---- refresh helpers ----------------------------------------------------
 
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+let refreshDueAfter = 0;
 function debouncedRefreshSessions() {
+  refreshDueAfter = nowTick();
   if (refreshTimer) clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(() => void refreshSessions(), 400);
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    void refreshSessions({ after: refreshDueAfter });
+  }, 400);
 }
 
 const SESSION_PAGE = 100;
@@ -923,7 +928,56 @@ export function lastLiveSignalAt(sessionID: string): number {
   return lastLiveSignal.get(sessionID) ?? 0;
 }
 
-export async function refreshSessions() {
+function nowTick(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
+/**
+ * Coalesce an in-flight read: concurrent callers share one request, while a
+ * caller that passes `after` (a later event's timestamp) waits for a fetch
+ * that starts after that event instead of joining a stale flight.
+ */
+class CoalescedRead {
+  private inflight: { promise: Promise<void>; startedAt: number } | null = null;
+  private queued: Promise<void> | null = null;
+  private queuedAfter = 0;
+  constructor(private readonly run: () => Promise<void>) {}
+
+  call(after = 0): Promise<void> {
+    if (this.inflight && this.inflight.startedAt >= after) return this.inflight.promise;
+    if (this.inflight) {
+      this.queuedAfter = Math.max(this.queuedAfter, after);
+      if (!this.queued) {
+        const base = this.inflight.promise;
+        this.queued = base
+          .catch(() => undefined)
+          .then(() => {
+            const nextAfter = this.queuedAfter;
+            this.queued = null;
+            this.queuedAfter = 0;
+            return this.call(nextAfter);
+          });
+      }
+      return this.queued;
+    }
+    const startedAt = nowTick();
+    const promise = this.run()
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.inflight?.promise === promise) this.inflight = null;
+      });
+    this.inflight = { promise, startedAt };
+    return promise;
+  }
+}
+
+const refreshSessionsRead = new CoalescedRead(() => doRefreshSessions());
+
+export function refreshSessions(opts?: { after?: number } | void): Promise<void> {
+  return refreshSessionsRead.call((opts as { after?: number } | undefined)?.after ?? 0);
+}
+
+async function doRefreshSessions() {
   try {
     const [res, active] = await Promise.all([
       api.listSessions({ limit: Math.max(SESSION_PAGE, state.sessions.length + 1) }),
@@ -1024,7 +1078,13 @@ export async function loadMoreSessions() {
   }
 }
 
-async function refreshQueues() {
+const refreshQueuesRead = new CoalescedRead(() => doRefreshQueues());
+
+function refreshQueues(opts: { after?: number } = {}): Promise<void> {
+  return refreshQueuesRead.call(opts.after ?? 0);
+}
+
+async function doRefreshQueues() {
   // Independent fetches: one failing endpoint must never blank the others
   // (a single rejected Promise.all here used to silently kill ALL queue
   // loads — the "request popup never shows" bug).
@@ -2966,7 +3026,7 @@ export function handleEvent(event: V2Event) {
 
     default:
       if (type.startsWith("form.") || type.startsWith("question.") || type === "session.skill.activated") {
-        void refreshQueues();
+        void refreshQueues({ after: nowTick() });
       }
       break;
   }
@@ -2985,9 +3045,19 @@ export function handleEvent(event: V2Event) {
 // reconnect point (SSE + replay are both in-order per session).
 
 const lastReplayID = new Map<string, string>();
+const replayReads = new Map<string, CoalescedRead>();
 
-export async function fetchReplay(sessionID: string) {
-  if (!sessionID || isDraftSession(sessionID)) return;
+export function fetchReplay(sessionID: string, opts: { after?: number } = {}): Promise<void> {
+  if (!sessionID || isDraftSession(sessionID)) return Promise.resolve();
+  let reader = replayReads.get(sessionID);
+  if (!reader) {
+    reader = new CoalescedRead(() => doFetchReplay(sessionID));
+    replayReads.set(sessionID, reader);
+  }
+  return reader.call(opts.after ?? 0);
+}
+
+async function doFetchReplay(sessionID: string) {
   noteLogHead(sessionID); // dormant v2 cursor tracking — see note at the map
   try {
     const res = await api.webuiReplay(sessionID, lastReplayID.get(sessionID));
