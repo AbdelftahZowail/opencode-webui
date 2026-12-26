@@ -832,7 +832,7 @@ export function Composer({
     if (primaries.length === 0) return;
     const idx = primaries.findIndex((a) => a.id === currentAgent);
     const next = primaries[(((idx === -1 ? 0 : idx) + dir) % primaries.length + primaries.length) % primaries.length]!;
-    void switchAgent(sessionID, next.id).then(() => void loadSessionDetail(sessionID));
+    void switchAgent(sessionID, next.id).then(() => void loadSessionDetail(sessionID, { fresh: true }));
   }
 
   /**

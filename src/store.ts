@@ -1260,8 +1260,34 @@ async function doRefreshQueues() {
   // native `question.asked` events feed state.questions directly.
 }
 
-export async function loadMessages(sessionID: string) {
-  if (isDraftSession(sessionID)) return; // nothing exists server-side yet
+interface InflightRead {
+  promise: Promise<void>;
+  startedAt: number;
+}
+
+const messageLoads = new Map<string, InflightRead>();
+
+/**
+ * One in-flight history load per session: simultaneous callers (boot's
+ * selectSession + Conversation mount + prefetch) share it. A caller whose
+ * `after` tick is newer than the flight's start (an event, a send, a resume)
+ * starts a fresh load instead of joining stale data — the existing sequence
+ * guard discards the older response.
+ */
+export function loadMessages(sessionID: string, opts: { after?: number } = {}): Promise<void> {
+  if (isDraftSession(sessionID)) return Promise.resolve(); // nothing exists server-side yet
+  const existing = messageLoads.get(sessionID);
+  if (existing && existing.startedAt >= (opts.after ?? 0)) return existing.promise;
+  const entry: InflightRead = { promise: Promise.resolve(), startedAt: nowTick() };
+  const promise = runLoadMessages(sessionID).finally(() => {
+    if (messageLoads.get(sessionID) === entry) messageLoads.delete(sessionID);
+  });
+  entry.promise = promise;
+  messageLoads.set(sessionID, entry);
+  return promise;
+}
+
+async function runLoadMessages(sessionID: string) {
   const request = beginMessageRequest(sessionID);
   const prior = state.messageLoad[sessionID];
   const loadedBefore = prior?.loaded === true;
@@ -1314,7 +1340,7 @@ export async function loadMessages(sessionID: string) {
 export function retryMessages(sessionID: string): void {
   if (isDraftSession(sessionID)) return;
   setState({ messageLoad: { ...state.messageLoad, [sessionID]: { status: "loading", loaded: false } } });
-  void loadMessages(sessionID);
+  void loadMessages(sessionID, { after: nowTick() });
 }
 
 // ---- live message helpers ----------------------------------------------
@@ -2190,9 +2216,27 @@ function adoptPendingAssistant(sessionID: string, id: string, patch: Pick<LiveAs
 
 const detailRequests = new Map<string, number>();
 
-export async function loadSessionDetail(sessionID: string) {
+const detailLoads = new Map<string, InflightRead>();
+
+/** One in-flight detail fetch per session; `after` asks for a post-event refresh. */
+export function loadSessionDetail(
+  sessionID: string,
+  opts: { after?: number; fresh?: boolean } = {},
+): Promise<void> {
   // The draft has no server-side session; fetching would just 404-log.
-  if (isDraftSession(sessionID)) return;
+  if (isDraftSession(sessionID)) return Promise.resolve();
+  const existing = detailLoads.get(sessionID);
+  if (!opts.fresh && existing && existing.startedAt >= (opts.after ?? 0)) return existing.promise;
+  const entry: InflightRead = { promise: Promise.resolve(), startedAt: nowTick() };
+  const promise = runLoadSessionDetail(sessionID).finally(() => {
+    if (detailLoads.get(sessionID) === entry) detailLoads.delete(sessionID);
+  });
+  entry.promise = promise;
+  detailLoads.set(sessionID, entry);
+  return promise;
+}
+
+async function runLoadSessionDetail(sessionID: string) {
   const request = (detailRequests.get(sessionID) ?? 0) + 1;
   detailRequests.set(sessionID, request);
   try {
@@ -2295,7 +2339,7 @@ async function ensureSessionModel(sessionID: string) {
 // ---- settle live messages after execution finishes ----------------------
 
 async function settleLiveMessages(sessionID: string) {
-  await loadMessages(sessionID);
+  await loadMessages(sessionID, { after: nowTick() });
   const liveIDs = liveForSession(sessionID)
     .filter((m) => m.id !== "pending")
     .map((m) => m.id);
@@ -2304,7 +2348,7 @@ async function settleLiveMessages(sessionID: string) {
   const missing = liveIDs.filter((id) => !history.some((h) => h.id === id));
   if (missing.length > 0) {
     // The write may have lagged the finish event; retry once shortly after.
-    setTimeout(() => void loadMessages(sessionID), 1500);
+    setTimeout(() => void loadMessages(sessionID, { after: nowTick() }), 1500);
   }
 }
 
@@ -2512,9 +2556,9 @@ export function handleEvent(event: V2Event) {
     case "session.usage.updated":
       debouncedRefreshSessions();
       if (eventSessionID && (state.messages[eventSessionID]?.length ?? 0) > 0) {
-        void loadMessages(eventSessionID);
+        void loadMessages(eventSessionID, { after: nowTick() });
       }
-      if (type !== "session.usage.updated") void loadSessionDetail(data.sessionID);
+      if (type !== "session.usage.updated") void loadSessionDetail(data.sessionID, { after: nowTick() });
       break;
 
     case "session.revert.staged": {
@@ -2525,9 +2569,9 @@ export function handleEvent(event: V2Event) {
       if (eventSessionID && staged) setRevertMarker(eventSessionID, staged);
       debouncedRefreshSessions();
       if (eventSessionID && (state.messages[eventSessionID]?.length ?? 0) > 0) {
-        void loadMessages(eventSessionID);
+        void loadMessages(eventSessionID, { after: nowTick() });
       }
-      if (eventSessionID) void loadSessionDetail(data.sessionID);
+      if (eventSessionID) void loadSessionDetail(data.sessionID, { after: nowTick() });
       break;
     }
 
@@ -2556,8 +2600,8 @@ export function handleEvent(event: V2Event) {
       }
       debouncedRefreshSessions();
       if (eventSessionID) {
-        void loadMessages(eventSessionID);
-        void loadSessionDetail(eventSessionID);
+        void loadMessages(eventSessionID, { after: nowTick() });
+        void loadSessionDetail(eventSessionID, { after: nowTick() });
       }
       break;
     }
@@ -2566,15 +2610,15 @@ export function handleEvent(event: V2Event) {
       if (eventSessionID) setRevertMarker(eventSessionID, null);
       debouncedRefreshSessions();
       if (eventSessionID && (state.messages[eventSessionID]?.length ?? 0) > 0) {
-        void loadMessages(eventSessionID);
+        void loadMessages(eventSessionID, { after: nowTick() });
       }
-      if (eventSessionID) void loadSessionDetail(data.sessionID);
+      if (eventSessionID) void loadSessionDetail(data.sessionID, { after: nowTick() });
       break;
 
     case "session.agent.selected":
     case "session.model.selected":
       debouncedRefreshSessions();
-      void loadSessionDetail(data.sessionID);
+      void loadSessionDetail(data.sessionID, { after: nowTick() });
       break;
 
     case "session.inbox.enqueued": {
@@ -3013,14 +3057,14 @@ export function handleEvent(event: V2Event) {
     // so the running block appears instantly and output "streams" via poll.
     case "session.shell.started":
     case "session.shell.ended":
-      if (eventSessionID) void loadMessages(eventSessionID);
+      if (eventSessionID) void loadMessages(eventSessionID, { after: nowTick() });
       break;
     case "session.compaction.started":
     case "session.compaction.ended":
     case "session.compaction.failed":
       if (eventSessionID) {
-        void loadMessages(eventSessionID);
-        void loadSessionDetail(eventSessionID);
+        void loadMessages(eventSessionID, { after: nowTick() });
+        void loadSessionDetail(eventSessionID, { after: nowTick() });
       }
       break;
 
@@ -3301,7 +3345,7 @@ export function resumeConnection(): void {
     if (pane.sessionID && !isDraftSession(pane.sessionID)) paneSessions.add(pane.sessionID);
   }
   if (state.currentSessionID && !isDraftSession(state.currentSessionID)) paneSessions.add(state.currentSessionID);
-  for (const sid of paneSessions) void loadMessages(sid);
+  for (const sid of paneSessions) void loadMessages(sid, { after: nowTick() });
   for (const sid of replayTargets()) void fetchReplay(sid);
 }
 
@@ -3326,8 +3370,8 @@ async function probeService(): Promise<boolean> {
         void refreshQueues();
         for (const sid of watchedSessionIDs()) {
           if (isDraftSession(sid)) continue;
-          void loadSessionDetail(sid);
-          void loadMessages(sid);
+          void loadSessionDetail(sid, { after: nowTick() });
+          void loadMessages(sid, { after: nowTick() });
           void fetchReplay(sid);
         }
       }
@@ -4174,7 +4218,7 @@ export async function refreshWorktrees() {
  */
 export async function moveSessionToDirectory(sessionID: string, directory: string) {
   await api.moveSession(sessionID, directory);
-  await loadSessionDetail(sessionID);
+  await loadSessionDetail(sessionID, { after: nowTick() });
   await refreshSessions();
 }
 
@@ -4242,7 +4286,7 @@ export async function updateSessionPermissionRules(
   permissions: PermissionRuleset,
 ) {
   await api.sessionPermissionRules(sessionID, permissions);
-  await loadSessionDetail(sessionID);
+  await loadSessionDetail(sessionID, { after: nowTick() });
 }
 
 /** P4 — the project's saved ("always allow") permissions. */
@@ -5524,7 +5568,7 @@ async function verifyUnconfirmedSends(): Promise<void> {
       if (found) {
         if (state.sendErrors[check.uiSessionID]?.type === "send-unconfirmed") clearSendError(check.uiSessionID);
         if (preparedDraft?.sid === check.sessionID) commitPreparedDraft(check.sessionID);
-        void loadMessages(check.sessionID);
+        void loadMessages(check.sessionID, { after: nowTick() });
       } else {
         if (state.sendErrors[check.uiSessionID]?.type === "send-unconfirmed") {
           setState({
@@ -6099,8 +6143,8 @@ export async function undoSession(sessionID: string) {
     // Mirror the staged cut immediately — the SSE event confirms later.
     setRevertMarker(sessionID, lastUser.id);
   } finally {
-    void loadSessionDetail(sessionID);
-    void loadMessages(sessionID);
+    void loadSessionDetail(sessionID, { after: nowTick() });
+    void loadMessages(sessionID, { after: nowTick() });
     debouncedRefreshSessions();
   }
   setState({ revertPrompt: lastUser.text ?? null });
@@ -6125,8 +6169,8 @@ export async function redoSession(sessionID: string) {
       setRevertMarker(sessionID, nextUser.id);
     }
   } finally {
-    void loadSessionDetail(sessionID);
-    void loadMessages(sessionID);
+    void loadSessionDetail(sessionID, { after: nowTick() });
+    void loadMessages(sessionID, { after: nowTick() });
     debouncedRefreshSessions();
   }
 }
@@ -6148,8 +6192,8 @@ export async function commitPendingEdit(sessionID: string) {
   try {
     await api.revertStage(sessionID, pending.messageID);
   } finally {
-    void loadSessionDetail(sessionID);
-    void loadMessages(sessionID);
+    void loadSessionDetail(sessionID, { after: nowTick() });
+    void loadMessages(sessionID, { after: nowTick() });
     debouncedRefreshSessions();
   }
   // The engine auto-commits a staged revert when the NEXT prompt arrives
