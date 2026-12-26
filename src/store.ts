@@ -3359,13 +3359,6 @@ export function startStore() {
       if (Date.now() - lastResumeAt >= 2_000) {
         void refreshSessions();
         void refreshQueues();
-        for (const sid of watchedSessionIDs()) {
-          if (isDraftSession(sid)) continue;
-          if ((state.messages[sid]?.length ?? 0) === 0) {
-            void loadSessionDetail(sid);
-            void loadMessages(sid);
-          }
-        }
         // (Re)connected: pull anything the dead window swallowed. The engine
         // does not replay a fresh subscription for us — the proxy recorder
         // does, and `since=<lastReplayID>` trims each pull to genuinely unseen
