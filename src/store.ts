@@ -925,8 +925,10 @@ export function lastLiveSignalAt(sessionID: string): number {
 
 export async function refreshSessions() {
   try {
-    const res = await api.listSessions({ limit: Math.max(SESSION_PAGE, state.sessions.length + 1) });
-    const active = await api.activeSessions();
+    const [res, active] = await Promise.all([
+      api.listSessions({ limit: Math.max(SESSION_PAGE, state.sessions.length + 1) }),
+      api.activeSessions(),
+    ]);
     const activeKeys = new Set(Object.keys(active.data));
     const now = Date.now();
     const running = { ...state.running };
