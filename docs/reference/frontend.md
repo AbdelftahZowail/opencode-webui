@@ -119,6 +119,19 @@ lifecycle and keeps an ordered live projection:
   before declaring it not sent; nothing is retried automatically. A first
   send from the draft creates the server session only as part of the send and
   deletes it if the send fails (no empty session left behind).
+- **Return / resume**: `visibilitychange` (visible), `pageshow` (persisted,
+  bfcache) and `online` are deduplicated within 1s and immediately reconnect
+  the stream and refetch, in parallel, every mounted pane's messages, the
+  session list, the queues and the replay. No waiting for the poll cadence or
+  the stall watchdog. Content already on screen stays while the update merges
+  in one step; a scrolled-up reader keeps their position. Per-session request
+  sequences discard older responses so a slow earlier load never overwrites a
+  newer one.
+- **Fresh open / reload loading**: until the current messages arrive the
+  transcript area shows a loading state (including the composer, whose
+  draft stays editable and persisted); a restored local live snapshot is
+  never presented as current history. A failed load shows the error and a
+  Retry button instead of old content.
 - **Poll fallback** (`store.pollOnce`): on the LIVE tier, WATCHED sessions'
   messages (mounted panes + focused session) are fetched and reconciled;
   background sessions rebuild on adopt (`loadMessages` + `fetchReplay`) so a

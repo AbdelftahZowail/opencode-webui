@@ -8,6 +8,7 @@ import {
   isDraftSession,
   liveToolPart,
   loadMessages,
+  retryMessages,
   openMobileSidebar,
   pendingRequests,
   revertMarkerFor,
@@ -41,6 +42,7 @@ import { PendingRequestsPanel } from "./PendingRequestsPanel";
 import { QueueStrip } from "./QueueStrip";
 import { RunsPanel } from "./RunsPanel";
 import { SendErrorStrip } from "./SendErrorStrip";
+import { Spinner } from "./ui";
 import { SessionMenu } from "./SessionMenu";
 import { SubagentStrip } from "./SubagentStrip";
 import { ThemePicker } from "./ThemePicker";
@@ -148,6 +150,9 @@ export function Conversation({
   const cancelHighlight = useRef<() => void>(() => {});
   const session = useStore((s) => s.sessions.find((x) => x.id === sessionID) ?? s.sessionDetails[sessionID]);
   const allMessages = useStore((s) => s.messages[sessionID] ?? []);
+  const messageLoad = useStore((s) => s.messageLoad[sessionID]);
+  const initialMessagesLoading =
+    !isDraftSession(sessionID) && !messageLoad?.loaded && allMessages.length === 0;
   // Per-pane isolation: this pane renders ONLY its own session's live
   // projection, never another pane's streaming entries.
   const live = useStore((s) => s.live.filter((a) => a.sessionID === sessionID));
@@ -329,15 +334,45 @@ export function Conversation({
       />
       {!isDraftSession(sessionID) && <SubagentStrip sessionID={sessionID} onNavigate={onNavigate} />}
 
-      <MessageScrollerProvider defaultScrollPosition="end" autoScroll>
-        <TranscriptScroller
-          sessionID={sessionID}
-          messages={messages}
-          live={live}
-          running={running}
-          revertDetail={revertDetail}
-        />
-      </MessageScrollerProvider>
+      {initialMessagesLoading ? (
+        messageLoad?.status === "error" ? (
+          <div
+            data-oc-messages-error
+            role="alert"
+            className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center text-sm text-[var(--text-weak)]"
+          >
+            <p>Could not load messages{messageLoad.error ? `: ${messageLoad.error}` : ""}</p>
+            <button
+              type="button"
+              data-oc-messages-retry
+              onClick={() => retryMessages(sessionID)}
+              className="cursor-pointer rounded-md border border-[var(--border-weak-base)] px-3 py-1.5 text-xs text-[var(--text-weak)] transition-colors hover:border-[var(--border-selected)] hover:text-[var(--text-strong)]"
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <div
+            data-oc-messages-loading
+            role="status"
+            aria-live="polite"
+            className="flex min-h-0 flex-1 items-center justify-center gap-2 text-sm text-[var(--text-weak)]"
+          >
+            <Spinner className="size-4" />
+            Loading messages…
+          </div>
+        )
+      ) : (
+        <MessageScrollerProvider defaultScrollPosition="end" autoScroll>
+          <TranscriptScroller
+            sessionID={sessionID}
+            messages={messages}
+            live={live}
+            running={running}
+            revertDetail={revertDetail}
+          />
+        </MessageScrollerProvider>
+      )}
 
       {/* Mobile keyboard: every strip above the input box docks away while
           typing — only the input field rides above the keyboard. Wrappers

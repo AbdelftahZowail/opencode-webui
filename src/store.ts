@@ -389,6 +389,8 @@ export interface State {
   sessionsCursor: string | null;
   activeIDs: string[];
   messages: Record<string, MessageInfo[]>;
+  /** Per-session initial-load status for the loading/error gate. */
+  messageLoad: Record<string, { status: "loading" | "ready" | "error"; loaded: boolean; error?: string }>;
   sessionDetails: Record<string, SessionInfo>;
   /**
    * Live streaming projections — one entry-set PER mounted session (each
@@ -644,6 +646,7 @@ const initialState: State = {
   sessionsCursor: null,
   activeIDs: [],
   messages: {},
+  messageLoad: {},
   sessionDetails: {},
   live: [],
   running: {},
@@ -1198,6 +1201,11 @@ async function refreshQueues() {
 export async function loadMessages(sessionID: string) {
   if (isDraftSession(sessionID)) return; // nothing exists server-side yet
   const request = beginMessageRequest(sessionID);
+  const prior = state.messageLoad[sessionID];
+  const loadedBefore = prior?.loaded === true;
+  if (!loadedBefore && prior?.status !== "loading") {
+    setState({ messageLoad: { ...state.messageLoad, [sessionID]: { status: "loading", loaded: false } } });
+  }
   // Fetch up to 200 per page and follow cursor to get full history (up to ~500) so the rail / search see all user messages.
   let all: typeof api.messages extends (a: string, b: number) => Promise<infer R> ? R extends { data: infer D } ? D : never : never = [] as never;
   let cursor: string | null | undefined = undefined;
@@ -1216,16 +1224,35 @@ export async function loadMessages(sessionID: string) {
       if (chunk.length < 200) break;
     } while (cursor && pages < 5);
   } catch (err) {
-    if ((all as MessageInfo[]).length === 0) {
+    if (messageRequests.get(sessionID) !== request) return;
+    if (!loadedBefore) {
       console.warn("loadMessages failed:", err);
-      return;
+      setState({
+        messageLoad: {
+          ...state.messageLoad,
+          [sessionID]: { status: "error", loaded: false, error: err instanceof Error ? err.message : String(err) },
+        },
+      });
+    } else {
+      console.warn("loadMessages refresh failed:", err);
     }
-    console.warn("loadMessages partial failure, using", (all as MessageInfo[]).length, "messages:", err);
+    return;
   }
   if (messageRequests.get(sessionID) !== request) return;
   const history = [...(all as MessageInfo[])].reverse();
   log("load", `messages ${sessionID}: ${history.length} (${pages} pages)`);
   applyFetchedMessages(sessionID, history);
+  if (messageRequests.get(sessionID) !== request) return;
+  setState({
+    messageLoad: { ...state.messageLoad, [sessionID]: { status: "ready", loaded: true } },
+  });
+}
+
+/** Retry a failed initial message load (shown by Conversation's error state). */
+export function retryMessages(sessionID: string): void {
+  if (isDraftSession(sessionID)) return;
+  setState({ messageLoad: { ...state.messageLoad, [sessionID]: { status: "loading", loaded: false } } });
+  void loadMessages(sessionID);
 }
 
 // ---- live message helpers ----------------------------------------------
@@ -2099,11 +2126,16 @@ function adoptPendingAssistant(sessionID: string, id: string, patch: Pick<LiveAs
 
 // ---- authoritative session detail & model pinning -----------------------
 
+const detailRequests = new Map<string, number>();
+
 export async function loadSessionDetail(sessionID: string) {
   // The draft has no server-side session; fetching would just 404-log.
   if (isDraftSession(sessionID)) return;
+  const request = (detailRequests.get(sessionID) ?? 0) + 1;
+  detailRequests.set(sessionID, request);
   try {
     const res = await api.getSession(sessionID);
+    if (detailRequests.get(sessionID) !== request) return;
     const detail = res.data;
     // First-sight adoption only: if a revert event or local action already
     // set/cleared the marker, a fetched detail (whose snapshot may predate
@@ -2118,6 +2150,7 @@ export async function loadSessionDetail(sessionID: string) {
       ...(markers !== state.revertMarkers ? { revertMarkers: markers } : {}),
     });
   } catch (err) {
+    if (detailRequests.get(sessionID) !== request) return;
     console.warn("loadSessionDetail failed:", err);
   }
 }
@@ -3176,6 +3209,29 @@ function enqueueEvent(event: V2Event) {
 const HEALTH_RECHECK_MS = 5_000;
 let healthProbeSeq = 0;
 let connectionListenersInstalled = false;
+let lastResumeAt = 0;
+
+/**
+ * Page return (visible tab, bfcache restore, online): reconnect the stream
+ * and refetch every mounted pane, the session list, the queues and replay at
+ * once in parallel; repeated return signals inside 1s collapse into one.
+ */
+export function resumeConnection(): void {
+  const now = Date.now();
+  if (now - lastResumeAt < 1_000) return;
+  lastResumeAt = now;
+  reconnectEventsNow();
+  void verifyUnconfirmedSends();
+  void refreshSessions();
+  void refreshQueues();
+  const paneSessions = new Set<string>();
+  for (const pane of state.panes) {
+    if (pane.sessionID && !isDraftSession(pane.sessionID)) paneSessions.add(pane.sessionID);
+  }
+  if (state.currentSessionID && !isDraftSession(state.currentSessionID)) paneSessions.add(state.currentSessionID);
+  for (const sid of paneSessions) void loadMessages(sid);
+  for (const sid of replayTargets()) void fetchReplay(sid);
+}
 
 function connectionDown(): boolean {
   return !state.serviceOK || !state.connected || state.streamFailed;
@@ -3227,14 +3283,24 @@ function installConnectionListeners(): void {
   const wake = () => {
     if (!connectionDown()) return;
     void probeService();
-    reconnectEventsNow();
   };
-  window.addEventListener("online", wake);
+  window.addEventListener("online", () => {
+    if (document.hidden) return;
+    resumeConnection();
+    wake();
+  });
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) wake();
+      if (document.hidden) return;
+      resumeConnection();
+      wake();
     });
   }
+  window.addEventListener("pageshow", (event) => {
+    if (!(event as PageTransitionEvent).persisted || document.hidden) return;
+    resumeConnection();
+    wake();
+  });
 }
 
 export function startStore() {
@@ -3288,23 +3354,27 @@ export function startStore() {
           .then(() => { orphanDraftDeletes.delete(sid); void refreshSessions(); })
           .catch(() => undefined);
       }
-      void refreshSessions();
-      void refreshQueues();
-      for (const sid of watchedSessionIDs()) {
-        if (isDraftSession(sid)) continue;
-        if ((state.messages[sid]?.length ?? 0) === 0) {
-          void loadSessionDetail(sid);
-          void loadMessages(sid);
+      // A resume already kicked the parallel refetches a moment ago; skip
+      // duplicating them when its reconnect lands.
+      if (Date.now() - lastResumeAt >= 2_000) {
+        void refreshSessions();
+        void refreshQueues();
+        for (const sid of watchedSessionIDs()) {
+          if (isDraftSession(sid)) continue;
+          if ((state.messages[sid]?.length ?? 0) === 0) {
+            void loadSessionDetail(sid);
+            void loadMessages(sid);
+          }
         }
+        // (Re)connected: pull anything the dead window swallowed. The engine
+        // does not replay a fresh subscription for us — the proxy recorder
+        // does, and `since=<lastReplayID>` trims each pull to genuinely unseen
+        // events, so a no-loss reconnect costs one near-empty request per
+        // target. (A gap-based skip was tried and reverted: a 20s stall
+        // "ends" a moment before its reconnect, so gap math read it as a
+        // harmless blip and skipped exactly the pulls that mattered.)
+        for (const sid of replayTargets()) void fetchReplay(sid);
       }
-      // (Re)connected: pull anything the dead window swallowed. The engine
-      // does not replay a fresh subscription for us — the proxy recorder
-      // does, and `since=<lastReplayID>` trims each pull to genuinely unseen
-      // events, so a no-loss reconnect costs one near-empty request per
-      // target. (A gap-based skip was tried and reverted: a 20s stall
-      // "ends" a moment before its reconnect, so gap math read it as a
-      // harmless blip and skipped exactly the pulls that mattered.)
-      for (const sid of replayTargets()) void fetchReplay(sid);
     },
     onClose: () => {
       const wasConnected = state.connected;
