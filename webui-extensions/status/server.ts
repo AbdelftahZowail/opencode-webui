@@ -1,0 +1,675 @@
+/**
+ * status — proxy stratum.
+ *
+ * Stores the latest milestones/long-task declaration per session, exposes it
+ * to every browser, and ticks long-running work: a declared probe (file or
+ * command) is run headlessly and parsed for a percentage; without one, a
+ * short synthetic check-in prompt is sent on the configured interval. Checks
+ * are skipped while the session is busy, never prompt while a permission or
+ * form/question is pending, stop when work ends or the user sends a message,
+ * and back off to 15 minutes after three checks without change.
+ */
+
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
+
+interface Milestone {
+  title: string;
+  percent: number;
+  current?: string;
+  state?: string;
+}
+
+interface LongTask {
+  label: string;
+  probe?: string;
+  declaredAt: number;
+  lastCheckAt: number;
+  nextCheckAt: number;
+  unchangedChecks: number;
+  lastFingerprint?: string;
+  probePercent?: number;
+  probeAt?: number;
+  lastCheckKind?: "probe" | "prompt";
+}
+
+interface StatusRecord {
+  sessionID: string;
+  milestones: Milestone[];
+  longTask: LongTask | null;
+  updatedAt: number;
+}
+
+interface Config {
+  enabled: boolean;
+  intervalMinutes: number;
+}
+
+interface State {
+  statuses: Record<string, StatusRecord>;
+  config: Config;
+}
+
+const DEFAULT_CONFIG: Config = { enabled: true, intervalMinutes: 5 };
+const MIN_INTERVAL_MIN = 0.01;
+const MAX_INTERVAL_MIN = 1440;
+const BACKOFF_MS = 15 * 60_000;
+const RESULT_SCHEMA_TIMEOUT_MS = 5_000;
+
+function stateRoot(): string {
+  const base = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
+  return join(base, "opencode-webui", "status");
+}
+function stateFile(): string {
+  return join(stateRoot(), "state.json");
+}
+function bridgeFile(): string {
+  return join(stateRoot(), "bridge.json");
+}
+
+function ensureDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    /* best effort */
+  }
+}
+
+function writeAtomic(file: string, content: string): void {
+  ensureDir(stateRoot());
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, content, { mode: 0o600 });
+  try {
+    chmodSync(tmp, 0o600);
+  } catch {
+    /* best effort */
+  }
+  renameSync(tmp, file);
+  try {
+    chmodSync(file, 0o600);
+  } catch {
+    /* best effort */
+  }
+}
+
+function normalizeConfig(raw: unknown): Config {
+  if (!raw || typeof raw !== "object") return { ...DEFAULT_CONFIG };
+  const r = raw as Record<string, unknown>;
+  const enabled = typeof r.enabled === "boolean" ? r.enabled : DEFAULT_CONFIG.enabled;
+  let intervalMinutes = DEFAULT_CONFIG.intervalMinutes;
+  if (typeof r.intervalMinutes === "number" && Number.isFinite(r.intervalMinutes) && r.intervalMinutes > 0) {
+    intervalMinutes = Math.min(MAX_INTERVAL_MIN, Math.max(MIN_INTERVAL_MIN, r.intervalMinutes));
+  }
+  return { enabled, intervalMinutes };
+}
+
+function loadState(): State {
+  try {
+    const parsed = JSON.parse(readFileSync(stateFile(), "utf8")) as { statuses?: unknown; config?: unknown };
+    const statuses: Record<string, StatusRecord> = {};
+    if (parsed.statuses && typeof parsed.statuses === "object") {
+      for (const [id, rec] of Object.entries(parsed.statuses as Record<string, StatusRecord>)) {
+        if (rec && typeof rec === "object" && typeof rec.sessionID === "string") statuses[id] = rec;
+      }
+    }
+    return { statuses, config: normalizeConfig(parsed.config) };
+  } catch {
+    return { statuses: {}, config: { ...DEFAULT_CONFIG } };
+  }
+}
+
+function saveState(state: State): void {
+  writeAtomic(stateFile(), JSON.stringify(state));
+}
+
+function intervalMs(cfg: Config): number {
+  return Math.max(MIN_INTERVAL_MIN, cfg.intervalMinutes) * 60_000;
+}
+
+function milestoneFingerprint(milestones: Milestone[], probePercent?: number): string {
+  const parts = milestones.map((m) => `${m.title}|${m.percent}|${m.current ?? ""}|${m.state ?? ""}`);
+  parts.push(`probe:${probePercent === undefined ? "" : probePercent}`);
+  return parts.join(";");
+}
+
+function sanitizeString(value: unknown, max = 500): string {
+  return typeof value === "string" ? value.trim().slice(0, max) : "";
+}
+
+function sanitizeMilestones(raw: unknown): Milestone[] {
+  if (!Array.isArray(raw)) return [];
+  const out: Milestone[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const m = item as Record<string, unknown>;
+    const title = sanitizeString(m.title, 500);
+    if (!title) continue;
+    const milestone: Milestone = {
+      title,
+      percent:
+        typeof m.percent === "number" && Number.isFinite(m.percent)
+          ? Math.max(0, Math.min(100, m.percent))
+          : 0,
+    };
+    const current = sanitizeString(m.current, 500);
+    if (current) milestone.current = current;
+    const state = sanitizeString(m.state, 30).toLowerCase();
+    if (state) milestone.state = state;
+    out.push(milestone);
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
+const DONE_STATES = new Set(["done", "complete", "completed", "finished", "cancelled", "canceled", "skipped"]);
+
+function allDone(milestones: Milestone[]): boolean {
+  return milestones.length > 0 && milestones.every((m) => DONE_STATES.has((m.state ?? "").toLowerCase()));
+}
+
+function publicStatus(rec: StatusRecord): Record<string, unknown> {
+  const lt = rec.longTask;
+  return {
+    sessionID: rec.sessionID,
+    milestones: rec.milestones,
+    longTask: lt
+      ? {
+          label: lt.label,
+          probe: lt.probe,
+          declaredAt: lt.declaredAt,
+          lastCheckAt: lt.lastCheckAt,
+          nextCheckAt: lt.nextCheckAt,
+          unchangedChecks: lt.unchangedChecks,
+          probePercent: lt.probePercent,
+          probeAt: lt.probeAt,
+          lastCheckKind: lt.lastCheckKind,
+        }
+      : null,
+    updatedAt: rec.updatedAt,
+  };
+}
+
+function engineServiceInfo(): { url: string; password?: string } | null {
+  try {
+    const stateBase = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
+    const parsed = JSON.parse(readFileSync(join(stateBase, "opencode", "service.json"), "utf8")) as {
+      url?: unknown;
+      password?: unknown;
+    };
+    if (typeof parsed.url === "string" && parsed.url) {
+      return { url: parsed.url.replace(/\/+$/, ""), password: typeof parsed.password === "string" ? parsed.password : undefined };
+    }
+  } catch {
+    /* fall through */
+  }
+  return null;
+}
+
+async function engineFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const envUrl = process.env.WEBUI_ENGINE_URL;
+  const envPassword = process.env.WEBUI_ENGINE_PASSWORD;
+  const info = engineServiceInfo();
+  const base = envUrl ? envUrl.replace(/\/+$/, "") : info?.url;
+  if (!base) throw new Error("engine undiscoverable");
+  const headers = new Headers(init.headers);
+  const password = envPassword && envPassword !== "" ? envPassword : !envUrl ? info?.password : undefined;
+  if (password) headers.set("authorization", "Basic " + Buffer.from(`opencode:${password}`).toString("base64"));
+  return fetch(`${base}${path.startsWith("/") ? path : `/${path}`}`, {
+    ...init,
+    headers,
+    signal: init.signal ?? AbortSignal.timeout(10_000),
+  });
+}
+
+function parsePercent(text: string): number | undefined {
+  const m = text.match(/(-?\d+(?:\.\d+)?)\s*%/);
+  if (m && m[1] !== undefined) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n)) return Math.max(0, Math.min(100, n));
+  }
+  const named = text.match(/(?:progress|percent)\s*[:=]\s*(-?\d+(?:\.\d+)?)/i);
+  if (named && named[1] !== undefined) {
+    const n = Number(named[1]);
+    if (Number.isFinite(n)) return Math.max(0, Math.min(100, n));
+  }
+  return undefined;
+}
+
+async function sessionDirectory(sessionID: string): Promise<string> {
+  try {
+    const res = await engineFetch(`/api/session/${encodeURIComponent(sessionID)}`);
+    if (res.ok) {
+      const body = (await res.json()) as { data?: { location?: { directory?: unknown } } };
+      const dir = body?.data?.location?.directory;
+      if (typeof dir === "string" && dir) return dir;
+    }
+  } catch {
+    /* fall back */
+  }
+  return process.cwd();
+}
+
+async function runCommand(command: string, cwd: string): Promise<string> {
+  const proc = Bun.spawn(["sh", "-c", command], {
+    cwd: existsSync(cwd) ? cwd : undefined,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const timer = setTimeout(() => {
+    try {
+      proc.kill();
+    } catch {
+      /* already gone */
+    }
+  }, RESULT_SCHEMA_TIMEOUT_MS);
+  try {
+    const out = await new Response(proc.stdout).text().catch(() => "");
+    await proc.exited.catch(() => undefined);
+    return out;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runProbe(rec: StatusRecord, lt: LongTask): Promise<number | undefined> {
+  if (!lt.probe) return undefined;
+  const probe = lt.probe.trim();
+  const dir = await sessionDirectory(rec.sessionID);
+  try {
+    if (probe.startsWith("file:")) {
+      const p = probe.slice(5).trim();
+      const resolved = isAbsolute(p) ? p : join(dir, p);
+      return parsePercent(readFileSync(resolved, "utf8"));
+    }
+    if (probe.startsWith("cmd:")) {
+      return parsePercent(await runCommand(probe.slice(4).trim(), dir));
+    }
+    if (isAbsolute(probe) || probe.startsWith(".") || probe.includes("/")) {
+      const resolved = isAbsolute(probe) ? probe : join(dir, probe);
+      try {
+        if (statSync(resolved).isFile()) return parsePercent(readFileSync(resolved, "utf8"));
+      } catch {
+        /* treat as a command */
+      }
+    }
+    const maybeFile = join(dir, probe);
+    try {
+      if (existsSync(maybeFile) && statSync(maybeFile).isFile()) {
+        return parsePercent(readFileSync(maybeFile, "utf8"));
+      }
+    } catch {
+      /* treat as a command */
+    }
+    return parsePercent(await runCommand(probe, dir));
+  } catch {
+    return undefined;
+  }
+}
+
+const CHECK_PROMPT =
+  "Status check: report current progress in one line using status_update (milestones with percent/current/state, and long_task if the long work is still running).";
+
+async function sendCheckPrompt(rec: StatusRecord): Promise<boolean> {
+  try {
+    const res = await engineFetch(`/api/session/${encodeURIComponent(rec.sessionID)}/synthetic`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: CHECK_PROMPT, description: "status probe", resume: true }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function pendingRequests(sessionID: string): Promise<{ waiting: boolean; known: boolean }> {
+  let waiting = false;
+  let known = true;
+  const enc = encodeURIComponent(sessionID);
+  try {
+    const [perm, form] = await Promise.all([
+      engineFetch(`/api/session/${enc}/permission`),
+      engineFetch(`/api/session/${enc}/form`),
+    ]);
+    if (perm.ok) {
+      const body = (await perm.json()) as { data?: unknown };
+      if (Array.isArray(body.data) && body.data.length > 0) waiting = true;
+    } else if (perm.status !== 404) {
+      known = false;
+    }
+    if (form.ok) {
+      const body = (await form.json()) as { data?: unknown };
+      if (Array.isArray(body.data) && body.data.length > 0) waiting = true;
+    } else if (form.status !== 404) {
+      known = false;
+    }
+  } catch {
+    known = false;
+  }
+  return { waiting, known };
+}
+
+function applyReschedule(sessionID: string, declaredAt: number, nextAt: number): void {
+  const state = loadState();
+  const rec = state.statuses[sessionID];
+  if (!rec?.longTask || rec.longTask.declaredAt !== declaredAt) return;
+  rec.longTask.nextCheckAt = nextAt;
+  saveState(state);
+}
+
+function applyCheck(lt: LongTask, milestones: Milestone[], now: number, baseMs: number, kind: "probe" | "prompt"): void {
+  const fp = milestoneFingerprint(milestones, lt.probePercent);
+  if (lt.lastFingerprint === fp) lt.unchangedChecks = (lt.unchangedChecks ?? 0) + 1;
+  else {
+    lt.lastFingerprint = fp;
+    lt.unchangedChecks = 0;
+  }
+  lt.lastCheckAt = now;
+  lt.lastCheckKind = kind;
+  lt.nextCheckAt = now + (lt.unchangedChecks >= 3 ? BACKOFF_MS : baseMs);
+}
+
+async function tick(): Promise<void> {
+  const initial = loadState();
+  const cfg = initial.config;
+  if (!cfg.enabled) return;
+  const baseMs = intervalMs(cfg);
+  const now = Date.now();
+  const due = Object.values(initial.statuses).filter((r) => r.longTask !== null && now >= r.longTask.nextCheckAt);
+  if (due.length === 0) return;
+
+  let active: Record<string, unknown> | null = null;
+  try {
+    const res = await engineFetch("/api/session/active");
+    if (!res.ok) return;
+    const body = (await res.json()) as { data?: Record<string, unknown> };
+    active = body.data ?? {};
+  } catch {
+    return;
+  }
+
+  for (const snapshot of due) {
+    const snapshotTask = snapshot.longTask;
+    if (!snapshotTask) continue;
+    const sessionID = snapshot.sessionID;
+    const current = loadState().statuses[sessionID];
+    if (!current?.longTask) continue;
+    if (Date.now() < current.longTask.nextCheckAt) continue;
+    if (current.longTask.declaredAt !== snapshotTask.declaredAt) continue;
+
+    const checks = await pendingRequests(sessionID);
+    const busy = Object.prototype.hasOwnProperty.call(active ?? {}, sessionID);
+    if (busy && !checks.waiting) {
+      applyReschedule(sessionID, snapshotTask.declaredAt, Date.now() + Math.min(baseMs, 15_000));
+      continue;
+    }
+
+    if (current.longTask.probe) {
+      const percent = await runProbe(current, current.longTask);
+      const fresh = loadState();
+      const rec = fresh.statuses[sessionID];
+      const lt = rec?.longTask;
+      if (!rec || !lt || lt.declaredAt !== snapshotTask.declaredAt) continue;
+      if (typeof percent === "number") {
+        lt.probePercent = percent;
+        lt.probeAt = Date.now();
+      }
+      applyCheck(lt, rec.milestones, Date.now(), baseMs, "probe");
+      rec.updatedAt = Date.now();
+      saveState(fresh);
+      continue;
+    }
+
+    if (checks.waiting || !checks.known) {
+      applyReschedule(sessionID, snapshotTask.declaredAt, Date.now() + Math.min(baseMs, 30_000));
+      continue;
+    }
+
+    const sent = await sendCheckPrompt(current);
+    if (!sent) {
+      applyReschedule(sessionID, snapshotTask.declaredAt, Date.now() + Math.min(baseMs, 30_000));
+      continue;
+    }
+    const fresh = loadState();
+    const rec = fresh.statuses[sessionID];
+    const lt = rec?.longTask;
+    if (!rec || !lt || lt.declaredAt !== snapshotTask.declaredAt) continue;
+    applyCheck(lt, rec.milestones, Date.now(), baseMs, "prompt");
+    rec.updatedAt = Date.now();
+    saveState(fresh);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Loopback bridge
+// ---------------------------------------------------------------------------
+
+const BRIDGE_TOKEN = randomBytes(32).toString("hex");
+
+function tokenMatches(req: Request): boolean {
+  const header = req.headers.get("authorization") ?? "";
+  const supplied = header.startsWith("Bearer ") ? header.slice(7).trim() : (req.headers.get("x-status-token") ?? "").trim();
+  if (!supplied) return false;
+  const a = Buffer.from(supplied);
+  const b = Buffer.from(BRIDGE_TOKEN);
+  if (a.length !== b.length) return false;
+  try {
+    return timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+async function readJson(req: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const text = await req.text();
+    if (text.length > 1_000_000) return null;
+    const parsed: unknown = text ? JSON.parse(text) : {};
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+  } catch {
+    /* invalid */
+  }
+  return null;
+}
+
+async function handleBridge(req: Request, url: URL): Promise<Response> {
+  if (!tokenMatches(req)) return Response.json({ error: "forbidden" }, { status: 403 });
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+  if (req.method === "POST" && path === "/update") {
+    const body = await readJson(req);
+    if (!body) return Response.json({ error: "invalid body" }, { status: 400 });
+    const sessionID = sanitizeString(body.sessionID, 200);
+    if (!sessionID) return Response.json({ error: "sessionID required" }, { status: 400 });
+    const milestones = sanitizeMilestones(body.milestones);
+    const state = loadState();
+    const now = Date.now();
+    const cfg = state.config;
+    const existing = state.statuses[sessionID];
+    let longTask: LongTask | null = null;
+    let cleared = false;
+
+    const incoming = body.long_task && typeof body.long_task === "object" ? (body.long_task as Record<string, unknown>) : null;
+    const label = incoming ? sanitizeString(incoming.label, 300) : "";
+    const probe = incoming ? sanitizeString(incoming.probe, 1000) || undefined : undefined;
+    if (incoming && label) {
+      const prev = existing?.longTask;
+      if (prev && prev.label === label && (prev.probe ?? "") === (probe ?? "") && !allDone(milestones)) {
+        longTask = { ...prev, label, probe };
+      } else if (!allDone(milestones)) {
+        longTask = {
+          label,
+          probe,
+          declaredAt: now,
+          lastCheckAt: now,
+          nextCheckAt: now + intervalMs(cfg),
+          unchangedChecks: 0,
+          lastFingerprint: milestoneFingerprint(milestones, undefined),
+        };
+      }
+    }
+    if (allDone(milestones)) {
+      longTask = null;
+      if (existing?.longTask) cleared = true;
+    } else if (!incoming && existing?.longTask) {
+      cleared = true;
+    }
+    state.statuses[sessionID] = {
+      sessionID,
+      milestones,
+      longTask,
+      updatedAt: now,
+    };
+    saveState(state);
+    return Response.json({ ok: true, cleared, status: publicStatus(state.statuses[sessionID]!) });
+  }
+  return Response.json({ error: "not found" }, { status: 404 });
+}
+
+let bridgeServer: ReturnType<typeof Bun.serve> | null = null;
+
+function startBridge(): void {
+  ensureDir(stateRoot());
+  try {
+    bridgeServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        try {
+          return await handleBridge(req, new URL(req.url));
+        } catch (err) {
+          return Response.json({ error: err instanceof Error ? err.message.slice(0, 200) : "bridge error" }, { status: 500 });
+        }
+      },
+    });
+    const port = Number(bridgeServer.port);
+    writeAtomic(bridgeFile(), JSON.stringify({ url: `http://127.0.0.1:${port}`, token: BRIDGE_TOKEN, pid: process.pid }));
+  } catch (err) {
+    console.error(`[status] loopback bridge failed to start:`, err instanceof Error ? err.message : err);
+  }
+}
+
+function stopBridge(): void {
+  try {
+    bridgeServer?.stop(true);
+  } catch {
+    /* already stopped */
+  }
+  bridgeServer = null;
+  try {
+    const current = JSON.parse(readFileSync(bridgeFile(), "utf8")) as { token?: unknown };
+    if (current?.token === BRIDGE_TOKEN) unlinkSync(bridgeFile());
+  } catch {
+    /* already gone or replaced */
+  }
+}
+
+startBridge();
+
+// ---------------------------------------------------------------------------
+// Browser routes
+// ---------------------------------------------------------------------------
+
+async function handleBrowser(req: Request, url: URL): Promise<Response> {
+  const suffix = url.pathname.split("/").filter(Boolean).slice(4).join("/");
+
+  if (req.method === "GET" && suffix === "statuses") {
+    const state = loadState();
+    const statuses = Object.values(state.statuses)
+      .filter((r) => r.milestones.length > 0 || r.longTask)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .map(publicStatus);
+    return Response.json({ data: { statuses, config: state.config, now: Date.now() } });
+  }
+
+  if (req.method === "POST" && suffix === "config") {
+    const body = await readJson(req);
+    if (!body) return Response.json({ error: "invalid body" }, { status: 400 });
+    const state = loadState();
+    const next = { ...state.config };
+    if (body.enabled !== undefined) {
+      if (typeof body.enabled !== "boolean") return Response.json({ error: "enabled must be boolean" }, { status: 400 });
+      next.enabled = body.enabled;
+    }
+    let intervalChanged = false;
+    if (body.intervalMinutes !== undefined) {
+      if (
+        typeof body.intervalMinutes !== "number" ||
+        !Number.isFinite(body.intervalMinutes) ||
+        body.intervalMinutes < MIN_INTERVAL_MIN ||
+        body.intervalMinutes > MAX_INTERVAL_MIN
+      ) {
+        return Response.json({ error: "intervalMinutes out of range" }, { status: 400 });
+      }
+      intervalChanged = next.intervalMinutes !== body.intervalMinutes;
+      next.intervalMinutes = body.intervalMinutes;
+    }
+    state.config = next;
+    if (intervalChanged) {
+      const baseMs = intervalMs(next);
+      for (const rec of Object.values(state.statuses)) {
+        if (!rec.longTask) continue;
+        rec.longTask.nextCheckAt = rec.longTask.lastCheckAt + baseMs;
+      }
+    } else if (body.enabled === true) {
+      const now = Date.now();
+      for (const rec of Object.values(state.statuses)) {
+        if (rec.longTask && rec.longTask.nextCheckAt > now + intervalMs(next)) {
+          rec.longTask.nextCheckAt = now + intervalMs(next);
+        }
+      }
+    }
+    saveState(state);
+    return Response.json({ ok: true, config: state.config });
+  }
+
+  return Response.json({ error: "not found" }, { status: 404 });
+}
+
+export default {
+  routes: [
+    { method: "GET", path: "statuses", handler: (req: Request, ctx: { url: URL }) => handleBrowser(req, ctx.url) },
+    { method: "POST", path: "config", handler: (req: Request, ctx: { url: URL }) => handleBrowser(req, ctx.url) },
+  ],
+  onEvent: (evt: { type?: string; data?: unknown }) => {
+    const data = (evt.data ?? {}) as Record<string, unknown>;
+    if (evt.type === "session.deleted") {
+      const sessionID = typeof data.sessionID === "string" ? data.sessionID : "";
+      if (!sessionID) return;
+      const state = loadState();
+      if (state.statuses[sessionID]) {
+        delete state.statuses[sessionID];
+        saveState(state);
+      }
+      return;
+    }
+    if (evt.type === "session.inbox.enqueued") {
+      const sessionID = typeof data.sessionID === "string" ? data.sessionID : "";
+      const item = data.item as { type?: unknown } | undefined;
+      if (!sessionID || !item || item.type !== "user") return;
+      const state = loadState();
+      const rec = state.statuses[sessionID];
+      if (rec?.longTask) {
+        rec.longTask = null;
+        rec.updatedAt = Date.now();
+        saveState(state);
+      }
+    }
+  },
+  pollers: [{ id: "long-task-watch", intervalMs: 1_000, run: tick }],
+  dispose: () => {
+    stopBridge();
+  },
+};

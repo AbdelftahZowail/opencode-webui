@@ -1,0 +1,15 @@
+{
+  "id": "status",
+  "name": "Status",
+  "version": "1.0.0",
+  "description": "Milestone progress and long-running task status above the composer, with optional programmatic or periodic progress checks.",
+  "settings": [
+    { "key": "enabled", "type": "boolean", "title": "Enabled", "description": "Run periodic progress checks for declared long-running work.", "default": true },
+    { "key": "intervalMinutes", "type": "number", "title": "Check interval (minutes)", "description": "How often to probe or ask the agent to check in while long work runs (backs off to 15 minutes after three unchanged checks).", "default": 5, "min": 1, "max": 120, "step": 1 }
+  ],
+  "requires": {
+    "api": 3,
+    "slots": ["composer.above"]
+  },
+  "capabilities": ["engine-tool"]
+}

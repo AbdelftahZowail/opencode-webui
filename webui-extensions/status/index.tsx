@@ -1,0 +1,244 @@
+/**
+ * status — browser stratum.
+ *
+ * Polls the proxy half for per-session status and renders a compact strip
+ * above the composer (current milestone, percentage, current step). Clicking
+ * expands every milestone. The declared settings (enabled / intervalMinutes)
+ * are synced to the proxy half, which owns the long-task tick.
+ */
+
+import { useEffect, useState, useSyncExternalStore } from "react";
+
+export const id = "status";
+
+interface Milestone {
+  title: string;
+  percent: number;
+  current?: string;
+  state?: string;
+}
+
+interface LongTaskMeta {
+  label: string;
+  probe?: string;
+  probePercent?: number;
+  probeAt?: number;
+  lastCheckKind?: string;
+  unchangedChecks?: number;
+}
+
+interface StatusMeta {
+  sessionID: string;
+  milestones: Milestone[];
+  longTask: LongTaskMeta | null;
+  updatedAt: number;
+}
+
+interface Snapshot {
+  statuses: StatusMeta[];
+}
+
+let snapshot: Snapshot = { statuses: [] };
+let lastRaw = "";
+const listeners = new Set<() => void>();
+
+function subscribe(fn: () => void): () => void {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+function getSnapshot(): Snapshot {
+  return snapshot;
+}
+function setSnapshot(next: Snapshot): void {
+  snapshot = next;
+  for (const fn of [...listeners]) {
+    try {
+      fn();
+    } catch {
+      /* isolated */
+    }
+  }
+}
+
+async function refreshStatuses(): Promise<void> {
+  try {
+    const res = await fetch("/api/webui/ext/status/statuses");
+    if (!res.ok) return;
+    const body = (await res.json()) as { data?: { statuses?: StatusMeta[] } };
+    const statuses = Array.isArray(body.data?.statuses) ? body.data!.statuses! : [];
+    const raw = JSON.stringify(statuses);
+    if (raw !== lastRaw) {
+      lastRaw = raw;
+      setSnapshot({ statuses });
+    }
+  } catch {
+    /* proxy not up yet; next tick retries */
+  }
+}
+
+async function postJSON(path: string, body: Record<string, unknown>): Promise<void> {
+  try {
+    await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    /* settings sync is best effort; next change retries */
+  }
+}
+
+const DONE_STATES = new Set(["done", "complete", "completed", "finished", "cancelled", "canceled", "skipped"]);
+const ACTIVE_STATES = new Set(["in_progress", "active", "current", "running", "working"]);
+
+function currentMilestone(status: StatusMeta): Milestone | undefined {
+  const list = status.milestones;
+  if (list.length === 0) return undefined;
+  const active = list.find((m) => ACTIVE_STATES.has((m.state ?? "").toLowerCase()));
+  if (active) return active;
+  const open = list.find((m) => !DONE_STATES.has((m.state ?? "").toLowerCase()));
+  return open ?? list[list.length - 1];
+}
+
+function StatusStrip({ sessionID }: { sessionID?: string | null }) {
+  const snap = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    if (!sessionID) setExpanded(false);
+  }, [sessionID]);
+  if (!sessionID) return null;
+  const status = snap.statuses.find((s) => s.sessionID === sessionID);
+  if (!status) return null;
+  const current = currentMilestone(status);
+  const percent =
+    current && typeof current.percent === "number"
+      ? current.percent
+      : status.longTask && typeof status.longTask.probePercent === "number"
+        ? status.longTask.probePercent
+        : 0;
+  const title = current?.title ?? status.longTask?.label ?? "Status";
+  const currentStep = current?.current ?? "";
+  const probeText =
+    status.longTask && typeof status.longTask.probePercent === "number"
+      ? `probe ${Math.round(status.longTask.probePercent)}%`
+      : "";
+
+  return (
+    <div
+      data-status-strip
+      data-status-session={sessionID}
+      className="mb-2 px-3"
+    >
+      <div className="overflow-hidden rounded-lg border border-border bg-card text-xs text-foreground shadow-sm">
+        <button
+          data-status-toggle
+          type="button"
+          aria-expanded={expanded}
+          className="flex w-full flex-col gap-1 px-3 py-2 text-left"
+          onClick={() => setExpanded((v) => !v)}
+        >
+          <div className="flex items-center gap-2">
+            <span data-status-title className="min-w-0 flex-1 truncate font-medium text-[var(--text-strong)]">
+              {title}
+            </span>
+            <span data-status-percent className="shrink-0 tabular-nums text-muted-foreground">
+              {Math.round(percent)}%
+            </span>
+          </div>
+          {(currentStep || status.longTask) && (
+            <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+              {currentStep && (
+                <span data-status-current className="min-w-0 flex-1 truncate">
+                  {currentStep}
+                </span>
+              )}
+              {status.longTask && (
+                <span data-status-long className="shrink-0 truncate">
+                  {status.longTask.label}
+                  {probeText ? ` · ${probeText}` : ""}
+                </span>
+              )}
+            </div>
+          )}
+          <div className="h-1 overflow-hidden rounded bg-muted">
+            <div
+              data-status-bar
+              className="h-full rounded bg-primary"
+              style={{ width: `${Math.max(0, Math.min(100, percent))}%` }}
+            />
+          </div>
+        </button>
+        {expanded && (
+          <div data-status-all className="space-y-1 border-t border-border px-3 py-2">
+            {status.milestones.length === 0 ? (
+              <div className="text-[11px] text-muted-foreground">No milestones declared.</div>
+            ) : (
+              status.milestones.map((m, i) => (
+                <div
+                  key={`${m.title}-${i}`}
+                  data-status-milestone
+                  data-status-state={m.state ?? ""}
+                  className="flex items-start gap-2 text-[11px]"
+                >
+                  <span className="mt-0.5 size-1.5 shrink-0 rounded-full bg-[var(--border-selected)]" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[var(--text-strong)]">{m.title}</div>
+                    {m.current && <div className="truncate text-muted-foreground">{m.current}</div>}
+                  </div>
+                  <div className="shrink-0 tabular-nums text-muted-foreground">
+                    {Math.round(m.percent)}%{m.state ? ` · ${m.state}` : ""}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function activate(ctx: {
+  register: (entry: Record<string, unknown>) => void;
+  poll: (opts: { name: string; minInterval: number; intervals?: Record<string, number>; whenHidden?: boolean; run: () => unknown }) => () => void;
+  settings: {
+    get: () => Record<string, unknown>;
+    subscribe: (fn: () => void) => () => void;
+  };
+  onDispose: (fn: () => void) => void;
+}): void {
+  ctx.register({
+    kind: "contribute",
+    id: "status.strip",
+    collection: "slot:composer.above",
+    item: {
+      render: ({ sessionID }: { sessionID?: string | null }) => <StatusStrip sessionID={sessionID} />,
+    },
+  });
+
+  const sync = (): void => {
+    const values = ctx.settings.get();
+    const enabled = values.enabled !== false;
+    const intervalMinutes =
+      typeof values.intervalMinutes === "number" && Number.isFinite(values.intervalMinutes)
+        ? values.intervalMinutes
+        : 5;
+    void postJSON("/api/webui/ext/status/config", { enabled, intervalMinutes });
+  };
+  sync();
+  const unsub = ctx.settings.subscribe(sync);
+  ctx.onDispose(unsub);
+
+  void refreshStatuses();
+  ctx.poll({
+    name: "statuses",
+    minInterval: 800,
+    intervals: { live: 1000, idle: 2000, hidden: 5000 },
+    whenHidden: true,
+    run: refreshStatuses,
+  });
+  ctx.onDispose(() => {
+    lastRaw = "";
+    setSnapshot({ statuses: [] });
+  });
+}

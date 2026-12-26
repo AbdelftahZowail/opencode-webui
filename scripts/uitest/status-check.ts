@@ -1,0 +1,389 @@
+#!/usr/bin/env bun
+/**
+ * status extension end-to-end check.
+ *
+ * Installs webui-extensions/status through the testkit (all strata), drives
+ * the real Chromium strip, and uses the engine tool module itself as the
+ * engine half. Covers milestone rendering, probe (file + command), prompt
+ * check-in, pending permission/form suppression, backoff, disable, user-stop
+ * and end-of-work clearing.
+ */
+
+import { createRequire } from "node:module";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { Reporter, expect, start, type TestkitHandle } from "../testkit/harness";
+
+const ROOT = join(import.meta.dir, "..", "..");
+const EXT_DIR = join(ROOT, "webui-extensions", "status");
+const EVIDENCE = "/tmp/opencode/evidence/ext/status";
+const require = createRequire(import.meta.url);
+
+const rep = new Reporter();
+let h: TestkitHandle | null = null;
+
+interface ToolDef {
+  name: string;
+  execute: (args: Record<string, unknown>, context: Record<string, unknown>) => Promise<{ output: string }>;
+}
+const tools = new Map<string, ToolDef>();
+const hintTexts: string[] = [];
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+async function loadEngineTool(): Promise<void> {
+  const mod = require(join(EXT_DIR, "engine", "index.js")) as {
+    id?: string;
+    setup: (api: unknown) => Promise<unknown>;
+  };
+  expect(mod.id).toBe("status");
+  const api = {
+    tool: {
+      transform: async (cb: (editor: { add: (t: ToolDef) => void }) => void) => {
+        cb({ add: (t) => tools.set(t.name, t) });
+        return { dispose: async () => undefined };
+      },
+    },
+    session: {
+      hook: async (name: string, cb: (m: { system: Array<{ type?: string; text?: string }> }) => void) => {
+        if (name === "context") {
+          const m = { system: [] as Array<{ type?: string; text?: string }> };
+          cb(m);
+          for (const s of m.system) if (typeof s.text === "string") hintTexts.push(s.text);
+        }
+        return { dispose: async () => undefined };
+      },
+    },
+  };
+  await mod.setup(api);
+}
+
+async function statusUpdate(args: Record<string, unknown>, sessionID: string): Promise<string> {
+  const tool = tools.get("status_update");
+  if (!tool) throw new Error("status_update tool not registered");
+  const result = await tool.execute(args, {
+    sessionID,
+    signal: new AbortController().signal,
+    progress: async () => undefined,
+  });
+  return result.output;
+}
+
+async function proxyJSON<T = unknown>(path: string, init?: RequestInit): Promise<{ status: number; text: string; json: T }> {
+  const res = await fetch(`${h!.proxy.url}${path}`, init);
+  const text = await res.text();
+  let json: unknown = undefined;
+  try {
+    json = text ? JSON.parse(text) : undefined;
+  } catch {
+    /* non-json */
+  }
+  return { status: res.status, json: json as T, text };
+}
+
+interface PublicStatus {
+  sessionID: string;
+  milestones: Array<{ title: string; percent: number; current?: string; state?: string }>;
+  longTask: {
+    label: string;
+    probe?: string;
+    probePercent?: number;
+    lastCheckAt: number;
+    nextCheckAt: number;
+    unchangedChecks: number;
+    lastCheckKind?: string;
+  } | null;
+  updatedAt: number;
+}
+
+async function getStatus(sessionID: string): Promise<PublicStatus | undefined> {
+  const res = await proxyJSON<{ data?: { statuses?: PublicStatus[] } }>("/api/webui/ext/status/statuses");
+  return res.json.data?.statuses?.find((s) => s.sessionID === sessionID);
+}
+
+async function createSession(title: string): Promise<string> {
+  const created = (await h!.client.createSession({
+    title,
+    location: { directory: h!.paths.cwd },
+  })) as { id?: string };
+  if (!created?.id) throw new Error(`createSession(${title}) returned no id`);
+  return created.id;
+}
+
+async function setConfig(enabled: boolean, intervalMinutes: number): Promise<void> {
+  const res = await proxyJSON("/api/webui/ext/status/config", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ enabled, intervalMinutes }),
+  });
+  expect(res.status).toBe(200);
+}
+
+try {
+  h = await start({ extensions: [EXT_DIR], artifactsDir: EVIDENCE });
+  process.env.XDG_STATE_HOME = h.paths.state;
+  rep.onFailure(() => {
+    void h!.dumpArtifacts();
+  });
+  await loadEngineTool();
+
+  const sid = await createSession("Status UI session");
+  const progressFile = join(h.paths.cwd, "status-progress.txt");
+  writeFileSync(progressFile, "22%");
+
+  await rep.check("install + manifest settings + engine tool/hint", async () => {
+    const manifest = await h!.client.extensionManifest();
+    const entry = manifest.find((e) => e.id === "status") as { url?: string; settings?: unknown } | undefined;
+    expect(Boolean(entry?.url), "status browser bundle url").toBe(true);
+    const plugins = await h!.client.plugins();
+    const plugin = plugins.find((p) => (p as { id?: string }).id === "status") as
+      | { state?: { status?: string } }
+      | undefined;
+    expect(plugin?.state?.status).toBe("active");
+    expect(tools.has("status_update"), "status_update tool registered").toBe(true);
+    expect(hintTexts.join("\n")).toContain("tools.status_update");
+    expect(hintTexts.join("\n")).toContain("long_task");
+    const localManifest = JSON.parse(await Bun.file(join(EXT_DIR, "manifest.json")).text()) as {
+      settings?: Array<{ key: string }>;
+    };
+    const keys = (localManifest.settings ?? []).map((s) => s.key).sort().join(",");
+    expect(keys).toBe("enabled,intervalMinutes");
+  });
+
+  await rep.check("milestone strip above composer, click expands all milestones (rendered evidence)", async () => {
+    await h!.ui.goto(`/session/${encodeURIComponent(sid)}`);
+    await h!.ui.waitForSelector("[data-oc-composer-input]", { timeoutMs: 30_000 });
+    const out = await statusUpdate(
+      {
+        milestones: [
+          { title: "Scaffold", percent: 100, state: "done" },
+          { title: "Implement API", percent: 40, current: "writing handlers", state: "in_progress" },
+          { title: "Tests", percent: 0, state: "pending" },
+        ],
+      },
+      sid,
+    );
+    expect(out).toContain("Status updated");
+    await h!.ui.waitForSelector("[data-status-strip]", { timeoutMs: 15_000 });
+    const stripText = (await h!.ui.text("[data-status-strip]")) ?? "";
+    expect(stripText).toContain("Implement API");
+    expect(stripText).toContain("40%");
+    expect(stripText).toContain("writing handlers");
+    const aboveComposer = await h!.ui.evaluate<boolean>(`(() => {
+      const strip = document.querySelector("[data-status-strip]");
+      const composer = document.querySelector("[data-oc-composer]");
+      if (!strip || !composer) return false;
+      return strip.getBoundingClientRect().bottom <= composer.getBoundingClientRect().top + 1;
+    })()`);
+    expect(aboveComposer, "status strip renders above the composer").toBe(true);
+    const shot = await h!.ui.screenshot(join(EVIDENCE, "strip-compact.png"));
+    console.log(`[evidence] ${shot}`);
+    await h!.ui.click("[data-status-toggle]");
+    await h!.ui.waitForSelector("[data-status-all]", { timeoutMs: 10_000 });
+    const allText = (await h!.ui.text("[data-status-all]")) ?? "";
+    expect(allText).toContain("Scaffold");
+    expect(allText).toContain("Implement API");
+    expect(allText).toContain("Tests");
+    const shot2 = await h!.ui.screenshot(join(EVIDENCE, "strip-expanded.png"));
+    console.log(`[evidence] ${shot2}`);
+    await h!.ui.click("[data-status-toggle]");
+  });
+
+  await rep.check("file probe parses % and updates the rendered strip", async () => {
+    await setConfig(true, 0.02);
+    await statusUpdate(
+      {
+        milestones: [
+          { title: "Scaffold", percent: 100, state: "done" },
+          { title: "Implement API", percent: 40, current: "building", state: "in_progress" },
+        ],
+        long_task: { label: "Long build", probe: "file:status-progress.txt" },
+      },
+      sid,
+    );
+    await h!.waitFor(async () => {
+      const st = await getStatus(sid);
+      return st?.longTask?.probePercent === 22 ? st : false;
+    }, { timeoutMs: 15_000, label: "file probe percent 22" });
+    await h!.ui.waitFor(`document.body.innerText.includes("probe 22%")`, { timeoutMs: 15_000 });
+    writeFileSync(progressFile, "37%");
+    await h!.waitFor(async () => {
+      const st = await getStatus(sid);
+      return st?.longTask?.probePercent === 37 ? st : false;
+    }, { timeoutMs: 15_000, label: "file probe percent 37" });
+    const shot = await h!.ui.screenshot(join(EVIDENCE, "probe-37.png"));
+    console.log(`[evidence] ${shot}`);
+  });
+
+  await rep.check("command probe + backoff after three unchanged checks", async () => {
+    await statusUpdate(
+      {
+        milestones: [{ title: "Command work", percent: 50, current: "compiling", state: "in_progress" }],
+        long_task: { label: "Cmd build", probe: "cmd:echo 55%" },
+      },
+      sid,
+    );
+    await h!.waitFor(async () => {
+      const st = await getStatus(sid);
+      return st?.longTask?.probePercent === 55 ? st : false;
+    }, { timeoutMs: 15_000, label: "command probe percent 55" });
+    const backedOff = await h!.waitFor(async () => {
+      const st = await getStatus(sid);
+      if (!st?.longTask) return false;
+      if (st.longTask.unchangedChecks >= 3) {
+        const gap = st.longTask.nextCheckAt - st.longTask.lastCheckAt;
+        return gap >= 15 * 60_000 - 1000 ? st : false;
+      }
+      return false;
+    }, { timeoutMs: 20_000, label: "backoff to 15 minutes after 3 unchanged checks" });
+    expect(backedOff.longTask?.lastCheckKind).toBe("probe");
+  });
+
+  await rep.check("enabled=false pauses checks; re-enable resumes", async () => {
+    await setConfig(false, 0.02);
+    writeFileSync(progressFile, "11%");
+    await statusUpdate(
+      {
+        milestones: [{ title: "Paused work", percent: 20, current: "idle", state: "in_progress" }],
+        long_task: { label: "Paused build", probe: "file:status-progress.txt" },
+      },
+      sid,
+    );
+    await sleep(3_500);
+    const whileOff = await getStatus(sid);
+    expect(whileOff?.longTask?.probePercent === undefined, "probe did not run while disabled").toBe(true);
+    await setConfig(true, 0.02);
+    await h!.waitFor(async () => {
+      const st = await getStatus(sid);
+      return st?.longTask?.probePercent === 11 ? st : false;
+    }, { timeoutMs: 15_000, label: "probe resumes after enabling" });
+  });
+
+  await rep.check("no probe: synthetic check-in prompt; pending question/permission never prompted; user message and work-end stop", async () => {
+    const sidPrompt = await createSession("Status prompt session");
+    await setConfig(true, 0.02);
+
+    // Pending form suppresses the prompt.
+    const formRes = await proxyJSON<{ data?: { id?: string } }>(`/api/session/${encodeURIComponent(sidPrompt)}/form`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Blocking question",
+        fields: [{ key: "answer", type: "string", title: "Answer" }],
+      }),
+    });
+    expect(formRes.status, `form create HTTP ${formRes.status}`).toBe(200);
+    const formID = formRes.json.data?.id ?? "";
+    expect(Boolean(formID), "pending form created").toBe(true);
+    await statusUpdate(
+      {
+        milestones: [{ title: "Waiting", percent: 10, state: "in_progress" }],
+        long_task: { label: "Long no probe" },
+      },
+      sidPrompt,
+    );
+    const eventsText = () => JSON.stringify(h!.client.events.all());
+    const promptHits = (): number => {
+      const text = eventsText();
+      return (text.match(/Status check:/g) ?? []).length;
+    };
+    await sleep(3_000);
+    expect(promptHits(), "no check-in prompt while a form is pending").toBe(0);
+    // Delete the form → the prompt can fire.
+    const delForm = await proxyJSON(`/api/session/${encodeURIComponent(sidPrompt)}/form/${encodeURIComponent(formID)}`, {
+      method: "DELETE",
+    });
+    expect([200, 204].includes(delForm.status), `form delete HTTP ${delForm.status}`).toBe(true);
+    const firstPrompt = await h!.waitFor(async () => {
+      const msgs = JSON.stringify(await h!.client.messages(sidPrompt, { limit: 100 }));
+      const ev = eventsText();
+      return ev.includes("Status check:") || msgs.includes("Status check") ? true : false;
+    }, { timeoutMs: 15_000, label: "synthetic status check-in prompt sent" });
+    expect(firstPrompt).toBe(true);
+
+    // Pending permission suppresses another prompt (the isolated engine
+    // auto-allows by default, so set a session rule that asks first).
+    const patch = await proxyJSON(`/api/session/${encodeURIComponent(sidPrompt)}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ permissions: [{ action: "bash", resource: "*", effect: "ask" }] }),
+    });
+    expect([200, 204].includes(patch.status), `session permission rule HTTP ${patch.status}`).toBe(true);
+    const permRes = await proxyJSON<{ data?: { id?: string } }>(`/api/session/${encodeURIComponent(sidPrompt)}/permission`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "bash", resources: ["echo hi"] }),
+    });
+    expect(permRes.status, `permission create HTTP ${permRes.status}`).toBe(200);
+    const permID = permRes.json.data?.id ?? "";
+    expect(Boolean(permID), "pending permission created").toBe(true);
+    await sleep(300);
+    const pendingPerms = await h!.client.sessionPermissions(sidPrompt);
+    expect(pendingPerms.some((p) => (p as { id?: string }).id === permID), "permission is pending").toBe(true);
+    const before = promptHits();
+    const beforeMsgs = JSON.stringify(await h!.client.messages(sidPrompt, { limit: 100 }));
+    const beforeCount = (beforeMsgs.match(/Status check/g) ?? []).length;
+    await sleep(3_000);
+    const afterMsgs = JSON.stringify(await h!.client.messages(sidPrompt, { limit: 100 }));
+    const afterCount = (afterMsgs.match(/Status check/g) ?? []).length;
+    expect(promptHits() === before && afterCount === beforeCount, "no check-in prompt while a permission is pending").toBe(true);
+    // Clear permission by rejecting it.
+    const reply = await proxyJSON(`/api/session/${encodeURIComponent(sidPrompt)}/permission/${encodeURIComponent(permID)}/reply`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ decision: "reject", message: null }),
+    });
+    expect([200, 204].includes(reply.status), `permission reply HTTP ${reply.status}`).toBe(true);
+
+    // A real user message stops the long task.
+    await h!.client.prompt(sidPrompt, "user takes over");
+    await h!.waitFor(async () => {
+      const st = await getStatus(sidPrompt);
+      return st ? st.longTask === null : false;
+    }, { timeoutMs: 10_000, label: "user message stopped long task" });
+
+    // Ending the work via all milestones done clears long_task.
+    await statusUpdate(
+      {
+        milestones: [{ title: "Done work", percent: 100, state: "done" }],
+        long_task: { label: "Ending", probe: "cmd:echo 90%" },
+      },
+      sidPrompt,
+    );
+    // all-done is cleared immediately at update time.
+    const doneStatus = await getStatus(sidPrompt);
+    expect(doneStatus?.longTask === null, "all-done milestones clear long_task").toBe(true);
+
+    // Omitting long_task clears it too.
+    await statusUpdate(
+      {
+        milestones: [{ title: "Partial", percent: 50, state: "in_progress" }],
+        long_task: { label: "To be cleared", probe: "cmd:echo 10%" },
+      },
+      sidPrompt,
+    );
+    expect((await getStatus(sidPrompt))?.longTask !== null, "long task declared").toBe(true);
+    await statusUpdate(
+      {
+        milestones: [{ title: "Partial", percent: 60, state: "in_progress" }],
+      },
+      sidPrompt,
+    );
+    expect((await getStatus(sidPrompt))?.longTask === null, "omitted long_task clears probing").toBe(true);
+  });
+
+  await rep.check("artifacts saved", async () => {
+    const { dir, files } = await h!.dumpArtifacts();
+    console.log(`[artifacts] ${dir}\n  ${files.join("\n  ")}`);
+  });
+} catch (err) {
+  rep.rows.push({
+    label: "SETUP/teardown (fatal)",
+    status: "FAIL",
+    detail: (err instanceof Error ? (err.stack ?? err.message) : String(err)).slice(0, 3_000),
+  });
+  if (h) await h.dumpArtifacts().catch(() => undefined);
+} finally {
+  await h?.stop();
+}
+
+process.exit(rep.print("status check"));
