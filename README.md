@@ -169,6 +169,40 @@ opencode-webui uninstall  # remove the command + plugins (remembered; no auto-re
 
 A repo checkout (`bun run dev` / `bun run start`) never self-installs. `WEBUI_NO_SETUP=1` skips setup for one run, `WEBUI_NO_PLUGIN=1` installs the command but not the OpenCode plugins, and `autostart: false` (the **Startup** toggle in Settings › Access) turns it off persistently.
 
+### Run it in the background
+
+`opencode-webui` runs in the foreground; the lifecycle plugin and `opencode-webui restart` start background copies. A plain background child does not survive a terminal hangup/logout — start it in its own session:
+
+```sh
+setsid opencode-webui >"$HOME/.local/state/opencode-webui/webui.log" 2>&1 < /dev/null &
+```
+
+For a service that starts at boot and survives logout, install a systemd user unit (also in [docs/operations.md](docs/operations.md)):
+
+```ini
+# ~/.config/systemd/user/opencode-webui.service
+[Unit]
+Description=OpenCode WebUI proxy
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/opencode-webui
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now opencode-webui.service
+loginctl enable-linger "$USER"
+```
+
+`loginctl enable-linger` keeps the user service running without an active login.
+
 ## Configuration
 
 Serve/security settings work as env vars or durably in `~/.config/opencode/webui/config.json` — edited from **Settings › Access** in the UI or `opencode-webui config` on the CLI. Precedence per key: **explicit env var → config file → default**. Changes apply after a restart (the Access tab has a "Restart now" button). The file is `0600`; a password set there is stored as a SHA-256 hash, never plaintext.
