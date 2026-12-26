@@ -20,7 +20,7 @@ import {
   type WorktreeDirectory,
   type WorktreeRemoveInput,
 } from "./api/client";
-import { connectEvents, sseStale, type V2Event } from "./api/events";
+import { connectEvents, reconnectEventsNow, sseStale, type V2Event } from "./api/events";
 import { fireHooks } from "./extensions/hooks";
 import { promptFilesToHistory } from "./lib/attachments";
 import { log } from "./lib/log";
@@ -383,6 +383,8 @@ export function emptyDiffState(): SessionDiffState {
 export interface State {
   connected: boolean;
   serviceOK: boolean;
+  /** A reconnect attempt actually failed (the strip's stream-state evidence). */
+  streamFailed: boolean;
   sessions: SessionInfo[];
   sessionsCursor: string | null;
   activeIDs: string[];
@@ -633,8 +635,11 @@ function saveTabs() {
 }
 
 const initialState: State = {
-  connected: false,
-  serviceOK: false,
+  // Optimistic until a check or reconnect attempt really fails; one failed
+  // probe at the wrong moment must never blank a working UI.
+  connected: true,
+  serviceOK: true,
+  streamFailed: false,
   sessions: [],
   sessionsCursor: null,
   activeIDs: [],
@@ -3168,6 +3173,70 @@ function enqueueEvent(event: V2Event) {
   }, 16);
 }
 
+const HEALTH_RECHECK_MS = 5_000;
+let healthProbeSeq = 0;
+let connectionListenersInstalled = false;
+
+function connectionDown(): boolean {
+  return !state.serviceOK || !state.connected || state.streamFailed;
+}
+
+/**
+ * One health probe. Results are latest-wins: a probe started before a stream
+ * opened (or before a newer probe) must not resurrect stale failure state.
+ */
+async function probeService(): Promise<boolean> {
+  const seq = ++healthProbeSeq;
+  try {
+    const h = await api.health();
+    if (seq !== healthProbeSeq) return h.ok;
+    if (h.ok) {
+      const wasDown = !state.serviceOK;
+      setState({ serviceOK: true });
+      if (wasDown) {
+        void refreshSessions();
+        void refreshQueues();
+        for (const sid of watchedSessionIDs()) {
+          if (isDraftSession(sid)) continue;
+          void loadSessionDetail(sid);
+          void loadMessages(sid);
+          void fetchReplay(sid);
+        }
+      }
+      if (!state.connected) reconnectEventsNow();
+    } else {
+      setState({ serviceOK: false });
+    }
+    return h.ok;
+  } catch {
+    if (seq === healthProbeSeq) setState({ serviceOK: false });
+    return false;
+  }
+}
+
+/** Manual retry from the reconnect strip (and programmatic nudge). */
+export function retryConnection(): void {
+  void probeService();
+  void verifyUnconfirmedSends();
+  reconnectEventsNow();
+}
+
+function installConnectionListeners(): void {
+  if (connectionListenersInstalled || typeof window === "undefined") return;
+  connectionListenersInstalled = true;
+  const wake = () => {
+    if (!connectionDown()) return;
+    void probeService();
+    reconnectEventsNow();
+  };
+  window.addEventListener("online", wake);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) wake();
+    });
+  }
+}
+
 export function startStore() {
   if (started) return;
   started = true;
@@ -3203,15 +3272,31 @@ export function startStore() {
   // Product notices (announcements + release notes) from the hub, once at boot.
   // Fail-open and silent: nothing renders when the hub is unreachable.
   void checkNotices();
-  void api
-    .health()
-    .then((h) => setState({ serviceOK: h.ok }))
-    .catch(() => setState({ serviceOK: false }));
+  installConnectionListeners();
+  void probeService();
   void connectEvents((env) => enqueueEvent(env.data), {
     onOpen: () => {
-      setState({ connected: true });
+      setState({ connected: true, streamFailed: false });
+      // The SSE route is served by the proxy even while the engine is down:
+      // an open stream proves the stream recovered, not the service. If the
+      // service is marked down, confirm with a probe (success clears it).
+      if (!state.serviceOK) void probeService();
+      void verifyUnconfirmedSends();
+      for (const sid of orphanDraftDeletes) {
+        void api
+          .deleteSession(sid)
+          .then(() => { orphanDraftDeletes.delete(sid); void refreshSessions(); })
+          .catch(() => undefined);
+      }
       void refreshSessions();
       void refreshQueues();
+      for (const sid of watchedSessionIDs()) {
+        if (isDraftSession(sid)) continue;
+        if ((state.messages[sid]?.length ?? 0) === 0) {
+          void loadSessionDetail(sid);
+          void loadMessages(sid);
+        }
+      }
       // (Re)connected: pull anything the dead window swallowed. The engine
       // does not replay a fresh subscription for us — the proxy recorder
       // does, and `since=<lastReplayID>` trims each pull to genuinely unseen
@@ -3221,7 +3306,20 @@ export function startStore() {
       // harmless blip and skipped exactly the pulls that mattered.)
       for (const sid of replayTargets()) void fetchReplay(sid);
     },
-  }).then(() => setState({ connected: false }));
+    onClose: () => {
+      const wasConnected = state.connected;
+      setState({ connected: false });
+      if (wasConnected) {
+        // Drop seen while up: a probe + immediate reconnect decide whether
+        // this is a real outage; a drop that heals shows nothing.
+        void probeService();
+      } else {
+        // A reconnect attempt failed while already down: confirmed failure.
+        setState({ streamFailed: true });
+        void probeService();
+      }
+    },
+  }).catch(() => setState({ connected: false, streamFailed: true }));
   startPolling();
 }
 
@@ -3278,6 +3376,15 @@ function startPolling() {
     minInterval: 10_000,
     intervals: { live: 10_000, idle: 20_000, hidden: 60_000 },
     run: () => refreshSessions(),
+  });
+  // Connection recheck: only probes while service/stream is actually down;
+  // a healthy connection costs one boolean check, no request.
+  registerPoller({
+    name: "health",
+    minInterval: HEALTH_RECHECK_MS,
+    intervals: { live: HEALTH_RECHECK_MS, idle: HEALTH_RECHECK_MS, hidden: HEALTH_RECHECK_MS },
+    whenHidden: true,
+    run: () => (connectionDown() ? probeService() : undefined),
   });
 }
 
@@ -4675,7 +4782,9 @@ export async function sendPromptTo(
     return;
   }
   commitRevertOptimistically(sessionID);
-  appendOptimisticUserMessage(sessionID, text, files);
+  const beforeIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
+  const sentAt = Date.now();
+  const optimisticID = appendOptimisticUserMessage(sessionID, text, files);
   markPending(sessionID);
   try {
     if (files && files.length > 0) await api.promptWithFiles(sessionID, text, files, delivery);
@@ -4694,7 +4803,8 @@ export async function sendPromptTo(
     }
   } catch (err) {
     clearPending(sessionID);
-    recordSendError(sessionID, err);
+    removeOptimisticUserMessage(sessionID, optimisticID);
+    recordSendFailure(sessionID, text, err, { beforeIDs, sentAt });
     throw err;
   }
 }
@@ -4762,6 +4872,8 @@ async function admitWhileBusy(
   files?: PromptFile[],
 ) {
   const key = `pend_${Date.now().toString(36)}_${++pendingSendSeq}`;
+  const beforeIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
+  const sentAt = Date.now();
   pushPendingSend(sessionID, {
     key,
     text,
@@ -4796,7 +4908,7 @@ async function admitWhileBusy(
     // with the admitted item by text on the next poll tick.
   } catch (err) {
     removePendingSend(sessionID, key);
-    recordSendError(sessionID, err);
+    recordSendFailure(sessionID, text, err, { beforeIDs, sentAt });
     throw err;
   }
 }
@@ -4987,38 +5099,46 @@ function assertRealTarget(sid: string | null | undefined): sid is string {
   return true;
 }
 
-export async function sendCommand(name: string, args?: string) {
-  const sid = state.currentSessionID;
+export async function sendCommand(name: string, args?: string, targetSessionID?: string) {
+  const sid = targetSessionID ?? state.currentSessionID;
   if (!sid) return;
   assertRealTarget(sid);
   log("send", `command ${sid}: /${name} ${args ?? ""}`.trim());
   await ensureSessionModel(sid);
   commitRevertOptimistically(sid);
-  appendOptimisticUserMessage(sid, args ? `/${name} ${args}` : `/${name}`);
+  const sentText = args ? `/${name} ${args}` : `/${name}`;
+  const beforeIDs = new Set((state.messages[sid] ?? []).map((m) => m.id));
+  const sentAt = Date.now();
+  const optimisticID = appendOptimisticUserMessage(sid, sentText);
   markPending(sid);
   try {
     await api.runCommand(sid, name, args);
   } catch (err) {
     clearPending(sid);
-    recordSendError(sid, err);
+    removeOptimisticUserMessage(sid, optimisticID);
+    recordSendFailure(sid, sentText, err, { beforeIDs, sentAt });
     throw err;
   }
 }
 
-export async function sendShell(command: string) {
-  const sid = state.currentSessionID;
+export async function sendShell(command: string, targetSessionID?: string) {
+  const sid = targetSessionID ?? state.currentSessionID;
   if (!sid) return;
   assertRealTarget(sid);
   log("send", `shell ${sid}: !${command.slice(0, 60)}`);
   await ensureSessionModel(sid);
   commitRevertOptimistically(sid);
-  appendOptimisticUserMessage(sid, `!${command}`);
+  const sentText = `!${command}`;
+  const beforeIDs = new Set((state.messages[sid] ?? []).map((m) => m.id));
+  const sentAt = Date.now();
+  const optimisticID = appendOptimisticUserMessage(sid, sentText);
   markPending(sid);
   try {
     await api.sessionShell(sid, command);
   } catch (err) {
     clearPending(sid);
-    recordSendError(sid, err);
+    removeOptimisticUserMessage(sid, optimisticID);
+    recordSendFailure(sid, sentText, err, { beforeIDs, sentAt });
     throw err;
   }
 }
@@ -5153,9 +5273,10 @@ async function drainQueuedPending(sessionID: string) {
   }
 }
 
-function appendOptimisticUserMessage(sid: string, text: string, files?: PromptFile[]) {
+function appendOptimisticUserMessage(sid: string, text: string, files?: PromptFile[]): string {
+  const id = `msg_local_${Date.now()}`;
   const optimistic: MessageInfo = {
-    id: `msg_local_${Date.now()}`,
+    id,
     type: "user",
     text,
     time: { created: Date.now() },
@@ -5163,6 +5284,15 @@ function appendOptimisticUserMessage(sid: string, text: string, files?: PromptFi
   };
   setState({
     messages: { ...state.messages, [sid]: [...(state.messages[sid] ?? []), optimistic] },
+  });
+  return id;
+}
+
+function removeOptimisticUserMessage(sid: string, id: string) {
+  const list = state.messages[sid];
+  if (!list?.some((m) => m.id === id)) return;
+  setState({
+    messages: { ...state.messages, [sid]: list.filter((m) => m.id !== id) },
   });
 }
 
@@ -5183,23 +5313,137 @@ function clearPending(sid: string) {
   setState({ queued: { ...state.queued, [sid]: false } });
 }
 
-function recordSendError(sessionID: string, err: unknown) {
+function structuredSendError(err: unknown): StructuredError {
   const message = err instanceof Error ? err.message : String(err);
   let detail: unknown;
   if (err && typeof err === "object" && "payload" in (err as Record<string, unknown>)) {
     detail = (err as { payload?: unknown }).payload;
   }
-  const error: StructuredError =
-    detail && typeof detail === "object" && "message" in (detail as Record<string, unknown>)
-      ? {
-          type: String((detail as { name?: unknown }).name ?? "error"),
-          message: String((detail as { message?: unknown }).message ?? message),
-        }
-      : { type: "request-failed", message };
+  return detail && typeof detail === "object" && "message" in (detail as Record<string, unknown>)
+    ? {
+        type: String((detail as { name?: unknown }).name ?? "error"),
+        message: String((detail as { message?: unknown }).message ?? message),
+      }
+    : { type: "request-failed", message };
+}
+
+function recordSendError(sessionID: string, err: unknown) {
+  const error = structuredSendError(err);
   console.warn("send failed:", error.type, error.message);
   setState({
     sendErrors: { ...state.sendErrors, [sessionID]: error },
   });
+}
+
+interface UnconfirmedSend {
+  sessionID: string;
+  uiSessionID: string;
+  text: string;
+  beforeIDs: Set<string>;
+  sentAt: number;
+  baseType: string;
+  baseMessage: string;
+}
+
+const unconfirmedSends: UnconfirmedSend[] = [];
+let verifyUnconfirmedInFlight = false;
+
+/**
+ * A send with no definite not-delivered signal may have reached the engine
+ * before the connection broke: check the session's transcript/inbox once the
+ * connection is back before claiming it was not sent.
+ */
+async function verifyUnconfirmedSends(): Promise<void> {
+  if (verifyUnconfirmedInFlight || unconfirmedSends.length === 0) return;
+  verifyUnconfirmedInFlight = true;
+  try {
+    for (const check of [...unconfirmedSends]) {
+      const idx = unconfirmedSends.indexOf(check);
+      if (idx === -1) continue;
+      let msgs: { data?: MessageInfo[] };
+      let inbox: { data?: InboxInfo[] };
+      try {
+        [msgs, inbox] = await Promise.all([
+          api.messages(check.sessionID, 100),
+          api.inboxList(check.sessionID),
+        ]);
+      } catch {
+        continue; // still offline — check again on the next reconnect
+      }
+      const list = msgs.data ?? [];
+      const persistedNew = list.some(
+        (m) =>
+          m.type === "user" &&
+          !m.id.startsWith("msg_local_") &&
+          !check.beforeIDs.has(m.id) &&
+          (m.time?.created ?? 0) >= check.sentAt - 5_000,
+      );
+      const exact = list.some((m) => m.type === "user" && m.text === check.text);
+      const inboxHit = (inbox.data ?? []).some(
+        (i) =>
+          i.type === "user" &&
+          (inboxItemText(i) === check.text || (i.timeCreated ?? 0) >= check.sentAt - 5_000),
+      );
+      const found = persistedNew || exact || inboxHit;
+      unconfirmedSends.splice(idx, 1);
+      if (found) {
+        if (state.sendErrors[check.uiSessionID]?.type === "send-unconfirmed") clearSendError(check.uiSessionID);
+        if (preparedDraft?.sid === check.sessionID) commitPreparedDraft(check.sessionID);
+        void loadMessages(check.sessionID);
+      } else {
+        if (state.sendErrors[check.uiSessionID]?.type === "send-unconfirmed") {
+          setState({
+            sendErrors: {
+              ...state.sendErrors,
+              [check.uiSessionID]: { type: check.baseType, message: `Not sent — ${check.baseMessage}` },
+            },
+          });
+        }
+        if (preparedDraft?.sid === check.sessionID) abortPreparedDraft(check.sessionID);
+      }
+    }
+  } finally {
+    verifyUnconfirmedInFlight = false;
+  }
+}
+
+function recordSendFailure(
+  sessionID: string,
+  text: string,
+  err: unknown,
+  ctx: { beforeIDs?: Set<string>; sentAt?: number; definite?: boolean } = {},
+) {
+  const base = structuredSendError(err);
+  const status = (err as { status?: unknown } | null)?.status;
+  if (typeof status !== "number" || status >= 500) void probeService();
+  const definite =
+    ctx.definite === true ||
+    !state.serviceOK ||
+    (typeof status === "number" &&
+      ((status >= 400 && status < 500) || status === 502 || status === 503 || status === 504));
+  const uiSessionID = preparedDraft?.sid === sessionID ? DRAFT_SESSION_ID : sessionID;
+  if (definite) {
+    const error: StructuredError = { type: base.type, message: `Not sent — ${base.message}` };
+    console.warn("send failed:", error.type, error.message);
+    setState({ sendErrors: { ...state.sendErrors, [uiSessionID]: error } });
+    return;
+  }
+  setState({
+    sendErrors: {
+      ...state.sendErrors,
+      [uiSessionID]: { type: "send-unconfirmed", message: "Checking whether this message was delivered…" },
+    },
+  });
+  unconfirmedSends.push({
+    sessionID,
+    uiSessionID,
+    text,
+    beforeIDs: ctx.beforeIDs ?? new Set(),
+    sentAt: ctx.sentAt ?? Date.now(),
+    baseType: base.type,
+    baseMessage: base.message,
+  });
+  void verifyUnconfirmedSends();
 }
 
 export async function activateSkill(id: string) {
@@ -5504,7 +5748,6 @@ export async function createRealSession(directory: string | null): Promise<strin
 }
 
 export async function materializeDraft(text: string): Promise<string> {
-  void text;
   if (!isDraftSession(state.currentSessionID) && state.draftWorkspace === null) {
     throw new Error("no draft session");
   }
@@ -5513,7 +5756,13 @@ export async function materializeDraft(text: string): Promise<string> {
   try {
     const directory = state.draftWorkspace;
     log("session", `draft -> create (workspace=${directory ?? "default"})`);
-    const sid = await createRealSession(directory);
+    let sid: string;
+    try {
+      sid = await createRealSession(directory);
+    } catch (err) {
+      recordSendFailure(DRAFT_SESSION_ID, text, err, { definite: true });
+      throw err;
+    }
     // Carry any optimistic user copy across so the transcript never blanks
     // between the draft surface and the real session.
     const draftMessages = state.messages[DRAFT_SESSION_ID] ?? [];
@@ -5541,6 +5790,116 @@ export async function materializeDraft(text: string): Promise<string> {
   } finally {
     materializing = false;
   }
+}
+
+interface PreparedDraft {
+  sid: string;
+  workspace: string | null;
+  draftMessages: MessageInfo[];
+  draftPick: ModelRef | undefined;
+}
+
+let preparedDraft: PreparedDraft | null = null;
+const orphanDraftDeletes = new Set<string>();
+
+/**
+ * Composer draft send: create the real session without leaving the draft
+ * surface yet, so a failed first send can drop the empty session and keep the
+ * typed text/attachments/pastes exactly where they were.
+ */
+export async function prepareDraftSend(text: string): Promise<string> {
+  if (!isDraftSession(state.currentSessionID) && state.draftWorkspace === null) {
+    throw new Error("no draft session");
+  }
+  if (materializing || preparedDraft) throw new Error("draft already materializing");
+  materializing = true;
+  try {
+    const directory = state.draftWorkspace;
+    log("session", `draft -> prepare (workspace=${directory ?? "default"})`);
+    let sid: string;
+    try {
+      const model = await resolveDefaultModel();
+      const res = await api.createSession({
+        title: null,
+        agent: null,
+        model: model ?? null,
+        location: directory ? { directory } : null,
+      });
+      sid = res.data.id;
+      if (model) log("model", `new session ${sid} -> ${model.providerID}/${model.id}`);
+    } catch (err) {
+      recordSendFailure(DRAFT_SESSION_ID, text, err, { definite: true });
+      throw err;
+    }
+    const draftPick = state.pendingModels[DRAFT_SESSION_ID];
+    preparedDraft = {
+      sid,
+      workspace: directory,
+      draftMessages: state.messages[DRAFT_SESSION_ID] ?? [],
+      draftPick,
+    };
+    if (draftPick) setState({ pendingModels: { ...state.pendingModels, [sid]: draftPick } });
+    return sid;
+  } finally {
+    if (!preparedDraft) materializing = false;
+  }
+}
+
+/** Commit a successfully prepared draft: switch the surface to the real session. */
+export function commitPreparedDraft(sid: string): void {
+  if (!preparedDraft || preparedDraft.sid !== sid) return;
+  const d = preparedDraft;
+  preparedDraft = null;
+  materializing = false;
+  seenEventIDs.clear();
+  const nextPanes = withMainPaneSession(sid);
+  const draftMessages = state.messages[DRAFT_SESSION_ID] ?? d.draftMessages;
+  const sidMessages = state.messages[sid] ?? [];
+  const combined = [...draftMessages, ...sidMessages].sort(
+    (a, b) => a.time.created - b.time.created || a.id.localeCompare(b.id),
+  );
+  let pendingModels = withoutSession(state.pendingModels, DRAFT_SESSION_ID);
+  if (d.draftPick && !pendingModels[sid]) pendingModels = { ...pendingModels, [sid]: d.draftPick };
+  setState({
+    currentSessionID: sid,
+    panes: nextPanes,
+    focusedPane: MAIN_PANE,
+    draftWorkspace: null,
+    live: pruneLiveForPanes(nextPanes),
+    messages: { ...state.messages, [sid]: combined, [DRAFT_SESSION_ID]: [] },
+    pendingModels,
+  });
+  rememberLastSession(sid);
+  if (typeof window !== "undefined") updateSessionHistory(sid, "replace");
+  void import("./lib/drafts")
+    .then((m) => m.clearDraft(DRAFT_SESSION_ID))
+    .catch(() => undefined);
+  void refreshSessions();
+  void loadSessionDetail(sid);
+  void fetchReplay(sid);
+  ensureSessionWait(sid);
+}
+
+function abortPreparedDraft(sid: string): void {
+  if (!preparedDraft || preparedDraft.sid !== sid) return;
+  preparedDraft = null;
+  materializing = false;
+  const messages = { ...state.messages };
+  delete messages[sid];
+  setState({
+    pendingModels: withoutSession(state.pendingModels, sid),
+    messages,
+  });
+  void api.deleteSession(sid).catch(() => {
+    orphanDraftDeletes.add(sid);
+  });
+}
+
+/** Composer catch for a failed first send: drop the empty session unless an unconfirmed check is still pending. */
+export function preparedDraftSendFailed(sid: string): void {
+  if (!preparedDraft || preparedDraft.sid !== sid) return;
+  if (unconfirmedSends.some((c) => c.sessionID === sid)) return;
+  abortPreparedDraft(sid);
 }
 
 export async function newSession(options: { history?: "push" | "replace" } = {}) {

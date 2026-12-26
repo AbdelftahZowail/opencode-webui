@@ -82,18 +82,43 @@ export function sseStale(): boolean {
   return sseByteAgeMs() > SSE_STALE_MS;
 }
 
+let nudgeCurrent: (() => void) | null = null;
+let wakeSleep: (() => void) | null = null;
+
+/** Force the stream loop to reconnect now (toasts, resume, retry). */
+export function reconnectEventsNow(): void {
+  nudgeCurrent?.();
+  wakeSleep?.();
+}
+
 export async function connectEvents(
   onEvent: (env: EventEnvelope) => void,
-  opts: { signal?: AbortSignal; onOpen?: () => void } = {},
+  opts: { signal?: AbortSignal; onOpen?: () => void; onClose?: () => void } = {},
 ): Promise<void> {
+  let consecutiveFailures = 0;
   while (!opts.signal?.aborted) {
     let stalled = false;
+    let opened = false;
+    let suppressClose = false;
     let rxBytes = 0; // total bytes this connection received (wedge diagnostics)
+    const attempt = new AbortController();
+    const abortAttempt = () => {
+      suppressClose = true;
+      attempt.abort();
+    };
+    nudgeCurrent = abortAttempt;
+    const onOuterAbort = () => attempt.abort();
+    if (opts.signal) {
+      if (opts.signal.aborted) attempt.abort();
+      else opts.signal.addEventListener("abort", onOuterAbort, { once: true });
+    }
     try {
-      const res = await fetch("/api/event", { signal: opts.signal });
+      const res = await fetch("/api/event", { signal: attempt.signal });
       if (!res.ok || !res.body) throw new Error(`event stream: ${res.status}`);
       log("sse", "connected", res.status);
       lastByteAt = Date.now();
+      opened = true;
+      consecutiveFailures = 0;
       opts.onOpen?.();
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -173,8 +198,29 @@ export async function connectEvents(
       if (opts.signal?.aborted) return;
       log("sse", "reconnect", String(err));
       console.warn("[events] stream ended, reconnecting:", err);
+    } finally {
+      opts.signal?.removeEventListener("abort", onOuterAbort);
+      if (nudgeCurrent === abortAttempt) nudgeCurrent = null;
+      if (!opts.signal?.aborted && !suppressClose) opts.onClose?.();
     }
-    if (stalled) await new Promise((resolve) => setTimeout(resolve, 500));
-    else await new Promise((resolve) => setTimeout(resolve, 1500));
+    if (opts.signal?.aborted) return;
+    consecutiveFailures = opened ? 1 : consecutiveFailures + 1;
+    // A drop heals with an immediate reconnect; only repeated failed
+    // attempts back off (1s, 2s, 4s, capped at 5s).
+    const delay = consecutiveFailures <= 1 ? 0 : Math.min(1000 * 2 ** (consecutiveFailures - 2), 5_000);
+    if (delay > 0) {
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (wakeSleep === finish) wakeSleep = null;
+          resolve();
+        };
+        const timer = setTimeout(finish, delay);
+        wakeSleep = finish;
+      });
+    }
   }
 }

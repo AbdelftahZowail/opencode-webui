@@ -26,9 +26,11 @@ import {
   interrupt,
   isDraftSession,
   loadSessionDetail,
-  materializeDraft,
   moveSessionToDirectory,
   newSession,
+  prepareDraftSend,
+  commitPreparedDraft,
+  preparedDraftSendFailed,
   closeRunsPanel,
   openDiffViewer,
   openRunsPanel,
@@ -41,7 +43,6 @@ import {
   selectSession,
   sendCommand,
   sendPromptTo,
-  sendPromptWithFiles,
   sendShell,
   signalUI,
   startDraftSession,
@@ -968,9 +969,9 @@ export function Composer({
   async function resolveSendTarget(): Promise<string | null> {
     if (isDraftSession(sessionID)) {
       try {
-        return await materializeDraft(text);
+        return await prepareDraftSend(text);
       } catch {
-        return null;
+        return null; // error is already recorded on the draft for SendErrorStrip
       }
     }
     return sessionID || null;
@@ -987,6 +988,7 @@ export function Composer({
     const outgoing = expandAllPastes(value, pasteBlocks);
     setBusy(true);
     setHistIdx(null);
+    let preparedSid: string | null = null;
     try {
       // Classify a leading slash ONCE. A "/" only reaches the engine as a
       // slash command when its first token is an actual command in the loaded
@@ -1024,6 +1026,7 @@ export function Composer({
       // any of the send kinds below may run.
       const sid = await resolveSendTarget();
       if (!sid) return;
+      if (isDraftSession(sessionID)) preparedSid = sid;
       // Staged edit: commit the revert only when the user actually sends (accident-free).
       const pending = getState().pendingEdit;
       if (pending && pending.sessionID === sid) {
@@ -1053,11 +1056,11 @@ export function Composer({
         stBefore.sessionDetails[sid]?.model ??
         stBefore.sessions.find((s) => s.id === sid)?.model;
       if (shellMode) {
-        await sendShell(outgoing.startsWith("!") ? outgoing.slice(1) : outgoing);
+        await sendShell(outgoing.startsWith("!") ? outgoing.slice(1) : outgoing, sid);
       } else if (value.startsWith("!")) {
-        await sendShell(outgoing.slice(1));
+        await sendShell(outgoing.slice(1), sid);
       } else if (isEngineCommand) {
-        await sendCommand(slashName, slashArgs || undefined);
+        await sendCommand(slashName, slashArgs || undefined, sid);
       } else if (pickedFiles.length > 0 || attachments.length > 0) {
         // A draft has no server-side location yet — its workspace only lives
         // in the store, so fall back to it for @file URI resolution.
@@ -1080,12 +1083,16 @@ export function Composer({
           files.push(attachmentPromptFile(att));
         }
         if (files.length > 0) {
-          await sendPromptWithFiles(outgoing, files, opts);
+          await sendPromptTo(sid, outgoing, { ...opts, files });
         } else {
           await sendPromptTo(sid, outgoing, opts);
         }
       } else {
         await sendPromptTo(sid, outgoing, opts);
+      }
+      if (preparedSid) {
+        commitPreparedDraft(preparedSid);
+        preparedSid = null;
       }
       // lastUsed/recents: only a COMMITTED send counts (a dirty pick switched
       // back never reaches here), and subagents are excluded — the engine owns
@@ -1101,6 +1108,7 @@ export function Composer({
       // the user can retry without retyping. Attachments are deliberately
       // KEPT (cleared only after a successful send) so they're never lost
       // silently; the strip above the input shows they're still staged.
+      if (preparedSid) preparedDraftSendFailed(preparedSid);
       setText(value);
     } finally {
       setBusy(false);

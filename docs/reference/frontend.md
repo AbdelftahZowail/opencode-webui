@@ -99,6 +99,26 @@ lifecycle and keeps an ordered live projection:
   timers. One 1s loop picks a tier — LIVE ~2s, IDLE ~12s, HIDDEN ~60s —
   and runs registered pollers with jitter and in-flight guards.
   Components never own `setInterval`.
+- **Connection state** (`ReconnectOverlay` + store): starts optimistic
+  (`connected: true`, `serviceOK: true`), so a healthy page never flashes an
+  overlay. SSE closes, errors and stalls are reported through `onClose`;
+  `onOpen` restores the stream state. A drop probes health and reconnects
+  immediately (backoff only after repeated failed attempts). A failed health
+  probe (`/api/webui/status`, verified against the engine with
+  `/api/session/active`) or a failed reconnect attempt shows a thin fixed
+  top strip (`role="status"`, `aria-live="polite"`, `Retry now`,
+  `data-oc-reconnect-state="service" | "stream"`) that covers no control and
+  does not shift layout. While down, the scheduler rechecks roughly every 5s
+  (also immediately on `online`, visible tab and stream drop); a successful
+  probe or stream open clears it without a page refresh. No periodic health
+  traffic runs while healthy.
+- **Failed sends**: the optimistic `msg_local_` turn is removed, the compact
+  composer text, collapsed pastes and attachments stay staged, and
+  `SendErrorStrip` shows "Not sent — …". An ambiguous transport/5xx failure
+  is verified against the session's transcript/inbox after reconnecting
+  before declaring it not sent; nothing is retried automatically. A first
+  send from the draft creates the server session only as part of the send and
+  deletes it if the send fails (no empty session left behind).
 - **Poll fallback** (`store.pollOnce`): on the LIVE tier, WATCHED sessions'
   messages (mounted panes + focused session) are fetched and reconciled;
   background sessions rebuild on adopt (`loadMessages` + `fetchReplay`) so a

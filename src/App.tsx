@@ -87,6 +87,7 @@ import {
   installUpdate,
   loadWorktrees,
   restartUpdate,
+  retryConnection,
   searchSessions,
   toggleSessionSearchAllProjects,
   renameSession,
@@ -141,6 +142,7 @@ export default function App() {
   const sessionID = useStore((s) => s.currentSessionID);
   const connected = useStore((s) => s.connected);
   const serviceOK = useStore((s) => s.serviceOK);
+  const streamFailed = useStore((s) => s.streamFailed);
   const session = useStore((s) =>
     s.currentSessionID
       ? s.sessions.find((x) => x.id === s.currentSessionID) ?? s.sessionDetails[s.currentSessionID]
@@ -478,7 +480,7 @@ export default function App() {
       <DiffViewerHost />
       <TimelineHost />
       {/* R11 overlays: reconnect scrim, error details, debug, pairing, update. */}
-      <Target id="reconnect.overlay" connected={connected} serviceOK={serviceOK} />
+      <Target id="reconnect.overlay" connected={connected} serviceOK={serviceOK} streamFailed={streamFailed} onRetry={retryConnection} />
       <ErrorDetailsHost />
       <DebugHost />
       <PairHost />
