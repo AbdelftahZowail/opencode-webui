@@ -19,7 +19,16 @@
  * The whole thing is one memoized component (`Markdown`) so a streaming
  * parent commit never re-parses unchanged history.
  */
-import { memo, useEffect, useMemo, useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
+import {
+  createContext,
+  memo,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ComponentPropsWithoutRef,
+  type ReactNode,
+} from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { openImage } from "../ImageViewer";
@@ -36,6 +45,7 @@ import { BlockBoundary } from "./BlockBoundary";
 import { getLiveFence, getFencedBlock, getCodeBlockInfo } from "./fence";
 import { resolveCodeBlockRenderer } from "../../lib/markdown/codeBlockRenderers";
 import { subscribeRegistry } from "../../extensions/registry";
+import { FenceClosedContext } from "../../lib/markdown/fenceStream";
 import { useMarkdownRendering } from "./controls";
 
 /**
@@ -66,31 +76,45 @@ const INLINE_CODE_CLS =
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
   const enabled = useMarkdownRendering();
   // A code-block renderer can register/swap at runtime (extension hot-load),
-  // so re-read the markdown component map whenever the registry changes —
-  // a hot-registered or edited renderer repaints without a page reload.
+  // so the render context carries the registry version; PreOrPreview re-reads
+  // it without changing component identity (stable types keep DOM mounted).
   const registryVersion = useRegistryVersion();
-  const components = useMemo(
-    () => buildComponents(text, enabled),
+  const renderContext = useMemo(
+    () => ({ text, renderingEnabled: enabled, registryVersion }),
     [text, enabled, registryVersion],
   );
   return (
-    <div
-      onClick={(e) => {
-        // Markdown images (`![..](..)`, incl. engine-emitted data: URIs) open
-        // in the same viewer as attachments instead of navigating away.
-        const t = e.target as HTMLElement | null;
-        if (t instanceof HTMLImageElement && t.src) {
-          e.preventDefault();
-          openImage(t.src, t.alt);
-        }
-      }}
-      className={`min-w-0 text-sm leading-relaxed break-words text-[var(--text-base)] [&_h1]:text-[var(--text-strong)] [&_h2]:text-[var(--text-strong)] [&_h3]:text-[var(--text-strong)] [&_strong]:text-[var(--text-strong)] [&_a:not([data-oc-shelf-chip])]:text-[var(--text-interactive-base)] [&_a:not([data-oc-shelf-chip])]:underline [&_a:not([data-oc-shelf-chip])]:underline-offset-2 [&_a]:break-all [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--border-weak-base)] [&_blockquote]:pl-3 [&_blockquote]:text-[var(--text-weak)] [&_img]:max-h-96 [&_img]:max-w-full [&_img]:rounded-md [&_img]:border [&_img]:border-[color:var(--border-weak-base)]`}
-    >
-      <ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={markdownUrlTransform} components={components}>
-        {text}
-      </ReactMarkdown>
-    </div>
+    <MarkdownRenderContext.Provider value={renderContext}>
+      <div
+        onClick={(e) => {
+          // Markdown images (`![..](..)`, incl. engine-emitted data: URIs) open
+          // in the same viewer as attachments instead of navigating away.
+          const t = e.target as HTMLElement | null;
+          if (t instanceof HTMLImageElement && t.src) {
+            e.preventDefault();
+            openImage(t.src, t.alt);
+          }
+        }}
+        className={`min-w-0 text-sm leading-relaxed break-words text-[var(--text-base)] [&_h1]:text-[var(--text-strong)] [&_h2]:text-[var(--text-strong)] [&_h3]:text-[var(--text-strong)] [&_strong]:text-[var(--text-strong)] [&_a:not([data-oc-shelf-chip])]:text-[var(--text-interactive-base)] [&_a:not([data-oc-shelf-chip])]:underline [&_a:not([data-oc-shelf-chip])]:underline-offset-2 [&_a]:break-all [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--border-weak-base)] [&_blockquote]:pl-3 [&_blockquote]:text-[var(--text-weak)] [&_img]:max-h-96 [&_img]:max-w-full [&_img]:rounded-md [&_img]:border [&_img]:border-[color:var(--border-weak-base)]`}
+      >
+        <ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={markdownUrlTransform} components={COMPONENTS}>
+          {text}
+        </ReactMarkdown>
+      </div>
+    </MarkdownRenderContext.Provider>
   );
+});
+
+interface MarkdownRenderValue {
+  text: string;
+  renderingEnabled: boolean;
+  registryVersion: number;
+}
+
+const MarkdownRenderContext = createContext<MarkdownRenderValue>({
+  text: "",
+  renderingEnabled: true,
+  registryVersion: 0,
 });
 
 type Components = NonNullable<React.ComponentProps<typeof ReactMarkdown>["components"]>;
@@ -106,16 +130,14 @@ function useRegistryVersion(): number {
   return version;
 }
 
-function buildComponents(text: string, renderingEnabled: boolean): Components {
-  return {
-    table: (props) => <Table {...props} />,
-    th: (props) => <Th {...props} />,
-    td: (props) => <Td {...props} />,
-    a: ShelfLink,
-    pre: (props) => <PreOrPreview {...props} text={text} renderingEnabled={renderingEnabled} />,
-    code: Code,
-  };
-}
+const COMPONENTS: Components = {
+  table: Table,
+  th: Th,
+  td: Td,
+  a: ShelfLink,
+  pre: PreOrPreview,
+  code: Code,
+};
 
 /**
  * A `pre` is a live tilde fence (→ PreviewBlock) or fenced code. The `~~~` vs
@@ -129,12 +151,11 @@ function buildComponents(text: string, renderingEnabled: boolean): Components {
  * styled `<pre>` remains the fallback for anything that is not a fence.
  */
 function PreOrPreview({
-  text,
-  renderingEnabled,
   node,
   children,
   ...rest
-}: ComponentPropsWithoutRef<"pre"> & { text: string; renderingEnabled: boolean; node?: unknown }) {
+}: ComponentPropsWithoutRef<"pre"> & { node?: unknown }) {
+  const { text, renderingEnabled, registryVersion } = useContext(MarkdownRenderContext);
   const offset = (node as { position?: { start?: { offset?: number } } } | undefined)?.position?.start?.offset;
   const { live, block, fenced } = useMemo(
     () => ({
@@ -143,6 +164,10 @@ function PreOrPreview({
       fenced: getFencedBlock(text, offset),
     }),
     [text, offset, node],
+  );
+  const renderer = useMemo(
+    () => (block ? resolveCodeBlockRenderer(block.lang) : null),
+    [block, registryVersion],
   );
   if (live) {
     // A live tilde fence: the browser handles the tilde convention. When the
@@ -155,7 +180,6 @@ function PreOrPreview({
   // math hide their source; an extension may claim any language; everything
   // unclaimed is a syntax-highlighted code block.
   if (block) {
-    const renderer = resolveCodeBlockRenderer(block.lang);
     if (renderer) {
       let rendered: ReactNode;
       try {
@@ -169,7 +193,11 @@ function PreOrPreview({
         console.error("[markdown] code-block renderer crashed:", err);
         rendered = <CodeBlock code={block.source} lang={block.lang || undefined} />;
       }
-      return <BlockBoundary source={block.source}>{rendered}</BlockBoundary>;
+      return (
+        <FenceClosedContext.Provider value={fenced?.closed ?? true}>
+          <BlockBoundary source={block.source}>{rendered}</BlockBoundary>
+        </FenceClosedContext.Provider>
+      );
     }
     return (
       <BlockBoundary source={block.source}>

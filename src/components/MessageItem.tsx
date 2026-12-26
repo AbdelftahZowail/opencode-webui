@@ -22,6 +22,7 @@ import {
   exploreSummary,
   formatTokens,
   groupParts,
+  messageFingerprint,
   type PartEntry,
   type TurnTokenStep,
 } from "../lib/grouping";
@@ -287,7 +288,46 @@ function AssistantCopyButton({ text }: { text: string }) {
   );
 }
 
-export const MessageItem = memo(function MessageItem({ message, compact = false, sessionID, isTail = false, responseText, turnTokens }: { message: MessageInfo; compact?: boolean; sessionID?: string; isTail?: boolean; responseText?: string; turnTokens?: TurnTokenStep[] }) {
+interface MessageItemProps {
+  message: MessageInfo;
+  compact?: boolean;
+  sessionID?: string;
+  isTail?: boolean;
+  responseText?: string;
+  turnTokens?: TurnTokenStep[];
+}
+
+function sameTurnTokens(a?: TurnTokenStep[], b?: TurnTokenStep[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (x.id !== y.id) return false;
+    if ((x.model?.providerID ?? "") !== (y.model?.providerID ?? "")) return false;
+    if ((x.model?.id ?? "") !== (y.model?.id ?? "")) return false;
+    if ((x.model?.variant ?? "") !== (y.model?.variant ?? "")) return false;
+    if (x.tokens.input !== y.tokens.input) return false;
+    if (x.tokens.output !== y.tokens.output) return false;
+    if (x.tokens.reasoning !== y.tokens.reasoning) return false;
+    if (x.tokens.cache.read !== y.tokens.cache.read) return false;
+    if (x.tokens.cache.write !== y.tokens.cache.write) return false;
+  }
+  return true;
+}
+
+function sameMessageItemProps(a: MessageItemProps, b: MessageItemProps): boolean {
+  return (
+    a.compact === b.compact &&
+    a.sessionID === b.sessionID &&
+    a.isTail === b.isTail &&
+    a.responseText === b.responseText &&
+    sameTurnTokens(a.turnTokens, b.turnTokens) &&
+    messageFingerprint(a.message) === messageFingerprint(b.message)
+  );
+}
+
+export const MessageItem = memo(function MessageItem({ message, compact = false, sessionID, isTail = false, responseText, turnTokens }: MessageItemProps) {
   // Extension freshness — read before the body so hooks order is stable.
   const registryVersion = useRegistryVersion();
   // Memoized on the registry version only: decorations are a static list
@@ -363,7 +403,7 @@ export const MessageItem = memo(function MessageItem({ message, compact = false,
       </div>
     </MessageContextMenu>
   );
-});
+}, sameMessageItemProps);
 
 /** The per-type body exactly as MessageItem always rendered it. */
 function renderMessageBody(message: MessageInfo, compact: boolean, sessionID?: string, isTail?: boolean, responseText?: string, turnTokens?: TurnTokenStep[]): ReactNode {
@@ -927,11 +967,16 @@ export function MessagePart({
   return <Target id="message.markdown" text={part.text} messageID={messageID} partIndex={partIndex} message={message} />;
 }
 
-const disclosureState = new Map<string, boolean>();
+interface ReasoningDisclosure {
+  open: boolean;
+  showReasoning: boolean;
+}
 
-function rememberDisclosure(key: string, value: boolean) {
+const disclosureState = new Map<string, ReasoningDisclosure>();
+
+function rememberDisclosure(key: string, open: boolean, showReasoning: boolean) {
   disclosureState.delete(key);
-  disclosureState.set(key, value);
+  disclosureState.set(key, { open, showReasoning });
   while (disclosureState.size > 2_000) {
     const oldest = disclosureState.keys().next().value;
     if (!oldest) break;
@@ -954,17 +999,21 @@ function ReasoningGroup({
   entries: PartEntry<ReasoningPart>[];
 }) {
   const [showReasoning, setShowReasoning] = useState(getPrefs().showReasoning);
-  const [manualOpen, setManualOpen] = useState<boolean | null>(
-    () => disclosureState.get(groupKey) ?? null,
-  );
-  useEffect(
-    () =>
-      subscribePrefs(() => {
-        setShowReasoning(getPrefs().showReasoning);
-        setManualOpen(null);
-      }),
-    [],
-  );
+  const [manualOpen, setManualOpen] = useState<boolean | null>(() => {
+    const pinned = disclosureState.get(groupKey);
+    if (!pinned || pinned.showReasoning !== getPrefs().showReasoning) return null;
+    return pinned.open;
+  });
+  useEffect(() => {
+    let lastShow = getPrefs().showReasoning;
+    return subscribePrefs(() => {
+      const nextShow = getPrefs().showReasoning;
+      if (nextShow === lastShow) return;
+      lastShow = nextShow;
+      setShowReasoning(nextShow);
+      setManualOpen(null);
+    });
+  }, []);
   const open = manualOpen ?? showReasoning;
   const text = entries
     .map((e) => e.part.text)
@@ -982,7 +1031,7 @@ function ReasoningGroup({
         onClick={() => {
           const next = !open;
           setManualOpen(next);
-          rememberDisclosure(groupKey, next);
+          rememberDisclosure(groupKey, next, getPrefs().showReasoning);
         }}
         className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-[var(--text-weak)] transition-colors hover:text-[var(--text-base)]"
       >

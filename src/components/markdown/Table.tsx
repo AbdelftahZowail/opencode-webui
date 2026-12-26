@@ -31,7 +31,8 @@ const TH_CLS =
 const TD_CLS =
   "border border-[var(--border-base)] px-3 py-1.5 align-top break-words text-[var(--text-base)] [overflow-wrap:anywhere]";
 
-export function Table({ children, ...rest }: ComponentPropsWithoutRef<"table">) {
+export function Table({ children, node, ...rest }: ComponentPropsWithoutRef<"table"> & { node?: unknown }) {
+  void node;
   return (
     <div
       data-oc-table
@@ -49,7 +50,8 @@ export function Table({ children, ...rest }: ComponentPropsWithoutRef<"table">) 
   );
 }
 
-export function Th({ children, ...rest }: ComponentPropsWithoutRef<"th">) {
+export function Th({ children, node, ...rest }: ComponentPropsWithoutRef<"th"> & { node?: unknown }) {
+  void node;
   return (
     <th {...rest} className={TH_CLS}>
       {children}
@@ -57,7 +59,8 @@ export function Th({ children, ...rest }: ComponentPropsWithoutRef<"th">) {
   );
 }
 
-export function Td({ children, ...rest }: ComponentPropsWithoutRef<"td">) {
+export function Td({ children, node, ...rest }: ComponentPropsWithoutRef<"td"> & { node?: unknown }) {
+  void node;
   return (
     <td {...rest} className={TD_CLS}>
       {children}

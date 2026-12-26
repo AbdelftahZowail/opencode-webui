@@ -195,6 +195,46 @@ dir has no provider packages), so treat it as best-effort:
 TESTKIT_PROVIDER_CREDS=1 TESTKIT_MODEL=<provider/model> bun run testkit:example
 ```
 
+## Scripted mock model (`start({ mockModel })`)
+
+For deterministic streaming tests with no provider credentials, pass a script:
+
+```ts
+import { start } from "./scripts/testkit/harness";
+
+const h = await start({
+  mockModel: {
+    chunkSize: 4,          // characters per SSE delta (default 8)
+    chunkDelayMs: 18,      // pause between deltas (default 12)
+    turns: [
+      [
+        { reasoning: "Checking the workspace.", delay: 60 },
+        { text: "I will run a shell command." },
+        { tool: { name: "shell", args: { command: "echo OK" } } },
+      ],
+      [{ text: "Final answer." }],
+    ],
+  },
+});
+```
+
+`mockModel.ts` starts a loopback OpenAI-compatible `/v1/chat/completions`
+server and installs a custom provider (`mock/scripted` by default) into the
+isolated engine config; `start()` makes it the default model unless `model` is
+also given. Each scripted turn is one agent request (one streaming step list);
+if the engine makes more agent requests than turns, the last turn repeats.
+A turn contains steps: `reasoning` text, `text`, and/or a `tool` (`name` +
+`args`), each optionally delayed (`delay`, `chunkSize`, `chunkDelayMs`). The
+engine's tools-less auxiliary calls (session title generation) are answered
+with `title` (default `"Scripted mock session"`) and do **not** consume a
+turn; they are tagged `auxiliary: true` in `h.mockModel.requests()`. The server
+is stopped by `h.stop()`.
+
+The real-browser proof is `scripts/testkit/mock-model.test.ts`
+(`bun run scripts/testkit/mock-model.test.ts`): a prompt sent from the page
+streams reasoning, text, a `shell` tool call, and final text. The mock
+provider loads in the isolated engine without extra packages or credentials.
+
 Prove timing guards **both ways** (remove the guard → red → restore → green).
 `TESTKIT_TUI_NO_READY=1` exists to demonstrate the TUI ready-wait is not vacuous.
 `TESTKIT_NO_BROWSER=1` forces the no-browser path so the browser checks' SKIP can

@@ -15,10 +15,18 @@ export interface MermaidState {
   failed: boolean;
 }
 
-export function useMermaid(source: string): MermaidState {
+export function useMermaid(source: string, closed = true): MermaidState {
   const [state, setState] = useState<MermaidState>({ svg: null, failed: false });
   useEffect(() => {
     let alive = true;
+    if (!closed) {
+      // An unclosed fence is an intermediate prefix, not a bad diagram: keep
+      // the last good render (or no render) and clear any stale failure.
+      setState((prev) => (prev.failed ? { svg: prev.svg, failed: false } : prev));
+      return () => {
+        alive = false;
+      };
+    }
     setState((prev) => ({ svg: prev.svg, failed: false }));
     const timer = window.setTimeout(() => {
       void (async () => {
@@ -35,6 +43,6 @@ export function useMermaid(source: string): MermaidState {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [source]);
+  }, [source, closed]);
   return state;
 }

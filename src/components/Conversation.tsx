@@ -17,7 +17,6 @@ import {
   stashPopEntry,
   useStore,
   type LiveAssistant,
-  type LiveContentPart,
 } from "../store";
 import type { AssistantMessage, MessageInfo } from "../api/types";
 import { Target, autoRegister } from "../extensions/registry";
@@ -36,7 +35,7 @@ import { Badge } from "./ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { useKeyboardOpen } from "../hooks/useKeyboardOpen";
 import { McpIndicator } from "./McpIndicator";
-import { MessageItem, MessagePart } from "./MessageItem";
+import { MessageItem } from "./MessageItem";
 import "./TurnTokens";
 import { PendingRequestsPanel } from "./PendingRequestsPanel";
 import { QueueStrip } from "./QueueStrip";
@@ -51,6 +50,7 @@ import { notify } from "../lib/notify";
 import {
   collectRevertDetail,
   lastAssistantResponseText,
+  messageFingerprint,
   turnSteps,
   type RevertDetail,
   type TurnTokenStep,
@@ -464,6 +464,19 @@ function tailWindow(total: number): ScrollWin {
   return { start: Math.max(0, total - WINDOW_TAIL), end: total };
 }
 
+function resolveWindow(win: ScrollWin, prevTotal: number, total: number): ScrollWin {
+  if (total <= WINDOW_THRESHOLD) {
+    return win.start === 0 && win.end === total ? win : { start: 0, end: total };
+  }
+  if (win.end >= prevTotal) {
+    const next = tailWindow(total);
+    return next.start === win.start && next.end === win.end ? win : next;
+  }
+  const start = Math.min(win.start, total);
+  const end = Math.min(Math.max(win.end, start), total);
+  return start === win.start && end === win.end ? win : { start, end };
+}
+
 function initialWindow(sessionID: string, total: number): ScrollWin {
   const saved = windowMemory.get(sessionID);
   if (saved) {
@@ -505,14 +518,40 @@ function TranscriptScroller({
   const totalRef = useRef(total);
   totalRef.current = total;
 
+  // A live entry retiring into history must not leave a frame without its
+  // persisted row: derive the effective window in the same render.
+  const liveIds = new Set(live.map((a) => a.id));
+  const prevLiveIdsRef = useRef<Set<string>>(new Set());
+  const retiredLiveIds = [...prevLiveIdsRef.current].filter((id) => !liveIds.has(id));
   useEffect(() => {
-    windowMemory.set(sessionID, win);
-  }, [sessionID, win]);
+    prevLiveIdsRef.current = liveIds;
+  });
 
   // Load the saved window on a session switch; keep following the tail while
   // the window already reaches it, leave history rows alone otherwise.
   const winSessionRef = useRef(sessionID);
   const prevTotalRef = useRef(total);
+  const sessionSwitchedThisRender = winSessionRef.current !== sessionID;
+  let effectiveWin =
+    !sessionSwitchedThisRender && prevTotalRef.current !== total
+      ? resolveWindow(win, prevTotalRef.current, total)
+      : win;
+  if (retiredLiveIds.length > 0 && messages.length > 0) {
+    let start = effectiveWin.start;
+    let end = effectiveWin.end;
+    for (const id of retiredLiveIds) {
+      const idx = messages.findIndex((m) => m.id === id);
+      if (idx < 0) continue;
+      if (idx < start) start = idx;
+      if (idx >= end) end = idx + 1;
+    }
+    if (start !== effectiveWin.start || end !== effectiveWin.end) effectiveWin = { start, end };
+  }
+
+  useEffect(() => {
+    windowMemory.set(sessionID, { start: effectiveWin.start, end: effectiveWin.end });
+  }, [sessionID, effectiveWin.start, effectiveWin.end]);
+
   useEffect(() => {
     if (winSessionRef.current !== sessionID) {
       winSessionRef.current = sessionID;
@@ -520,25 +559,17 @@ function TranscriptScroller({
       setWin(initialWindow(sessionID, total));
       return;
     }
-    const prevTotal = prevTotalRef.current;
     prevTotalRef.current = total;
-    // Mount / non-growth renders keep whatever window state already holds
-    // (including a restored saved window); only an actual row-count change
-    // re-derives it.
-    if (prevTotal === total) return;
-    setWin((w) => {
-      if (total <= WINDOW_THRESHOLD) {
-        return w.start === 0 && w.end === total ? w : { start: 0, end: total };
-      }
-      if (w.end >= prevTotal) {
-        const next = tailWindow(total);
-        return next.start === w.start && next.end === w.end ? w : next;
-      }
-      const start = Math.min(w.start, total);
-      const end = Math.min(Math.max(w.end, start), total);
-      return start === w.start && end === w.end ? w : { start, end };
-    });
   }, [sessionID, total]);
+
+  useEffect(() => {
+    if (sessionSwitchedThisRender) return;
+    setWin((w) =>
+      w.start === effectiveWin.start && w.end === effectiveWin.end
+        ? w
+        : { start: effectiveWin.start, end: effectiveWin.end },
+    );
+  }, [sessionSwitchedThisRender, effectiveWin.start, effectiveWin.end]);
 
   // Backfill in 60-row chunks when a scroll nears either edge.
   const onScroll = useCallback((vp: HTMLElement) => {
@@ -579,8 +610,8 @@ function TranscriptScroller({
     const list = messagesRef.current;
     if (topId && !list.some((m) => m.id === topId)) return; // stale observer
     if (!topId && list.length > 0) return; // pending first measure
-    anchorMemory.set(sessionID, { topId, atEnd: scrollable.end && win.end >= list.length });
-  }, [sessionID, visibleMessageIds, scrollable.end, win.end]);
+    anchorMemory.set(sessionID, { topId, atEnd: scrollable.end && effectiveWin.end >= list.length });
+  }, [sessionID, visibleMessageIds, scrollable.end, effectiveWin.end]);
 
   // Restore a saved mid-history anchor when the session changes (an at-end
   // anchor needs nothing — the scroller's defaultScrollPosition handles it).
@@ -632,7 +663,7 @@ function TranscriptScroller({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionID]);
 
-  const atTail = win.end >= total;
+  const atTail = effectiveWin.end >= total;
   // `scrollable.end` is the scroller's own "there is content below the fold"
   // signal (see its `data-scrollable="end"`). Show the control when that is
   // true (scrolled up), or when the mounted window stops short of the tail.
@@ -660,7 +691,7 @@ function TranscriptScroller({
             messages={messages}
             live={live}
             running={running}
-            win={win}
+            win={effectiveWin}
             revertDetail={revertDetail}
           />
         </MessageScrollerViewport>
@@ -836,72 +867,39 @@ function GateChip({
   );
 }
 
+/** The persisted-message shape for a live assistant row. */
+function liveAssistantMessage(assistant: LiveAssistant): AssistantMessage {
+  return {
+    id: assistant.id,
+    type: "assistant",
+    agent: assistant.agent,
+    model: assistant.model,
+    content: assistant.content.map((part) =>
+      part.type === "tool" ? liveToolPart(part.tool) : { type: part.type, text: part.text },
+    ),
+    finish: assistant.finish as AssistantMessage["finish"] | undefined,
+    cost: assistant.cost,
+    error: assistant.error,
+    time: {
+      created: assistant.started,
+      completed: assistant.completed,
+    },
+  };
+}
+
+/** Live entries whose persisted twin is already in the transcript are retired. */
+function liveNotPersisted(messages: MessageInfo[], live: LiveAssistant[]): LiveAssistant[] {
+  if (live.length === 0 || messages.length === 0) return live;
+  const persisted = new Set(messages.map((m) => m.id));
+  return live.filter((a) => !persisted.has(a.id));
+}
+
 /** Cheap content identity for a transcript: ids + per-part lengths. */
 function transcriptFingerprint(messages: MessageInfo[], live: LiveAssistant[]): string {
   const parts: string[] = [];
-  const push = (s: string | number) => parts.push(String(s));
-  for (const m of messages) {
-    push(m.id);
-    if (m.type === "assistant") {
-      push(m.content.length);
-      push(m.finish ?? "");
-      // Per-turn token line (R9) must invalidate when usage lands.
-      if (m.tokens) {
-        push(`${m.tokens.input}:${m.tokens.cache.read}:${m.tokens.cache.write}:${m.tokens.output}:${m.tokens.reasoning}`);
-      } else {
-        push("");
-      }
-      for (const p of m.content) {
-        if (p.type === "tool") {
-          push(`t${p.id}:${p.state.status}`);
-          if (p.state.status === "streaming") push(p.state.input.length);
-          else {
-            push(len(p.state.input));
-            // Metadata (tool titles, result summaries) can change within the
-            // same status — ToolCard renders it, so it must invalidate.
-            if ("metadata" in p.state) push(len(p.state.metadata));
-            if ("content" in p.state && p.state.content) push(p.state.content.length);
-            if (p.state.status === "error") push(len(p.state.error));
-          }
-        } else {
-          push(`${p.type}:${p.text.length}`);
-        }
-      }
-    } else if ("text" in m && typeof m.text === "string") {
-      push(m.text.length);
-      if ("files" in m && m.files) push(m.files.length);
-    } else {
-      // Text-less rows (shell/agent/model/location notes): any state change
-      // shows in their serialized size.
-      push(len(m));
-    }
-  }
-  for (const a of live) {
-    push(`live:${a.id}:${a.content.length}`);
-    // Error notes render above the parts — their appearance must invalidate.
-    push(a.error ? `${a.error.type}:${len(a.error.message)}` : "");
-    for (const p of a.content) {
-      if (p.type === "tool")
-        push(
-          `t${p.tool.id}:${p.tool.status}:${p.tool.executed ? 1 : 0}:` +
-            `${len(p.tool.inputText)}:${len(p.tool.metadata)}:` +
-            `${p.tool.content?.length ?? 0}:` +
-            `${p.tool.error ? len(p.tool.error.message) : 0}`,
-        );
-      else push(`${p.type}:${p.ordinal}:${p.text.length}`);
-    }
-  }
+  for (const m of messages) parts.push(messageFingerprint(m));
+  for (const a of live) parts.push(`live:${messageFingerprint(liveAssistantMessage(a))}`);
   return parts.join("|");
-}
-
-function len(v: unknown): number {
-  if (v == null) return 0;
-  if (typeof v === "string") return v.length;
-  try {
-    return JSON.stringify(v)?.length ?? 0;
-  } catch {
-    return -1;
-  }
 }
 
 interface TranscriptProps {
@@ -928,7 +926,8 @@ function areTranscriptsEqual(a: TranscriptProps, b: TranscriptProps): boolean {
     a.win.start === b.win.start &&
     a.win.end === b.win.end &&
     revertKey(a.revertDetail) === revertKey(b.revertDetail) &&
-    transcriptFingerprint(a.messages, a.live) === transcriptFingerprint(b.messages, b.live)
+    transcriptFingerprint(a.messages, liveNotPersisted(a.messages, a.live)) ===
+      transcriptFingerprint(b.messages, liveNotPersisted(b.messages, b.live))
   );
 }
 
@@ -940,9 +939,10 @@ function areTranscriptsEqual(a: TranscriptProps, b: TranscriptProps): boolean {
 const TranscriptList = React.memo(function TranscriptList({ sessionID, messages, live, running, win, revertDetail }: TranscriptProps) {
   const start = Math.min(win.start, messages.length);
   const end = Math.min(win.end, messages.length);
+  const liveAssistants = liveNotPersisted(messages, live);
   return (
     <MessageScrollerContent className="mx-auto w-full max-w-3xl px-3 py-4 sm:px-4 sm:py-6" data-oc-transcript>
-      {messages.length === 0 && live.length === 0 && !running && (
+      {messages.length === 0 && liveAssistants.length === 0 && !running && (
         <>
           {/* The empty state IS the `conversation.empty` target's core default
               (registered at the bottom of this file) — render it through the
@@ -1012,16 +1012,43 @@ const TranscriptList = React.memo(function TranscriptList({ sessionID, messages,
         // still streaming is "now". Anchor placements that compared
         // message timestamps against live[].started mixed client/server
         // clocks and let stale live entries float the block ABOVE fresh
-        // messages — the "response renders above my message" bug. Steps
-        // of one run stay ordered among themselves whether they render
-        // from the transcript or the live block, because the poll
-        // retires a live entry exactly when its persisted copy appears.
-        if (live.length > 0) {
-          rows.push(
-            <MessageScrollerItem key="live">
-              <LiveAssistantView assistants={live} running={running} />
-            </MessageScrollerItem>,
-          );
+        // messages — the "response renders above my message" bug. Each live
+        // assistant renders as its own row with the same key / component tree
+        // as its persisted twin, so the transition reconciles in place.
+        if (liveAssistants.length > 0) {
+          const renderable = liveAssistants.filter((a) => a.content.length > 0 || a.error);
+          let prevLiveAssistant = messages[messages.length - 1]?.type === "assistant";
+          for (let k = 0; k < renderable.length; k++) {
+            const assistant = renderable[k]!;
+            const compact = prevLiveAssistant;
+            prevLiveAssistant = true;
+            const isTail = k === renderable.length - 1;
+            rows.push(
+              <MessageScrollerItem
+                key={assistant.id}
+                messageId={assistant.id}
+                id={`msg-${assistant.id}`}
+              >
+                <MessageItem
+                  message={liveAssistantMessage(assistant)}
+                  compact={compact}
+                  sessionID={sessionID}
+                  isTail={isTail}
+                />
+              </MessageScrollerItem>,
+            );
+          }
+          const hasParts = liveAssistants.some((a) => a.content.length > 0);
+          const hasError = liveAssistants.some((a) => a.error);
+          if (!hasParts && running && !hasError) {
+            rows.push(
+              <MessageScrollerItem key="live-thinking">
+                <div className="flex items-center gap-2 py-1 text-[var(--font-size-base)] text-[var(--text-weak)] animate-pulse">
+                  thinking…
+                </div>
+              </MessageScrollerItem>,
+            );
+          }
         }
         return rows;
       })()}
@@ -1204,52 +1231,6 @@ function CopyLastResponse({ text }: { text: string }) {
     >
       {copied ? <Check className="size-3.5 text-[var(--text-on-success-base)]" /> : <Copy className="size-3.5" />}
     </button>
-  );
-}
-
-function LiveAssistantView({
-  assistants,
-  running,
-}: {
-  assistants: LiveAssistant[];
-  running: boolean;
-}) {
-  const parts = assistants.flatMap((assistant) =>
-    assistant.content.map((part) => ({
-      key: livePartKey(assistant.id, part),
-      part,
-    })),
-  );
-  // Every errored step gets its own note — a multi-step run can fail twice
-  // (e.g. a retry then a hard stop) and the first error must not mask later ones.
-  const errors = assistants
-    .filter((assistant) => assistant.error)
-    .map((assistant) => ({ id: assistant.id, error: assistant.error! }));
-  if (parts.length === 0 && !running && errors.length === 0) return null;
-  return (
-    <div>
-      {errors.map(({ id, error }) => (
-        <div
-          key={id}
-          className="mb-2 rounded-md border border-[color-mix(in_oklch,var(--surface-critical-strong)_40%,transparent)] bg-[var(--surface-critical-weak)] px-3 py-2 text-xs text-[var(--text-on-critical-strong)]"
-        >
-          <span className="font-medium">{error.type}</span>
-          <div className="mt-0.5">{error.message}</div>
-        </div>
-      ))}
-      {parts.length === 0 && running && errors.length === 0 && (
-        <div className="flex items-center gap-2 py-1 text-[var(--font-size-base)] text-[var(--text-weak)] animate-pulse">
-          thinking…
-        </div>
-      )}
-      {parts.map(({ key, part }) => (
-        <MessagePart
-          key={key}
-          stateKey={key}
-          part={part.type === "tool" ? liveToolPart(part.tool) : part}
-        />
-      ))}
-    </div>
   );
 }
 
@@ -1477,12 +1458,6 @@ function MessageRail({
       </div>
     </div>
   );
-}
-
-function livePartKey(assistantID: string, part: LiveContentPart): string {
-  return part.type === "tool"
-    ? `${assistantID}:tool:${part.tool.id}`
-    : `${assistantID}:${part.type}:${part.ordinal}`;
 }
 
 // ---------------------------------------------------------------------------
