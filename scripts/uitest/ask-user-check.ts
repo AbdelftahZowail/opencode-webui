@@ -1,0 +1,546 @@
+#!/usr/bin/env bun
+/**
+ * ask-user extension end-to-end check.
+ *
+ * Boots the isolated testkit instance with webui-extensions/ask-user installed
+ * (browser, proxy and engine strata), drives the real Chromium UI, and uses
+ * the engine tool module itself (stubbed plugin API) as the engine half so the
+ * full tool -> loopback bridge -> proxy state -> browser -> tool-result path
+ * runs for real. Secret values are checked against every response, event,
+ * log, webhook payload, state file and stored engine message.
+ */
+
+import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { Reporter, expect, start, type TestkitHandle } from "../testkit/harness";
+
+const ROOT = join(import.meta.dir, "..", "..");
+const EXT_DIR = join(ROOT, "webui-extensions", "ask-user");
+const EVIDENCE = "/tmp/opencode/evidence/ext/ask-user";
+const require = createRequire(import.meta.url);
+
+const rep = new Reporter();
+let h: TestkitHandle | null = null;
+
+interface ToolDef {
+  name: string;
+  execute: (args: Record<string, unknown>, context: Record<string, unknown>) => Promise<{ output: string }>;
+}
+const tools = new Map<string, ToolDef>();
+const hintTexts: string[] = [];
+
+async function loadEngineTools(): Promise<void> {
+  const mod = require(join(EXT_DIR, "engine", "index.js")) as {
+    id?: string;
+    setup: (api: unknown) => Promise<unknown>;
+  };
+  expect(mod.id).toBe("ask-user");
+  const api = {
+    tool: {
+      transform: async (cb: (editor: { add: (t: ToolDef) => void }) => void) => {
+        cb({ add: (t) => tools.set(t.name, t) });
+        return { dispose: async () => undefined };
+      },
+    },
+    session: {
+      hook: async (name: string, cb: (m: { system: Array<{ type?: string; text?: string }> }) => void) => {
+        if (name === "context") {
+          const m = { system: [] as Array<{ type?: string; text?: string }> };
+          cb(m);
+          for (const s of m.system) if (typeof s.text === "string") hintTexts.push(s.text);
+        }
+        return { dispose: async () => undefined };
+      },
+    },
+  };
+  await mod.setup(api);
+}
+
+function toolContext(sessionID: string): Record<string, unknown> {
+  return {
+    sessionID,
+    signal: new AbortController().signal,
+    progress: async () => undefined,
+  };
+}
+
+async function runTool(
+  name: string,
+  args: Record<string, unknown>,
+  sessionID: string,
+  timeoutMs = 20_000,
+): Promise<string> {
+  const tool = tools.get(name);
+  if (!tool) throw new Error(`tool ${name} not registered`);
+  const result = await Promise.race([
+    tool.execute(args, toolContext(sessionID)),
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`tool ${name} timed out`)), timeoutMs)),
+  ]);
+  return typeof result.output === "string" ? result.output : JSON.stringify(result);
+}
+
+function startTool(
+  name: string,
+  args: Record<string, unknown>,
+  sessionID: string,
+): Promise<string> {
+  const tool = tools.get(name);
+  if (!tool) return Promise.reject(new Error(`tool ${name} not registered`));
+  return tool.execute(args, toolContext(sessionID)).then((r) => r.output);
+}
+
+async function proxyJSON<T = unknown>(path: string, init?: RequestInit): Promise<{ status: number; text: string; json: T }> {
+  const res = await fetch(`${h!.proxy.url}${path}`, init);
+  const text = await res.text();
+  let json: unknown = undefined;
+  try {
+    json = text ? JSON.parse(text) : undefined;
+  } catch {
+    /* non-json */
+  }
+  return { status: res.status, text, json: json as T };
+}
+
+async function createSession(title: string): Promise<string> {
+  const created = (await h!.client.createSession({
+    title,
+    location: { directory: h!.paths.cwd },
+  })) as { id?: string };
+  if (!created?.id) throw new Error(`createSession(${title}) returned no id`);
+  return created.id;
+}
+
+async function bridgeFile(): Promise<{ url: string; token: string }> {
+  const file = join(h!.paths.state, "opencode-webui", "ask-user", "bridge.json");
+  const parsed = JSON.parse(readFileSync(file, "utf8")) as { url: string; token: string };
+  const mode = statSync(file).mode & 0o777;
+  expect(mode).toBe(0o600);
+  return parsed;
+}
+
+async function bridgeCall(path: string, body?: unknown): Promise<unknown> {
+  const b = await bridgeFile();
+  const res = await fetch(`${b.url}${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: {
+      authorization: `Bearer ${b.token}`,
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return res.json();
+}
+
+/** Collect text every place a secret must never appear. */
+async function grepEvidence(secret: string, sessions: string[]): Promise<string[]> {
+  const hits: string[] = [];
+  const check = (label: string, value: string): void => {
+    if (value.includes(secret)) hits.push(label);
+  };
+  const stateDir = join(h!.paths.state, "opencode-webui", "ask-user");
+  const stateFile = join(stateDir, "state.json");
+  const stateMode = statSync(stateFile).mode & 0o777;
+  if (stateMode !== 0o600) hits.push(`state.json mode ${stateMode.toString(8)}`);
+
+  const requests = await proxyJSON<{ data?: unknown }>("/api/webui/ext/ask-user/requests");
+  check("GET requests response", requests.text);
+  check("state.json", readFileSync(stateFile, "utf8"));
+  check("bridge.json", readFileSync(join(stateDir, "bridge.json"), "utf8"));
+  check("proxy log", h!.proxyLog());
+  check("engine log", h!.engineLog());
+  const events = h!.client.events.all();
+  check("events buffer", JSON.stringify(events));
+  if (existsSync(join(h!.paths.state, "opencode-webui", "ext-kv.json"))) {
+    check("ext-kv.json", readFileSync(join(h!.paths.state, "opencode-webui", "ext-kv.json"), "utf8"));
+  }
+  for (const sid of sessions) {
+    const msgs = await h!.client.messages(sid, { limit: 100 });
+    check(`stored messages ${sid}`, JSON.stringify(msgs));
+    check(`stored transcript ${sid}`, await h!.client.transcript(sid));
+  }
+  // The browser DOM must not retain the value either (password field is cleared).
+  if (h!.ui.started) {
+    check("rendered DOM body text", await h!.ui.bodyText());
+    check("page HTML", await h!.ui.html());
+  }
+  return hits;
+}
+
+try {
+  h = await start({ extensions: [EXT_DIR], artifactsDir: EVIDENCE });
+  process.env.XDG_STATE_HOME = h.paths.state;
+  rep.onFailure(() => {
+    void h!.dumpArtifacts();
+  });
+  await loadEngineTools();
+
+  const sessionsUsed: string[] = [];
+
+  await rep.check("install — manifest, bundle, proxy route, engine plugin active + tools/hint", async () => {
+    const manifest = await h!.client.extensionManifest();
+    const entry = manifest.find((e) => e.id === "ask-user") as { url?: string } | undefined;
+    expect(Boolean(entry?.url), "ask-user browser bundle url").toBe(true);
+    const plugins = await h!.client.plugins();
+    const plugin = plugins.find((p) => (p as { id?: string }).id === "ask-user") as
+      | { state?: { status?: string } }
+      | undefined;
+    expect(plugin?.state?.status).toBe("active");
+    const requests = await proxyJSON("/api/webui/ext/ask-user/requests");
+    expect(requests.status).toBe(200);
+    expect(tools.has("ask_user"), "ask_user tool registered").toBe(true);
+    expect(tools.has("user_progress"), "user_progress tool registered").toBe(true);
+    expect(hintTexts.join("\n")).toContain("tools.ask_user");
+    await bridgeFile();
+  });
+
+  await rep.check("info request — card above composer, answer round-trip, no secret", async () => {
+    const sid = await createSession("Ask user info session");
+    sessionsUsed.push(sid);
+    await h!.ui.goto(`/session/${encodeURIComponent(sid)}`);
+    await h!.ui.waitForSelector("[data-oc-composer-input]", { timeoutMs: 30_000 });
+
+    const pending = startTool(
+      "ask_user",
+      {
+        title: "Which environment?",
+        details: "Pick the deployment target.",
+        kind: "info",
+        fields: [{ key: "env", label: "Environment", type: "choice", options: ["staging", "prod"], required: true }],
+        wait: true,
+        timeoutMinutes: 1,
+      },
+      sid,
+    );
+    await h!.ui.waitForSelector("[data-ask-user-card]", { timeoutMs: 20_000 });
+    const text = await h!.ui.text("[data-ask-user-card]");
+    expect(text ?? "").toContain("Which environment?");
+    expect(text ?? "").toContain("Pick the deployment target.");
+    const aboveComposer = await h!.ui.evaluate<boolean>(`(() => {
+      const card = document.querySelector("[data-ask-user-card]");
+      const composer = document.querySelector("[data-oc-composer]");
+      const slot = document.querySelector('[data-oc-slot="composer.above"]');
+      if (!card || !composer || !slot) return false;
+      return card.getBoundingClientRect().bottom <= composer.getBoundingClientRect().top + 1;
+    })()`);
+    expect(aboveComposer, "card renders above the composer in the composer.above slot").toBe(true);
+    const shot = await h!.ui.screenshot(join(EVIDENCE, "card-info.png"));
+    console.log(`[evidence] ${shot}`);
+
+    await h!.ui.evaluate(`(() => {
+      const el = document.querySelector('[data-ask-user-field="env"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set;
+      setter.call(el, "staging");
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await h!.ui.click("[data-ask-user-submit]");
+    const output = await pending;
+    expect(output).toContain("Environment: staging");
+    await h!.ui.waitFor(`!document.querySelector("[data-ask-user-card]")`, { timeoutMs: 10_000 });
+  });
+
+  await rep.check("action request — Done / Can't do it + note, extension page lists all sessions", async () => {
+    const sid = await createSession("Ask user action session");
+    sessionsUsed.push(sid);
+    await h!.ui.goto(`/session/${encodeURIComponent(sid)}`);
+    await h!.ui.waitForSelector("[data-oc-composer-input]", { timeoutMs: 30_000 });
+    const pending = startTool(
+      "ask_user",
+      { title: "Plug in the cable", details: "Then confirm.", kind: "action", wait: true, timeoutMinutes: 1 },
+      sid,
+    );
+    await h!.ui.waitForSelector("[data-ask-user-card]", { timeoutMs: 20_000 });
+    await h!.ui.fill("[data-ask-user-note]", "plugged in");
+    await h!.ui.click("[data-ask-user-done]");
+    expect(await pending).toContain("Done — plugged in");
+
+    const sid2 = await createSession("Ask user second session");
+    sessionsUsed.push(sid2);
+    const pending2 = startTool(
+      "ask_user",
+      { title: "Grant access", kind: "action", wait: true, timeoutMinutes: 1 },
+      sid2,
+    );
+    await h!.ui.goto("/ext/ask-user-page");
+    await h!.ui.waitForSelector("[data-ask-user-page]", { timeoutMs: 20_000 });
+    await h!.ui.waitFor(
+      `document.body.innerText.includes("Grant access") && document.body.innerText.includes("Ask user second session")`,
+      { timeoutMs: 20_000 },
+    );
+    const shot = await h!.ui.screenshot(join(EVIDENCE, "page-open-requests.png"));
+    console.log(`[evidence] ${shot}`);
+    await h!.ui.clickText("Can't do it");
+    expect(await pending2).toContain("Can't do it");
+  });
+
+  let secretValue = "";
+  let secretPath = "";
+
+  await rep.check("secret request — 0600 file outside repo, path-only result, Forget deletes it, grep all surfaces", async () => {
+    secretValue = `WEBUI_SECRET_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+    const sid = await createSession("Ask user secret session");
+    sessionsUsed.push(sid);
+
+    // Configure a loopback webhook receiver first, and verify payload allowlist.
+    const received: Array<{ path: string; body: Record<string, unknown> }> = [];
+    let receiverStatus = 200;
+    const receiver = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+        received.push({ path: url.pathname, body });
+        return new Response("ok", { status: receiverStatus });
+      },
+    });
+    try {
+      const bad = await proxyJSON("/api/webui/ext/ask-user/config", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ webhookUrl: "http://example.invalid/hook" }),
+      });
+      expect(bad.status).toBe(400);
+      const set = await proxyJSON("/api/webui/ext/ask-user/config", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ webhookUrl: `http://127.0.0.1:${receiver.port}/hook` }),
+      });
+      expect(set.status).toBe(200);
+      const test = await proxyJSON<{ ok?: boolean }>("/api/webui/ext/ask-user/webhook/test", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(test.status).toBe(200);
+      expect(test.json.ok).toBe(true);
+      expect(received.length).toBeGreaterThan(0);
+      expect(Object.keys(received[0]!.body).sort().join(",")).toBe("kind,link,sessionTitle,title");
+
+      receiverStatus = 500;
+      const failed = await proxyJSON<{ ok?: boolean }>("/api/webui/ext/ask-user/webhook/test", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(failed.status).toBe(200);
+      expect(failed.json.ok).toBe(false);
+      const cfg = await proxyJSON<{ data?: { last?: { ok?: boolean; status?: number } } }>("/api/webui/ext/ask-user/config");
+      expect(cfg.json.data?.last?.ok).toBe(false);
+      expect(cfg.json.data?.last?.status).toBe(500);
+      receiverStatus = 200;
+
+      await h!.ui.goto(`/session/${encodeURIComponent(sid)}`);
+      await h!.ui.waitForSelector("[data-oc-composer-input]", { timeoutMs: 30_000 });
+      const pending = startTool(
+        "ask_user",
+        {
+          title: "API token",
+          details: "DETAILS_SENTINEL never leaves the card",
+          kind: "secret",
+          urgent: true,
+          wait: true,
+          timeoutMinutes: 1,
+        },
+        sid,
+      );
+      await h!.ui.waitForSelector("[data-ask-user-secret]", { timeoutMs: 20_000 });
+      expect(await h!.ui.text("[data-ask-user-urgent]")).toContain("Urgent");
+      await h!.ui.fill("[data-ask-user-secret]", secretValue);
+      await h!.ui.click("[data-ask-user-save-secret]");
+      const output = await pending;
+      const match = output.match(/Secret saved to 0600 file: (\/[^\n]+)/);
+      expect(Boolean(match?.[1]), `tool output carries a file path: ${output}`).toBe(true);
+      secretPath = match![1]!.trim();
+      expect(output).toContain("$(cat");
+      expect(output.includes(secretValue), "tool output never includes the secret").toBe(false);
+
+      expect(existsSync(secretPath), "secret file exists").toBe(true);
+      expect(statSync(secretPath).mode & 0o777).toBe(0o600);
+      expect(statSync(join(secretPath, "..")).mode & 0o777).toBe(0o700);
+      expect(readFileSync(secretPath, "utf8")).toBe(secretValue);
+      expect(secretPath.startsWith(ROOT + "/"), "secret file is outside the repository").toBe(false);
+      expect(secretPath.startsWith(process.cwd() + "/"), "secret file is outside the working tree").toBe(false);
+
+      await h!.ui.goto("/ext/ask-user-page");
+      await h!.ui.waitFor(`!!document.querySelector("[data-ask-user-forget]")`, { timeoutMs: 20_000 });
+      const shot = await h!.ui.screenshot(join(EVIDENCE, "page-secret-forget.png"));
+      console.log(`[evidence] ${shot}`);
+      const pageText = await h!.ui.bodyText();
+      expect(pageText.includes(secretValue), "page never shows the secret").toBe(false);
+
+      // Webhook payload from the secret request must not carry details or value.
+      await new Promise((r) => setTimeout(r, 500));
+      const hookText = JSON.stringify(received);
+      expect(hookText.includes(secretValue), "webhook payloads never include the secret").toBe(false);
+      expect(hookText.includes("DETAILS_SENTINEL"), "webhook payloads never include details").toBe(false);
+
+      // Probe the bridge status response directly for the same request id.
+      const state = JSON.parse(readFileSync(join(h!.paths.state, "opencode-webui", "ask-user", "state.json"), "utf8")) as {
+        requests: Array<{ id: string; secretFile?: string; title?: string }>;
+      };
+      const rec = state.requests.find((r) => r.secretFile === secretPath);
+      expect(Boolean(rec?.id), "state tracks the secret file path").toBe(true);
+      const bridgeStatus = await bridgeCall(`/status?id=${encodeURIComponent(rec!.id!)}&waitMs=1`);
+      const bridgeText = JSON.stringify(bridgeStatus);
+      expect(bridgeText.includes(secretValue)).toBe(false);
+      expect(bridgeText).toContain("file");
+
+      const hits = await grepEvidence(secretValue, sessionsUsed);
+      expect(hits.join(", "), "secret never appears in responses/events/logs/messages/state").toBe("");
+
+      await h!.ui.click("[data-ask-user-forget]");
+      await h!.ui.waitFor(`!document.querySelector("[data-ask-user-forget]")`, { timeoutMs: 10_000 });
+      expect(existsSync(secretPath), "Forget deletes the secret file").toBe(false);
+    } finally {
+      receiver.stop(true);
+    }
+  });
+
+  await rep.check("secret wait:false + auto-delete after 24h and on session end + timeout", async () => {
+    // wait:false returns immediately; answer arrives later as a message with path only.
+    const lateValue = `WEBUI_LATE_SECRET_${Date.now().toString(36)}`;
+    const sidLate = await createSession("Ask user late session");
+    sessionsUsed.push(sidLate);
+    const immediate = await runTool(
+      "ask_user",
+      { title: "Late secret", kind: "secret", wait: false, timeoutMinutes: 1 },
+      sidLate,
+    );
+    expect(immediate).toContain("Continue working");
+    const open = await proxyJSON<{ data?: { requests?: Array<{ id: string; title: string; sessionID: string }> } }>(
+      "/api/webui/ext/ask-user/requests",
+    );
+    const rec = open.json.data?.requests?.find((r) => r.title === "Late secret" && r.sessionID === sidLate);
+    expect(Boolean(rec?.id), "wait:false request is open for the user").toBe(true);
+    const answerRes = await proxyJSON("/api/webui/ext/ask-user/answer", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: rec!.id, value: lateValue }),
+    });
+    expect(answerRes.status).toBe(200);
+    expect(answerRes.text.includes(lateValue), "answer response never echoes the value").toBe(false);
+    const stateFile = join(h!.paths.state, "opencode-webui", "ask-user", "state.json");
+    let file = "";
+    await h!.waitFor(async () => {
+      const state = JSON.parse(readFileSync(stateFile, "utf8")) as {
+        requests: Array<{ id: string; secretFile?: string; deliveredAt?: number }>;
+      };
+      const row = state.requests.find((r) => r.id === rec!.id);
+      file = row?.secretFile ?? "";
+      return Boolean(file && row?.deliveredAt);
+    }, { timeoutMs: 15_000, label: "wait:false secret delivered" });
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    const messagesText = JSON.stringify(await h!.client.messages(sidLate, { limit: 50 }));
+    expect(messagesText).toContain(file.replace(/\\/g, "\\\\").replace(/'/g, "\\'")) ;
+    expect(messagesText.includes(lateValue), "delivered message never contains the secret value").toBe(false);
+
+    // Session end deletes its secret files.
+    const sidDelete = await createSession("Ask user delete session");
+    sessionsUsed.push(sidDelete);
+    const pendingDelete = startTool(
+      "ask_user",
+      { title: "Session-scoped secret", kind: "secret", wait: true, timeoutMinutes: 1 },
+      sidDelete,
+    );
+    const openBefore = await h!.waitFor(async () => {
+      const data = await proxyJSON<{ data?: { requests?: Array<{ id: string; title: string; sessionID: string }> } }>(
+        "/api/webui/ext/ask-user/requests",
+      );
+      return data.json.data?.requests?.find((r) => r.sessionID === sidDelete && r.title === "Session-scoped secret");
+    }, { timeoutMs: 10_000, label: "session-scoped secret request" });
+    await proxyJSON("/api/webui/ext/ask-user/answer", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: openBefore.id, value: "delete-me-secret" }),
+    });
+    const outDelete = await pendingDelete;
+    const deletePath = outDelete.match(/file: (\/[^\n]+)/)?.[1]?.trim() ?? "";
+    expect(existsSync(deletePath), "delete-rule secret file created").toBe(true);
+    await h!.client.deleteSession(sidDelete);
+    await h!.waitFor(() => !existsSync(deletePath), { timeoutMs: 15_000, label: "secret deleted on session end" });
+
+    // 24h automatic expiry: age the metadata then trigger cleanup through a read.
+    const sidAge = await createSession("Ask user age session");
+    sessionsUsed.push(sidAge);
+    const pendingAge = startTool(
+      "ask_user",
+      { title: "Aging secret", kind: "secret", wait: true, timeoutMinutes: 1 },
+      sidAge,
+    );
+    const openAge = await h!.waitFor(async () => {
+      const data = await proxyJSON<{ data?: { requests?: Array<{ id: string; title: string; sessionID: string }> } }>(
+        "/api/webui/ext/ask-user/requests",
+      );
+      return data.json.data?.requests?.find((r) => r.sessionID === sidAge && r.title === "Aging secret");
+    }, { timeoutMs: 10_000, label: "aging secret request" });
+    await proxyJSON("/api/webui/ext/ask-user/answer", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: openAge.id, value: "age-me-secret" }),
+    });
+    const outAge = await pendingAge;
+    const agePath = outAge.match(/file: (\/[^\n]+)/)?.[1]?.trim() ?? "";
+    const aged = JSON.parse(readFileSync(stateFile, "utf8")) as {
+      requests: Array<{ id: string; secretExpiresAt?: number }>;
+    };
+    const rowAge = aged.requests.find((r) => r.id === openAge.id);
+    rowAge!.secretExpiresAt = Date.now() - 1;
+    writeFileSync(stateFile, JSON.stringify(aged), { mode: 0o600 });
+    chmodSync(stateFile, 0o600);
+    await proxyJSON("/api/webui/ext/ask-user/requests");
+    expect(existsSync(agePath), "secret auto-deleted after its 24h expiry").toBe(false);
+
+    // Timeout: tiny timeoutMinutes returns timed_out and removes the open card.
+    const t0 = Date.now();
+    const timedOut = await runTool(
+      "ask_user",
+      { title: "Nobody answers", kind: "info", wait: true, timeoutMinutes: 0.01 },
+      sidAge,
+      15_000,
+    );
+    expect(timedOut).toContain("Timed out");
+    expect(Date.now() - t0 < 15_000, "timeout resolves promptly").toBe(true);
+  });
+
+  await rep.check("user_progress tool + settings webhook card", async () => {
+    const sid = await createSession("Ask user progress session");
+    sessionsUsed.push(sid);
+    await h!.ui.goto(`/session/${encodeURIComponent(sid)}`);
+    await h!.ui.waitForSelector("[data-oc-composer-input]", { timeoutMs: 30_000 });
+    const out = await runTool("user_progress", { label: "Indexing files", percent: 42, note: "step 2" }, sid);
+    expect(out).toContain("Progress updated");
+    await h!.ui.waitForSelector("[data-ask-user-progress]", { timeoutMs: 15_000 });
+    expect(await h!.ui.text("[data-ask-user-progress]")).toContain("Indexing files");
+    const shot = await h!.ui.screenshot(join(EVIDENCE, "progress.png"));
+    console.log(`[evidence] ${shot}`);
+    await runTool("user_progress", { label: "Indexing files", done: true }, sid);
+    await h!.ui.waitFor(`!document.querySelector("[data-ask-user-progress]")`, { timeoutMs: 10_000 });
+
+    // Settings › Extensions renders the webhook status/test contribution.
+    await h!.ui.goto("/");
+    await h!.ui.clickText("Settings", { timeoutMs: 15_000 }).catch(async () => {
+      await h!.ui.evaluate(`document.querySelector('button[title="Settings"]')?.click()`);
+    });
+    await h!.ui.waitFor(`document.body.innerText.includes("Ask user webhook")`, { timeoutMs: 15_000 });
+    await h!.ui.waitForSelector("[data-ask-user-webhook-test]", { timeoutMs: 10_000 });
+    const settingsShot = await h!.ui.screenshot(join(EVIDENCE, "settings-webhook.png"));
+    console.log(`[evidence] ${settingsShot}`);
+  });
+
+  await rep.check("artifacts saved", async () => {
+    const { dir, files } = await h!.dumpArtifacts();
+    console.log(`[artifacts] ${dir}\n  ${files.join("\n  ")}`);
+  });
+} catch (err) {
+  rep.rows.push({
+    label: "SETUP/teardown (fatal)",
+    status: "FAIL",
+    detail: (err instanceof Error ? (err.stack ?? err.message) : String(err)).slice(0, 3_000),
+  });
+  if (h) await h.dumpArtifacts().catch(() => undefined);
+} finally {
+  await h?.stop();
+}
+
+process.exit(rep.print("ask-user check"));

@@ -1,0 +1,6 @@
+{
+  "name": "opencode-webui-ext-ask-user",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Engine payload for the ask-user webui extension"
+}
