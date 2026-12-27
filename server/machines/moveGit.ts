@@ -5,7 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, copyFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, copyFileSync, rmSync, statSync } from "node:fs";
 import { open, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -19,7 +19,7 @@ import {
   type ArchiveEntry,
   type SkippedItem,
 } from "./moveFiles";
-import type { CheckoutFingerprint, DepartureRecord, IgnoredFingerprint } from "./moveState";
+import type { CheckoutFingerprint, DepartureRecord, SentFileRecord } from "./moveState";
 
 export interface GitRunOptions {
   cwd?: string;
@@ -589,9 +589,9 @@ export async function collectIgnoredFiles(
 
 /**
  * Fingerprint the checkout a session leaves behind: HEAD, branch, index tree,
- * working-tree tree, exact filesystem modes for tracked/untracked files, and
- * ignored files. Uses a temporary object store/index so the repository's own
- * index, refs and objects are not touched.
+ * working-tree tree and exact filesystem modes for tracked/untracked files.
+ * Uses a temporary object store/index so the repository's own index, refs and
+ * objects are not touched.
  */
 export async function fingerprintCheckout(
   repoRoot: string,
@@ -641,25 +641,63 @@ export async function fingerprintCheckout(
       /* deleted or unreadable */
     }
   }
-  const ignored = await collectIgnoredFiles(root, true);
-  const ignoredFingerprint: IgnoredFingerprint[] = [];
-  for (const entry of ignored.entries) {
-    try {
-      const st = lstatSync(entry.abs);
-      if (!st.isFile()) continue;
-      ignoredFingerprint.push({
-        path: entry.name.replace(/\\/g, "/"),
-        mode: st.mode & 0o7777,
-        size: st.size,
-        sha256: createHash("sha256").update(readFileSync(entry.abs)).digest("hex"),
-      });
-    } catch {
-      /* vanished */
-    }
+  return { head, branch, stagedTree: stagedTree!, workTree: workTree!, modes };
+}
+
+function sha256File(abs: string): string {
+  return createHash("sha256").update(readFileSync(abs)).digest("hex");
+}
+
+function sentRecordForPath(abs: string, relPath: string, ignored: boolean): SentFileRecord | null {
+  let st;
+  try {
+    st = lstatSync(abs);
+  } catch {
+    return null;
   }
-  ignoredFingerprint.sort((a, b) => a.path.localeCompare(b.path));
-  const ignoredSkipped = ignored.skipped.map((s) => `${s.path}:${s.reason}`).sort();
-  return { head, branch, stagedTree: stagedTree!, workTree: workTree!, modes, ignored: ignoredFingerprint, ignoredSkipped };
+  const mode = st.mode & 0o7777;
+  if (st.isFile()) {
+    return { path: relPath, kind: "file", mode, size: st.size, sha256: sha256File(abs), ignored };
+  }
+  if (st.isSymbolicLink()) {
+    return { path: relPath, kind: "symlink", mode, link: readlinkSync(abs), ignored };
+  }
+  return null;
+}
+
+export async function buildDepartureRecord(
+  repoRoot: string,
+  sessionID: string,
+  sessionRelInRepo: string,
+  known: { head: string; branch: string | null; stagedTree: string; workTree: string },
+  ignoredSentEntries: ArchiveEntry[],
+): Promise<DepartureRecord> {
+  const root = resolve(repoRoot);
+  const fp = await fingerprintCheckout(root, known);
+  const byPath = new Map<string, SentFileRecord>();
+  for (const rel of Object.keys(fp.modes)) {
+    const abs = resolve(root, rel);
+    if (!isInside(root, abs) || rel === ".git" || rel.startsWith(".git/")) continue;
+    const rec = sentRecordForPath(abs, rel, false);
+    if (rec) byPath.set(rec.path, rec);
+  }
+  for (const entry of ignoredSentEntries) {
+    const rel = entry.name.replace(/\\/g, "/");
+    if (!rel || rel === ".git" || rel.startsWith(".git/")) continue;
+    const abs = resolve(root, rel);
+    if (!isInside(root, abs)) continue;
+    const rec = sentRecordForPath(abs, rel, true);
+    if (rec) byPath.set(rec.path, rec);
+  }
+  return {
+    version: 1,
+    sessionID,
+    repoRoot: root,
+    sessionRelInRepo,
+    createdAt: Date.now(),
+    ...fp,
+    sentFiles: [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path)),
+  };
 }
 
 export function checkoutFingerprintsEqual(a: CheckoutFingerprint, b: CheckoutFingerprint): boolean {
@@ -672,17 +710,36 @@ export function checkoutFingerprintsEqual(a: CheckoutFingerprint, b: CheckoutFin
   for (let i = 0; i < am.length; i++) {
     if (am[i] !== bm[i] || a.modes[am[i]!] !== b.modes[bm[i]!]) return false;
   }
-  if (a.ignored.length !== b.ignored.length) return false;
-  for (let i = 0; i < a.ignored.length; i++) {
-    const x = a.ignored[i]!;
-    const y = b.ignored[i]!;
-    if (x.path !== y.path || x.mode !== y.mode || x.size !== y.size || x.sha256 !== y.sha256) return false;
-  }
-  if (a.ignoredSkipped.length !== b.ignoredSkipped.length) return false;
-  for (let i = 0; i < a.ignoredSkipped.length; i++) {
-    if (a.ignoredSkipped[i] !== b.ignoredSkipped[i]) return false;
-  }
   return true;
+}
+
+export function verifySentFileRecord(repoRoot: string, rec: SentFileRecord): boolean {
+  const root = resolve(repoRoot);
+  const abs = resolve(root, rec.path);
+  if (!isInside(root, abs) || abs === root) return false;
+  let st;
+  try {
+    st = lstatSync(abs);
+  } catch {
+    return false;
+  }
+  if ((st.mode & 0o7777) !== rec.mode) return false;
+  if (rec.kind === "file") {
+    if (!st.isFile()) return false;
+    if (typeof rec.size !== "number" || st.size !== rec.size) return false;
+    if (typeof rec.sha256 !== "string") return false;
+    try {
+      return sha256File(abs) === rec.sha256;
+    } catch {
+      return false;
+    }
+  }
+  if (!st.isSymbolicLink()) return false;
+  try {
+    return readlinkSync(abs) === rec.link;
+  } catch {
+    return false;
+  }
 }
 
 export async function checkoutMatchesDeparture(
@@ -692,10 +749,74 @@ export async function checkoutMatchesDeparture(
   if (resolve(departure.repoRoot) !== resolve(repoRoot)) return false;
   try {
     const fp = await fingerprintCheckout(repoRoot);
-    return checkoutFingerprintsEqual(fp, departure);
+    if (!checkoutFingerprintsEqual(fp, departure)) return false;
+    for (const rec of departure.sentFiles) {
+      if (!verifySentFileRecord(repoRoot, rec)) return false;
+    }
+    return true;
   } catch {
     return false;
   }
+}
+
+/** True when the checkout has submodules or any nested git repository. */
+export async function hasUnsupportedReuseCheckout(repoRoot: string): Promise<boolean> {
+  const root = resolve(repoRoot);
+  if (await gitHasSubmodules(root)) return true;
+  const stack: string[] = [root];
+  while (stack.length > 0) {
+    const dir = stack.pop()!;
+    let list;
+    try {
+      list = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of list) {
+      if (dir === root && ent.name === ".git") continue;
+      const abs = join(dir, ent.name);
+      let st;
+      try {
+        st = lstatSync(abs);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (ent.name === ".git" && (st.isDirectory() || st.isFile())) return true;
+      if (st.isDirectory()) stack.push(abs);
+    }
+  }
+  return false;
+}
+
+export interface GitTreeEntry {
+  mode: string;
+  type: string;
+  sha: string;
+  path: string;
+}
+
+export async function gitListTreeEntries(repoRoot: string, treeish: string): Promise<GitTreeEntry[]> {
+  const r = await gitRun(["ls-tree", "-r", "-z", treeish], { cwd: repoRoot });
+  const out: GitTreeEntry[] = [];
+  for (const rec of text(r).split("\0")) {
+    if (!rec) continue;
+    const tab = rec.indexOf("\t");
+    if (tab < 0) continue;
+    const meta = rec.slice(0, tab).split(" ");
+    out.push({
+      mode: meta[0] ?? "",
+      type: meta[1] ?? "",
+      sha: meta[2] ?? "",
+      path: rec.slice(tab + 1),
+    });
+  }
+  return out;
+}
+
+export async function gitReadBlob(repoRoot: string, sha: string): Promise<Uint8Array> {
+  const r = await gitRun(["cat-file", "blob", sha], { cwd: repoRoot });
+  return r.stdout;
 }
 
 export interface RepoInspection {

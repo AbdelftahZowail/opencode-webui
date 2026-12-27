@@ -37,6 +37,7 @@ export interface MoveRecord {
   updatedAt: number;
   importStarted?: boolean;
   role?: "source" | "destination";
+  backupPath?: string;
 }
 
 export interface MoveMark {
@@ -45,11 +46,14 @@ export interface MoveMark {
   at: number;
 }
 
-export interface IgnoredFingerprint {
+export interface SentFileRecord {
   path: string;
+  kind: "file" | "symlink";
   mode: number;
-  size: number;
-  sha256: string;
+  size?: number;
+  sha256?: string;
+  link?: string;
+  ignored: boolean;
 }
 
 export interface CheckoutFingerprint {
@@ -58,8 +62,6 @@ export interface CheckoutFingerprint {
   stagedTree: string;
   workTree: string;
   modes: Record<string, number>;
-  ignored: IgnoredFingerprint[];
-  ignoredSkipped: string[];
 }
 
 export interface DepartureRecord extends CheckoutFingerprint {
@@ -68,6 +70,7 @@ export interface DepartureRecord extends CheckoutFingerprint {
   repoRoot: string;
   sessionRelInRepo: string;
   createdAt: number;
+  sentFiles: SentFileRecord[];
 }
 
 export interface MovesFile {
@@ -188,24 +191,30 @@ function validDeparture(raw: unknown): DepartureRecord | null {
       if (typeof v === "number" && Number.isInteger(v) && v >= 0) modes[k] = v;
     }
   }
-  const ignored: IgnoredFingerprint[] = [];
-  if (Array.isArray(d.ignored)) {
-    for (const item of d.ignored) {
+  const sentFiles: SentFileRecord[] = [];
+  if (Array.isArray(d.sentFiles)) {
+    for (const item of d.sentFiles) {
       if (!item || typeof item !== "object") continue;
-      const i = item as Record<string, unknown>;
+      const f = item as Record<string, unknown>;
       if (
-        typeof i.path === "string" &&
-        typeof i.mode === "number" &&
-        typeof i.size === "number" &&
-        typeof i.sha256 === "string"
+        typeof f.path !== "string" ||
+        (f.kind !== "file" && f.kind !== "symlink") ||
+        typeof f.mode !== "number" ||
+        typeof f.ignored !== "boolean"
       ) {
-        ignored.push({ path: i.path, mode: i.mode, size: i.size, sha256: i.sha256 });
+        continue;
       }
+      sentFiles.push({
+        path: f.path,
+        kind: f.kind,
+        mode: f.mode,
+        ...(typeof f.size === "number" ? { size: f.size } : {}),
+        ...(typeof f.sha256 === "string" ? { sha256: f.sha256 } : {}),
+        ...(typeof f.link === "string" ? { link: f.link } : {}),
+        ignored: f.ignored,
+      });
     }
   }
-  const ignoredSkipped = Array.isArray(d.ignoredSkipped)
-    ? d.ignoredSkipped.filter((x): x is string => typeof x === "string")
-    : [];
   return {
     version: 1,
     sessionID: d.sessionID,
@@ -216,8 +225,7 @@ function validDeparture(raw: unknown): DepartureRecord | null {
     stagedTree: d.stagedTree,
     workTree: d.workTree,
     modes,
-    ignored,
-    ignoredSkipped,
+    sentFiles,
     createdAt: typeof d.createdAt === "number" ? d.createdAt : Date.now(),
   };
 }
@@ -250,6 +258,7 @@ function validMoveRecord(raw: unknown): MoveRecord | null {
     updatedAt: typeof m.updatedAt === "number" ? m.updatedAt : Date.now(),
     ...(m.importStarted === true ? { importStarted: true } : {}),
     ...(m.role === "source" || m.role === "destination" ? { role: m.role } : {}),
+    ...(typeof m.backupPath === "string" ? { backupPath: m.backupPath } : {}),
   };
 }
 

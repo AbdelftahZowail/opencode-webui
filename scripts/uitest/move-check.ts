@@ -22,6 +22,7 @@ import {
   readlinkSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -522,15 +523,25 @@ async function stopProxy(name: string): Promise<void> {
   await Promise.race([handle.proc.exited.catch(() => undefined), sleep(500)]);
 }
 
-async function restartProxy(handle: ProxyHandle): Promise<ProxyHandle> {
+async function restartProxy(
+  handle: ProxyHandle,
+  overrides?: Record<string, string | undefined>,
+): Promise<ProxyHandle> {
   await stopProxy(handle.name);
   const dir = join(SCRATCH, handle.name);
+  const env: Record<string, string> = { ...handle.env };
+  if (overrides) {
+    for (const [k, v] of Object.entries(overrides)) {
+      if (v === undefined) delete env[k];
+      else env[k] = v;
+    }
+  }
   const proc = Bun.spawn(["bun", "run", "server/index.ts"], {
     cwd: ROOT,
     stdio: ["ignore", "pipe", "pipe"],
-    env: handle.env,
+    env,
   });
-  const next: ProxyHandle = { ...handle, dir, proc, log: "" };
+  const next: ProxyHandle = { ...handle, dir, env, proc, log: "" };
   proxies.set(handle.name, next);
   void capture(proc.stdout, next);
   void capture(proc.stderr, next);
@@ -670,6 +681,7 @@ interface MoveRecordView {
   by: string;
   continue: boolean;
   cancelable?: boolean;
+  backupPath?: string;
 }
 
 async function listMoves(base: string): Promise<MoveRecordView[]> {
@@ -1439,6 +1451,416 @@ async function run(): Promise<void> {
         stagingLeftA.length === 0,
       `step=${back3Done?.step} err=${back3Done?.error ?? ""} status=${runGit(repoA3, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]).replace(/\n/g, " | ")} staging=${stagingLeftA.join(",")}`,
     );
+  }
+
+  // ---- Scenario 5c: path-scoped reuse never deletes user files ------------
+  {
+    const waitHook = (dir: string, phase: string): Promise<boolean> =>
+      pollUntil(() => existsSync(join(dir, `${phase}.ready`)), 8_000, 50);
+    const releaseHook = (dir: string, phase: string): void => {
+      writeFileSync(join(dir, `${phase}.release`), "go\n");
+    };
+    const waitOnline = (): Promise<boolean> =>
+      pollUntil(async () => {
+        const la = await machines(A.base);
+        const lb = await machines(B.base);
+        return (
+          !!la.machines.find((m) => m.id === idB && m.online === true) &&
+          !!lb.machines.find((m) => m.id === idA && m.online === true)
+        );
+      }, 20_000, 100);
+    const moveSession = async (
+      sourceBase: string,
+      sid: string,
+      to: string,
+    ): Promise<{ moveID: string; done: MoveRecordView | null }> => {
+      const r = await startMove(sourceBase, { sessionID: sid, to, continue: false, by: "user" });
+      const moveID = String(r.body.moveID ?? "");
+      const done = await waitStep(sourceBase, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+      return { moveID, done };
+    };
+    const crashProxy = async (h: ProxyHandle): Promise<void> => {
+      const pid = h.proc.pid;
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        /* gone */
+      }
+      await Promise.race([h.proc.exited.catch(() => undefined), sleep(2000)]);
+      proxies.delete(h.name);
+    };
+    const restartWithPeerEncryption = async (
+      h: ProxyHandle,
+      peerId: string,
+      encrypted: boolean,
+    ): Promise<ProxyHandle> => {
+      await stopProxy(h.name);
+      const raw = JSON.parse(readFileSync(h.stateFile, "utf8")) as {
+        peers?: Record<string, { encrypted?: boolean }>;
+      };
+      if (!raw.peers?.[peerId]) throw new Error(`peer ${peerId} missing from ${h.stateFile}`);
+      raw.peers[peerId]!.encrypted = encrypted;
+      writeFileSync(h.stateFile, JSON.stringify(raw, null, 2) + "\n", { mode: 0o600 });
+      return restartProxy(h);
+    };
+
+    // 5c-1: 3 MB ignored file, outside symlink, empty dir, full tree preserved.
+    {
+      const sid = "ses_reuse_safe_assets";
+      const repoA = join(A.home, "work", "reuse-safe");
+      const repoB = join(B.home, "work", "reuse-safe");
+      initRepo(repoA);
+      writeFileSync(join(repoA, ".gitignore"), ".env\nignored-*.bin\nescape-link\n");
+      writeFileSync(join(repoA, "tracked.txt"), "base\n");
+      const base = commitAll(repoA, "base");
+      cloneAtBase(repoB, repoA, base);
+      writeFileSync(join(repoA, "tracked.txt"), "dirty A\n");
+      writeFileSync(join(repoA, ".env"), "SAFE_ENV=A\n");
+      const bigBytes = patterned(3 * 1024 * 1024, 13);
+      writeFileSync(join(repoA, "ignored-3mb.bin"), bigBytes);
+      const outsideTarget = join(A.home, "work", "outside-target-safe.txt");
+      writeFileSync(outsideTarget, "outside stays\n");
+      symlinkSync("../outside-target-safe.txt", join(repoA, "escape-link"));
+      mkdirSync(join(repoA, "empty-dir", "nested-empty"), { recursive: true });
+      engA.createSession(sid, repoA);
+      engB.projects.add(repoB);
+      const first = await moveSession(A.base, sid, idB);
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      const bTreeBefore = hashTree(repoB, { excludeGit: true });
+      const back = await moveSession(B.base, sid, idA);
+      const loc = String((engA.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+      const afterTree = hashTree(repoA, { excludeGit: true });
+      check(
+        "reuse preserves a 3 MB ignored file skipped on transfer",
+        first.done?.step === "done" &&
+          back.done?.step === "done" &&
+          loc === repoA &&
+          existsSync(join(repoA, "ignored-3mb.bin")) &&
+          readFileSync(join(repoA, "ignored-3mb.bin")).equals(bigBytes),
+        `step=${back.done?.step} err=${back.done?.error ?? ""} loc=${loc} big=${existsSync(join(repoA, "ignored-3mb.bin"))}`,
+      );
+      let symlinkPreserved = false;
+      try {
+        symlinkPreserved =
+          lstatSync(join(repoA, "escape-link")).isSymbolicLink() &&
+          readlinkSync(join(repoA, "escape-link")) === "../outside-target-safe.txt" &&
+          readFileSync(outsideTarget, "utf8") === "outside stays\n";
+      } catch {
+        symlinkPreserved = false;
+      }
+      check(
+        "reuse preserves an outside-pointing symlink and its target",
+        symlinkPreserved,
+        `link=${existsSync(join(repoA, "escape-link"))} target=${readFileSync(outsideTarget, "utf8").trim()}`,
+      );
+      let emptyDirPreserved = false;
+      try {
+        emptyDirPreserved =
+          lstatSync(join(repoA, "empty-dir")).isDirectory() &&
+          lstatSync(join(repoA, "empty-dir", "nested-empty")).isDirectory() &&
+          readdirSync(join(repoA, "empty-dir")).length === 1 &&
+          readdirSync(join(repoA, "empty-dir", "nested-empty")).length === 0;
+      } catch {
+        emptyDirPreserved = false;
+      }
+      check(
+        "reuse preserves empty directories",
+        emptyDirPreserved,
+        `outer=${existsSync(join(repoA, "empty-dir"))} inner=${existsSync(join(repoA, "empty-dir", "nested-empty"))}`,
+      );
+      check(
+        "reuse safe assets: complete checkout tree hashes identical before/after move back",
+        mapsEqual(afterTree, beforeTree),
+        mapDiff(afterTree, beforeTree),
+      );
+      check(
+        "reuse safe assets: destination B worktree matches before (source untouched by move back)",
+        mapsEqual(hashTree(repoB, { excludeGit: true }), bTreeBefore),
+        mapDiff(hashTree(repoB, { excludeGit: true }), bTreeBefore),
+      );
+      // Backup retention and naming in move result.
+      const srcRec = (await listMoves(B.base)).find((m) => m.moveID === back.moveID);
+      const dstRec = (await listMoves(A.base)).find((m) => m.moveID === back.moveID);
+      const bp = srcRec?.backupPath ?? "";
+      let manifestOk = false;
+      try {
+        const m = JSON.parse(readFileSync(join(bp, "backup.json"), "utf8")) as {
+          createdAt?: number;
+          entries?: Array<{ backupFile?: string; sha256?: string }>;
+        };
+        manifestOk =
+          typeof m.createdAt === "number" &&
+          Date.now() - m.createdAt < 7 * 24 * 60 * 60 * 1000 &&
+          Array.isArray(m.entries) &&
+          m.entries.length > 0 &&
+          m.entries.every(
+            (e) =>
+              typeof e.backupFile === "string" &&
+              typeof e.sha256 === "string" &&
+              existsSync(join(bp, e.backupFile)) &&
+              sha256(readFileSync(join(bp, e.backupFile))) === e.sha256,
+          );
+      } catch {
+        manifestOk = false;
+      }
+      check(
+        "reuse backup: durable 7-day backup dir named in move result and hash-verified",
+        bp.includes(join("opencode-webui", "move-backups", back.moveID)) &&
+          existsSync(join(bp, "backup.json")) &&
+          srcRec?.backupPath === dstRec?.backupPath &&
+          manifestOk,
+        `src=${srcRec?.backupPath ?? ""} dst=${dstRec?.backupPath ?? ""} manifest=${manifestOk}`,
+      );
+    }
+
+    // 5c-2: .env on the way back over an unencrypted link must not delete A's .env.
+    {
+      const sid = "ses_reuse_unencrypted";
+      const repoA = join(A.home, "work", "reuse-unenc");
+      const repoB = join(B.home, "work", "reuse-unenc");
+      initRepo(repoA);
+      writeFileSync(join(repoA, ".gitignore"), ".env\nignored.log\n");
+      writeFileSync(join(repoA, "tracked.txt"), "base\n");
+      const base = commitAll(repoA, "base");
+      cloneAtBase(repoB, repoA, base);
+      writeFileSync(join(repoA, "tracked.txt"), "dirty unenc\n");
+      writeFileSync(join(repoA, ".env"), "ENV=A\n");
+      writeFileSync(join(repoA, "ignored.log"), "log A\n");
+      engA.createSession(sid, repoA);
+      engB.projects.add(repoB);
+      const first = await moveSession(A.base, sid, idB);
+      const bGotEnv = existsSync(join(repoB, ".env")) && readFileSync(join(repoB, ".env"), "utf8") === "ENV=A\n";
+      writeFileSync(join(repoB, ".env"), "ENV=B-not-sent-back\n");
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      B = await restartWithPeerEncryption(B, idA, false);
+      const online = await waitOnline();
+      const back = await moveSession(B.base, sid, idA);
+      const loc = String((engA.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+      const afterTree = hashTree(repoA, { excludeGit: true });
+      const destNote = (engA.synthetics.get(sid) ?? []).join("\n");
+      check(
+        "reuse unencrypted return: .env present on B but skipped back is not deleted on A",
+        first.done?.step === "done" &&
+          bGotEnv &&
+          online &&
+          back.done?.step === "done" &&
+          loc === repoA &&
+          existsSync(join(repoA, ".env")) &&
+          readFileSync(join(repoA, ".env"), "utf8") === "ENV=A\n" &&
+          mapsEqual(afterTree, beforeTree) &&
+          destNote.includes(".env") &&
+          destNote.includes("encrypted"),
+        `step=${back.done?.step} err=${back.done?.error ?? ""} loc=${loc} env=${existsSync(join(repoA, ".env")) ? readFileSync(join(repoA, ".env"), "utf8").trim() : "missing"} diff=${mapDiff(afterTree, beforeTree)}`,
+      );
+      B = await restartWithPeerEncryption(B, idA, true);
+      if (!(await waitOnline())) throw new Error("B/A did not reconnect after restoring encryption");
+    }
+
+    // 5c-3: nested git repository forces a separate worktree, original intact.
+    {
+      const sid = "ses_reuse_nestedrepo";
+      const repoA = join(A.home, "work", "reuse-nested");
+      const repoB = join(B.home, "work", "reuse-nested");
+      initRepo(repoA);
+      writeFileSync(join(repoA, "tracked.txt"), "base\n");
+      const base = commitAll(repoA, "base");
+      cloneAtBase(repoB, repoA, base);
+      writeFileSync(join(repoA, "tracked.txt"), "dirty nested parent\n");
+      const nested = join(repoA, "nested");
+      mkdirSync(nested, { recursive: true });
+      initRepo(nested, "https://example.test/org/nested.git");
+      writeFileSync(join(nested, "nested-file.txt"), "nested inner\n");
+      commitAll(nested, "nested base");
+      engA.createSession(sid, repoA);
+      engB.projects.add(repoB);
+      const first = await moveSession(A.base, sid, idB);
+      writeFileSync(join(repoB, "tracked.txt"), "B edits parent\n");
+      writeFileSync(join(repoB, "from-b.txt"), "B new file\n");
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      const back = await moveSession(B.base, sid, idA);
+      const loc = String((engA.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+      const afterTree = hashTree(repoA, { excludeGit: true });
+      check(
+        "reuse nested git repository: uses a separate worktree and preserves original repo tree",
+        first.done?.step === "done" &&
+          back.done?.step === "done" &&
+          loc !== repoA &&
+          loc.startsWith(join(A.home, "work", "reuse-nested-main-")) &&
+          existsSync(join(repoA, "nested", "nested-file.txt")) &&
+          readFileSync(join(repoA, "nested", "nested-file.txt"), "utf8") === "nested inner\n" &&
+          mapsEqual(afterTree, beforeTree) &&
+          readFileSync(join(loc, "tracked.txt"), "utf8") === "B edits parent\n" &&
+          readFileSync(join(loc, "from-b.txt"), "utf8") === "B new file\n",
+        `step=${back.done?.step} err=${back.done?.error ?? ""} loc=${loc} diff=${mapDiff(afterTree, beforeTree)}`,
+      );
+    }
+
+    // 5c-4: file created between backup check and write -> separate worktree, file kept.
+    {
+      const sid = "ses_reuse_created_late";
+      const repoA = join(A.home, "work", "reuse-late");
+      const repoB = join(B.home, "work", "reuse-late");
+      initRepo(repoA);
+      writeFileSync(join(repoA, "tracked.txt"), "base\n");
+      const base = commitAll(repoA, "base");
+      cloneAtBase(repoB, repoA, base);
+      writeFileSync(join(repoA, "tracked.txt"), "dirty late A\n");
+      engA.createSession(sid, repoA);
+      engB.projects.add(repoB);
+      const first = await moveSession(A.base, sid, idB);
+      writeFileSync(join(repoB, "tracked.txt"), "B late work\n");
+      writeFileSync(join(repoB, "from-b.txt"), "from B late\n");
+      const hookDir = mkdtempSync(join(SCRATCH, "hook-late-"));
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: hookDir });
+      if (!(await waitOnline())) throw new Error("A/B did not reconnect for late-file hook test");
+      const start = await startMove(B.base, { sessionID: sid, to: idA, continue: false, by: "user" });
+      const moveID = String(start.body.moveID ?? "");
+      const ready = await waitHook(hookDir, "after-backup");
+      let expectedTree = beforeTree;
+      if (ready) {
+        writeFileSync(join(repoA, "from-b.txt"), "user file during move\n");
+        expectedTree = hashTree(repoA, { excludeGit: true });
+        releaseHook(hookDir, "after-backup");
+      }
+      const done = await waitStep(B.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+      A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: undefined });
+      if (!(await waitOnline())) throw new Error("A/B did not reconnect after late-file hook test");
+      const loc = String((engA.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+      const afterTree = hashTree(repoA, { excludeGit: true });
+      check(
+        "reuse file created between check and write: falls back to worktree without overwriting it",
+        first.done?.step === "done" &&
+          ready &&
+          done?.step === "done" &&
+          loc !== repoA &&
+          loc.startsWith(join(A.home, "work", "reuse-late-main-")) &&
+          existsSync(join(repoA, "from-b.txt")) &&
+          readFileSync(join(repoA, "from-b.txt"), "utf8") === "user file during move\n" &&
+          mapsEqual(afterTree, expectedTree) &&
+          readFileSync(join(loc, "from-b.txt"), "utf8") === "from B late\n" &&
+          readFileSync(join(loc, "tracked.txt"), "utf8") === "B late work\n",
+        `ready=${ready} step=${done?.step} err=${done?.error ?? ""} loc=${loc} diff=${mapDiff(afterTree, expectedTree)}`,
+      );
+    }
+
+    // 5c-5: files deleted on the other machine are deleted here; unsent files stay.
+    {
+      const sid = "ses_reuse_deleted";
+      const repoA = join(A.home, "work", "reuse-deleted");
+      const repoB = join(B.home, "work", "reuse-deleted");
+      initRepo(repoA);
+      writeFileSync(join(repoA, ".gitignore"), "ignored.log\nignored-*.bin\n");
+      writeFileSync(join(repoA, "tracked.txt"), "base\n");
+      writeFileSync(join(repoA, "delete-me.txt"), "delete base\n");
+      const base = commitAll(repoA, "base");
+      cloneAtBase(repoB, repoA, base);
+      writeFileSync(join(repoA, "tracked.txt"), "dirty deleted case\n");
+      writeFileSync(join(repoA, "untracked-del.txt"), "delete untracked\n");
+      writeFileSync(join(repoA, "ignored.log"), "delete ignored\n");
+      writeFileSync(join(repoA, "ignored-3mb.bin"), patterned(3 * 1024 * 1024, 17));
+      engA.createSession(sid, repoA);
+      engB.projects.add(repoB);
+      const first = await moveSession(A.base, sid, idB);
+      rmSync(join(repoB, "delete-me.txt"));
+      rmSync(join(repoB, "untracked-del.txt"));
+      rmSync(join(repoB, "ignored.log"));
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      const expectedTree = { ...beforeTree };
+      delete expectedTree["delete-me.txt"];
+      delete expectedTree["untracked-del.txt"];
+      delete expectedTree["ignored.log"];
+      const back = await moveSession(B.base, sid, idA);
+      const afterTree = hashTree(repoA, { excludeGit: true });
+      check(
+        "reuse deletion on other machine: deletes sent files only, preserves unsent ignored file",
+        first.done?.step === "done" &&
+          back.done?.step === "done" &&
+          !existsSync(join(repoA, "delete-me.txt")) &&
+          !existsSync(join(repoA, "untracked-del.txt")) &&
+          !existsSync(join(repoA, "ignored.log")) &&
+          existsSync(join(repoA, "ignored-3mb.bin")) &&
+          mapsEqual(afterTree, expectedTree),
+        `step=${back.done?.step} err=${back.done?.error ?? ""} diff=${mapDiff(afterTree, expectedTree)}`,
+      );
+    }
+
+    // 5c-6: killed proxy at each reuse phase restores the checkout at next boot.
+    for (const phase of ["after-backup", "half-write", "before-commit"]) {
+      const sid = `ses_reuse_kill_${phase.replace(/-/g, "_")}`;
+      const repoA = join(A.home, "work", `reuse-kill-${phase}`);
+      const repoB = join(B.home, "work", `reuse-kill-${phase}`);
+      initRepo(repoA);
+      writeFileSync(join(repoA, ".gitignore"), ".env\nignored.log\nignored-*.bin\n");
+      writeFileSync(join(repoA, "tracked.txt"), "base\n");
+      writeFileSync(join(repoA, "staged.txt"), "base staged\n");
+      writeFileSync(join(repoA, "old.txt"), "old base\n");
+      const base = commitAll(repoA, "base");
+      cloneAtBase(repoB, repoA, base);
+      writeFileSync(join(repoA, "tracked.txt"), "dirty before kill\n");
+      writeFileSync(join(repoA, "staged.txt"), "staged before kill\n");
+      runGit(repoA, ["add", "staged.txt"]);
+      writeFileSync(join(repoA, "staged.txt"), "staged+work before kill\n");
+      writeFileSync(join(repoA, "untracked.txt"), "untracked before kill\n");
+      writeFileSync(join(repoA, ".env"), "ENV=KILL_A\n");
+      writeFileSync(join(repoA, "ignored.log"), "ignored kill A\n");
+      writeFileSync(join(repoA, "ignored-3mb.bin"), patterned(3 * 1024 * 1024, 19));
+      engA.createSession(sid, repoA);
+      engB.projects.add(repoB);
+      const first = await moveSession(A.base, sid, idB);
+      writeFileSync(join(repoB, "tracked.txt"), "B work after kill fixture\n");
+      writeFileSync(join(repoB, "staged.txt"), "B staged\n");
+      runGit(repoB, ["add", "staged.txt"]);
+      writeFileSync(join(repoB, "staged.txt"), "B staged+work\n");
+      writeFileSync(join(repoB, "from-b-kill.txt"), "from B kill\n");
+      rmSync(join(repoB, "old.txt"));
+      writeFileSync(join(repoB, ".env"), "ENV=KILL_B\n");
+      writeFileSync(join(repoB, "ignored.log"), "ignored kill B\n");
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      const beforeStatus = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+      const beforeHead = runGit(repoA, ["rev-parse", "HEAD"]);
+      const beforeBranch = runGit(repoA, ["symbolic-ref", "--short", "HEAD"]);
+      const beforeStaged = runGit(repoA, ["show", ":staged.txt"]);
+
+      const hookDir = mkdtempSync(join(SCRATCH, `hook-kill-${phase}-`));
+      A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: hookDir });
+      if (!(await waitOnline())) throw new Error(`A/B did not reconnect for kill test ${phase}`);
+      if (phase === "half-write" || phase === "before-commit") releaseHook(hookDir, "after-backup");
+      if (phase === "before-commit") releaseHook(hookDir, "half-write");
+      const start = await startMove(B.base, { sessionID: sid, to: idA, continue: false, by: "user" });
+      const moveID = String(start.body.moveID ?? "");
+      const ready = await waitHook(hookDir, phase);
+      let killed = false;
+      if (ready) {
+        await crashProxy(A);
+        killed = true;
+        A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: undefined });
+        if (!(await waitOnline())) throw new Error(`A/B did not reconnect after kill restore ${phase}`);
+      } else {
+        A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: undefined });
+        if (!(await waitOnline())) throw new Error(`A/B did not reconnect without hook ${phase}`);
+      }
+      await waitStep(B.base, moveID, (m) => m.step === "done" || m.step === "failed", 15_000);
+      const afterTree = hashTree(repoA, { excludeGit: true });
+      const afterStatus = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+      const afterHead = runGit(repoA, ["rev-parse", "HEAD"]);
+      const afterBranch = runGit(repoA, ["symbolic-ref", "--short", "HEAD"]);
+      const afterStaged = runGit(repoA, ["show", ":staged.txt"]);
+      const backupFile = join(A.env.XDG_STATE_HOME!, "opencode-webui", "move-backups", moveID, "backup.json");
+      check(
+        `reuse kill at ${phase}: next start restores full checkout tree, refs, index and keeps backup`,
+        first.done?.step === "done" &&
+          ready &&
+          killed &&
+          mapsEqual(afterTree, beforeTree) &&
+          afterStatus === beforeStatus &&
+          afterHead === beforeHead &&
+          afterBranch === beforeBranch &&
+          afterStaged === beforeStaged &&
+          existsSync(backupFile),
+        `ready=${ready} killed=${killed} first=${first.done?.step}/${first.done?.error ?? ""} hookFiles=${existsSync(hookDir) ? readdirSync(hookDir).join(",") : "none"} diff=${mapDiff(afterTree, beforeTree)} status=${afterStatus.replace(/\n/g, " | ")} head=${afterHead === beforeHead} branch=${afterBranch === beforeBranch} staged=${afterStaged === beforeStaged} backup=${existsSync(backupFile)}`,
+      );
+    }
   }
 
   // ---- Scenario 6: waiting, cancel, cancel-after-import-begins ------------

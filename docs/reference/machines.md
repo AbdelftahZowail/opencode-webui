@@ -217,7 +217,8 @@ existing target directory is given a suffixed name instead.
 - `GET /api/webui/machines/moves` → `{ moves: [...] }` — recent moves (newest
   first, up to 50) with `moveID`, `sessionID`, `from`, `to`, `fromName`,
   `toName`, `step`, `progress`, `error?`, `by`, `continue`, `instruction?`,
-  `startedAt`, `updatedAt`, `cancelable`, `role?`.
+  `startedAt`, `updatedAt`, `cancelable`, `role?`, and `backupPath?` when a
+  move-back reused a checkout in place (the durable backup directory).
 - `POST /api/webui/machines/moves/<moveID>/cancel` → `{ ok, canceling, moveID }`.
   Allowed through `waiting`, `preflight`, `files`, and before the destination
   import begins; once import has started it returns 409. Cancelling cleans up
@@ -255,7 +256,10 @@ destination engine reachable, disk space) → `files` → `session` → `mark` �
 fully usable and unmarked and removes only what this move created on the
 destination (new worktrees/new repos/non-git directories, imported sessions
 and restored older copies, marks and notes on temporary destination records,
-staging files). Protocol version is `1`.
+staging files). An in-place reuse rolls back from its path-scoped backup
+manifest instead of clearing the checkout, and an interrupted reuse is
+restored from that manifest on the next proxy start; the backup directory
+itself is retained for 7 days. Protocol version is `1`.
 
 ### Files
 
@@ -279,15 +283,38 @@ When the session directory is inside a git repository:
   or diverged. Uncommitted changes are restored as uncommitted (index set to
   the staged tree, working tree patched, exact file modes restored).
 - When moving back, the source machine records a departure fingerprint of the
-  checkout the session sent (HEAD, branch, staged tree, working-tree tree,
-  every tracked/untracked file mode, and the ignored-file fingerprint). If the
-  destination checkout still matches that fingerprint, it is reused and
-  updated in place instead of creating another worktree; the match is checked
-  again at apply time before any mutation. A changed HEAD/branch/staged
-  index/content/mode/ignored file falls back to a separate worktree and leaves
-  the destination checkout untouched. Reuse backs up the checkout and original
-  index first, so a failure after apply rolls the repository and worktree back
-  byte-for-byte.
+  checkout the session sent: HEAD, branch, staged tree, working-tree tree,
+  every tracked/untracked file mode, and the exact list of files actually sent
+  (regular files and symlinks, plus ignored files only when they were sent). If
+  the destination checkout still matches that fingerprint, has no submodules or
+  nested git repositories, and no returning file would overwrite a path that
+  was not sent, it is reused and updated in place instead of creating another
+  worktree. A changed HEAD/branch/staged index/content/mode/file not in the
+  returning snapshot falls back to a separate worktree and leaves the
+  destination checkout untouched.
+- In-place reuse is path-scoped and never clears the directory. It touches only
+  paths the session sent when it left or that the returning snapshot contains.
+  A path is deleted only when it was sent, is absent from the returning
+  snapshot because the other machine deleted it (not merely skipped on the way
+  back: present ignored files that were not transferred back are reported via
+  `ignoredPresent`), and still has the recorded content. Unsupported or unsent
+  entries — ignored files over the size/total limit or skipped on an
+  unencrypted return link, symlinks that escape, empty directories, nested
+  repository and submodule contents — are left alone.
+- Before changing anything, reuse writes a durable backup under
+  `$XDG_STATE_HOME/opencode-webui/move-backups/<moveID>/` (0700 directory with
+  `backup.json`, hash-verified copies of every file/symlink about to be
+  replaced or deleted, and the original index). It then re-verifies the
+  checkout directly and verifies every backup hash again before the first
+  mutation. Each replacement or deletion is checked against its backup entry;
+  if a file appeared or changed in the meantime, reuse falls back to a separate
+  worktree without overwriting it. The backup is kept for 7 days and its path
+  is returned on the move record (`backupPath`), rather than deleted on success.
+  If the proxy is killed after the backup, halfway through writing, or before
+  committing refs/index, the next start restores the backed-up files/symlinks,
+  removes only paths this reuse created, restores the original index and
+  HEAD/branch, cleans staging, and marks the interrupted move failed. A later
+  failure (for example session import) rolls back from the same manifest.
 - Submodules and Git LFS objects are detected and reported as not moved.
 - Ignored files (`.env*` and other ignored files, each up to 1 MB and 20 MB in
   total) are included only over a link marked encrypted; dependency/build/cache

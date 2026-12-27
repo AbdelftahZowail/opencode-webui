@@ -4,7 +4,7 @@
  * local agent bridge used by the managed engine plugin.
  */
 
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
   copyFileSync,
@@ -14,9 +14,13 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
+  renameSync,
   rmdirSync,
   rmSync,
   statfsSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { open } from "node:fs/promises";
@@ -46,6 +50,7 @@ import {
 } from "./moveNotes";
 import {
   applyPatchToWorktree,
+  buildDepartureRecord,
   buildGitSnapshot,
   chooseNewBranchName,
   chooseWorktreePath,
@@ -53,14 +58,17 @@ import {
   collectIgnoredFiles,
   deleteTempRef,
   fetchBundleToTempRef,
-  fingerprintCheckout,
   generateUncommittedPatch,
   gitHeadExists,
   gitIndexPath,
   gitIsAncestor,
+  gitListTreeEntries,
   gitObjectExists,
+  gitReadBlob,
   gitRepoRoot,
   gitRun,
+  hasUnsupportedReuseCheckout,
+  verifySentFileRecord,
   initRepoFromBundle,
   inspectBranchRef,
   inspectDestinationRepo,
@@ -83,6 +91,7 @@ import {
   type MoveRecord,
   type MoveStep,
   type MovesFile,
+  type SentFileRecord,
 } from "./moveState";
 
 
@@ -119,9 +128,7 @@ interface Journal {
   ff?: { repoRoot: string; originalHead: string; originalBranch: string | null; addedPaths: string[] };
   reuse?: {
     repoRoot: string;
-    backupTar: string;
-    backupIndex: string | null;
-    indexExisted: boolean;
+    backupDir: string;
     depHead: string;
     depBranch: string | null;
     branchChange?: { branch: string; existed: boolean; oldHead: string | null };
@@ -179,6 +186,35 @@ interface IncomingRecord {
   plan: IncomingPlan;
   knownShas: string[];
   journal: Journal;
+  backupPath?: string;
+}
+
+export interface ReuseBackupEntry {
+  path: string;
+  kind: "file" | "symlink";
+  mode: number;
+  size?: number;
+  sha256: string;
+  link?: string;
+  backupFile: string;
+}
+
+export interface ReuseBackupManifest {
+  version: 1;
+  moveID: string;
+  sessionID: string;
+  repoRoot: string;
+  createdAt: number;
+  depHead: string;
+  depBranch: string | null;
+  branchChange?: { branch: string; existed: boolean; oldHead: string | null };
+  indexPath: string;
+  indexExisted: boolean;
+  indexBackup: string | null;
+  indexMode?: number;
+  entries: ReuseBackupEntry[];
+  createdPaths: string[];
+  createdDirs: string[];
 }
 
 interface ActiveMove {
@@ -665,23 +701,27 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const snapshot = await buildGitSnapshot(gitInfo.repoRoot, tempDir, knownShas);
         checkCancel(active);
         const ignored = await collectIgnoredFiles(gitInfo.repoRoot, encrypted);
-        // Record what this checkout looked like when the session left, so a
-        // later move back can reuse the directory only if it is still identical.
+        const ignoredSent = ignored.entries.map((e) => e.name.replace(/\\/g, "/"));
+        const ignoredPresent = [...new Set([...ignoredSent, ...ignored.skipped.map((sk) => sk.path.replace(/\\/g, "/"))])];
+        let modesMap: Record<string, number> = { ...snapshot.workModes };
+        // Record what this checkout sent when the session left: HEAD/branch,
+        // trees, full modes and the exact file list (ignored included only
+        // when actually sent), so a move back can reuse it safely or fall back.
         try {
-          const fingerprint = await fingerprintCheckout(gitInfo.repoRoot, {
-            head: snapshot.sourceHead,
-            branch: snapshot.sourceBranch,
-            stagedTree: snapshot.stagedTree,
-            workTree: snapshot.workTree,
-          });
-          departures[rec.sessionID] = {
-            version: 1,
-            sessionID: rec.sessionID,
-            repoRoot: gitInfo.repoRoot,
-            sessionRelInRepo: gitInfo.sessionRelInRepo,
-            createdAt: Date.now(),
-            ...fingerprint,
-          };
+          const departure = await buildDepartureRecord(
+            gitInfo.repoRoot,
+            rec.sessionID,
+            gitInfo.sessionRelInRepo,
+            {
+              head: snapshot.sourceHead,
+              branch: snapshot.sourceBranch,
+              stagedTree: snapshot.stagedTree,
+              workTree: snapshot.workTree,
+            },
+            ignored.entries,
+          );
+          departures[rec.sessionID] = departure;
+          modesMap = departure.modes;
           saveMoves();
         } catch (err) {
           console.error("[webui] move departure fingerprint:", err instanceof Error ? err.message : String(err));
@@ -692,9 +732,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
           await writeTarFile(ignoredTarPath, ignored.entries);
         }
         await uploadStage(active, rec.to, rec.moveID, "repo.bundle", snapshot.bundlePath);
-        if (Object.keys(snapshot.workModes).length > 0) {
+        if (Object.keys(modesMap).length > 0) {
           const modesPath = join(tempDir, "modes.json");
-          writeFileSync(modesPath, JSON.stringify(snapshot.workModes), { mode: 0o600 });
+          writeFileSync(modesPath, JSON.stringify(modesMap), { mode: 0o600 });
           await uploadStage(active, rec.to, rec.moveID, "modes.json", modesPath);
         }
         if (ignoredTarPath) await uploadStage(active, rec.to, rec.moveID, "ignored.tar", ignoredTarPath);
@@ -708,11 +748,16 @@ export function createMoves(deps: MoveDeps): MovesManager {
             stagedTree: snapshot.stagedTree,
             stagedCommit: snapshot.stagedCommit,
             hasIgnored: ignoredTarPath !== null,
+            ignoredSent,
+            ignoredPresent,
           },
         });
         if (!applyRes.ok) throw new Error(applyRes.error || "destination could not restore files");
         if (typeof applyRes.body.targetSessionDir === "string" && applyRes.body.targetSessionDir.startsWith("/")) {
           plan.targetSessionDir = applyRes.body.targetSessionDir;
+        }
+        if (typeof applyRes.body.backupPath === "string") {
+          updateMove(rec, { backupPath: applyRes.body.backupPath }, false);
         }
         const transferred = [
           `git repository ${gitInfo.repoRelHome || "."} (${snapshot.sourceBranch ?? "detached"} at ${snapshot.sourceHead.slice(0, 12)})`,
@@ -1196,6 +1241,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           strategy !== "ff" &&
           !!departure &&
           resolve(departure.repoRoot) === resolve(repoRoot) &&
+          !(await hasUnsupportedReuseCheckout(repoRoot)) &&
           (await checkoutMatchesDeparture(repoRoot, departure));
         if (strategy === "ff") {
           if (!inspection.clean || inspection.branch !== sourceBranch || (expectedHead && inspection.head !== expectedHead)) {
@@ -1461,44 +1507,732 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return Response.json({ ok: true, bytes: total });
   }
 
-  const GIT_SKIP_DIRS = new Set([".git", ...SKIP_DIRS]);
+  const REUSE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
-  function clearWorktreeExceptSkipped(root: string): void {
-    const base = resolve(root);
-    const walk = (dir: string, isRoot: boolean): void => {
-      let list;
+  class ReuseConflictError extends Error {}
+
+  function moveBackupsRoot(): string {
+    return join(dirname(movesFilePath(deps.sandbox, deps.port)), "move-backups");
+  }
+
+  function sha256Data(data: Uint8Array | string): string {
+    return createHash("sha256").update(data).digest("hex");
+  }
+
+  function sha256FileSync(abs: string): string {
+    return sha256Data(readFileSync(abs));
+  }
+
+  function gitSync(args: string[], cwd: string): { code: number; stderr: string } {
+    const res = Bun.spawnSync(["git", "-c", "core.hooksPath=/dev/null", ...args], {
+      cwd,
+      env: {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_OPTIONAL_LOCKS: "0",
+        LC_ALL: "C",
+        GIT_CONFIG_NOSYSTEM: "0",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return {
+      code: typeof res.exitCode === "number" ? res.exitCode : 1,
+      stderr: new TextDecoder().decode(res.stderr),
+    };
+  }
+
+  function pruneMoveBackups(): void {
+    const root = moveBackupsRoot();
+    if (!existsSync(root)) return;
+    let names: string[];
+    try {
+      names = readdirSync(root);
+    } catch {
+      return;
+    }
+    const cutoff = Date.now() - REUSE_RETENTION_MS;
+    for (const name of names) {
+      const dir = join(root, name);
+      let created: number | null = null;
       try {
-        list = readdirSync(dir, { withFileTypes: true });
+        const raw = JSON.parse(readFileSync(join(dir, "backup.json"), "utf8")) as Record<string, unknown>;
+        if (typeof raw.createdAt === "number" && Number.isFinite(raw.createdAt)) created = raw.createdAt;
       } catch {
-        return;
+        /* fall back to directory mtime */
       }
-      for (const ent of list) {
-        if (isRoot && ent.name === ".git") continue;
-        const abs = join(dir, ent.name);
-        let st;
+      if (created === null) {
         try {
-          st = lstatSync(abs);
+          created = lstatSync(dir).mtimeMs;
         } catch {
           continue;
         }
-        if (st.isDirectory()) {
-          if (GIT_SKIP_DIRS.has(ent.name)) continue;
-          walk(abs, false);
-          try {
-            rmdirSync(abs);
-          } catch {
-            /* non-empty (e.g. a skipped dir or concurrent file) */
-          }
-        } else {
-          try {
-            rmSync(abs, { force: true });
-          } catch {
-            /* best effort */
-          }
+      }
+      if (created < cutoff) {
+        try {
+          rmSync(dir, { recursive: true, force: true });
+        } catch {
+          /* best effort */
         }
       }
+    }
+  }
+
+  async function reuseHook(phase: string): Promise<void> {
+    const dir = process.env.WEBUI_MOVE_REUSE_HOOK_DIR;
+    if (!dir) return;
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(dir, `${phase}.ready`), `${Date.now()}\n`, { mode: 0o600 });
+    } catch {
+      /* hook is test-only best effort */
+    }
+    const release = join(dir, `${phase}.release`);
+    const started = Date.now();
+    while (!existsSync(release)) {
+      if (Date.now() - started > 120_000) throw new Error(`reuse hook ${phase} timed out waiting for release`);
+      await new Promise<void>((res) => setTimeout(res, 25));
+    }
+  }
+
+  interface ReuseWorkItem {
+    path: string;
+    kind: "file" | "symlink";
+    gitMode: string;
+    sha: string;
+  }
+
+  interface ReuseIgnoredItem {
+    path: string;
+    srcAbs: string;
+    kind: "file" | "symlink";
+    mode: number;
+    link?: string;
+  }
+
+  interface ReuseDeletionItem {
+    path: string;
+    rec: SentFileRecord;
+  }
+
+  interface ReusePlan {
+    work: ReuseWorkItem[];
+    ignored: ReuseIgnoredItem[];
+    deletions: ReuseDeletionItem[];
+    returning: Set<string>;
+    extractDir: string | null;
+    workModes: Record<string, number>;
+  }
+
+  async function buildReusePlan(
+    repoRoot: string,
+    dep: DepartureRecord,
+    workCommit: string,
+    stageDir: string,
+    ignoredPresent: string[],
+  ): Promise<ReusePlan> {
+    const returning = new Set<string>();
+    const work: ReuseWorkItem[] = [];
+    const entries = await gitListTreeEntries(repoRoot, workCommit);
+    for (const ent of entries) {
+      if (ent.type !== "blob" || ent.mode === "160000") {
+        throw new ReuseConflictError(`returning snapshot contains unsupported entry ${ent.path}`);
+      }
+      if (ent.mode !== "100644" && ent.mode !== "100755" && ent.mode !== "120000") {
+        throw new ReuseConflictError(`returning snapshot has unsupported mode ${ent.mode} for ${ent.path}`);
+      }
+      const norm = safeRelativePath(ent.path);
+      if (!norm || norm !== ent.path || norm === ".git" || norm.startsWith(".git/")) {
+        throw new ReuseConflictError(`unsafe returning path ${ent.path.slice(0, 80)}`);
+      }
+      if (returning.has(norm)) throw new ReuseConflictError(`duplicate returning path ${norm}`);
+      returning.add(norm);
+      work.push({
+        path: norm,
+        kind: ent.mode === "120000" ? "symlink" : "file",
+        gitMode: ent.mode,
+        sha: ent.sha,
+      });
+    }
+
+    let extractDir: string | null = null;
+    const ignored: ReuseIgnoredItem[] = [];
+    if (stageHasIgnored(stageDir)) {
+      extractDir = mkdtempSync(join(stageDir, "reuse-ignored-"));
+      await extractTarSafely(join(stageDir, "ignored.tar"), extractDir);
+      const found: Array<{ path: string; abs: string; kind: "file" | "symlink"; mode: number; link?: string }> = [];
+      const visit = (dirRel: string, dirAbs: string): void => {
+        let names: string[];
+        try {
+          names = readdirSync(dirAbs).sort();
+        } catch {
+          throw new Error(`could not read extracted ignored files at ${dirRel || "."}`);
+        }
+        for (const name of names) {
+          const abs = join(dirAbs, name);
+          const rel = dirRel === "" ? name : `${dirRel}/${name}`;
+          const st = lstatSync(abs);
+          if (st.isDirectory()) {
+            visit(rel, abs);
+          } else if (st.isFile()) {
+            found.push({ path: rel, abs, kind: "file", mode: st.mode & 0o7777 });
+          } else if (st.isSymbolicLink()) {
+            found.push({ path: rel, abs, kind: "symlink", mode: st.mode & 0o7777, link: readlinkSync(abs) });
+          } else {
+            throw new Error(`unsupported extracted ignored entry ${rel}`);
+          }
+        }
+      };
+      visit("", extractDir);
+      for (const item of found) {
+        const norm = safeRelativePath(item.path);
+        if (!norm || norm !== item.path || norm === ".git" || norm.startsWith(".git/")) {
+          throw new ReuseConflictError(`unsafe returning ignored path ${item.path.slice(0, 80)}`);
+        }
+        if (returning.has(norm)) throw new ReuseConflictError(`returning snapshot repeats path ${norm}`);
+        returning.add(norm);
+        ignored.push({
+          path: norm,
+          srcAbs: item.abs,
+          kind: item.kind,
+          mode: item.mode,
+          ...(item.link !== undefined ? { link: item.link } : {}),
+        });
+      }
+    }
+
+    const ignoredPresentSet = new Set(ignoredPresent);
+    const deletions: ReuseDeletionItem[] = [];
+    for (const rec of dep.sentFiles) {
+      const norm = safeRelativePath(rec.path);
+      if (!norm || norm !== rec.path) throw new ReuseConflictError(`unsafe sent path ${rec.path.slice(0, 80)}`);
+      if (returning.has(norm)) continue;
+      if (rec.ignored && ignoredPresentSet.has(norm)) continue;
+      deletions.push({ path: norm, rec });
+    }
+
+    const workModes: Record<string, number> = {};
+    const modesPath = join(stageDir, "modes.json");
+    if (existsSync(modesPath)) {
+      let raw: unknown;
+      try {
+        raw = JSON.parse(readFileSync(modesPath, "utf8"));
+      } catch {
+        throw new Error("invalid worktree modes file");
+      }
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid worktree modes file");
+      for (const [relRaw, modeRaw] of Object.entries(raw as Record<string, unknown>)) {
+        const rel = safeRelativePath(relRaw);
+        if (!rel || typeof modeRaw !== "number" || !Number.isInteger(modeRaw) || modeRaw < 0 || modeRaw > 0o777) continue;
+        workModes[rel] = modeRaw;
+      }
+    }
+
+    return { work, ignored, deletions, returning, extractDir, workModes };
+  }
+
+  function checkReuseParentChain(repoRoot: string, rel: string): void {
+    const parts = rel.split("/");
+    let cur = repoRoot;
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = join(cur, parts[i]!);
+      let st;
+      try {
+        st = lstatSync(cur);
+      } catch {
+        return;
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new ReuseConflictError(`parent of returning path ${rel} is not a directory`);
+      }
+    }
+  }
+
+  function validateReusePlan(repoRoot: string, dep: DepartureRecord, plan: ReusePlan): void {
+    const sentByPath = new Map(dep.sentFiles.map((r) => [r.path, r]));
+    for (const rel of [...plan.returning].sort()) {
+      const abs = resolve(repoRoot, rel);
+      if (!isInside(repoRoot, abs) || abs === repoRoot) throw new ReuseConflictError(`returning path escapes repository: ${rel}`);
+      checkReuseParentChain(repoRoot, rel);
+      let st;
+      try {
+        st = lstatSync(abs);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory() || (!st.isFile() && !st.isSymbolicLink())) {
+        throw new ReuseConflictError(`returning file ${rel} collides with a non-file entry`);
+      }
+      const rec = sentByPath.get(rel);
+      if (!rec) throw new ReuseConflictError(`returning file ${rel} would overwrite a path that was not sent`);
+      if (!verifySentFileRecord(repoRoot, rec)) throw new ReuseConflictError(`sent file ${rel} changed before reuse`);
+    }
+    for (const del of plan.deletions) {
+      const rec = sentByPath.get(del.path);
+      if (!rec || !verifySentFileRecord(repoRoot, rec)) {
+        throw new ReuseConflictError(`sent file ${del.path} changed before deletion`);
+      }
+    }
+  }
+
+  function targetMatchesBackupEntry(repoRoot: string, entry: ReuseBackupEntry): boolean {
+    const abs = resolve(repoRoot, entry.path);
+    if (!isInside(repoRoot, abs) || abs === repoRoot) return false;
+    let st;
+    try {
+      st = lstatSync(abs);
+    } catch {
+      return false;
+    }
+    if ((st.mode & 0o7777) !== entry.mode) return false;
+    if (entry.kind === "file") {
+      if (!st.isFile()) return false;
+      if (entry.size !== undefined && st.size !== entry.size) return false;
+      try {
+        return sha256FileSync(abs) === entry.sha256;
+      } catch {
+        return false;
+      }
+    }
+    if (!st.isSymbolicLink()) return false;
+    try {
+      return readlinkSync(abs) === entry.link;
+    } catch {
+      return false;
+    }
+  }
+
+  function verifyReuseManifestBackup(backupDir: string, manifest: ReuseBackupManifest): void {
+    for (const entry of manifest.entries) {
+      const backupAbs = join(backupDir, entry.backupFile);
+      if (!existsSync(backupAbs)) throw new Error(`reuse backup file missing for ${entry.path}`);
+      const st = lstatSync(backupAbs);
+      if (!st.isFile()) throw new Error(`reuse backup is not a file for ${entry.path}`);
+      const actual = sha256FileSync(backupAbs);
+      if (actual !== entry.sha256) throw new Error(`reuse backup hash mismatch for ${entry.path}`);
+      if (entry.kind === "symlink") {
+        const raw = readFileSync(backupAbs, "utf8");
+        if (raw !== (entry.link ?? "")) throw new Error(`reuse symlink backup mismatch for ${entry.path}`);
+      }
+    }
+    if (manifest.indexExisted && manifest.indexBackup) {
+      const idxBackup = join(backupDir, manifest.indexBackup);
+      if (!existsSync(idxBackup)) throw new Error("reuse index backup is missing");
+    }
+  }
+
+  async function createReuseBackup(
+    repoRoot: string,
+    dep: DepartureRecord,
+    sessionID: string,
+    moveID: string,
+    plan: ReusePlan,
+    branchChange: { branch: string; existed: boolean; oldHead: string | null } | undefined,
+  ): Promise<{ backupDir: string; manifest: ReuseBackupManifest }> {
+    const root = moveBackupsRoot();
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(root, 0o700);
+    } catch {
+      /* best effort */
+    }
+    const backupDir = join(root, moveID);
+    if (existsSync(backupDir)) throw new Error(`reuse backup directory already exists for ${moveID}`);
+    mkdirSync(backupDir, { mode: 0o700 });
+    const filesDir = join(backupDir, "files");
+    mkdirSync(filesDir, { mode: 0o700 });
+
+    const sentByPath = new Map(dep.sentFiles.map((r) => [r.path, r]));
+    const existingPaths = new Set<string>();
+    const createdPaths: string[] = [];
+    for (const rel of [...plan.returning].sort()) {
+      const abs = resolve(repoRoot, rel);
+      let exists = false;
+      try {
+        lstatSync(abs);
+        exists = true;
+      } catch {
+        exists = false;
+      }
+      if (exists) existingPaths.add(rel);
+      else createdPaths.push(rel);
+    }
+    for (const del of plan.deletions) existingPaths.add(del.path);
+
+    const missingDirs = new Set<string>();
+    for (const rel of plan.returning) {
+      const parts = rel.split("/");
+      for (let i = 0; i < parts.length - 1; i++) {
+        const prefix = parts.slice(0, i + 1).join("/");
+        if (!pathExists(join(repoRoot, prefix))) missingDirs.add(prefix);
+      }
+    }
+    const createdDirs = [...missingDirs].sort(
+      (a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b),
+    );
+
+    const entries: ReuseBackupEntry[] = [];
+    let counter = 0;
+    for (const rel of [...existingPaths].sort()) {
+      const abs = resolve(repoRoot, rel);
+      if (!isInside(repoRoot, abs) || abs === repoRoot) throw new ReuseConflictError(`backup path escapes repository: ${rel}`);
+      const rec = sentByPath.get(rel);
+      if (!rec) throw new ReuseConflictError(`refusing to back up unsent path ${rel}`);
+      let st;
+      try {
+        st = lstatSync(abs);
+      } catch {
+        throw new ReuseConflictError(`path disappeared before backup: ${rel}`);
+      }
+      const mode = st.mode & 0o7777;
+      counter++;
+      const backupFile = `files/${counter}`;
+      const destBackup = join(backupDir, backupFile);
+      if (st.isFile()) {
+        const digest = sha256FileSync(abs);
+        if (rec.kind !== "file" || (rec.sha256 !== undefined && rec.sha256 !== digest)) {
+          throw new ReuseConflictError(`sent file ${rel} does not match recorded content before backup`);
+        }
+        copyFileSync(abs, destBackup);
+        chmodSync(destBackup, 0o600);
+        const copied = sha256FileSync(destBackup);
+        if (copied !== digest) throw new Error(`reuse backup verification failed for ${rel}`);
+        entries.push({ path: rel, kind: "file", mode, size: st.size, sha256: digest, backupFile });
+      } else if (st.isSymbolicLink()) {
+        const link = readlinkSync(abs);
+        if (rec.kind !== "symlink" || (rec.link !== undefined && rec.link !== link)) {
+          throw new ReuseConflictError(`sent symlink ${rel} does not match recorded target before backup`);
+        }
+        writeFileSync(destBackup, link, { mode: 0o600 });
+        chmodSync(destBackup, 0o600);
+        if (readFileSync(destBackup, "utf8") !== link) throw new Error(`reuse symlink backup verification failed for ${rel}`);
+        entries.push({ path: rel, kind: "symlink", mode, sha256: sha256Data(link), link, backupFile });
+      } else {
+        throw new ReuseConflictError(`unsupported entry type at ${rel}`);
+      }
+    }
+
+    const indexPath = await gitIndexPath(repoRoot);
+    const indexExisted = existsSync(indexPath);
+    let indexBackup: string | null = null;
+    let indexMode: number | undefined;
+    if (indexExisted) {
+      const idxStat = lstatSync(indexPath);
+      indexMode = idxStat.mode & 0o7777;
+      indexBackup = "index.bak";
+      const dst = join(backupDir, indexBackup);
+      copyFileSync(indexPath, dst);
+      chmodSync(dst, 0o600);
+      if (sha256FileSync(indexPath) !== sha256FileSync(dst)) throw new Error("reuse index backup verification failed");
+    }
+
+    const manifest: ReuseBackupManifest = {
+      version: 1,
+      moveID,
+      sessionID,
+      repoRoot,
+      createdAt: Date.now(),
+      depHead: dep.head,
+      depBranch: dep.branch,
+      ...(branchChange ? { branchChange } : {}),
+      indexPath,
+      indexExisted,
+      indexBackup,
+      ...(indexMode !== undefined ? { indexMode } : {}),
+      entries,
+      createdPaths,
+      createdDirs,
     };
-    walk(base, true);
+    const manifestTmp = join(backupDir, `backup.json.${process.pid}.tmp`);
+    writeFileSync(manifestTmp, JSON.stringify(manifest, null, 2) + "\n", { mode: 0o600 });
+    renameSync(manifestTmp, join(backupDir, "backup.json"));
+    try {
+      chmodSync(backupDir, 0o700);
+    } catch {
+      /* best effort */
+    }
+    verifyReuseManifestBackup(backupDir, manifest);
+    return { backupDir, manifest };
+  }
+
+  async function verifyReusePlanAfterBackup(
+    repoRoot: string,
+    dep: DepartureRecord,
+    plan: ReusePlan,
+    backupDir: string,
+    manifest: ReuseBackupManifest,
+  ): Promise<void> {
+    verifyReuseManifestBackup(backupDir, manifest);
+    if (!(await checkoutMatchesDeparture(repoRoot, dep))) {
+      throw new ReuseConflictError("checkout changed after reuse backup was taken");
+    }
+    if (await hasUnsupportedReuseCheckout(repoRoot)) {
+      throw new ReuseConflictError("checkout gained a submodule or nested repository after reuse backup");
+    }
+    const entriesByPath = new Map(manifest.entries.map((e) => [e.path, e]));
+    const sentByPath = new Map(dep.sentFiles.map((r) => [r.path, r]));
+    for (const entry of manifest.entries) {
+      if (!targetMatchesBackupEntry(repoRoot, entry)) {
+        throw new ReuseConflictError(`file ${entry.path} changed after reuse backup was taken`);
+      }
+      const rec = sentByPath.get(entry.path);
+      if (!rec || !verifySentFileRecord(repoRoot, rec)) {
+        throw new ReuseConflictError(`sent file ${entry.path} no longer matches departure record`);
+      }
+    }
+    for (const rel of manifest.createdPaths) {
+      const abs = resolve(repoRoot, rel);
+      if (!isInside(repoRoot, abs) || abs === repoRoot) throw new ReuseConflictError(`unsafe created path ${rel}`);
+      checkReuseParentChain(repoRoot, rel);
+      let exists = false;
+      try {
+        lstatSync(abs);
+        exists = true;
+      } catch {
+        exists = false;
+      }
+      if (exists) throw new ReuseConflictError(`file appeared after reuse check: ${rel}`);
+    }
+    for (const rel of plan.returning) {
+      const abs = resolve(repoRoot, rel);
+      let exists = false;
+      try {
+        lstatSync(abs);
+        exists = true;
+      } catch {
+        exists = false;
+      }
+      if (exists && !entriesByPath.has(rel)) {
+        throw new ReuseConflictError(`returning file ${rel} is not covered by the reuse backup`);
+      }
+    }
+    for (const del of plan.deletions) {
+      if (!entriesByPath.has(del.path)) {
+        throw new ReuseConflictError(`sent file ${del.path} to delete is not covered by the reuse backup`);
+      }
+    }
+  }
+
+  function parseReuseManifest(raw: unknown): ReuseBackupManifest | null {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const m = raw as Record<string, unknown>;
+    if (
+      m.version !== 1 ||
+      typeof m.moveID !== "string" ||
+      typeof m.sessionID !== "string" ||
+      typeof m.repoRoot !== "string" ||
+      typeof m.createdAt !== "number" ||
+      typeof m.depHead !== "string" ||
+      (m.depBranch !== null && typeof m.depBranch !== "string") ||
+      typeof m.indexPath !== "string" ||
+      typeof m.indexExisted !== "boolean" ||
+      !(m.indexBackup === null || typeof m.indexBackup === "string") ||
+      !Array.isArray(m.entries) ||
+      !Array.isArray(m.createdPaths) ||
+      !Array.isArray(m.createdDirs)
+    ) {
+      return null;
+    }
+    const entries: ReuseBackupEntry[] = [];
+    for (const item of m.entries as unknown[]) {
+      if (!item || typeof item !== "object") return null;
+      const e = item as Record<string, unknown>;
+      if (
+        typeof e.path !== "string" ||
+        (e.kind !== "file" && e.kind !== "symlink") ||
+        typeof e.mode !== "number" ||
+        typeof e.sha256 !== "string" ||
+        typeof e.backupFile !== "string" ||
+        (e.kind === "symlink" && typeof e.link !== "string")
+      ) {
+        return null;
+      }
+      entries.push({
+        path: e.path,
+        kind: e.kind,
+        mode: e.mode,
+        ...(typeof e.size === "number" ? { size: e.size } : {}),
+        sha256: e.sha256,
+        ...(typeof e.link === "string" ? { link: e.link } : {}),
+        backupFile: e.backupFile,
+      });
+    }
+    const createdPaths = (m.createdPaths as unknown[]).filter((v): v is string => typeof v === "string");
+    const createdDirs = (m.createdDirs as unknown[]).filter((v): v is string => typeof v === "string");
+    let branchChange: ReuseBackupManifest["branchChange"];
+    if (m.branchChange && typeof m.branchChange === "object" && !Array.isArray(m.branchChange)) {
+      const b = m.branchChange as Record<string, unknown>;
+      if (
+        typeof b.branch === "string" &&
+        typeof b.existed === "boolean" &&
+        (b.oldHead === null || typeof b.oldHead === "string")
+      ) {
+        branchChange = { branch: b.branch, existed: b.existed, oldHead: b.oldHead };
+      }
+    }
+    return {
+      version: 1,
+      moveID: m.moveID,
+      sessionID: m.sessionID,
+      repoRoot: m.repoRoot,
+      createdAt: m.createdAt,
+      depHead: m.depHead,
+      depBranch: m.depBranch,
+      ...(branchChange ? { branchChange } : {}),
+      indexPath: m.indexPath,
+      indexExisted: m.indexExisted,
+      indexBackup: m.indexBackup,
+      ...(typeof m.indexMode === "number" ? { indexMode: m.indexMode } : {}),
+      entries,
+      createdPaths,
+      createdDirs,
+    };
+  }
+
+  function readReuseManifest(backupDir: string): ReuseBackupManifest {
+    const parsed: unknown = JSON.parse(readFileSync(join(backupDir, "backup.json"), "utf8"));
+    const manifest = parseReuseManifest(parsed);
+    if (!manifest) throw new Error(`invalid reuse backup manifest in ${backupDir}`);
+    return manifest;
+  }
+
+  function restoreReuseManifest(backupDir: string, manifest: ReuseBackupManifest): void {
+    const root = resolve(manifest.repoRoot);
+    // Remove only paths this reuse created (never unrelated entries).
+    for (const rel of manifest.createdPaths) {
+      const abs = resolve(root, rel);
+      if (!isInside(root, abs) || abs === root) continue;
+      try {
+        const st = lstatSync(abs);
+        if (st.isDirectory()) rmdirSync(abs);
+        else unlinkSync(abs);
+      } catch {
+        /* absent or non-empty directory */
+      }
+    }
+    // Restore every file/symlink that was replaced or deleted from its backup.
+    for (const entry of manifest.entries) {
+      const abs = resolve(root, entry.path);
+      if (!isInside(root, abs) || abs === root) continue;
+      const backupAbs = join(backupDir, entry.backupFile);
+      try {
+        if (entry.kind === "file" && sha256FileSync(backupAbs) !== entry.sha256) {
+          console.error(`[webui] reuse rollback backup hash mismatch for ${entry.path}`);
+          continue;
+        }
+        mkdirSync(dirname(abs), { recursive: true, mode: 0o755 });
+        let st = null;
+        try {
+          st = lstatSync(abs);
+        } catch {
+          st = null;
+        }
+        if (entry.kind === "file") {
+          if (st && st.isDirectory()) continue;
+          if (st && st.isSymbolicLink()) unlinkSync(abs);
+          copyFileSync(backupAbs, abs);
+          chmodSync(abs, entry.mode);
+        } else {
+          if (st && st.isDirectory()) continue;
+          if (st) unlinkSync(abs);
+          symlinkSync(entry.link ?? "", abs);
+        }
+      } catch (err) {
+        console.error(
+          `[webui] reuse rollback could not restore ${entry.path}:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+    // Remove only created directories that are still empty, deepest first.
+    const dirs = [...manifest.createdDirs].sort(
+      (a, b) => b.split("/").length - a.split("/").length || b.localeCompare(a),
+    );
+    for (const rel of dirs) {
+      const abs = resolve(root, rel);
+      if (!isInside(root, abs) || abs === root) continue;
+      try {
+        const st = lstatSync(abs);
+        if (st.isDirectory()) rmdirSync(abs);
+      } catch {
+        /* absent or non-empty */
+      }
+    }
+    // Restore the original index.
+    try {
+      if (manifest.indexExisted && manifest.indexBackup) {
+        const idxBackup = join(backupDir, manifest.indexBackup);
+        mkdirSync(dirname(manifest.indexPath), { recursive: true, mode: 0o755 });
+        copyFileSync(idxBackup, manifest.indexPath);
+        if (typeof manifest.indexMode === "number") chmodSync(manifest.indexPath, manifest.indexMode);
+      } else {
+        rmSync(manifest.indexPath, { force: true });
+      }
+    } catch (err) {
+      console.error("[webui] reuse rollback could not restore index:", err instanceof Error ? err.message : String(err));
+    }
+    // Restore refs and HEAD to the departure checkout state.
+    try {
+      if (manifest.depBranch) {
+        const r1 = gitSync(["update-ref", `refs/heads/${manifest.depBranch}`, manifest.depHead], root);
+        if (r1.code !== 0) console.error("[webui] reuse rollback update-ref branch failed:", r1.stderr.trim().slice(0, 200));
+        const r2 = gitSync(["symbolic-ref", "HEAD", `refs/heads/${manifest.depBranch}`], root);
+        if (r2.code !== 0) console.error("[webui] reuse rollback symbolic-ref failed:", r2.stderr.trim().slice(0, 200));
+      } else {
+        const r = gitSync(["update-ref", "--no-deref", "HEAD", manifest.depHead], root);
+        if (r.code !== 0) console.error("[webui] reuse rollback detach HEAD failed:", r.stderr.trim().slice(0, 200));
+      }
+      if (manifest.branchChange) {
+        const bc = manifest.branchChange;
+        if (bc.existed && bc.oldHead) {
+          gitSync(["update-ref", `refs/heads/${bc.branch}`, bc.oldHead], root);
+        } else if (!bc.existed) {
+          gitSync(["update-ref", "-d", `refs/heads/${bc.branch}`], root);
+        }
+      }
+    } catch (err) {
+      console.error("[webui] reuse rollback could not restore refs:", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function recoverInterruptedReuseAtBoot(): void {
+    let touched = false;
+    for (const [moveID, raw] of Object.entries(incomingMap)) {
+      const incoming = raw as IncomingRecord;
+      const j = incoming?.journal;
+      if (!j?.reuse) continue;
+      try {
+        const manifest = readReuseManifest(j.reuse.backupDir);
+        restoreReuseManifest(j.reuse.backupDir, manifest);
+      } catch (err) {
+        console.error(
+          `[webui] boot recovery of move ${moveID} reuse failed:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      if (j.tempRef) {
+        gitSync(["update-ref", "-d", j.tempRef.ref], j.tempRef.repoRoot);
+        j.tempRef = undefined;
+      }
+      if (j.stageDir) {
+        try {
+          rmSync(j.stageDir, { recursive: true, force: true });
+        } catch {
+          /* best effort */
+        }
+        j.stageDir = undefined;
+      }
+      delete incomingMap[moveID];
+      const rec = movesFile.moves.find((m) => m.moveID === moveID);
+      if (rec) {
+        rec.step = "failed";
+        rec.error = rec.error ? `${rec.error}; checkout restored from backup` : "interrupted by proxy restart; checkout restored from backup";
+        rec.updatedAt = Date.now();
+      }
+      touched = true;
+    }
+    pruneMoveBackups();
+    if (touched) saveMoves();
   }
 
   async function switchPlanToWorktree(incoming: IncomingRecord, sourceHead: string): Promise<void> {
@@ -1539,43 +2273,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const r = j.reuse;
     if (!r) return;
     try {
-      const root = r.repoRoot;
-      clearWorktreeExceptSkipped(root);
-      if (r.branchChange) {
-        if (r.branchChange.existed && r.branchChange.oldHead) {
-          await gitRun(["update-ref", `refs/heads/${r.branchChange.branch}`, r.branchChange.oldHead], {
-            cwd: root,
-            allowFail: true,
-          }).catch(() => undefined);
-        } else if (!r.branchChange.existed) {
-          await gitRun(["update-ref", "-d", `refs/heads/${r.branchChange.branch}`], {
-            cwd: root,
-            allowFail: true,
-          }).catch(() => undefined);
-        }
-      }
-      if (r.depBranch) {
-        await gitRun(["symbolic-ref", "HEAD", `refs/heads/${r.depBranch}`], {
-          cwd: root,
-          allowFail: true,
-        }).catch(() => undefined);
-        await gitRun(["update-ref", `refs/heads/${r.depBranch}`, r.depHead], {
-          cwd: root,
-          allowFail: true,
-        }).catch(() => undefined);
-      } else {
-        await gitRun(["update-ref", "--no-deref", "HEAD", r.depHead], {
-          cwd: root,
-          allowFail: true,
-        }).catch(() => undefined);
-      }
-      const idxPath = await gitIndexPath(root);
-      if (r.indexExisted && r.backupIndex && existsSync(r.backupIndex)) copyFileSync(r.backupIndex, idxPath);
-      else rmSync(idxPath, { force: true });
-      if (existsSync(r.backupTar)) await extractTarSafely(r.backupTar, root);
-      // The backup restore already recreated everything from the matched
-      // checkout; clear createdPaths so cleanup does not delete restored files.
-      j.createdPaths = [];
+      const manifest = readReuseManifest(r.backupDir);
+      restoreReuseManifest(r.backupDir, manifest);
     } catch (err) {
       console.error("[webui] reuse rollback failed:", err instanceof Error ? err.message : String(err));
     }
@@ -1603,7 +2302,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
     if (mode === "reuse") {
       const dep = departures[incoming.sessionID];
-      let reusable = !!dep && (await checkoutMatchesDeparture(repoRoot, dep));
+      let reusable =
+        !!dep &&
+        !(await hasUnsupportedReuseCheckout(repoRoot)) &&
+        (await checkoutMatchesDeparture(repoRoot, dep));
       if (reusable && plan.sourceBranch && dep && plan.sourceBranch !== dep.branch) {
         const ref = await inspectBranchRef(repoRoot, plan.sourceBranch);
         if (ref.checkedOut) reusable = false;
@@ -1716,62 +2418,234 @@ export function createMoves(deps: MoveDeps): MovesManager {
       targetGitRoot = repoRoot;
     } else if (mode === "reuse") {
       const dep = departures[incoming.sessionID];
-      if (!dep) throw new Error("departure snapshot is missing");
+      if (!dep) {
+        await switchPlanToWorktree(incoming, sourceHead);
+        return await applyGitFiles(incoming, git);
+      }
       const sourceBranch = plan.sourceBranch ?? null;
       let branchChange: { branch: string; existed: boolean; oldHead: string | null } | undefined;
-      if (sourceBranch && sourceBranch !== dep.branch) {
-        const ref = await inspectBranchRef(repoRoot, sourceBranch);
-        if (ref.checkedOut) {
+      let tempExtractDir: string | null = null;
+      let backupDir: string | null = null;
+      let mutated = false;
+      try {
+        if (sourceBranch && sourceBranch !== dep.branch) {
+          const ref = await inspectBranchRef(repoRoot, sourceBranch);
+          if (ref.checkedOut) throw new ReuseConflictError("destination branch is checked out in another worktree");
+          branchChange = { branch: sourceBranch, existed: ref.exists, oldHead: ref.head };
+        }
+        const ignoredPresent = Array.isArray(git.ignoredPresent)
+          ? (git.ignoredPresent as unknown[]).filter((v): v is string => typeof v === "string")
+          : [];
+        const tempRef = await fetchBundleToTempRef(repoRoot, bundlePath, incoming.moveID);
+        j.tempRef = { repoRoot, ref: tempRef };
+        saveMoves();
+        if (
+          !(await gitObjectExists(repoRoot, sourceHead)) ||
+          !(await gitObjectExists(repoRoot, workCommit)) ||
+          !(await gitObjectExists(repoRoot, stagedTree))
+        ) {
+          throw new Error("bundle did not contain the expected source snapshot");
+        }
+        const reusePlan = await buildReusePlan(repoRoot, dep, workCommit, stageDir, ignoredPresent);
+        tempExtractDir = reusePlan.extractDir;
+        validateReusePlan(repoRoot, dep, reusePlan);
+        if (await hasUnsupportedReuseCheckout(repoRoot)) {
+          throw new ReuseConflictError("checkout contains submodules or nested repositories");
+        }
+        const built = await createReuseBackup(
+          repoRoot,
+          dep,
+          incoming.sessionID,
+          incoming.moveID,
+          reusePlan,
+          branchChange,
+        );
+        backupDir = built.backupDir;
+        const manifest = built.manifest;
+        j.reuse = {
+          repoRoot,
+          backupDir,
+          depHead: dep.head,
+          depBranch: dep.branch,
+          ...(branchChange ? { branchChange } : {}),
+        };
+        saveMoves();
+        await reuseHook("after-backup");
+        await verifyReusePlanAfterBackup(repoRoot, dep, reusePlan, backupDir, manifest);
+
+        const entriesByPath = new Map(manifest.entries.map((e) => [e.path, e]));
+        const assertBackupFor = (rel: string): void => {
+          const entry = entriesByPath.get(rel);
+          if (!entry) throw new Error(`refusing to replace or delete ${rel}: not present in reuse backup`);
+          const backupAbs = join(backupDir!, entry.backupFile);
+          if (!existsSync(backupAbs) || !lstatSync(backupAbs).isFile()) {
+            throw new Error(`reuse backup file missing for ${rel}`);
+          }
+          if (sha256FileSync(backupAbs) !== entry.sha256) {
+            throw new Error(`reuse backup hash mismatch for ${rel}`);
+          }
+          if (entry.kind === "symlink" && readFileSync(backupAbs, "utf8") !== (entry.link ?? "")) {
+            throw new Error(`reuse symlink backup mismatch for ${rel}`);
+          }
+          if (!targetMatchesBackupEntry(repoRoot, entry)) {
+            throw new Error(`refusing to replace or delete ${rel}: content differs from backup`);
+          }
+        };
+        const ensureParent = (rel: string): void => {
+          checkReuseParentChain(repoRoot, rel);
+          const abs = resolve(repoRoot, rel);
+          mkdirSync(dirname(abs), { recursive: true, mode: 0o755 });
+        };
+        const totalOps = reusePlan.work.length + reusePlan.ignored.length + reusePlan.deletions.length;
+        const halfAt = Math.max(1, Math.ceil(totalOps / 2));
+        let opsDone = 0;
+        let halfDone = false;
+        const afterOp = async (): Promise<void> => {
+          opsDone++;
+          if (!halfDone && opsDone >= halfAt) {
+            halfDone = true;
+            await reuseHook("half-write");
+          }
+        };
+
+        mutated = true;
+        for (const item of reusePlan.work) {
+          const abs = resolve(repoRoot, item.path);
+          if (!isInside(repoRoot, abs) || abs === repoRoot) throw new Error(`unsafe reuse path ${item.path}`);
+          ensureParent(item.path);
+          let existing = null;
+          try {
+            existing = lstatSync(abs);
+          } catch {
+            existing = null;
+          }
+          const content = await gitReadBlob(repoRoot, item.sha);
+          if (item.kind === "file") {
+            if (existing) {
+              if (existing.isDirectory()) throw new Error(`reuse target became a directory: ${item.path}`);
+              assertBackupFor(item.path);
+              if (existing.isSymbolicLink()) unlinkSync(abs);
+            }
+            writeFileSync(abs, content);
+            const mode =
+              typeof reusePlan.workModes[item.path] === "number"
+                ? reusePlan.workModes[item.path]!
+                : item.gitMode === "100755"
+                  ? 0o755
+                  : 0o644;
+            chmodSync(abs, mode);
+          } else {
+            const link = new TextDecoder().decode(content);
+            if (existing) {
+              if (existing.isDirectory()) throw new Error(`reuse target became a directory: ${item.path}`);
+              assertBackupFor(item.path);
+              unlinkSync(abs);
+            }
+            symlinkSync(link, abs);
+          }
+          await afterOp();
+        }
+        for (const item of reusePlan.ignored) {
+          const abs = resolve(repoRoot, item.path);
+          if (!isInside(repoRoot, abs) || abs === repoRoot) throw new Error(`unsafe reuse ignored path ${item.path}`);
+          ensureParent(item.path);
+          let existing = null;
+          try {
+            existing = lstatSync(abs);
+          } catch {
+            existing = null;
+          }
+          if (existing) {
+            if (existing.isDirectory()) throw new Error(`reuse ignored target became a directory: ${item.path}`);
+            assertBackupFor(item.path);
+            if (existing.isSymbolicLink()) unlinkSync(abs);
+          }
+          if (item.kind === "file") {
+            copyFileSync(item.srcAbs, abs);
+            chmodSync(abs, item.mode & 0o777);
+          } else {
+            if (existing) unlinkSync(abs);
+            symlinkSync(item.link ?? "", abs);
+          }
+          await afterOp();
+        }
+        for (const del of reusePlan.deletions) {
+          const abs = resolve(repoRoot, del.path);
+          if (!isInside(repoRoot, abs) || abs === repoRoot) throw new Error(`unsafe deletion path ${del.path}`);
+          let st;
+          try {
+            st = lstatSync(abs);
+          } catch {
+            throw new Error(`sent file disappeared before deletion: ${del.path}`);
+          }
+          if (st.isDirectory()) throw new Error(`refusing to delete directory for sent file ${del.path}`);
+          assertBackupFor(del.path);
+          unlinkSync(abs);
+          await afterOp();
+        }
+        await reuseHook("before-commit");
+        await gitRun(["read-tree", stagedTree], { cwd: repoRoot });
+        if (sourceBranch) {
+          await gitRun(["update-ref", `refs/heads/${sourceBranch}`, sourceHead], { cwd: repoRoot });
+          await gitRun(["symbolic-ref", "HEAD", `refs/heads/${sourceBranch}`], { cwd: repoRoot });
+        } else {
+          await gitRun(["update-ref", "--no-deref", "HEAD", sourceHead], { cwd: repoRoot });
+        }
+        await deleteTempRef(repoRoot, tempRef);
+        j.tempRef = undefined;
+        if (reusePlan.extractDir) {
+          try {
+            rmSync(reusePlan.extractDir, { recursive: true, force: true });
+          } catch {
+            /* best effort */
+          }
+          tempExtractDir = null;
+        }
+        incoming.backupPath = backupDir;
+        // Keep journal.reuse until the destination move finishes so a later
+        // failure (for example session import) rolls the checkout back from
+        // the same durable backup. handleDestFinish discards the incoming record.
+        saveMoves();
+        if (!pathExists(plan.targetSessionDir)) {
+          mkdirSync(plan.targetSessionDir, { recursive: true });
+          j.createdPaths.push(plan.targetSessionDir);
+          saveMoves();
+        }
+        return;
+      } catch (err) {
+        if (err instanceof ReuseConflictError && !mutated) {
+          if (tempExtractDir) {
+            try {
+              rmSync(tempExtractDir, { recursive: true, force: true });
+            } catch {
+              /* best effort */
+            }
+          }
+          if (backupDir) {
+            try {
+              rmSync(backupDir, { recursive: true, force: true });
+            } catch {
+              /* best effort */
+            }
+          }
+          if (j.tempRef) {
+            await deleteTempRef(j.tempRef.repoRoot, j.tempRef.ref).catch(() => undefined);
+            j.tempRef = undefined;
+          }
+          j.reuse = undefined;
+          saveMoves();
           await switchPlanToWorktree(incoming, sourceHead);
           return await applyGitFiles(incoming, git);
         }
-        branchChange = { branch: sourceBranch, existed: ref.exists, oldHead: ref.head };
-      }
-      const tempRef = await fetchBundleToTempRef(repoRoot, bundlePath, incoming.moveID);
-      j.tempRef = { repoRoot, ref: tempRef };
-      saveMoves();
-      if (
-        !(await gitObjectExists(repoRoot, sourceHead)) ||
-        !(await gitObjectExists(repoRoot, workCommit)) ||
-        !(await gitObjectExists(repoRoot, stagedTree))
-      ) {
-        throw new Error("bundle did not contain the expected source snapshot");
-      }
-      const backupTar = join(stageDir, "reuse-backup.tar");
-      const walkedBackup = walkDirectoryForArchive({ root: repoRoot, includeEnv: true, skipDirs: GIT_SKIP_DIRS });
-      const backupEntries = walkedBackup.entries.filter((e) => {
-        try {
-          return !lstatSync(e.abs).isDirectory();
-        } catch {
-          return false;
+        if (!mutated && !j.reuse && backupDir) {
+          try {
+            rmSync(backupDir, { recursive: true, force: true });
+          } catch {
+            /* best effort */
+          }
         }
-      });
-      await writeTarFile(backupTar, backupEntries);
-      const idxPath = await gitIndexPath(repoRoot);
-      const indexExisted = existsSync(idxPath);
-      let backupIndex: string | null = null;
-      if (indexExisted) {
-        backupIndex = join(stageDir, "reuse-index.bak");
-        copyFileSync(idxPath, backupIndex);
+        throw err;
       }
-      j.reuse = {
-        repoRoot,
-        backupTar,
-        backupIndex,
-        indexExisted,
-        depHead: dep.head,
-        depBranch: dep.branch,
-        ...(branchChange ? { branchChange } : {}),
-      };
-      saveMoves();
-      clearWorktreeExceptSkipped(repoRoot);
-      if (sourceBranch) {
-        await gitRun(["checkout", "-q", "-f", "-B", sourceBranch, sourceHead], { cwd: repoRoot, timeoutMs: 120_000 });
-      } else {
-        await gitRun(["checkout", "-q", "-f", "--detach", sourceHead], { cwd: repoRoot, timeoutMs: 120_000 });
-      }
-      targetWorkingDir = repoRoot;
-      targetGitRoot = repoRoot;
     } else if (mode === "create") {
       const target = repoRoot;
       const existed = pathExists(target);
@@ -1866,8 +2740,18 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (!gitMeta) throw new Error("git metadata is required");
       await applyGitFiles(incoming, gitMeta);
       saveMoves();
-      if (rec) updateMove(rec, { step: "files", progress: 50 });
-      return Response.json({ ok: true, targetSessionDir: incoming.targetSessionDir });
+      if (rec) {
+        updateMove(rec, {
+          step: "files",
+          progress: 50,
+          ...(incoming.backupPath ? { backupPath: incoming.backupPath } : {}),
+        }, false);
+      }
+      return Response.json({
+        ok: true,
+        targetSessionDir: incoming.targetSessionDir,
+        ...(incoming.backupPath ? { backupPath: incoming.backupPath } : {}),
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       await cleanupIncoming(incoming, msg, true);
@@ -2426,6 +3310,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             updatedAt: m.updatedAt,
             cancelable: isCancelable(m),
             ...(m.role ? { role: m.role } : {}),
+            ...(m.backupPath ? { backupPath: m.backupPath } : {}),
           }));
         return Response.json({ moves });
       }
@@ -2517,6 +3402,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
   } catch {
     /* best effort */
   }
+
+  // Finish any reuse interrupted by a proxy crash before the server starts
+  // answering requests, and prune backups older than the 7-day retention.
+  recoverInterruptedReuseAtBoot();
 
   return { handlePublicRoute, handleAuthedRoute };
 }
