@@ -633,13 +633,20 @@ export async function extractTarSafely(tarPath: string, destRoot: string): Promi
       ensureParents(rel);
       if (size > 1024 * 1024 * 1024) throw new Error("tar entry too large");
       const fh = await open(dest, "wx", (mode & 0o777) || 0o644);
+      created.push(dest);
       try {
+        const chunk = new Uint8Array(64 * 1024);
         let remaining = size;
         while (remaining > 0) {
-          const chunkSize = Math.min(64 * 1024, remaining);
-          const { bytesRead } = await handle.read(block, 0, chunkSize, position);
+          const chunkSize = Math.min(chunk.length, remaining);
+          const { bytesRead } = await handle.read(chunk, 0, chunkSize, position);
           if (bytesRead <= 0) throw new Error("truncated tar entry data");
-          await fh.write(block, 0, bytesRead);
+          let written = 0;
+          while (written < bytesRead) {
+            const res = await fh.write(chunk, written, bytesRead - written);
+            if (res.bytesWritten <= 0) throw new Error("could not write extracted file");
+            written += res.bytesWritten;
+          }
           position += bytesRead;
           remaining -= bytesRead;
         }
@@ -649,7 +656,6 @@ export async function extractTarSafely(tarPath: string, destRoot: string): Promi
       } finally {
         await fh.close();
       }
-      created.push(dest);
       entries++;
     }
   } catch (err) {

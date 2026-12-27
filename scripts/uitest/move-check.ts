@@ -710,6 +710,14 @@ async function movedMarks(base: string): Promise<Record<string, { movedTo?: stri
 // Test fixtures per scenario
 // ---------------------------------------------------------------------------
 
+const REALISTIC_SIZES = [0, 511, 512, 513, 64 * 1024, 64 * 1024 + 1, 3 * 1024 * 1024];
+
+function patterned(size: number, seed = 0): Buffer {
+  const out = Buffer.alloc(size);
+  for (let i = 0; i < size; i++) out[i] = (i * 37 + seed + (i >>> 8)) & 0xff;
+  return out;
+}
+
 function makeDirtyRepo(
   repoDir: string,
   opts: { remote?: string; ignored?: boolean; commitAhead?: boolean; baseCommitOnly?: boolean } = {},
@@ -722,7 +730,7 @@ function makeDirtyRepo(
   writeFileSync(join(repoDir, "mode.sh"), "#!/bin/sh\necho hi\n");
   mkdirSync(join(repoDir, "sub"), { recursive: true });
   writeFileSync(join(repoDir, "sub", "nested.txt"), "nested\n");
-  writeFileSync(join(repoDir, ".gitignore"), ".env\n.env.*\nignored.log\n");
+  writeFileSync(join(repoDir, ".gitignore"), ".env\n.env.*\nignored.log\nignored-*.bin\n");
   const baseHead = commitAll(repoDir, "base");
   let aheadHead = baseHead;
   if (opts.commitAhead) {
@@ -733,6 +741,9 @@ function makeDirtyRepo(
   if (opts.ignored !== false) {
     writeFileSync(join(repoDir, ".env"), "SECRET=encrypted-only\n");
     writeFileSync(join(repoDir, "ignored.log"), "ignored log\n");
+    for (const size of REALISTIC_SIZES) {
+      writeFileSync(join(repoDir, `ignored-${size}.bin`), patterned(size, size));
+    }
   }
   // Dirty state: staged, unstaged, untracked, deleted, binary, mode.
   writeFileSync(join(repoDir, "staged.txt"), "staged change\n");
@@ -859,8 +870,15 @@ async function run(): Promise<void> {
     engA.appendMessage(session1, { id: "msg_assistant_1", time: { created: Date.now() }, type: "assistant", text: "before move" });
     engB.projects.add(repoB1);
     const srcStatus = runGit(repoA1, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    const skippedIgnored = "ignored-3145728.bin";
+    const expectedDestStatus = srcStatus
+      .split("\n")
+      .filter((l) => !l.endsWith(` ${skippedIgnored}`))
+      .join("\n");
     const srcTreeBefore = hashTree(repoA1);
     const srcWorkBefore = hashTree(repoA1, { excludeGit: true });
+    const expectedDestWork = { ...srcWorkBefore };
+    delete expectedDestWork[skippedIgnored];
     const destHeadBefore = runGit(repoB1, ["rev-parse", "HEAD"]);
     const statusLines = srcStatus.split("\n");
     const hasLine = (code: string, name: string): boolean => statusLines.some((l) => l.startsWith(code) && l.endsWith(` ${name}`));
@@ -882,14 +900,14 @@ async function run(): Promise<void> {
     const destTree = hashTree(repoB1, { excludeGit: true });
     const srcTreeAfter = hashTree(repoA1);
     check(
-      "dirty repo move: destination git status matches source",
-      destStatus === srcStatus,
-      `src=${srcStatus.replace(/\n/g, " | ")} dest=${destStatus.replace(/\n/g, " | ")}`,
+      "dirty repo move: destination git status matches source (except the >1MB ignored skip)",
+      destStatus === expectedDestStatus,
+      `src=${expectedDestStatus.replace(/\n/g, " | ")} dest=${destStatus.replace(/\n/g, " | ")}`,
     );
     check(
       "dirty repo move: destination content+modes match source (incl .env/binary/untracked/deleted)",
-      mapsEqual(destTree, srcWorkBefore),
-      mapDiff(destTree, srcWorkBefore),
+      mapsEqual(destTree, expectedDestWork),
+      mapDiff(destTree, expectedDestWork),
     );
     check(
       "dirty repo move: source repo is byte-identical afterwards (index/HEAD/objects/worktree)",
@@ -910,6 +928,26 @@ async function run(): Promise<void> {
       "session move: destination got session and child, session rehomed to destination repo",
       destExists && destLoc === repoB1 && destMsgs.some((m) => String(m.text ?? "").includes("before move")),
       `exists=${destExists} loc=${destLoc}`,
+    );
+    const ignoredMismatches: string[] = [];
+    for (const size of REALISTIC_SIZES) {
+      const name = `ignored-${size}.bin`;
+      if (size === 3 * 1024 * 1024) {
+        if (existsSync(join(repoB1, name))) ignoredMismatches.push(`${name}: unexpectedly transferred`);
+        continue;
+      }
+      try {
+        if (!readFileSync(join(repoB1, name)).equals(patterned(size, size))) ignoredMismatches.push(`${name}: differs`);
+      } catch (e) {
+        ignoredMismatches.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    check(
+      "ignored files: realistic 0..64K+1 sizes arrive byte-for-byte, >1MB skipped and reported",
+      ignoredMismatches.length === 0 &&
+        !existsSync(join(repoB1, skippedIgnored)) &&
+        destNote.includes(`${skippedIgnored}: larger than 1 MB`),
+      ignoredMismatches.join("; ") || destNote.slice(0, 200),
     );
     check(
       "session move: destination note says moved from/to/by/when/new dir/files/old paths/machine_get_files",
@@ -1147,6 +1185,7 @@ async function run(): Promise<void> {
     writeFileSync(join(plainA, "node_modules", "pkg", "index.js"), "skip me\n");
     writeFileSync(join(plainA, "dist", "bundle.js"), "skip dist\n");
     writeFileSync(join(plainA, ".env"), "PLAIN_SECRET=1\n");
+    for (const size of REALISTIC_SIZES) writeFileSync(join(plainA, `size-${size}.bin`), patterned(size, 7));
     engA.createSession(sid, plainA);
     const existingB = join(B.home, "work", "plain");
     mkdirSync(existingB, { recursive: true });
@@ -1168,6 +1207,10 @@ async function run(): Promise<void> {
         !existsSync(join(expected, "node_modules")) &&
         !existsSync(join(expected, "dist")) &&
         readFileSync(join(existingB, "keep.txt"), "utf8") === "existing\n" &&
+        REALISTIC_SIZES.every((size) =>
+          existsSync(join(expected, `size-${size}.bin`)) &&
+          readFileSync(join(expected, `size-${size}.bin`)).equals(patterned(size, 7)),
+        ) &&
         note.includes("node_modules") &&
         note.includes("dist"),
       `step=${done?.step} err=${done?.error ?? ""} loc=${loc} note=${note.slice(0, 200)}`,
@@ -1462,6 +1505,29 @@ async function run(): Promise<void> {
         readFileSync(join(destDirB, "fetched", "a.txt"), "utf8") === "from A\n" &&
         readFileSync(join(destDirB, "fetched", ".env"), "utf8") === "AGENT_SECRET=1\n",
       String(filesOut.output ?? "").slice(0, 200),
+    );
+    const sizePaths = REALISTIC_SIZES.map((size) => {
+      const p = join(dirA, `gf-${size}.bin`);
+      writeFileSync(p, patterned(size, 11));
+      return p;
+    });
+    const sizesOut = await tool("machine_get_files")!.execute(
+      { from: idA, paths: sizePaths, destination: "fetched-sizes" },
+      { sessionID: sid },
+    );
+    const sizeMismatches: string[] = [];
+    for (const size of REALISTIC_SIZES) {
+      const name = `gf-${size}.bin`;
+      try {
+        if (!readFileSync(join(destDirB, "fetched-sizes", name)).equals(patterned(size, 11))) sizeMismatches.push(`${name}: differs`);
+      } catch (e) {
+        sizeMismatches.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    check(
+      "agent tool machine_get_files: realistic 0..3MB files round-trip byte-for-byte",
+      String(sizesOut.output ?? "").startsWith("Copied") && sizeMismatches.length === 0,
+      sizeMismatches.join("; ") || String(sizesOut.output ?? "").slice(0, 160),
     );
     const existingOut = await tool("machine_get_files")!.execute(
       { from: idA, paths: [join(dirA, "a.txt")], destination: "fetched/a.txt" },
