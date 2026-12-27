@@ -18,7 +18,10 @@ export function SendErrorStrip({ sessionID }: { sessionID: string }) {
       <RunNotices sessionID={sessionID} />
       {error ? (
         <div className="border-t border-[color:var(--border-weak-base)] px-3 pb-2 pt-2">
-          <div className="mx-auto flex max-w-3xl items-start gap-2 rounded-md border-l-2 border-l-[color:var(--surface-critical-strong)] border-y border-r border-[color-mix(in_oklch,var(--surface-critical-strong)_30%,transparent)] bg-[color-mix(in_oklch,var(--surface-critical-strong)_8%,transparent)] py-1.5 pl-2.5 pr-2 text-xs text-[var(--text-base)]">
+          <div
+            data-oc-send-error={error.type}
+            className="mx-auto flex max-w-3xl items-start gap-2 rounded-md border-l-2 border-l-[color:var(--surface-critical-strong)] border-y border-r border-[color-mix(in_oklch,var(--surface-critical-strong)_30%,transparent)] bg-[color-mix(in_oklch,var(--surface-critical-strong)_8%,transparent)] py-1.5 pl-2.5 pr-2 text-xs text-[var(--text-base)]"
+          >
             <span aria-hidden className="shrink-0 text-[color:var(--surface-warning-strong)]">
               ⚠
             </span>

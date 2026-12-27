@@ -23,21 +23,6 @@ mkdirSync(EVIDENCE, { recursive: true });
 const HISTORY_TURNS = 20; // 20 user + 20 assistant messages = 40 history rows
 const REASONING_TEXT = "Inspecting the transcript stability while streaming.";
 
-/**
- * Square-free ternary text (Thue word): longer streamed prose must contain no
- * tandem repeat, because the store's replay-overlap guard can mistake a legit
- * suffix/prefix overlap between two deltas for a duplicated chunk.
- */
-function squareFreeWord(length: number): string {
-  let word = "0";
-  const morph: Record<string, string> = { "0": "012", "1": "02", "2": "1" };
-  while (word.length < length) {
-    word = [...word].map((digit) => morph[digit]!).join("");
-  }
-  const letters: Record<string, string> = { "0": "a", "1": "b", "2": "c" };
-  return [...word.slice(0, length)].map((digit) => letters[digit]!).join("");
-}
-
 const PRE_TEXT = [
   "Intro paragraph before the blocks.",
   "",
@@ -59,8 +44,10 @@ const PRE_TEXT = [
   "~~~",
   "",
 ].join("\n");
-const TRAILING_TEXT = `TRAILING_START ${squareFreeWord(500)} TRAILING_END`;
-const BOTTOM_TEXT = `BELOW_START ${squareFreeWord(650)} BELOW_END`;
+// Repeated characters and tandem repeats on purpose: the old suffix/prefix
+// overlap guess corrupted these ("hel"+"lo" -> "helo", "1"+"1" -> "1").
+const TRAILING_TEXT = `TRAILING_START ${"hel lo hello 1111 aaaa abab ".repeat(22)}TRAILING_END`;
+const BOTTOM_TEXT = `BELOW_START ${"0000 1111 hello hello aaaa abab ".repeat(24)}BELOW_END`;
 
 const script: MockModelScript = {
   turns: [
@@ -69,10 +56,9 @@ const script: MockModelScript = {
     ]),
     [
       { reasoning: REASONING_TEXT, delay: 60, chunkSize: 3, chunkDelayMs: 18 },
-      // One delta for the fenced blocks: split deltas can make the store's
-      // overlap guard drop a repeated fence character and transiently unclose
-      // the code block. Later plain-prose deltas still exercise streaming.
-      { text: PRE_TEXT, delay: 90, chunkSize: PRE_TEXT.length, chunkDelayMs: 0 },
+      // Fences/tables/repeated chars stream in small arbitrary chunks (no
+      // single-delta fence workaround).
+      { text: PRE_TEXT, delay: 90, chunkSize: 5, chunkDelayMs: 8 },
       { text: TRAILING_TEXT, delay: 900, chunkSize: 4, chunkDelayMs: 35 },
     ],
     [{ text: BOTTOM_TEXT, delay: 80, chunkSize: 4, chunkDelayMs: 40 }],
@@ -395,6 +381,11 @@ try {
       }
       return out;
     })()`);
+    const liveMidText = await h.ui.evaluate<string>(`(async () => {
+      const m = await import("/src/store.ts");
+      const a = m.getState().live.find((x) => x.sessionID === ${JSON.stringify(sid)} && x.id !== "pending");
+      return a ? a.text : "";
+    })()`);
 
     await waitTurnEnd(h, sid, beforeSucceeded);
     await waitFor(
@@ -412,6 +403,30 @@ try {
     );
     await waitTranscriptSettled(h, sid, "first turn settled into persisted rows");
     await h.ui.screenshot(join(EVIDENCE, "3-finished.png"));
+
+    const lastAssistantText = async (sessionID: string) =>
+      await h!.ui.evaluate<string>(`(async () => {
+        const m = await import("/src/store.ts");
+        const list = m.getState().messages[${JSON.stringify(sessionID)}] ?? [];
+        const a = [...list].reverse().find((x) => x.type === "assistant" && x.time.completed !== undefined);
+        if (!a) return "";
+        return a.content.filter((p) => p.type === "text").map((p) => p.text).join("");
+      })()`);
+
+    await rep.check("live text mid-stream is an exact prefix of the final text", async () => {
+      const expectedFull = PRE_TEXT + TRAILING_TEXT;
+      console.log(`[stream-stability] live mid text len=${liveMidText.length} expected=${expectedFull.length}`);
+      expect(liveMidText.length, "mid-stream live text captured").toBeGreaterThan(PRE_TEXT.length - 8);
+      expect(liveMidText.includes("TRAILING_START"), "mid-stream text is into trailing prose").toBe(true);
+      expect(expectedFull.startsWith(liveMidText), "live text never corrupts/drops repeated chars or fences").toBe(true);
+    });
+
+    await rep.check("streamed live text equals the exact final text (repeated chars, fences, tables)", async () => {
+      const expectedFull = PRE_TEXT + TRAILING_TEXT;
+      const finalText = await lastAssistantText(sid);
+      console.log(`[stream-stability] final text len=${finalText.length} expected=${expectedFull.length}`);
+      expect(finalText, "persisted final assistant text equals streamed source exactly").toBe(expectedFull);
+    });
 
     await rep.check("nodes tagged mid-stream stay the same and connected through later deltas and finish", async () => {
       const result = await h!.ui.evaluate<{
@@ -530,12 +545,18 @@ try {
     })()`);
     await waitTurnEnd(h, sid, bottomSucceeded);
     await waitTranscriptSettled(h, sid, "bottom turn settled into persisted rows");
+    const bottomFinalText = await lastAssistantText(sid);
     await h!.ui.evaluate(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`);
     const bottomAfter = await h!.ui.evaluate<{ scrollTop: number; distance: number }>(`(() => {
       const vp = document.querySelector('[data-slot="message-scroller-viewport"]');
       return { scrollTop: vp.scrollTop, distance: vp.scrollHeight - vp.scrollTop - vp.clientHeight };
     })()`);
     await h.ui.screenshot(join(EVIDENCE, "4-bottom.png"));
+
+    await rep.check("second turn (repeated chars) streamed text equals exact final text", async () => {
+      console.log(`[stream-stability] bottom final text len=${bottomFinalText.length} expected=${BOTTOM_TEXT.length}`);
+      expect(bottomFinalText, "persisted second-turn text equals streamed source exactly").toBe(BOTTOM_TEXT);
+    });
 
     await rep.check("reader at the bottom stays at the bottom through streaming and finish", async () => {
       console.log(`[stream-stability] bottom early distances=${JSON.stringify(bottomEarly)} turn2 samples=${JSON.stringify(bottomSamples)} after=${bottomAfter.distance}`);
