@@ -31,6 +31,8 @@ interface Milestone {
   state?: string;
 }
 
+type ProbeApproval = "approved" | "denied";
+
 interface LongTask {
   label: string;
   probe?: string;
@@ -42,6 +44,8 @@ interface LongTask {
   probePercent?: number;
   probeAt?: number;
   lastCheckKind?: "probe" | "prompt";
+  checksStopped?: "unchanged" | "expired" | "archived";
+  checksStoppedAt?: number;
 }
 
 interface StatusRecord {
@@ -49,6 +53,8 @@ interface StatusRecord {
   milestones: Milestone[];
   longTask: LongTask | null;
   updatedAt: number;
+  /** User decisions for exact shell probe commands, keyed by command text. */
+  probeApprovals?: Record<string, ProbeApproval>;
 }
 
 interface Config {
@@ -66,6 +72,31 @@ const MIN_INTERVAL_MIN = 0.01;
 const MAX_INTERVAL_MIN = 1440;
 const BACKOFF_MS = 15 * 60_000;
 const RESULT_SCHEMA_TIMEOUT_MS = 5_000;
+const MAX_PROBE_FILE_BYTES = 1024 * 1024;
+
+type ParsedProbe = { kind: "file"; path: string } | { kind: "cmd"; command: string };
+
+/** Only explicit prefixes select behavior; an unprefixed probe is a file path. */
+function parseProbe(probe: string | undefined): ParsedProbe | null {
+  if (typeof probe !== "string") return null;
+  const raw = probe.trim();
+  if (!raw) return null;
+  if (raw.startsWith("cmd:")) {
+    const command = raw.slice(4).trim();
+    return command ? { kind: "cmd", command } : null;
+  }
+  if (raw.startsWith("file:")) {
+    const file = raw.slice(5).trim();
+    return file ? { kind: "file", path: file } : null;
+  }
+  return null;
+}
+
+function probeApprovalFor(rec: StatusRecord | undefined, probe: string | undefined): ProbeApproval | undefined {
+  const parsed = parseProbe(probe);
+  if (!parsed || parsed.kind !== "cmd") return undefined;
+  return rec?.probeApprovals?.[parsed.command];
+}
 
 function stateRoot(): string {
   const base = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
@@ -181,6 +212,9 @@ function allDone(milestones: Milestone[]): boolean {
 
 function publicStatus(rec: StatusRecord): Record<string, unknown> {
   const lt = rec.longTask;
+  const parsedProbe = parseProbe(lt?.probe);
+  const probeCommand = parsedProbe?.kind === "cmd" ? parsedProbe.command : undefined;
+  const probeApproval = probeCommand ? (rec.probeApprovals?.[probeCommand] ?? "pending") : undefined;
   return {
     sessionID: rec.sessionID,
     milestones: rec.milestones,
@@ -188,6 +222,8 @@ function publicStatus(rec: StatusRecord): Record<string, unknown> {
       ? {
           label: lt.label,
           probe: lt.probe,
+          probeCommand,
+          probeApproval,
           declaredAt: lt.declaredAt,
           lastCheckAt: lt.lastCheckAt,
           nextCheckAt: lt.nextCheckAt,
@@ -195,6 +231,8 @@ function publicStatus(rec: StatusRecord): Record<string, unknown> {
           probePercent: lt.probePercent,
           probeAt: lt.probeAt,
           lastCheckKind: lt.lastCheckKind,
+          checksStopped: lt.checksStopped,
+          checksStoppedAt: lt.checksStoppedAt,
         }
       : null,
     updatedAt: rec.updatedAt,
@@ -284,39 +322,26 @@ async function runCommand(command: string, cwd: string): Promise<string> {
   }
 }
 
-async function runProbe(rec: StatusRecord, lt: LongTask): Promise<number | undefined> {
-  if (!lt.probe) return undefined;
-  const probe = lt.probe.trim();
-  const dir = await sessionDirectory(rec.sessionID);
+function readProbeFile(resolved: string): number | undefined {
   try {
-    if (probe.startsWith("file:")) {
-      const p = probe.slice(5).trim();
-      const resolved = isAbsolute(p) ? p : join(dir, p);
-      return parsePercent(readFileSync(resolved, "utf8"));
-    }
-    if (probe.startsWith("cmd:")) {
-      return parsePercent(await runCommand(probe.slice(4).trim(), dir));
-    }
-    if (isAbsolute(probe) || probe.startsWith(".") || probe.includes("/")) {
-      const resolved = isAbsolute(probe) ? probe : join(dir, probe);
-      try {
-        if (statSync(resolved).isFile()) return parsePercent(readFileSync(resolved, "utf8"));
-      } catch {
-        /* treat as a command */
-      }
-    }
-    const maybeFile = join(dir, probe);
-    try {
-      if (existsSync(maybeFile) && statSync(maybeFile).isFile()) {
-        return parsePercent(readFileSync(maybeFile, "utf8"));
-      }
-    } catch {
-      /* treat as a command */
-    }
-    return parsePercent(await runCommand(probe, dir));
+    const st = statSync(resolved);
+    if (!st.isFile() || st.size > MAX_PROBE_FILE_BYTES) return undefined;
+    return parsePercent(readFileSync(resolved, "utf8"));
   } catch {
     return undefined;
   }
+}
+
+async function runProbe(rec: StatusRecord, lt: LongTask): Promise<number | undefined> {
+  const parsed = parseProbe(lt.probe);
+  if (!parsed) return undefined;
+  const dir = await sessionDirectory(rec.sessionID);
+  if (parsed.kind === "cmd") {
+    if (probeApprovalFor(rec, lt.probe) !== "approved") return undefined;
+    return parsePercent(await runCommand(parsed.command, dir));
+  }
+  const resolved = isAbsolute(parsed.path) ? parsed.path : join(dir, parsed.path);
+  return readProbeFile(resolved);
 }
 
 const CHECK_PROMPT =
@@ -417,7 +442,11 @@ async function tick(): Promise<void> {
       continue;
     }
 
-    if (current.longTask.probe) {
+    const parsedProbe = parseProbe(current.longTask.probe);
+    const probeRunnable =
+      parsedProbe !== null &&
+      (parsedProbe.kind === "file" || probeApprovalFor(current, current.longTask.probe) === "approved");
+    if (probeRunnable) {
       const percent = await runProbe(current, current.longTask);
       const fresh = loadState();
       const rec = fresh.statuses[sessionID];
@@ -531,6 +560,7 @@ async function handleBridge(req: Request, url: URL): Promise<Response> {
       milestones,
       longTask,
       updatedAt: now,
+      ...(existing?.probeApprovals ? { probeApprovals: existing.probeApprovals } : {}),
     };
     saveState(state);
     return Response.json({ ok: true, cleared, status: publicStatus(state.statuses[sessionID]!) });
@@ -635,6 +665,28 @@ async function handleBrowser(req: Request, url: URL): Promise<Response> {
     return Response.json({ ok: true, config: state.config });
   }
 
+  if (req.method === "POST" && suffix === "approval") {
+    const body = await readJson(req);
+    if (!body) return Response.json({ error: "invalid body" }, { status: 400 });
+    const sessionID = sanitizeString(body.sessionID, 200);
+    const command = sanitizeString(body.command, 1000);
+    if (!sessionID || !command) return Response.json({ error: "sessionID and command required" }, { status: 400 });
+    if (typeof body.allow !== "boolean") return Response.json({ error: "allow must be boolean" }, { status: 400 });
+    const state = loadState();
+    const rec = state.statuses[sessionID];
+    const parsed = rec?.longTask ? parseProbe(rec.longTask.probe) : null;
+    if (!rec || !rec.longTask || !parsed || parsed.kind !== "cmd" || parsed.command !== command) {
+      return Response.json({ error: "command does not match the declared probe" }, { status: 409 });
+    }
+    const now = Date.now();
+    rec.probeApprovals ??= {};
+    rec.probeApprovals[command] = body.allow ? "approved" : "denied";
+    if (body.allow) rec.longTask.nextCheckAt = now;
+    rec.updatedAt = now;
+    saveState(state);
+    return Response.json({ ok: true, status: publicStatus(rec) });
+  }
+
   return Response.json({ error: "not found" }, { status: 404 });
 }
 
@@ -642,6 +694,7 @@ export default {
   routes: [
     { method: "GET", path: "statuses", handler: (req: Request, ctx: { url: URL }) => handleBrowser(req, ctx.url) },
     { method: "POST", path: "config", handler: (req: Request, ctx: { url: URL }) => handleBrowser(req, ctx.url) },
+    { method: "POST", path: "approval", handler: (req: Request, ctx: { url: URL }) => handleBrowser(req, ctx.url) },
   ],
   onEvent: (evt: { type?: string; data?: unknown }) => {
     const data = (evt.data ?? {}) as Record<string, unknown>;

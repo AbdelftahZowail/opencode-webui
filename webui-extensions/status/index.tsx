@@ -21,10 +21,14 @@ interface Milestone {
 interface LongTaskMeta {
   label: string;
   probe?: string;
+  probeCommand?: string;
+  probeApproval?: "pending" | "approved" | "denied";
   probePercent?: number;
   probeAt?: number;
   lastCheckKind?: string;
   unchangedChecks?: number;
+  checksStopped?: "unchanged" | "expired" | "archived";
+  checksStoppedAt?: number;
 }
 
 interface StatusMeta {
@@ -103,6 +107,7 @@ function currentMilestone(status: StatusMeta): Milestone | undefined {
 function StatusStrip({ sessionID }: { sessionID?: string | null }) {
   const snap = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   const [expanded, setExpanded] = useState(false);
+  const [approvalBusy, setApprovalBusy] = useState(false);
   useEffect(() => {
     if (!sessionID) setExpanded(false);
   }, [sessionID]);
@@ -122,6 +127,23 @@ function StatusStrip({ sessionID }: { sessionID?: string | null }) {
     status.longTask && typeof status.longTask.probePercent === "number"
       ? `probe ${Math.round(status.longTask.probePercent)}%`
       : "";
+  const probeCommand = status.longTask?.probeCommand;
+  const probeApproval = status.longTask?.probeApproval ?? "pending";
+  const approve = async (allow: boolean): Promise<void> => {
+    if (approvalBusy || !probeCommand) return;
+    setApprovalBusy(true);
+    try {
+      await fetch("/api/webui/ext/status/approval", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionID, command: probeCommand, allow }),
+      });
+    } catch {
+      /* next refresh shows the persisted decision */
+    }
+    setApprovalBusy(false);
+    void refreshStatuses();
+  };
 
   return (
     <div
@@ -168,6 +190,43 @@ function StatusStrip({ sessionID }: { sessionID?: string | null }) {
             />
           </div>
         </button>
+        {probeCommand && probeApproval !== "approved" && (
+          <div
+            data-status-approval
+            data-status-approval-state={probeApproval}
+            className="space-y-1.5 border-t border-border px-3 py-2 text-[11px]"
+          >
+            <div className="font-medium text-[var(--text-strong)]">
+              {probeApproval === "denied" ? "Command check not allowed" : "Command check needs approval"}
+            </div>
+            <code
+              data-status-probe-command
+              className="block overflow-x-auto rounded bg-muted px-2 py-1 font-mono text-[11px] text-[var(--text-strong)]"
+            >
+              {probeCommand}
+            </code>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                data-status-allow
+                type="button"
+                disabled={approvalBusy}
+                onClick={() => void approve(true)}
+                className="h-6 rounded border border-border bg-primary px-2 text-[11px] font-medium text-primary-foreground disabled:opacity-50"
+              >
+                Allow this check
+              </button>
+              <button
+                data-status-deny
+                type="button"
+                disabled={approvalBusy}
+                onClick={() => void approve(false)}
+                className="h-6 rounded border border-border bg-secondary px-2 text-[11px] font-medium text-secondary-foreground disabled:opacity-50"
+              >
+                Don't allow
+              </button>
+            </div>
+          </div>
+        )}
         {expanded && (
           <div data-status-all className="space-y-1 border-t border-border px-3 py-2">
             {status.milestones.length === 0 ? (

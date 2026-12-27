@@ -13,7 +13,8 @@ const TOOL_NAME = "status_update";
 
 const SYSTEM_HINT =
   "Use `tools.status_update` for multi-step work: declare the milestones (title, percent, current step, state) so the user sees progress. " +
-  "If long-running work is going to run, declare `long_task` too (label, and preferably a `probe`: a file path or command that prints a percentage) so the UI can show progress and check it about every 5 minutes. " +
+  "If long-running work is going to run, declare `long_task` too (label, and preferably a `probe`: a `file:` path or a `cmd:` command that prints a percentage) so the UI can show progress and check it about every 5 minutes. " +
+  "A `cmd:` probe runs only after the user approves that exact command in the status strip; a file probe reads a regular file up to 1 MB. " +
   "Call status_update with an omitted long_task (or mark every milestone done) when the work ends.";
 
 const RESULT_SCHEMA = { type: "object", properties: {}, additionalProperties: true };
@@ -106,7 +107,8 @@ async function setup(api) {
       name: TOOL_NAME,
       description:
         "Report task progress: milestones with title, percent (0-100), current step and state, plus an optional long_task {label, probe} for long-running work. " +
-        "probe may be a file path prefixed with file:, or a shell command prefixed with cmd:, whose output contains a percentage; without one the app asks you to check in periodically. " +
+        "probe may be a regular file path prefixed with file: (up to 1 MB), or a shell command prefixed with cmd:, whose output contains a percentage. " +
+        "A cmd: probe runs only after the user approves that exact command in the status strip; until then periodic check-ins are used. Without a probe the app asks you to check in periodically. " +
         "Omit long_task (or mark every milestone done) when the long work ends.",
       input: {
         type: "object",

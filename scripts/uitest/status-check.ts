@@ -10,7 +10,7 @@
  */
 
 import { createRequire } from "node:module";
-import { writeFileSync } from "node:fs";
+import { existsSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Reporter, expect, start, type TestkitHandle } from "../testkit/harness";
 
@@ -86,11 +86,15 @@ interface PublicStatus {
   longTask: {
     label: string;
     probe?: string;
+    probeCommand?: string;
+    probeApproval?: "pending" | "approved" | "denied";
     probePercent?: number;
     lastCheckAt: number;
     nextCheckAt: number;
     unchangedChecks: number;
     lastCheckKind?: string;
+    checksStopped?: "unchanged" | "expired" | "archived";
+    checksStoppedAt?: number;
   } | null;
   updatedAt: number;
 }
@@ -119,7 +123,11 @@ async function setConfig(enabled: boolean, intervalMinutes: number): Promise<voi
 }
 
 try {
-  h = await start({ extensions: [EXT_DIR], artifactsDir: EVIDENCE });
+  h = await start({
+    extensions: [EXT_DIR],
+    artifactsDir: EVIDENCE,
+    mockModel: { turns: [[{ text: "STATUS_CHECK_OK", chunkDelayMs: 5 }]] },
+  });
   process.env.XDG_STATE_HOME = h.paths.state;
   rep.onFailure(() => {
     void h!.dumpArtifacts();
@@ -212,30 +220,91 @@ try {
     }, { timeoutMs: 15_000, label: "file probe percent 37" });
     const shot = await h!.ui.screenshot(join(EVIDENCE, "probe-37.png"));
     console.log(`[evidence] ${shot}`);
-  });
 
-  await rep.check("command probe + backoff after three unchanged checks", async () => {
+    // File probes only read regular files up to 1 MB.
+    const largeFile = join(h!.paths.cwd, "status-large.txt");
+    writeFileSync(largeFile, "99%" + "x".repeat(1024 * 1024 + 16));
     await statusUpdate(
       {
-        milestones: [{ title: "Command work", percent: 50, current: "compiling", state: "in_progress" }],
-        long_task: { label: "Cmd build", probe: "cmd:echo 55%" },
+        milestones: [{ title: "Large file", percent: 10, state: "in_progress" }],
+        long_task: { label: "Large probe", probe: "file:status-large.txt" },
       },
       sid,
     );
+    await sleep(3_000);
+    const largeStatus = await getStatus(sid);
+    expect(largeStatus?.longTask?.probePercent === undefined, "file probe over 1 MB is ignored").toBe(true);
+    expect(statSync(largeFile).size > 1024 * 1024).toBe(true);
+  });
+
+  await rep.check("command probe requires exact approval; deny does not run; changed command needs new approval", async () => {
+    const markerFile = join(h!.paths.cwd, "cmd-probe-ran.txt");
+    const command = `echo 55% > ${JSON.stringify(markerFile)}; echo 55%`;
+    await statusUpdate(
+      {
+        milestones: [{ title: "Command work", percent: 50, current: "compiling", state: "in_progress" }],
+        long_task: { label: "Cmd build", probe: `cmd:${command}` },
+      },
+      sid,
+    );
+    let st = await getStatus(sid);
+    expect(st?.longTask?.probeCommand, "status exposes the exact command").toBe(command);
+    expect(st?.longTask?.probeApproval, "command starts pending").toBe("pending");
+    await h!.ui.waitForSelector("[data-status-approval]", { timeoutMs: 15_000 });
+    expect(await h!.ui.text("[data-status-probe-command]")).toBe(command);
+    expect(await h!.ui.text("[data-status-allow]")).toContain("Allow this check");
+    expect(await h!.ui.text("[data-status-deny]")).toContain("Don't allow");
+    await h!.ui.screenshot(join(EVIDENCE, "approval-pending.png"));
+
+    // The check interval is 1.2s; without approval the command must not run
+    // and the prompt check-in path is used instead.
+    await sleep(3_200);
+    expect(existsSync(markerFile), "unapproved command probe never runs").toBe(false);
+    st = await getStatus(sid);
+    expect(st?.longTask?.probePercent === undefined, "no probe percent before approval").toBe(true);
+    expect(st?.longTask?.lastCheckKind, "pending command falls back to prompt check-in").toBe("prompt");
+
+    await h!.ui.click("[data-status-allow]");
     await h!.waitFor(async () => {
-      const st = await getStatus(sid);
-      return st?.longTask?.probePercent === 55 ? st : false;
-    }, { timeoutMs: 15_000, label: "command probe percent 55" });
+      const s = await getStatus(sid);
+      return s?.longTask?.probePercent === 55 ? s : false;
+    }, { timeoutMs: 15_000, label: "approved command probe percent 55" });
+    expect(existsSync(markerFile), "approved command probe ran").toBe(true);
+    expect((await getStatus(sid))?.longTask?.probeApproval).toBe("approved");
+    await h!.ui.waitFor(`document.querySelectorAll("[data-status-approval]").length === 0`, { timeoutMs: 10_000 });
+
     const backedOff = await h!.waitFor(async () => {
-      const st = await getStatus(sid);
-      if (!st?.longTask) return false;
-      if (st.longTask.unchangedChecks >= 3) {
-        const gap = st.longTask.nextCheckAt - st.longTask.lastCheckAt;
-        return gap >= 15 * 60_000 - 1000 ? st : false;
+      const s = await getStatus(sid);
+      if (!s?.longTask) return false;
+      if (s.longTask.unchangedChecks >= 3) {
+        const gap = s.longTask.nextCheckAt - s.longTask.lastCheckAt;
+        return gap >= 15 * 60_000 - 1000 ? s : false;
       }
       return false;
     }, { timeoutMs: 20_000, label: "backoff to 15 minutes after 3 unchanged checks" });
     expect(backedOff.longTask?.lastCheckKind).toBe("probe");
+
+    // A changed command needs a new approval and a denial keeps it from running.
+    const deniedCmd = "echo 66%";
+    await statusUpdate(
+      {
+        milestones: [{ title: "Command work", percent: 60, state: "in_progress" }],
+        long_task: { label: "Cmd build 2", probe: `cmd:${deniedCmd}` },
+      },
+      sid,
+    );
+    await h!.ui.waitForSelector("[data-status-approval]", { timeoutMs: 15_000 });
+    st = await getStatus(sid);
+    expect(st?.longTask?.probeApproval, "changed command needs new approval").toBe("pending");
+    expect(st?.longTask?.probePercent === undefined, "changed command had no old percent").toBe(true);
+    await h!.ui.click("[data-status-deny]");
+    await h!.waitFor(async () => {
+      const s = await getStatus(sid);
+      return s?.longTask?.probeApproval === "denied" ? s : false;
+    }, { timeoutMs: 10_000, label: "command denied" });
+    await sleep(2_000);
+    expect((await getStatus(sid))?.longTask?.probePercent === undefined, "denied command never runs").toBe(true);
+    await h!.ui.waitForSelector('[data-status-approval][data-status-approval-state="denied"]', { timeoutMs: 10_000 });
   });
 
   await rep.check("enabled=false pauses checks; re-enable resumes", async () => {
@@ -261,6 +330,12 @@ try {
   await rep.check("no probe: synthetic check-in prompt; pending question/permission never prompted; user message and work-end stop", async () => {
     const sidPrompt = await createSession("Status prompt session");
     await setConfig(true, 0.02);
+    const eventsText = () => JSON.stringify(h!.client.events.all());
+    const promptHits = (): number => {
+      const text = eventsText();
+      return (text.match(/Status check:/g) ?? []).length;
+    };
+    const baselinePromptHits = promptHits();
 
     // Pending form suppresses the prompt.
     const formRes = await proxyJSON<{ data?: { id?: string } }>(`/api/session/${encodeURIComponent(sidPrompt)}/form`, {
@@ -281,13 +356,8 @@ try {
       },
       sidPrompt,
     );
-    const eventsText = () => JSON.stringify(h!.client.events.all());
-    const promptHits = (): number => {
-      const text = eventsText();
-      return (text.match(/Status check:/g) ?? []).length;
-    };
     await sleep(3_000);
-    expect(promptHits(), "no check-in prompt while a form is pending").toBe(0);
+    expect(promptHits() === baselinePromptHits, "no check-in prompt while a form is pending").toBe(true);
     // Delete the form → the prompt can fire.
     const delForm = await proxyJSON(`/api/session/${encodeURIComponent(sidPrompt)}/form/${encodeURIComponent(formID)}`, {
       method: "DELETE",
@@ -295,8 +365,7 @@ try {
     expect([200, 204].includes(delForm.status), `form delete HTTP ${delForm.status}`).toBe(true);
     const firstPrompt = await h!.waitFor(async () => {
       const msgs = JSON.stringify(await h!.client.messages(sidPrompt, { limit: 100 }));
-      const ev = eventsText();
-      return ev.includes("Status check:") || msgs.includes("Status check") ? true : false;
+      return promptHits() > baselinePromptHits || msgs.includes("Status check") ? true : false;
     }, { timeoutMs: 15_000, label: "synthetic status check-in prompt sent" });
     expect(firstPrompt).toBe(true);
 
