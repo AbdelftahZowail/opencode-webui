@@ -14,8 +14,11 @@ import {
   readdirSync,
   readlinkSync,
   rmSync,
+  statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
+  appendFileSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -276,10 +279,78 @@ async function point3(): Promise<void> {
   );
 }
 
+async function point4(): Promise<void> {
+  if (!shouldRun("4")) return;
+  const root = join(SCRATCH, "p4");
+  mkdirSync(root, { recursive: true });
+
+  // Deleted between the directory walk and writeTarFile.
+  const goneTar = join(root, "gone.tar");
+  let goneErr = "";
+  let goneThrew = false;
+  try {
+    await writeTarFile(goneTar, [{ abs: join(root, "gone.bin"), name: "gone.bin" }]);
+  } catch (e) {
+    goneThrew = true;
+    goneErr = errorOf(e);
+  }
+  check(
+    "4a. writeTarFile fails clearly and removes the archive when a walked file is deleted",
+    goneThrew && goneErr.includes("gone.bin") && /disappear|deleted|missing/i.test(goneErr) && !existsSync(goneTar),
+    `threw=${goneThrew} exists=${existsSync(goneTar)} err=${goneErr}`,
+  );
+
+  const runMutated = async (kind: "truncate" | "grow"): Promise<{ threw: boolean; err: string; mutated: boolean; archiveExists: boolean }> => {
+    const dir = join(root, kind);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "big-source.bin");
+    const tar = join(dir, "out.tar");
+    writeFileSync(file, patterned(32 * 1024 * 1024, 5));
+    let mutated = false;
+    const timer = setInterval(() => {
+      if (mutated) return;
+      try {
+        if (statSync(tar).size > 512) {
+          mutated = true;
+          if (kind === "truncate") truncateSync(file, 1024);
+          else appendFileSync(file, Buffer.alloc(2 * 1024 * 1024, 0xaa));
+        }
+      } catch {
+        /* tar may not exist yet */
+      }
+    }, 1);
+    let threw = false;
+    let err = "";
+    try {
+      await writeTarFile(tar, [{ abs: file, name: "big-source.bin" }]);
+    } catch (e) {
+      threw = true;
+      err = errorOf(e);
+    } finally {
+      clearInterval(timer);
+    }
+    return { threw, err, mutated, archiveExists: existsSync(tar) };
+  };
+
+  const trunc = await runMutated("truncate");
+  check(
+    "4b. writeTarFile detects a source file truncated while archiving (no corrupt archive)",
+    trunc.mutated && trunc.threw && trunc.err.includes("big-source.bin") && /chang|shr[ai]nk|truncat/i.test(trunc.err) && !trunc.archiveExists,
+    `mutated=${trunc.mutated} threw=${trunc.threw} exists=${trunc.archiveExists} err=${trunc.err}`,
+  );
+  const grow = await runMutated("grow");
+  check(
+    "4c. writeTarFile detects a source file grown while archiving (no stale-size archive)",
+    grow.mutated && grow.threw && grow.err.includes("big-source.bin") && /chang|grew|size/i.test(grow.err) && !grow.archiveExists,
+    `mutated=${grow.mutated} threw=${grow.threw} exists=${grow.archiveExists} err=${grow.err}`,
+  );
+}
+
 try {
   await point1();
   await point2();
   await point3();
+  await point4();
 } catch (err) {
   failed++;
   console.log(`FAIL setup/fatal — ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);

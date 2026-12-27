@@ -366,71 +366,142 @@ export async function writeTarFile(outPath: string, entries: ArchiveEntry[], opt
   let bytes = 0;
   const write = async (data: Uint8Array): Promise<void> => {
     if (data.byteLength === 0) return;
-    await handle.write(data);
-    bytes += data.byteLength;
+    let written = 0;
+    while (written < data.byteLength) {
+      const res = await handle.write(data, written, data.byteLength - written, null);
+      if (res.bytesWritten <= 0) throw new Error("could not write tar archive");
+      written += res.bytesWritten;
+      bytes += res.bytesWritten;
+    }
   };
   const mtime = opts.mtime ?? Math.floor(Date.now() / 1000);
+  let completed = false;
   try {
     for (const entry of entries) {
-      const st = lstatSync(entry.abs);
-      const mode = st.mode & 0o7777;
+      let st;
+      try {
+        st = lstatSync(entry.abs);
+      } catch {
+        throw new Error(`source entry disappeared before archiving: ${entry.name}`);
+      }
+      let mode = st.mode & 0o7777;
       const type = st.isDirectory() ? "5" : st.isSymbolicLink() ? "2" : "0";
       let name = entry.name;
       if (type === "5") name = name.endsWith("/") ? name : name + "/";
-      const linkname = type === "2" ? readlinkSync(entry.abs) : "";
       if (type === "0" && !st.isFile()) throw new Error(`unsupported file type: ${entry.name}`);
-      const split = splitUstarName(name);
-      if (!split) {
-        const longName = UTF8_ENCODER.encode(name + "\0");
-        await write(makeHeader("././@LongLink", longName.byteLength, 0o644, "L", "", mtime));
-        await write(longName);
-        const pad = (512 - (longName.byteLength % 512)) % 512;
-        if (pad) await write(new Uint8Array(pad));
-      }
-      const linkBytes = UTF8_ENCODER.encode(linkname);
-      if (linkBytes.byteLength > 100) {
-        const longLink = UTF8_ENCODER.encode(linkname + "\0");
-        await write(makeHeader("././@LongLink", longLink.byteLength, 0o644, "K", "", mtime));
-        await write(longLink);
-        const pad = (512 - (longLink.byteLength % 512)) % 512;
-        if (pad) await write(new Uint8Array(pad));
-      }
-      if (type === "0" && linkname.length > 0) throw new Error("invalid linkname");
-      const hdr = makeHeader(
-        split ? split.name : truncateUtf8(name, 100),
-        type === "0" ? st.size : 0,
-        mode,
-        type,
-        linkBytes.byteLength > 100 ? truncateUtf8(linkname, 100) : linkname,
-        mtime,
-      );
-      if (split && split.prefix) {
-        const pref = UTF8_ENCODER.encode(split.prefix);
-        if (pref.byteLength > 155) throw new Error("tar prefix exceeds 155 bytes");
-        hdr.set(pref, 345);
-      }
-      await write(hdr);
-      if (type === "0") {
-        const fh = await open(entry.abs, "r");
+      let linkname = "";
+      if (type === "2") {
         try {
+          linkname = readlinkSync(entry.abs);
+        } catch {
+          throw new Error(`symlink target disappeared before archiving: ${entry.name}`);
+        }
+      }
+      let fh: Awaited<ReturnType<typeof open>> | null = null;
+      let fileSize = 0;
+      let openedMtime = 0;
+      let openedCtime = 0;
+      if (type === "0") {
+        try {
+          fh = await open(entry.abs, "r");
+        } catch {
+          throw new Error(`source file disappeared before archiving: ${entry.name}`);
+        }
+        let fst;
+        try {
+          fst = await fh.stat();
+        } catch {
+          await fh.close().catch(() => undefined);
+          throw new Error(`source file disappeared before archiving: ${entry.name}`);
+        }
+        if (!fst.isFile()) {
+          await fh.close().catch(() => undefined);
+          throw new Error(`source entry changed type before archiving: ${entry.name}`);
+        }
+        fileSize = fst.size;
+        mode = fst.mode & 0o7777;
+        openedMtime = fst.mtimeMs;
+        openedCtime = fst.ctimeMs;
+      }
+      try {
+        const split = splitUstarName(name);
+        if (!split) {
+          const longName = UTF8_ENCODER.encode(name + "\0");
+          await write(makeHeader("././@LongLink", longName.byteLength, 0o644, "L", "", mtime));
+          await write(longName);
+          const pad = (512 - (longName.byteLength % 512)) % 512;
+          if (pad) await write(new Uint8Array(pad));
+        }
+        const linkBytes = UTF8_ENCODER.encode(linkname);
+        if (linkBytes.byteLength > 100) {
+          const longLink = UTF8_ENCODER.encode(linkname + "\0");
+          await write(makeHeader("././@LongLink", longLink.byteLength, 0o644, "K", "", mtime));
+          await write(longLink);
+          const pad = (512 - (longLink.byteLength % 512)) % 512;
+          if (pad) await write(new Uint8Array(pad));
+        }
+        if (type === "0" && linkname.length > 0) throw new Error("invalid linkname");
+        const hdr = makeHeader(
+          split ? split.name : truncateUtf8(name, 100),
+          type === "0" ? fileSize : 0,
+          mode,
+          type,
+          linkBytes.byteLength > 100 ? truncateUtf8(linkname, 100) : linkname,
+          mtime,
+        );
+        if (split && split.prefix) {
+          const pref = UTF8_ENCODER.encode(split.prefix);
+          if (pref.byteLength > 155) throw new Error("tar prefix exceeds 155 bytes");
+          hdr.set(pref, 345);
+        }
+        await write(hdr);
+        if (type === "0") {
           const buf = new Uint8Array(64 * 1024);
-          let remaining = st.size;
+          let remaining = fileSize;
           while (remaining > 0) {
-            const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, remaining), null);
-            if (bytesRead <= 0) break;
+            const { bytesRead } = await fh!.read(buf, 0, Math.min(buf.length, remaining), null);
+            if (bytesRead <= 0) {
+              throw new Error(
+                `source file truncated while archiving: ${entry.name} (expected ${fileSize} bytes, read ${fileSize - remaining})`,
+              );
+            }
             await write(buf.subarray(0, bytesRead));
             remaining -= bytesRead;
           }
-        } finally {
-          await fh.close();
+          const probe = new Uint8Array(1);
+          const extra = await fh!.read(probe, 0, 1, null);
+          if (extra.bytesRead > 0) {
+            throw new Error(`source file changed while archiving: ${entry.name} (grew past ${fileSize} bytes)`);
+          }
+          let after;
+          try {
+            after = await fh!.stat();
+          } catch {
+            throw new Error(`source file disappeared while archiving: ${entry.name}`);
+          }
+          if (after.size !== fileSize || after.mtimeMs !== openedMtime || after.ctimeMs !== openedCtime) {
+            throw new Error(
+              `source file changed while archiving: ${entry.name} (size ${after.size}, expected ${fileSize})`,
+            );
+          }
+          const pad = (512 - (fileSize % 512)) % 512;
+          if (pad) await write(new Uint8Array(pad));
         }
-        const pad = (512 - (st.size % 512)) % 512;
-        if (pad) await write(new Uint8Array(pad));
+      } finally {
+        if (fh) await fh.close().catch(() => undefined);
       }
     }
     await write(new Uint8Array(1024));
+    completed = true;
   } finally {
-    await handle.close();
+    await handle.close().catch(() => undefined);
+    if (!completed) {
+      try {
+        rmSync(outPath, { force: true });
+      } catch {
+        /* best effort */
+      }
+    }
   }
   return bytes;
 }
