@@ -1,0 +1,2328 @@
+#!/usr/bin/env bun
+/**
+ * Machine work-move contract check.
+ *
+ *   bun run scripts/uitest/move-check.ts
+ *
+ * Starts two isolated proxies (own HOME/XDG dirs, fake engines) paired over
+ * loopback, then exercises files (git and non-git), session transcript +
+ * children, notes, marks, prompt rejection/reclaim, cancel/wait, cleanup,
+ * path validation, unencrypted-link ignored-file refusal, and the agent tools.
+ */
+
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { createRequire } from "node:module";
+import { MACHINE_ENGINE_PLUGIN_SOURCE } from "../../server/machineEnginePlugin";
+
+const ROOT = join(import.meta.dir, "..", "..");
+const SCRATCH = mkdtempSync(join(tmpdir(), "webui-move-check-"));
+const EVIDENCE_DIR = "/tmp/opencode/evidence/move";
+
+let passed = 0;
+let failed = 0;
+const failures: string[] = [];
+function check(name: string, cond: boolean, detail = ""): void {
+  if (cond) {
+    passed++;
+    console.log(`PASS ${name}${detail ? ` — ${detail}` : ""}`);
+  } else {
+    failed++;
+    const line = `FAIL ${name}${detail ? ` — ${detail}` : ""}`;
+    failures.push(line);
+    console.log(line);
+  }
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+async function pollUntil(fn: () => boolean | Promise<boolean>, timeoutMs: number, stepMs = 100): Promise<boolean> {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    try {
+      if (await fn()) return true;
+    } catch {
+      /* retry */
+    }
+    await sleep(stepMs);
+  }
+  return false;
+}
+
+function freePort(): number {
+  const s = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("ok") });
+  const port = s.port;
+  s.stop(true);
+  if (typeof port !== "number" || port <= 0) throw new Error("no free port");
+  return port;
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Test git helpers (setup / assertions only)
+// ---------------------------------------------------------------------------
+
+const GIT_ENV: Record<string, string> = {
+  GIT_AUTHOR_NAME: "Move Test",
+  GIT_AUTHOR_EMAIL: "move-test@example.test",
+  GIT_COMMITTER_NAME: "Move Test",
+  GIT_COMMITTER_EMAIL: "move-test@example.test",
+  GIT_OPTIONAL_LOCKS: "0",
+};
+
+function runGit(cwd: string, args: string[], allowFail = false): string {
+  const proc = Bun.spawnSync(["git", "-c", "core.hooksPath=/dev/null", ...args], {
+    cwd,
+    env: { ...process.env, ...GIT_ENV },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const out = new TextDecoder().decode(proc.stdout);
+  const err = new TextDecoder().decode(proc.stderr);
+  if (proc.exitCode !== 0 && !allowFail) {
+    throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${err.slice(0, 400)}`);
+  }
+  return out.replace(/\s+$/, "");
+}
+
+function initRepo(dir: string, remote = "https://example.test/org/repo.git"): void {
+  mkdirSync(dir, { recursive: true });
+  runGit(dir, ["init", "-q", "-b", "main"]);
+  runGit(dir, ["config", "user.name", "Move Test"]);
+  runGit(dir, ["config", "user.email", "move-test@example.test"]);
+  runGit(dir, ["config", "core.fileMode", "true"]);
+  runGit(dir, ["remote", "add", "origin", remote]);
+}
+
+function commitAll(dir: string, msg: string): string {
+  runGit(dir, ["add", "-A"]);
+  runGit(dir, ["commit", "-q", "-m", msg]);
+  return runGit(dir, ["rev-parse", "HEAD"]);
+}
+
+function cloneAtBase(destDir: string, sourceRepo: string, baseCommit: string, remote = "https://example.test/org/repo.git"): void {
+  initRepo(destDir, remote);
+  runGit(destDir, ["fetch", "-q", sourceRepo, baseCommit]);
+  runGit(destDir, ["checkout", "-q", "-B", "main", "FETCH_HEAD"]);
+}
+
+function sha256(data: Uint8Array | string): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function hashTree(root: string, opts: { excludeGit?: boolean } = {}): Record<string, string> {
+  const out: Record<string, string> = {};
+  const visit = (dir: string, rel: string): void => {
+    const names = readdirSync(dir).sort();
+    for (const name of names) {
+      if (opts.excludeGit && rel === "" && name === ".git") continue;
+      const abs = join(dir, name);
+      const childRel = rel === "" ? name : `${rel}/${name}`;
+      const st = lstatSync(abs);
+      const mode = (st.mode & 0o777).toString(8);
+      if (st.isDirectory()) {
+        out[childRel] = `dir:${mode}`;
+        visit(abs, childRel);
+      } else if (st.isSymbolicLink()) {
+        out[childRel] = `link:${mode}:${readlinkSync(abs)}`;
+      } else if (st.isFile()) {
+        out[childRel] = `file:${mode}:${sha256(readFileSync(abs))}`;
+      }
+    }
+  };
+  visit(root, "");
+  return out;
+}
+
+function mapsEqual(a: Record<string, string>, b: Record<string, string>): boolean {
+  const ak = Object.keys(a).sort();
+  const bk = Object.keys(b).sort();
+  if (ak.length !== bk.length) return false;
+  for (let i = 0; i < ak.length; i++) {
+    if (ak[i] !== bk[i] || a[ak[i]!] !== b[bk[i]!]) return false;
+  }
+  return true;
+}
+
+function mapDiff(a: Record<string, string>, b: Record<string, string>): string {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  const diffs: string[] = [];
+  for (const k of [...keys].sort()) {
+    if (a[k] !== b[k]) diffs.push(`${k}: ${String(a[k]).slice(0, 60)} != ${String(b[k]).slice(0, 60)}`);
+  }
+  return diffs.slice(0, 8).join(" | ");
+}
+
+// ---------------------------------------------------------------------------
+// Fake isolated engine
+// ---------------------------------------------------------------------------
+
+interface FakeSession {
+  info: Record<string, unknown>;
+  messages: Array<Record<string, unknown>>;
+}
+
+class FakeMoveEngine {
+  name: string;
+  server: ReturnType<typeof Bun.serve>;
+  url: string;
+  sessions = new Map<string, FakeSession>();
+  projects = new Set<string>();
+  active = new Set<string>();
+  prompts = new Map<string, string[]>();
+  synthetics = new Map<string, string[]>();
+  failImportIds = new Set<string>();
+  holdImport = false;
+  importReached = false;
+  releaseImport: (() => void) | null = null;
+  private idCounter = 0;
+
+  constructor(name: string) {
+    this.name = name;
+    this.server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      idleTimeout: 0,
+      fetch: async (req) => this.fetch(req),
+    });
+    this.url = `http://127.0.0.1:${this.server.port}`;
+  }
+
+  createSession(id: string, directory: string, parentID?: string): void {
+    this.projects.add(directory);
+    const now = Date.now();
+    const info: Record<string, unknown> = {
+      id,
+      projectID: "prj_test",
+      cost: { amount: 0, currency: "USD" },
+      tokens: { input: 0, output: 0 },
+      time: { created: now, updated: now },
+      title: `session ${id}`,
+      location: { directory },
+      ...(parentID ? { parentID } : {}),
+    };
+    this.sessions.set(id, {
+      info,
+      messages: [
+        {
+          id: `msg_seed_${this.idCounter++}`,
+          time: { created: now },
+          type: "user",
+          text: `seed message for ${id}`,
+        },
+      ],
+    });
+  }
+
+  appendMessage(id: string, msg: Record<string, unknown>): void {
+    const s = this.sessions.get(id);
+    if (!s) throw new Error(`no fake session ${id}`);
+    s.messages.push(msg);
+  }
+
+  setActive(id: string, active: boolean): void {
+    if (active) this.active.add(id);
+    else this.active.delete(id);
+  }
+
+  hasSession(id: string): boolean {
+    return this.sessions.has(id);
+  }
+
+  cloneMessages(id: string): Array<Record<string, unknown>> {
+    const s = this.sessions.get(id);
+    return s ? JSON.parse(JSON.stringify(s.messages)) : [];
+  }
+
+  private readJson = async (req: Request): Promise<Record<string, unknown>> => {
+    try {
+      const raw = (await req.json()) as unknown;
+      return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  };
+
+  private async fetch(req: Request): Promise<Response> {
+    const u = new URL(req.url);
+    const path = u.pathname;
+    const method = req.method.toUpperCase();
+    if (path === "/api/info") return Response.json({ version: "test-engine" });
+    if (path === "/api/project" && method === "GET") {
+      let i = 0;
+      return Response.json(
+        [...this.projects].map((dir) => ({
+          id: `prj_${i++}`,
+          canonical: dir,
+          time: { created: Date.now(), updated: Date.now() },
+          sandboxes: [],
+          name: basename(dir),
+          vcs: "git",
+        })),
+      );
+    }
+    if (path === "/api/session/active" && method === "GET") {
+      const data: Record<string, unknown> = {};
+      for (const id of this.active) data[id] = { type: "running" };
+      return Response.json({ data });
+    }
+    if (path === "/api/session" && method === "GET") {
+      const parentID = u.searchParams.get("parentID");
+      let list = [...this.sessions.values()].map((s) => s.info);
+      if (parentID !== null) list = list.filter((s) => s.parentID === parentID);
+      return Response.json({ data: list, cursor: { previous: null, next: null } });
+    }
+    if (path === "/api/experimental/session/import" && method === "POST") {
+      if (this.holdImport) {
+        this.importReached = true;
+        await new Promise<void>((res) => {
+          this.releaseImport = res;
+        });
+        this.holdImport = false;
+      }
+      const body = await this.readJson(req);
+      const info = body.info && typeof body.info === "object" ? (body.info as Record<string, unknown>) : {};
+      const id = typeof info.id === "string" ? info.id : "";
+      if (!id) return Response.json({ error: "missing session id" }, { status: 400 });
+      if (this.failImportIds.has(id)) {
+        return Response.json({ error: `injected import failure for ${id}` }, { status: 500 });
+      }
+      if (typeof info.parentID === "string" && !this.sessions.has(info.parentID)) {
+        return Response.json({ error: `parent session missing: ${info.parentID}` }, { status: 400 });
+      }
+      const loc = body.location && typeof body.location === "object" ? (body.location as Record<string, unknown>) : {};
+      const directory =
+        typeof loc.directory === "string"
+          ? loc.directory
+          : (() => {
+              const iloc = info.location && typeof info.location === "object" ? (info.location as Record<string, unknown>) : {};
+              return typeof iloc.directory === "string" ? iloc.directory : "";
+            })();
+      const storedInfo = { ...info, location: { directory } };
+      const msgs = Array.isArray(body.messages) ? (JSON.parse(JSON.stringify(body.messages)) as Array<Record<string, unknown>>) : [];
+      this.sessions.set(id, { info: storedInfo, messages: msgs });
+      if (directory) this.projects.add(directory);
+      return Response.json({ data: storedInfo });
+    }
+    const m = /^\/api\/experimental\/session\/([^/]+)\/export$/.exec(path);
+    if (m && method === "GET") {
+      const id = decodeURIComponent(m[1]!);
+      const s = this.sessions.get(id);
+      if (!s) return Response.json({ error: "SessionNotFoundError" }, { status: 404 });
+      return Response.json({ data: JSON.parse(JSON.stringify({ info: s.info, messages: s.messages })) });
+    }
+    const sm = /^\/api\/session\/([^/]+)(?:\/([a-z]+))?$/.exec(path);
+    if (sm) {
+      const id = decodeURIComponent(sm[1]!);
+      const sub = sm[2] ?? "";
+      if (!sub && method === "GET") {
+        const s = this.sessions.get(id);
+        if (!s) return Response.json({ error: "SessionNotFoundError" }, { status: 404 });
+        return Response.json({ data: s.info });
+      }
+      if (!sub && method === "DELETE") {
+        const del = (sid: string): void => {
+          for (const [cid, c] of [...this.sessions.entries()]) {
+            if (c.info.parentID === sid) del(cid);
+          }
+          this.sessions.delete(sid);
+        };
+        del(id);
+        return new Response(null, { status: 204 });
+      }
+      if (sub === "synthetic" && method === "POST") {
+        const s = this.sessions.get(id);
+        if (!s) return Response.json({ error: "SessionNotFoundError" }, { status: 404 });
+        const body = await this.readJson(req);
+        const text = typeof body.text === "string" ? body.text : "";
+        const msg = {
+          id: `msg_syn_${this.idCounter++}`,
+          time: { created: Date.now() },
+          type: "synthetic",
+          text,
+        };
+        if (body.resume !== false) {
+          s.messages.push({ id: `msg_u_${this.idCounter++}`, time: { created: Date.now() }, type: "user", text });
+        } else {
+          s.messages.push(msg);
+        }
+        const arr = this.synthetics.get(id) ?? [];
+        arr.push(text);
+        this.synthetics.set(id, arr);
+        return Response.json({ data: msg });
+      }
+      if (sub === "prompt" && method === "POST") {
+        const s = this.sessions.get(id);
+        if (!s) return Response.json({ error: "SessionNotFoundError" }, { status: 404 });
+        const body = await this.readJson(req);
+        const text = typeof body.text === "string" ? body.text : "";
+        s.messages.push({ id: `msg_u_${this.idCounter++}`, time: { created: Date.now() }, type: "user", text });
+        const arr = this.prompts.get(id) ?? [];
+        arr.push(text);
+        this.prompts.set(id, arr);
+        return Response.json({ data: { id: "msg_ok" } });
+      }
+    }
+    return Response.json({ error: `not found: ${method} ${path}` }, { status: 404 });
+  }
+
+  stop(): void {
+    try {
+      this.server.stop(true);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Isolated proxies + pairing helpers
+// ---------------------------------------------------------------------------
+
+interface ProxyHandle {
+  name: string;
+  port: number;
+  base: string;
+  dir: string;
+  home: string;
+  env: Record<string, string>;
+  stateFile: string;
+  proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
+  log: string;
+}
+
+const proxies = new Map<string, ProxyHandle>();
+
+function proxyEnv(name: string, port: number, engineUrl: string, extra: Record<string, string> = {}): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined) env[k] = v;
+  }
+  for (const k of [
+    "WEBUI_PASSWORD",
+    "WEBUI_ALLOWED_HOSTS",
+    "WEBUI_TRUST_PROXY",
+    "WEBUI_HOST",
+    "WEBUI_PROXY_PORT",
+    "WEBUI_ENGINE_URL",
+    "WEBUI_ENGINE_PASSWORD",
+    "WEBUI_SANDBOX",
+    "WEBUI_NO_SETUP",
+    "WEBUI_EXTENSION_DIR",
+    "XDG_STATE_HOME",
+    "XDG_CONFIG_HOME",
+    "WEBUI_MACHINES_INVITE_TTL_MS",
+  ]) {
+    delete env[k];
+  }
+  const dir = join(SCRATCH, name);
+  const home = join(dir, "home");
+  env.HOME = home;
+  env.WEBUI_PROXY_PORT = String(port);
+  env.WEBUI_HOST = "127.0.0.1";
+  env.WEBUI_SANDBOX = "1";
+  env.WEBUI_NO_SETUP = "1";
+  env.WEBUI_ENGINE_URL = engineUrl;
+  env.WEBUI_ENGINE_PASSWORD = "";
+  env.XDG_STATE_HOME = join(dir, "state");
+  env.XDG_CONFIG_HOME = join(dir, "config");
+  env.WEBUI_EXTENSION_DIR = join(dir, "ext");
+  env.WEBUI_DEBUG_LOG = join(dir, "debug.log");
+  env.WEBUI_TELEMETRY = "false";
+  Object.assign(env, extra);
+  return env;
+}
+
+async function capture(stream: ReadableStream<Uint8Array> | null, handle: ProxyHandle): Promise<void> {
+  if (!stream) return;
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) handle.log = (handle.log + decoder.decode(value, { stream: true })).slice(-20_000);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+async function startProxy(name: string, port: number, engineUrl: string, extra: Record<string, string> = {}): Promise<ProxyHandle> {
+  const dir = join(SCRATCH, name);
+  const env = proxyEnv(name, port, engineUrl, extra);
+  const home = env.HOME!;
+  const stateFile = join(env.XDG_STATE_HOME!, "opencode-webui", `machines.sandbox-${port}.json`);
+  for (const d of [home, join(dir, "ext"), join(dir, "state"), join(dir, "config")]) mkdirSync(d, { recursive: true });
+  const proc = Bun.spawn(["bun", "run", "server/index.ts"], {
+    cwd: ROOT,
+    stdio: ["ignore", "pipe", "pipe"],
+    env,
+  });
+  const handle: ProxyHandle = { name, port, base: `http://127.0.0.1:${port}`, dir, home, env, stateFile, proc, log: "" };
+  proxies.set(name, handle);
+  void capture(proc.stdout, handle);
+  void capture(proc.stderr, handle);
+  const ready = await pollUntil(async () => {
+    try {
+      const res = await fetch(`${handle.base}/api/webui/config`, { signal: AbortSignal.timeout(1000) });
+      await res.text();
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }, 30_000, 150);
+  if (!ready) throw new Error(`proxy ${name} did not become ready: ${handle.log.slice(-1500)}`);
+  return handle;
+}
+
+async function stopProxy(name: string): Promise<void> {
+  const handle = proxies.get(name);
+  if (!handle) return;
+  proxies.delete(name);
+  const pid = handle.proc.pid;
+  if (pidAlive(pid)) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      /* gone */
+    }
+  }
+  const t0 = Date.now();
+  while (Date.now() - t0 < 4000 && pidAlive(pid)) await sleep(100);
+  if (pidAlive(pid)) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      /* gone */
+    }
+  }
+  await Promise.race([handle.proc.exited.catch(() => undefined), sleep(500)]);
+}
+
+async function restartProxy(
+  handle: ProxyHandle,
+  overrides?: Record<string, string | undefined>,
+): Promise<ProxyHandle> {
+  await stopProxy(handle.name);
+  const dir = join(SCRATCH, handle.name);
+  const env: Record<string, string> = { ...handle.env };
+  if (overrides) {
+    for (const [k, v] of Object.entries(overrides)) {
+      if (v === undefined) delete env[k];
+      else env[k] = v;
+    }
+  }
+  const proc = Bun.spawn(["bun", "run", "server/index.ts"], {
+    cwd: ROOT,
+    stdio: ["ignore", "pipe", "pipe"],
+    env,
+  });
+  const next: ProxyHandle = { ...handle, dir, env, proc, log: "" };
+  proxies.set(handle.name, next);
+  void capture(proc.stdout, next);
+  void capture(proc.stderr, next);
+  const ready = await pollUntil(async () => {
+    try {
+      const res = await fetch(`${next.base}/api/webui/config`, { signal: AbortSignal.timeout(1000) });
+      await res.text();
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }, 30_000, 150);
+  if (!ready) throw new Error(`restarted proxy ${handle.name} not ready: ${next.log.slice(-1500)}`);
+  return next;
+}
+
+async function jsonGet<T>(url: string, init?: RequestInit): Promise<{ status: number; body: T; headers: Headers; ms: number }> {
+  const t0 = Date.now();
+  const res = await fetch(url, { ...init, signal: init?.signal ?? AbortSignal.timeout(30_000) });
+  const text = await res.text();
+  let body: unknown = text;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    /* raw */
+  }
+  return { status: res.status, body: body as T, headers: res.headers, ms: Date.now() - t0 };
+}
+
+interface MachineList {
+  self: { id: string; name: string; home: string };
+  machines: Array<Record<string, unknown>>;
+  [k: string]: unknown;
+}
+
+async function machines(base: string): Promise<MachineList> {
+  const r = await jsonGet<MachineList>(`${base}/api/webui/machines`);
+  if (r.status !== 200) throw new Error(`GET machines -> ${r.status} ${JSON.stringify(r.body).slice(0, 200)}`);
+  return r.body;
+}
+
+async function pairProxies(inviter: ProxyHandle, joiner: ProxyHandle): Promise<{ inviteId: string; joinId: string }> {
+  const inv = await jsonGet<{ invite: string }>(`${inviter.base}/api/webui/machines/invite`, { method: "POST" });
+  if (inv.status !== 200) throw new Error(`invite failed: ${inv.status} ${JSON.stringify(inv.body)}`);
+  const joined = await jsonGet<{ ok?: boolean }>(`${joiner.base}/api/webui/machines/join`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ invite: inv.body.invite }),
+  });
+  if (joined.status !== 200) throw new Error(`join failed: ${joined.status} ${JSON.stringify(joined.body)}`);
+  const la = await machines(inviter.base);
+  const lb = await machines(joiner.base);
+  const online = await pollUntil(async () => {
+    const a = await machines(inviter.base);
+    const b = await machines(joiner.base);
+    return !!a.machines.find((m) => m.id === lb.self.id && m.online === true) && !!b.machines.find((m) => m.id === la.self.id && m.online === true);
+  }, 12_000, 100);
+  if (!online) throw new Error("paired machines never came online");
+  return { inviteId: la.self.id, joinId: lb.self.id };
+}
+
+interface SseReader {
+  events: Array<Record<string, unknown>>;
+  waitFor: (pred: (e: Record<string, unknown>) => boolean, timeoutMs?: number) => Promise<Record<string, unknown> | null>;
+  close: () => void;
+}
+
+async function openSse(url: string): Promise<SseReader> {
+  const controller = new AbortController();
+  const res = await fetch(url, { signal: controller.signal });
+  if (!res.ok || !res.body) throw new Error(`SSE ${url} -> ${res.status}`);
+  const events: Array<Record<string, unknown>> = [];
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let dataLines: string[] = [];
+  const flush = (): void => {
+    if (dataLines.length === 0) return;
+    const payload = dataLines.join("");
+    dataLines = [];
+    try {
+      const parsed: unknown = JSON.parse(payload);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) events.push(parsed as Record<string, unknown>);
+    } catch {
+      /* ignore */
+    }
+  };
+  void (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (trimmed === "") {
+            flush();
+            continue;
+          }
+          if (trimmed.startsWith(":")) continue;
+          if (trimmed.startsWith("data:")) dataLines.push(trimmed.slice(5).trimStart());
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  })();
+  return {
+    events,
+    async waitFor(pred, timeoutMs = 8000) {
+      const t0 = Date.now();
+      while (Date.now() - t0 < timeoutMs) {
+        const found = events.find(pred);
+        if (found) return found;
+        await sleep(50);
+      }
+      return null;
+    },
+    close() {
+      controller.abort();
+      void reader.cancel().catch(() => undefined);
+    },
+  };
+}
+
+interface MoveRecordView {
+  moveID: string;
+  sessionID: string;
+  from: string;
+  to: string;
+  step: string;
+  progress: number;
+  error?: string;
+  by: string;
+  continue: boolean;
+  cancelable?: boolean;
+  backupPath?: string;
+}
+
+async function listMoves(base: string): Promise<MoveRecordView[]> {
+  const r = await jsonGet<{ moves: MoveRecordView[] }>(`${base}/api/webui/machines/moves`);
+  if (r.status !== 200) throw new Error(`moves list -> ${r.status}`);
+  return r.body.moves;
+}
+
+async function getMove(base: string, moveID: string): Promise<MoveRecordView | null> {
+  return (await listMoves(base)).find((m) => m.moveID === moveID) ?? null;
+}
+
+async function waitStep(base: string, moveID: string, pred: (m: MoveRecordView) => boolean, timeoutMs = 30_000): Promise<MoveRecordView | null> {
+  let found: MoveRecordView | null = null;
+  const ok = await pollUntil(async () => {
+    found = await getMove(base, moveID);
+    return found !== null && pred(found);
+  }, timeoutMs, 100);
+  return ok ? found : null;
+}
+
+async function startMove(base: string, body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
+  const r = await jsonGet<Record<string, unknown>>(`${base}/api/webui/machines/move`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return { status: r.status, body: r.body };
+}
+
+async function movedMarks(base: string): Promise<Record<string, { movedTo?: string; movedFrom?: string; at: number }>> {
+  const r = await jsonGet<{ moved: Record<string, { movedTo?: string; movedFrom?: string; at: number }> }>(`${base}/api/webui/machines/moved`);
+  if (r.status !== 200) throw new Error(`moved -> ${r.status}`);
+  return r.body.moved;
+}
+
+// ---------------------------------------------------------------------------
+// Test fixtures per scenario
+// ---------------------------------------------------------------------------
+
+const REALISTIC_SIZES = [0, 511, 512, 513, 64 * 1024, 64 * 1024 + 1, 3 * 1024 * 1024];
+
+function patterned(size: number, seed = 0): Buffer {
+  const out = Buffer.alloc(size);
+  for (let i = 0; i < size; i++) out[i] = (i * 37 + seed + (i >>> 8)) & 0xff;
+  return out;
+}
+
+function makeDirtyRepo(
+  repoDir: string,
+  opts: { remote?: string; ignored?: boolean; commitAhead?: boolean; baseCommitOnly?: boolean } = {},
+): { baseHead: string; aheadHead: string; status: string } {
+  initRepo(repoDir, opts.remote ?? "https://example.test/org/repo.git");
+  writeFileSync(join(repoDir, "staged.txt"), "base staged\n");
+  writeFileSync(join(repoDir, "unstaged.txt"), "base unstaged\n");
+  writeFileSync(join(repoDir, "deleted.txt"), "to delete\n");
+  writeFileSync(join(repoDir, "binary.bin"), Buffer.from([0, 1, 2, 3, 255, 254]));
+  writeFileSync(join(repoDir, "mode.sh"), "#!/bin/sh\necho hi\n");
+  mkdirSync(join(repoDir, "sub"), { recursive: true });
+  writeFileSync(join(repoDir, "sub", "nested.txt"), "nested\n");
+  writeFileSync(join(repoDir, ".gitignore"), ".env\n.env.*\nignored.log\nignored-*.bin\n");
+  const baseHead = commitAll(repoDir, "base");
+  let aheadHead = baseHead;
+  if (opts.commitAhead) {
+    writeFileSync(join(repoDir, "ahead.txt"), "ahead commit\n");
+    aheadHead = commitAll(repoDir, "ahead");
+  }
+  if (opts.baseCommitOnly) return { baseHead, aheadHead, status: "" };
+  if (opts.ignored !== false) {
+    writeFileSync(join(repoDir, ".env"), "SECRET=encrypted-only\n");
+    writeFileSync(join(repoDir, "ignored.log"), "ignored log\n");
+    for (const size of REALISTIC_SIZES) {
+      writeFileSync(join(repoDir, `ignored-${size}.bin`), patterned(size, size));
+    }
+  }
+  // Dirty state: staged, unstaged, untracked, deleted, binary, mode.
+  writeFileSync(join(repoDir, "staged.txt"), "staged change\n");
+  runGit(repoDir, ["add", "staged.txt"]);
+  writeFileSync(join(repoDir, "staged.txt"), "staged change\nplus unstaged follow-up\n");
+  writeFileSync(join(repoDir, "unstaged.txt"), "unstaged change\n");
+  writeFileSync(join(repoDir, "untracked.txt"), "new untracked\n");
+  rmSync(join(repoDir, "deleted.txt"));
+  writeFileSync(join(repoDir, "binary.bin"), Buffer.from([0, 9, 8, 7, 0, 255]));
+  chmodSync(join(repoDir, "mode.sh"), 0o755);
+  const status = runGit(repoDir, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+  return { baseHead, aheadHead, status };
+}
+
+function writeTarForge(entries: Array<{ name: string; content?: string; type?: string; link?: string }>): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  for (const ent of entries) {
+    const content = new TextEncoder().encode(ent.content ?? "");
+    const hdr = new Uint8Array(512);
+    const put = (off: number, str: string, max: number): void => {
+      const b = new TextEncoder().encode(str);
+      hdr.set(b.subarray(0, max), off);
+    };
+    put(0, ent.name, 100);
+    put(100, "0000644\0", 8);
+    put(108, "0000000\0", 8);
+    put(116, "0000000\0", 8);
+    put(124, content.byteLength.toString(8).padStart(11, "0") + "\0", 12);
+    put(136, "00000000000\0", 12);
+    put(148, "        ", 8);
+    hdr[156] = (ent.type ?? "0").charCodeAt(0);
+    put(157, ent.link ?? "", 100);
+    put(257, "ustar", 6);
+    put(263, "00", 2);
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += hdr[i]!;
+    put(148, sum.toString(8).padStart(6, "0") + "\0 ", 8);
+    chunks.push(hdr);
+    if (content.byteLength > 0) {
+      chunks.push(content);
+      const pad = (512 - (content.byteLength % 512)) % 512;
+      if (pad) chunks.push(new Uint8Array(pad));
+    }
+  }
+  chunks.push(new Uint8Array(1024));
+  const total = chunks.reduce((n, c) => n + c.byteLength, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Run
+// ---------------------------------------------------------------------------
+
+const enginesList: FakeMoveEngine[] = [];
+const sseReaders: SseReader[] = [];
+
+async function run(): Promise<void> {
+  mkdirSync(EVIDENCE_DIR, { recursive: true });
+  const engA = new FakeMoveEngine("engine-A");
+  const engB = new FakeMoveEngine("engine-B");
+  enginesList.push(engA, engB);
+
+  const portA = freePort();
+  const portB = freePort();
+  let A = await startProxy("A", portA, engA.url);
+  let B = await startProxy("B", portB, engB.url);
+  const { inviteId: idA, joinId: idB } = await pairProxies(A, B);
+  const sseA = await openSse(`${A.base}/api/event`);
+  const sseB = await openSse(`${B.base}/api/event`);
+  sseReaders.push(sseA, sseB);
+  await sleep(150);
+
+  // ---- Agent bridge token file + auth -------------------------------------
+  {
+    const agentFile = join(A.env.XDG_STATE_HOME!, "opencode-webui", "move-agent.json");
+    const mode = existsSync(agentFile) ? statSync(agentFile).mode & 0o777 : 0;
+    const info = existsSync(agentFile) ? (JSON.parse(readFileSync(agentFile, "utf8")) as { url?: string; token?: string }) : {};
+    const noAuth = await jsonGet<{ error?: string }>(`${A.base}/api/webui/move/agent/machines`);
+    const badAuth = await jsonGet<{ error?: string }>(`${A.base}/api/webui/move/agent/machines`, {
+      headers: { authorization: "Bearer wrong-token" },
+    });
+    const good = await jsonGet<{ output?: string }>(`${A.base}/api/webui/move/agent/machines`, {
+      headers: { authorization: `Bearer ${info.token ?? ""}` },
+    });
+    const unknown = await jsonGet<{ error?: string }>(`${A.base}/api/webui/move/agent/nope`, {
+      headers: { authorization: `Bearer ${info.token ?? ""}` },
+    });
+    check(
+      "agent bridge: 0600 token file, loopback URL, bearer token required, three ops only",
+      mode === 0o600 &&
+        info.url === `http://127.0.0.1:${portA}` &&
+        typeof info.token === "string" &&
+        info.token.length >= 32 &&
+        noAuth.status === 403 &&
+        badAuth.status === 403 &&
+        good.status === 200 &&
+        (good.body.output ?? "").includes(idA) &&
+        (good.body.output ?? "").includes(idB) &&
+        unknown.status === 404,
+      `mode=${mode.toString(8)} noAuth=${noAuth.status} bad=${badAuth.status} good=${good.status} unknown=${unknown.status}`,
+    );
+  }
+
+  // ---- Scenario 1: dirty repo + ff destination + continue + notes ---------
+  const session1 = "ses_move_dirty_1";
+  let repoA1 = "";
+  let repoB1 = "";
+  let revA1 = "";
+  {
+    repoA1 = join(A.home, "work", "app");
+    repoB1 = join(B.home, "work", "app");
+    const base = makeDirtyRepo(repoA1, { commitAhead: true });
+    cloneAtBase(repoB1, repoA1, base.baseHead);
+    engA.createSession(session1, repoA1);
+    const child1 = "ses_move_dirty_1_child";
+    engA.createSession(child1, repoA1, session1);
+    engA.appendMessage(child1, { id: "msg_child_1", time: { created: Date.now() }, type: "assistant", text: "child answer" });
+    engA.appendMessage(session1, { id: "msg_assistant_1", time: { created: Date.now() }, type: "assistant", text: "before move" });
+    engB.projects.add(repoB1);
+    const srcStatus = runGit(repoA1, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    const skippedIgnored = "ignored-3145728.bin";
+    const expectedDestStatus = srcStatus
+      .split("\n")
+      .filter((l) => !l.endsWith(` ${skippedIgnored}`))
+      .join("\n");
+    const srcTreeBefore = hashTree(repoA1);
+    const srcWorkBefore = hashTree(repoA1, { excludeGit: true });
+    const expectedDestWork = { ...srcWorkBefore };
+    delete expectedDestWork[skippedIgnored];
+    const destHeadBefore = runGit(repoB1, ["rev-parse", "HEAD"]);
+    const statusLines = srcStatus.split("\n");
+    const hasLine = (code: string, name: string): boolean => statusLines.some((l) => l.startsWith(code) && l.endsWith(` ${name}`));
+    check(
+      "fixture: dirty repo has staged/unstaged/untracked/deleted/binary/mode changes",
+      hasLine("MM", "staged.txt") && hasLine(" M", "unstaged.txt") && hasLine("??", "untracked.txt") && hasLine(" D", "deleted.txt") && hasLine(" M", "binary.bin") && hasLine(" M", "mode.sh") && hasLine("!!", ".env"),
+      JSON.stringify(statusLines),
+    );
+    const res = await startMove(A.base, { sessionID: session1, to: idB, continue: true, instruction: "carry on with the tests", by: "user" });
+    check("move start: returns moveID", res.status === 200 && typeof res.body.moveID === "string", JSON.stringify(res.body).slice(0, 160));
+    const moveID1 = String(res.body.moveID);
+    const done = await waitStep(A.base, moveID1, (m) => m.step === "done" || m.step === "failed", 40_000);
+    check(
+      "dirty repo move: completes with step done and progress 100",
+      done?.step === "done" && done.progress === 100 && done.error === undefined,
+      JSON.stringify(done),
+    );
+    const destStatus = runGit(repoB1, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    const destTree = hashTree(repoB1, { excludeGit: true });
+    const srcTreeAfter = hashTree(repoA1);
+    check(
+      "dirty repo move: destination git status matches source (except the >1MB ignored skip)",
+      destStatus === expectedDestStatus,
+      `src=${expectedDestStatus.replace(/\n/g, " | ")} dest=${destStatus.replace(/\n/g, " | ")}`,
+    );
+    check(
+      "dirty repo move: destination content+modes match source (incl .env/binary/untracked/deleted)",
+      mapsEqual(destTree, expectedDestWork),
+      mapDiff(destTree, expectedDestWork),
+    );
+    check(
+      "dirty repo move: source repo is byte-identical afterwards (index/HEAD/objects/worktree)",
+      mapsEqual(srcTreeAfter, srcTreeBefore),
+      mapDiff(srcTreeAfter, srcTreeBefore),
+    );
+    revA1 = runGit(repoA1, ["rev-parse", "HEAD"]);
+    check("dirty repo move: destination head equals source head", runGit(repoB1, ["rev-parse", "HEAD"]) === revA1 && revA1 !== destHeadBefore, `dest=${runGit(repoB1, ["rev-parse", "HEAD"])} src=${revA1}`);
+    // Session copied with child + notes.
+    const destExists = engB.hasSession(session1) && engB.hasSession("ses_move_dirty_1_child");
+    const destMsgs = engB.cloneMessages(session1);
+    const destNote = destMsgs.filter((m) => m.type === "synthetic").map((m) => String(m.text)).join("\n");
+    const destPrompt = (engB.prompts.get(session1) ?? []).slice(-1)[0] ?? "";
+    const srcNoteMsgs = engA.synthetics.get(session1) ?? [];
+    const srcNote = srcNoteMsgs.join("\n");
+    const destLoc = String((engB.sessions.get(session1)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    check(
+      "session move: destination got session and child, session rehomed to destination repo",
+      destExists && destLoc === repoB1 && destMsgs.some((m) => String(m.text ?? "").includes("before move")),
+      `exists=${destExists} loc=${destLoc}`,
+    );
+    const ignoredMismatches: string[] = [];
+    for (const size of REALISTIC_SIZES) {
+      const name = `ignored-${size}.bin`;
+      if (size === 3 * 1024 * 1024) {
+        if (existsSync(join(repoB1, name))) ignoredMismatches.push(`${name}: unexpectedly transferred`);
+        continue;
+      }
+      try {
+        if (!readFileSync(join(repoB1, name)).equals(patterned(size, size))) ignoredMismatches.push(`${name}: differs`);
+      } catch (e) {
+        ignoredMismatches.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    check(
+      "ignored files: realistic 0..64K+1 sizes arrive byte-for-byte, >1MB skipped and reported",
+      ignoredMismatches.length === 0 &&
+        !existsSync(join(repoB1, skippedIgnored)) &&
+        destNote.includes(`${skippedIgnored}: larger than 1 MB`),
+      ignoredMismatches.join("; ") || destNote.slice(0, 200),
+    );
+    check(
+      "session move: destination note says moved from/to/by/when/new dir/files/old paths/machine_get_files",
+      destNote.includes("moved from") &&
+        destNote.includes(idA) &&
+        destNote.includes(idB) &&
+        destNote.includes("by user") &&
+        destNote.includes(repoB1) &&
+        destNote.includes("Transferred:") &&
+        destNote.includes("Not transferred:") &&
+        destNote.includes("belong to the previous machine") &&
+        destNote.includes("re-checked") &&
+        destNote.includes("machine_get_files") &&
+        /moved from .* at \d{4}-\d\d-\d\dT/.test(destNote),
+      destNote.slice(0, 300),
+    );
+    check(
+      "session move: source note records move, new directory, by, transferred and not transferred",
+      srcNote.includes("moved from") &&
+        srcNote.includes(idB) &&
+        srcNote.includes("by user") &&
+        srcNote.includes(repoB1) &&
+        srcNote.includes("Transferred:") &&
+        srcNote.includes("Not transferred:") &&
+        srcNote.includes(repoA1),
+      srcNote.slice(0, 300),
+    );
+    check("continue: destination received the instruction prompt", destPrompt === "carry on with the tests", destPrompt);
+    // Marks
+    const marksA = await movedMarks(A.base);
+    const marksB = await movedMarks(B.base);
+    const markAt = marksA[session1]?.at ?? 0;
+    check(
+      "marks: source {movedTo,at}, destination {movedFrom,at} with same timestamp",
+      marksA[session1]?.movedTo === idB && marksB[session1]?.movedFrom === idA && markAt > 0 && marksB[session1]?.at === markAt,
+      JSON.stringify({ a: marksA[session1], b: marksB[session1] }),
+    );
+    // Events
+    const evA = await sseA.waitFor((e) => e.type === "webui.move" && (e.data as Record<string, unknown>)?.moveID === moveID1 && (e.data as Record<string, unknown>)?.step === "done", 5000);
+    const evB = await sseB.waitFor((e) => e.type === "webui.move" && (e.data as Record<string, unknown>)?.moveID === moveID1 && (e.data as Record<string, unknown>)?.step === "done", 5000);
+    const evData = evA?.data as Record<string, unknown> | undefined;
+    check(
+      "events: webui.move pushed on both machines with moveID/sessionID/from/to/step/by",
+      !!evA && !!evB && evData?.sessionID === session1 && evData?.from === idA && evData?.to === idB && evData?.by === "user",
+      JSON.stringify(evA?.data ?? null),
+    );
+    // Prompt rejected on moved-away source.
+    const rejected = await jsonGet<{ error?: string; movedTo?: string }>(`${A.base}/api/session/${session1}/prompt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "should not run on A" }),
+    });
+    check(
+      "prompt to moved session: 409 with movedTo",
+      rejected.status === 409 && rejected.body.movedTo === idB && typeof rejected.body.error === "string",
+      JSON.stringify(rejected.body),
+    );
+    check("prompt to moved session: fake engine never saw the blocked prompt", !(engA.prompts.get(session1) ?? []).includes("should not run on A"));
+    // Every turn-starting/changing route is blocked on the moved-away copy; reads still work.
+    const routeProbes: Array<{ method: string; path: string; body?: unknown }> = [
+      { method: "POST", path: `/api/session/${session1}/prompt`, body: { text: "blocked prompt" } },
+      { method: "POST", path: `/api/session/${session1}/command`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/shell`, body: { command: "echo nope" } },
+      { method: "POST", path: `/api/session/${session1}/synthetic`, body: { text: "nope" } },
+      { method: "POST", path: `/api/session/${session1}/compact`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/revert/stage`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/revert/commit`, body: {} },
+      { method: "DELETE", path: `/api/session/${session1}/revert` },
+      { method: "POST", path: `/api/session/${session1}/generate`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/background`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/interrupt`, body: {} },
+      { method: "PATCH", path: `/api/session/${session1}/inbox/msg_inbox`, body: { delivery: "steer" } },
+      { method: "DELETE", path: `/api/session/${session1}/inbox/msg_inbox` },
+      { method: "POST", path: `/api/session/${session1}/form`, body: {} },
+      { method: "DELETE", path: `/api/session/${session1}/form/frm_1` },
+      { method: "POST", path: `/api/session/${session1}/form/frm_1/reply`, body: { answer: {} } },
+      { method: "POST", path: `/api/session/${session1}/permission`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/permission/per_1/reply`, body: { reply: "once" } },
+      { method: "POST", path: `/api/session/${session1}/agent`, body: { agent: "plan" } },
+      { method: "POST", path: `/api/session/${session1}/model`, body: {} },
+      { method: "PUT", path: `/api/session/${session1}/environment`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/fork`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/move`, body: {} },
+      { method: "PATCH", path: `/api/session/${session1}`, body: { title: "renamed" } },
+      { method: "POST", path: `/api/experimental/session/${session1}/skill`, body: {} },
+      { method: "POST", path: `/api/experimental/session/${session1}/terminal`, body: {} },
+      { method: "PUT", path: `/api/experimental/session/${session1}/instructions/entries/key1`, body: {} },
+      { method: "DELETE", path: `/api/experimental/session/${session1}/instructions/entries/key1` },
+    ];
+    const routeFailures: string[] = [];
+    for (const probe of routeProbes) {
+      const res = await jsonGet<{ error?: string; movedTo?: string }>(`${A.base}${probe.path}`, {
+        method: probe.method,
+        ...(probe.body !== undefined
+          ? { headers: { "content-type": "application/json" }, body: JSON.stringify(probe.body) }
+          : {}),
+      });
+      if (res.status !== 409 || res.body.movedTo !== idB || typeof res.body.error !== "string") {
+        routeFailures.push(`${probe.method} ${probe.path}: status=${res.status} body=${JSON.stringify(res.body).slice(0, 80)}`);
+      }
+    }
+    const readInfo = await jsonGet<{ data?: Record<string, unknown> }>(`${A.base}/api/session/${session1}`);
+    const readExport = await jsonGet<{ data?: Record<string, unknown> }>(`${A.base}/api/experimental/session/${session1}/export`);
+    const viewProbe = await jsonGet<Record<string, unknown>>(`${A.base}/api/session/${session1}/view`, { method: "POST" });
+    const waitProbe = await jsonGet<Record<string, unknown>>(`${A.base}/api/experimental/session/${session1}/wait`, { method: "POST" });
+    check(
+      "moved-away session: every turn-starting/changing route returns 409 with movedTo",
+      routeFailures.length === 0,
+      routeFailures.slice(0, 6).join(" | "),
+    );
+    check(
+      "moved-away session: reading and view/wait stay allowed (not 409)",
+      readInfo.status === 200 &&
+        readExport.status === 200 &&
+        viewProbe.status !== 409 &&
+        waitProbe.status !== 409 &&
+        !(engA.prompts.get(session1) ?? []).includes("blocked prompt"),
+      `info=${readInfo.status} export=${readExport.status} view=${viewProbe.status} wait=${waitProbe.status}`,
+    );
+
+    // ---- Move back updates the same session ------------------------------
+    engB.appendMessage(session1, { id: "msg_b_work", time: { created: Date.now() }, type: "user", text: "work done on B" });
+    // A's checkout still exactly matches what this session sent when it left, so move back reuses it in place.
+    const srcTreeB = hashTree(repoB1, { excludeGit: true });
+    const resBack = await startMove(B.base, { sessionID: session1, to: idA, continue: true, by: "user" });
+    check("move back: start accepted", resBack.status === 200 && typeof resBack.body.moveID === "string", JSON.stringify(resBack.body).slice(0, 120));
+    const moveBackID = String(resBack.body.moveID ?? "");
+    const backDone = await waitStep(B.base, moveBackID, (m) => m.step === "done" || m.step === "failed", 40_000);
+    check("move back: completes", backDone?.step === "done", JSON.stringify(backDone));
+    const marksA2 = await movedMarks(A.base);
+    const marksB2 = await movedMarks(B.base);
+    const backMsgs = engA.cloneMessages(session1);
+    const backNote = backMsgs.filter((m) => m.type === "synthetic").map((m) => String(m.text)).join("\n");
+    const backLoc = String((engA.sessions.get(session1)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    const backPrompt = (engA.prompts.get(session1) ?? []).slice(-1)[0] ?? "";
+    check(
+      "move back: updates the same session id and transcript on the original machine",
+      engA.hasSession(session1) && backMsgs.some((m) => String(m.text ?? "").includes("work done on B")) && backMsgs.filter((m) => m.id === "msg_seed_0" || String(m.id).startsWith("msg_seed")).length <= 1 && backNote.includes(idB) && backNote.includes(idA),
+      `loc=${backLoc} note=${backNote.slice(0, 120)}`,
+    );
+    check(
+      "move back: marks updated on both sides (A movedFrom B, B movedTo A)",
+      marksA2[session1]?.movedFrom === idB && marksA2[session1]?.movedTo === undefined && marksB2[session1]?.movedTo === idA && marksB2[session1]?.movedFrom === undefined,
+      JSON.stringify({ a: marksA2[session1], b: marksB2[session1] }),
+    );
+    check("move back: reuses A's unchanged checkout in place and runs default continue prompt", backLoc === repoA1 && pathExistsDir(backLoc) && backPrompt === "Briefly say what was in flight, then continue.", `loc=${backLoc} prompt=${backPrompt}`);
+    check("move back: source B worktree untouched byte-wise", mapsEqual(hashTree(repoB1, { excludeGit: true }), srcTreeB), mapDiff(hashTree(repoB1, { excludeGit: true }), srcTreeB));
+    const promptB = await jsonGet<{ error?: string; movedTo?: string }>(`${B.base}/api/session/${session1}/prompt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "should not run on B" }),
+    });
+    check("prompt after move back: 409 on old machine B", promptB.status === 409 && promptB.body.movedTo === idA, JSON.stringify(promptB.body));
+    // Reclaim on B
+    const reclaim = await jsonGet<{ ok?: boolean; destinationUpdated?: boolean }>(`${B.base}/api/webui/machines/moved/${session1}/reclaim`, { method: "POST" });
+    const marksAfterReclaimB = await movedMarks(B.base);
+    const marksAfterReclaimA = await movedMarks(A.base);
+    const promptAfterReclaim = await jsonGet<{ data?: unknown }>(`${B.base}/api/session/${session1}/prompt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "take it back on B" }),
+    });
+    const promptOnA = await jsonGet<{ error?: string; movedTo?: string }>(`${A.base}/api/session/${session1}/prompt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "not on A now" }),
+    });
+    check(
+      "reclaim: clears B movedTo, takes prompts again, and marks A moved away to B",
+      reclaim.status === 200 &&
+        reclaim.body.ok === true &&
+        marksAfterReclaimB[session1] === undefined &&
+        marksAfterReclaimA[session1]?.movedTo === idB &&
+        promptAfterReclaim.status === 200 &&
+        (engB.prompts.get(session1) ?? []).includes("take it back on B") &&
+        promptOnA.status === 409 &&
+        promptOnA.body.movedTo === idB,
+      JSON.stringify({ reclaim: reclaim.body, mb: marksAfterReclaimB[session1], ma: marksAfterReclaimA[session1], p: promptAfterReclaim.status, pa: promptOnA.status }),
+    );
+  }
+
+  // ---- Scenario 2: diverged destination -> worktree beside it -------------
+  {
+    const sid = "ses_move_diverged";
+    const repoA = join(A.home, "work", "diverged");
+    const repoB = join(B.home, "work", "diverged");
+    initRepo(repoA);
+    writeFileSync(join(repoA, "file.txt"), "base\n");
+    const base = commitAll(repoA, "base");
+    writeFileSync(join(repoA, "src.txt"), "source commit\n");
+    const srcHead = commitAll(repoA, "source ahead");
+    writeFileSync(join(repoA, "file.txt"), "source dirty\n");
+    engA.createSession(sid, repoA);
+    // Destination repo same identity, diverged commit.
+    cloneAtBase(repoB, repoA, base);
+    writeFileSync(join(repoB, "dest.txt"), "dest diverged\n");
+    const destDivergedHead = commitAll(repoB, "dest diverged");
+    const destHeadBefore = runGit(repoB, ["rev-parse", "HEAD"]);
+    const destTreeBefore = hashTree(repoB, { excludeGit: true });
+    engB.projects.add(repoB);
+    const res = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
+    const moveID = String(res.body.moveID ?? "");
+    const done = await waitStep(A.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const loc = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    const expectedPrefix = join(B.home, "work", "diverged-main-");
+    const destStatus = runGit(repoB, ["status", "--porcelain", "--untracked-files=all"]);
+    check("diverged destination: move completes with a separate worktree", done?.step === "done" && loc.startsWith(expectedPrefix) && pathExistsDir(loc), `step=${done?.step} err=${done?.error ?? ""} loc=${loc}`);
+    if (loc.startsWith(expectedPrefix) && pathExistsDir(loc)) {
+      const status = runGit(loc, ["status", "--porcelain", "--untracked-files=all"]);
+      check(
+        "diverged destination: worktree is on a new branch at source head with source uncommitted change",
+        runGit(loc, ["rev-parse", "HEAD"]) === srcHead && runGit(loc, ["symbolic-ref", "--short", "HEAD"]).includes("-move-") && status.includes(" M file.txt") && readFileSync(join(loc, "file.txt"), "utf8") === "source dirty\n",
+        `branch=${runGit(loc, ["symbolic-ref", "--short", "HEAD"])} status=${status.replace(/\n/g, " | ")}`,
+      );
+    }
+    check(
+      "diverged destination: original repository untouched (head, content, clean)",
+      runGit(repoB, ["rev-parse", "HEAD"]) === destHeadBefore && destDivergedHead === destHeadBefore && destStatus === "" && mapsEqual(hashTree(repoB, { excludeGit: true }), destTreeBefore),
+      `head=${runGit(repoB, ["rev-parse", "HEAD"])} status=${destStatus}`,
+    );
+  }
+
+  // ---- Scenario 3: dirty destination untouched -> worktree ----------------
+  {
+    const sid = "ses_move_dirtydest";
+    const repoA = join(A.home, "work", "dirtydest");
+    const repoB = join(B.home, "work", "dirtydest");
+    initRepo(repoA);
+    writeFileSync(join(repoA, "a.txt"), "base\n");
+    const base3 = commitAll(repoA, "base");
+    writeFileSync(join(repoA, "a.txt"), "src dirty\n");
+    engA.createSession(sid, repoA);
+    cloneAtBase(repoB, repoA, base3);
+    writeFileSync(join(repoB, "a.txt"), "dest dirty\n");
+    writeFileSync(join(repoB, "dest-untracked.txt"), "keep me\n");
+    const destBefore = hashTree(repoB, { excludeGit: true });
+    engB.projects.add(repoB);
+    const res = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
+    const moveID = String(res.body.moveID ?? "");
+    const done = await waitStep(A.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const loc = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    check(
+      "dirty destination: original checkout stays untouched and move uses a worktree beside it",
+      done?.step === "done" && loc.startsWith(join(B.home, "work", "dirtydest-main-")) && mapsEqual(hashTree(repoB, { excludeGit: true }), destBefore) && readFileSync(join(repoB, "a.txt"), "utf8") === "dest dirty\n",
+      `step=${done?.step} err=${done?.error ?? ""} loc=${loc}`,
+    );
+  }
+
+  // ---- Scenario 4: missing repository -> created from bundle, suffix ------
+  {
+    const sid = "ses_move_missingrepo";
+    const repoA = join(A.home, "work", "missingrepo");
+    initRepo(repoA);
+    writeFileSync(join(repoA, "m.txt"), "base\n");
+    commitAll(repoA, "base");
+    writeFileSync(join(repoA, "m.txt"), "dirty\n");
+    writeFileSync(join(repoA, "extra.txt"), "untracked\n");
+    engA.createSession(sid, repoA);
+    // Non-empty directory already at the target path on B -> suffixed name.
+    const blocked = join(B.home, "work", "missingrepo");
+    mkdirSync(blocked, { recursive: true });
+    writeFileSync(join(blocked, "existing.txt"), "must not be overwritten\n");
+    const res = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
+    const moveID = String(res.body.moveID ?? "");
+    const done = await waitStep(A.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const expected = join(B.home, "work", "missingrepo-2");
+    const loc = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    check(
+      "missing repository: created from bundle at suffixed path; existing non-empty dir untouched",
+      done?.step === "done" &&
+        existsSync(join(expected, ".git")) &&
+        loc === expected &&
+        readFileSync(join(blocked, "existing.txt"), "utf8") === "must not be overwritten\n" &&
+        !existsSync(join(blocked, ".git")) &&
+        runGit(expected, ["rev-parse", "HEAD"]) === runGit(repoA, ["rev-parse", "HEAD"]) &&
+        runGit(expected, ["symbolic-ref", "--short", "HEAD"]) === "main" &&
+        readFileSync(join(expected, "m.txt"), "utf8") === "dirty\n" &&
+        readFileSync(join(expected, "extra.txt"), "utf8") === "untracked\n" &&
+        runGit(expected, ["status", "--porcelain"]).includes(" M m.txt") &&
+        runGit(expected, ["status", "--porcelain"]).includes("?? extra.txt"),
+      `step=${done?.step} err=${done?.error ?? ""} loc=${loc}`,
+    );
+  }
+
+  // ---- Scenario 5: non-git directory, suffix, skip dependency dirs -------
+  {
+    const sid = "ses_move_nongit";
+    const plainA = join(A.home, "work", "plain");
+    mkdirSync(join(plainA, "nested"), { recursive: true });
+    mkdirSync(join(plainA, "node_modules", "pkg"), { recursive: true });
+    mkdirSync(join(plainA, "dist"), { recursive: true });
+    writeFileSync(join(plainA, "hello.txt"), "plain hello\n");
+    writeFileSync(join(plainA, "nested", "deep.txt"), "deep\n");
+    writeFileSync(join(plainA, "run.sh"), "#!/bin/sh\necho run\n");
+    chmodSync(join(plainA, "run.sh"), 0o755);
+    writeFileSync(join(plainA, "node_modules", "pkg", "index.js"), "skip me\n");
+    writeFileSync(join(plainA, "dist", "bundle.js"), "skip dist\n");
+    writeFileSync(join(plainA, ".env"), "PLAIN_SECRET=1\n");
+    for (const size of REALISTIC_SIZES) writeFileSync(join(plainA, `size-${size}.bin`), patterned(size, 7));
+    engA.createSession(sid, plainA);
+    const existingB = join(B.home, "work", "plain");
+    mkdirSync(existingB, { recursive: true });
+    writeFileSync(join(existingB, "keep.txt"), "existing\n");
+    const res = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
+    const moveID = String(res.body.moveID ?? "");
+    const done = await waitStep(A.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const expected = join(B.home, "work", "plain-2");
+    const loc = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    const note = (engA.synthetics.get(sid) ?? []).join("\n") + "\n" + (engB.synthetics.get(sid) ?? []).join("\n");
+    check(
+      "non-git directory: copied to suffixed path, modes/env kept, dependency dirs skipped and reported",
+      done?.step === "done" &&
+        loc === expected &&
+        readFileSync(join(expected, "hello.txt"), "utf8") === "plain hello\n" &&
+        readFileSync(join(expected, "nested", "deep.txt"), "utf8") === "deep\n" &&
+        (statSync(join(expected, "run.sh")).mode & 0o777) === 0o755 &&
+        readFileSync(join(expected, ".env"), "utf8") === "PLAIN_SECRET=1\n" &&
+        !existsSync(join(expected, "node_modules")) &&
+        !existsSync(join(expected, "dist")) &&
+        readFileSync(join(existingB, "keep.txt"), "utf8") === "existing\n" &&
+        REALISTIC_SIZES.every((size) =>
+          existsSync(join(expected, `size-${size}.bin`)) &&
+          readFileSync(join(expected, `size-${size}.bin`)).equals(patterned(size, 7)),
+        ) &&
+        note.includes("node_modules") &&
+        note.includes("dist"),
+      `step=${done?.step} err=${done?.error ?? ""} loc=${loc} note=${note.slice(0, 200)}`,
+    );
+  }
+
+  // ---- Scenario 5b: move back reuses unchanged checkout, falls back if changed
+  {
+    const sid = "ses_move_reuse";
+    const repoA = join(A.home, "work", "reuseapp");
+    const repoB = join(B.home, "work", "reuseapp");
+    initRepo(repoA);
+    writeFileSync(join(repoA, "tracked.txt"), "base\n");
+    writeFileSync(join(repoA, ".gitignore"), ".env\nignored.log\n");
+    const base = commitAll(repoA, "base");
+    cloneAtBase(repoB, repoA, base);
+    writeFileSync(join(repoA, "tracked.txt"), "dirty A\n");
+    writeFileSync(join(repoA, "new.txt"), "untracked A\n");
+    writeFileSync(join(repoA, ".env"), "ENV=A\n");
+    writeFileSync(join(repoA, "ignored.log"), "log A\n");
+    writeFileSync(join(repoA, "script.sh"), "#!/bin/sh\necho A\n");
+    chmodSync(join(repoA, "script.sh"), 0o750);
+    writeFileSync(join(repoA, "secret.txt"), "secret A\n");
+    chmodSync(join(repoA, "secret.txt"), 0o600);
+    engA.createSession(sid, repoA);
+    engB.projects.add(repoB);
+    const toB = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
+    const toBId = String(toB.body.moveID ?? "");
+    const toBDone = await waitStep(A.base, toBId, (m) => m.step === "done" || m.step === "failed", 40_000);
+    check(
+      "reuse fixture: first move A->B copies dirty repo including ignored file",
+      toBDone?.step === "done" &&
+        readFileSync(join(repoB, "tracked.txt"), "utf8") === "dirty A\n" &&
+        readFileSync(join(repoB, ".env"), "utf8") === "ENV=A\n",
+      `step=${toBDone?.step} err=${toBDone?.error ?? ""}`,
+    );
+    // Work done on B: staged + unstaged change, new file, deletion, ignored file, modes.
+    writeFileSync(join(repoB, "tracked.txt"), "staged from B\n");
+    runGit(repoB, ["add", "tracked.txt"]);
+    writeFileSync(join(repoB, "tracked.txt"), "worktree from B\n");
+    writeFileSync(join(repoB, "from-b.txt"), "new from B\n");
+    rmSync(join(repoB, "script.sh"));
+    writeFileSync(join(repoB, ".env"), "ENV=B\n");
+    writeFileSync(join(repoB, "secret.txt"), "secret B\n");
+    chmodSync(join(repoB, "secret.txt"), 0o600);
+    const bStatusBefore = runGit(repoB, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    const bTreeBefore = hashTree(repoB, { excludeGit: true });
+    const workDirsBefore = readdirSync(join(A.home, "work")).filter((n) => n.startsWith("reuseapp")).sort();
+    const back = await startMove(B.base, { sessionID: sid, to: idA, continue: false, by: "user" });
+    const backId = String(back.body.moveID ?? "");
+    const backDone = await waitStep(B.base, backId, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const loc = String((engA.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    const workDirsAfter = readdirSync(join(A.home, "work")).filter((n) => n.startsWith("reuseapp")).sort();
+    check(
+      "move back reuses A's checkout in place and updates B's staged/worktree/ignored/mode changes",
+      backDone?.step === "done" &&
+        loc === repoA &&
+        JSON.stringify(workDirsAfter) === JSON.stringify(workDirsBefore) &&
+        runGit(repoA, ["rev-parse", "HEAD"]) === base &&
+        runGit(repoA, ["show", ":tracked.txt"]) === "staged from B" &&
+        readFileSync(join(repoA, "tracked.txt"), "utf8") === "worktree from B\n" &&
+        readFileSync(join(repoA, "from-b.txt"), "utf8") === "new from B\n" &&
+        !existsSync(join(repoA, "script.sh")) &&
+        readFileSync(join(repoA, ".env"), "utf8") === "ENV=B\n" &&
+        (statSync(join(repoA, "secret.txt")).mode & 0o777) === 0o600 &&
+        runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]) === bStatusBefore &&
+        mapsEqual(hashTree(repoA, { excludeGit: true }), bTreeBefore) &&
+        mapsEqual(hashTree(repoB, { excludeGit: true }), bTreeBefore),
+      `step=${backDone?.step} err=${backDone?.error ?? ""} loc=${loc} dirs=${workDirsAfter.join(",")} statusA=${runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]).replace(/\n/g, " | ")}`,
+    );
+
+    // Fallback: A checkout not equal to departure snapshot (user changed it) -> separate worktree, changes kept.
+    const sid2 = "ses_move_reuse_fallback";
+    const repoA2 = join(A.home, "work", "reusefallback");
+    const repoB2 = join(B.home, "work", "reusefallback");
+    initRepo(repoA2);
+    writeFileSync(join(repoA2, "tracked.txt"), "base\n");
+    writeFileSync(join(repoA2, ".gitignore"), ".env\n");
+    const base2 = commitAll(repoA2, "base");
+    cloneAtBase(repoB2, repoA2, base2);
+    writeFileSync(join(repoA2, "tracked.txt"), "session dirty A\n");
+    writeFileSync(join(repoA2, "session-only.txt"), "session file\n");
+    writeFileSync(join(repoA2, ".env"), "SESSION_ENV=1\n");
+    engA.createSession(sid2, repoA2);
+    engB.projects.add(repoB2);
+    const toB2 = await startMove(A.base, { sessionID: sid2, to: idB, by: "user" });
+    const toB2Id = String(toB2.body.moveID ?? "");
+    const doneB2 = await waitStep(A.base, toB2Id, (m) => m.step === "done" || m.step === "failed", 40_000);
+    // User modifies A after departure: worktree content, index and ignored file.
+    writeFileSync(join(repoA2, "tracked.txt"), "USER CHANGED ON A\n");
+    writeFileSync(join(repoA2, "user-added.txt"), "user file\n");
+    writeFileSync(join(repoA2, ".env"), "USER_ENV=1\n");
+    runGit(repoA2, ["add", "tracked.txt"]);
+    const a2StatusBefore = runGit(repoA2, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    const a2TreeBefore = hashTree(repoA2, { excludeGit: true });
+    const a2HeadBefore = runGit(repoA2, ["rev-parse", "HEAD"]);
+    // B work differs too.
+    writeFileSync(join(repoB2, "tracked.txt"), "work from B\n");
+    writeFileSync(join(repoB2, "from-b2.txt"), "B2 file\n");
+    const b2TreeBefore = hashTree(repoB2, { excludeGit: true });
+    const back2 = await startMove(B.base, { sessionID: sid2, to: idA, continue: false, by: "user" });
+    const back2Id = String(back2.body.moveID ?? "");
+    const back2Done = await waitStep(B.base, back2Id, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const loc2 = String((engA.sessions.get(sid2)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    check(
+      "move back falls back to a separate worktree when A's checkout changed, losing nothing user changed",
+      doneB2?.step === "done" &&
+        back2Done?.step === "done" &&
+        loc2.startsWith(join(A.home, "work", "reusefallback-main-")) &&
+        loc2 !== repoA2 &&
+        runGit(repoA2, ["rev-parse", "HEAD"]) === a2HeadBefore &&
+        runGit(repoA2, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]) === a2StatusBefore &&
+        mapsEqual(hashTree(repoA2, { excludeGit: true }), a2TreeBefore) &&
+        readFileSync(join(repoA2, "tracked.txt"), "utf8") === "USER CHANGED ON A\n" &&
+        readFileSync(join(repoA2, "user-added.txt"), "utf8") === "user file\n" &&
+        readFileSync(join(repoA2, ".env"), "utf8") === "USER_ENV=1\n" &&
+        readFileSync(join(loc2, "tracked.txt"), "utf8") === "work from B\n" &&
+        readFileSync(join(loc2, "from-b2.txt"), "utf8") === "B2 file\n" &&
+        mapsEqual(hashTree(loc2, { excludeGit: true }), b2TreeBefore),
+      `step=${back2Done?.step} err=${back2Done?.error ?? ""} loc=${loc2} statusA=${runGit(repoA2, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]).replace(/\n/g, " | ")}`,
+    );
+
+
+    // Reuse rollback: if a later step (session import) fails, A's checkout is restored byte-for-byte.
+    const sid3 = "ses_move_reuse_rollback";
+    const repoA3 = join(A.home, "work", "reuserollback");
+    const repoB3 = join(B.home, "work", "reuserollback");
+    initRepo(repoA3);
+    writeFileSync(join(repoA3, "tracked.txt"), "base\n");
+    writeFileSync(join(repoA3, ".gitignore"), ".env\n");
+    const base3 = commitAll(repoA3, "base");
+    cloneAtBase(repoB3, repoA3, base3);
+    writeFileSync(join(repoA3, "tracked.txt"), "dirty A3\n");
+    runGit(repoA3, ["add", "tracked.txt"]);
+    writeFileSync(join(repoA3, "tracked.txt"), "staged+unstaged A3\n");
+    writeFileSync(join(repoA3, "untracked3.txt"), "untracked A3\n");
+    writeFileSync(join(repoA3, ".env"), "ENV=A3\n");
+    engA.createSession(sid3, repoA3);
+    engB.projects.add(repoB3);
+    const toB3 = await startMove(A.base, { sessionID: sid3, to: idB, by: "user" });
+    const toB3Id = String(toB3.body.moveID ?? "");
+    const doneB3 = await waitStep(A.base, toB3Id, (m) => m.step === "done" || m.step === "failed", 40_000);
+    writeFileSync(join(repoB3, "tracked.txt"), "B3 work\n");
+    writeFileSync(join(repoB3, "from-b3.txt"), "B3 new\n");
+    const a3HeadBefore = runGit(repoA3, ["rev-parse", "HEAD"]);
+    const a3StatusBefore = runGit(repoA3, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    const a3TreeBefore = hashTree(repoA3, { excludeGit: true });
+    const a3StagedBefore = runGit(repoA3, ["show", ":tracked.txt"]);
+    engA.failImportIds.add(sid3);
+    const back3 = await startMove(B.base, { sessionID: sid3, to: idA, continue: false, by: "user" });
+    const back3Id = String(back3.body.moveID ?? "");
+    const back3Done = await waitStep(B.base, back3Id, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const stagingRootA = join(A.env.XDG_STATE_HOME!, "opencode-webui", "move-staging");
+    const stagingLeftA = existsSync(stagingRootA) ? readdirSync(stagingRootA) : [];
+    check(
+      "move back reuse failure rolls A's checkout/refs/index back byte-for-byte and cleans staging",
+      doneB3?.step === "done" &&
+        back3Done?.step === "failed" &&
+        typeof back3Done?.error === "string" &&
+        back3Done.error.includes("injected import failure") &&
+        runGit(repoA3, ["rev-parse", "HEAD"]) === a3HeadBefore &&
+        runGit(repoA3, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]) === a3StatusBefore &&
+        runGit(repoA3, ["show", ":tracked.txt"]) === a3StagedBefore &&
+        mapsEqual(hashTree(repoA3, { excludeGit: true }), a3TreeBefore) &&
+        stagingLeftA.length === 0,
+      `step=${back3Done?.step} err=${back3Done?.error ?? ""} status=${runGit(repoA3, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]).replace(/\n/g, " | ")} staging=${stagingLeftA.join(",")}`,
+    );
+  }
+
+  // ---- Scenario 5c: path-scoped reuse never deletes user files ------------
+  {
+    const waitHook = (dir: string, phase: string): Promise<boolean> =>
+      pollUntil(() => existsSync(join(dir, `${phase}.ready`)), 8_000, 50);
+    const releaseHook = (dir: string, phase: string): void => {
+      writeFileSync(join(dir, `${phase}.release`), "go\n");
+    };
+    const waitOnline = (): Promise<boolean> =>
+      pollUntil(async () => {
+        const la = await machines(A.base);
+        const lb = await machines(B.base);
+        return (
+          !!la.machines.find((m) => m.id === idB && m.online === true) &&
+          !!lb.machines.find((m) => m.id === idA && m.online === true)
+        );
+      }, 20_000, 100);
+    const moveSession = async (
+      sourceBase: string,
+      sid: string,
+      to: string,
+    ): Promise<{ moveID: string; done: MoveRecordView | null }> => {
+      const r = await startMove(sourceBase, { sessionID: sid, to, continue: false, by: "user" });
+      const moveID = String(r.body.moveID ?? "");
+      const done = await waitStep(sourceBase, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+      return { moveID, done };
+    };
+    const crashProxy = async (h: ProxyHandle): Promise<void> => {
+      const pid = h.proc.pid;
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        /* gone */
+      }
+      await Promise.race([h.proc.exited.catch(() => undefined), sleep(2000)]);
+      proxies.delete(h.name);
+    };
+    const restartWithPeerEncryption = async (
+      h: ProxyHandle,
+      peerId: string,
+      encrypted: boolean,
+    ): Promise<ProxyHandle> => {
+      await stopProxy(h.name);
+      const raw = JSON.parse(readFileSync(h.stateFile, "utf8")) as {
+        peers?: Record<string, { encrypted?: boolean }>;
+      };
+      if (!raw.peers?.[peerId]) throw new Error(`peer ${peerId} missing from ${h.stateFile}`);
+      raw.peers[peerId]!.encrypted = encrypted;
+      writeFileSync(h.stateFile, JSON.stringify(raw, null, 2) + "\n", { mode: 0o600 });
+      return restartProxy(h);
+    };
+
+    // 5c-1: 3 MB ignored file, outside symlink, empty dir, full tree preserved.
+    {
+      const sid = "ses_reuse_safe_assets";
+      const repoA = join(A.home, "work", "reuse-safe");
+      const repoB = join(B.home, "work", "reuse-safe");
+      initRepo(repoA);
+      writeFileSync(join(repoA, ".gitignore"), ".env\nignored-*.bin\nescape-link\n");
+      writeFileSync(join(repoA, "tracked.txt"), "base\n");
+      const base = commitAll(repoA, "base");
+      cloneAtBase(repoB, repoA, base);
+      writeFileSync(join(repoA, "tracked.txt"), "dirty A\n");
+      writeFileSync(join(repoA, ".env"), "SAFE_ENV=A\n");
+      const bigBytes = patterned(3 * 1024 * 1024, 13);
+      writeFileSync(join(repoA, "ignored-3mb.bin"), bigBytes);
+      const outsideTarget = join(A.home, "work", "outside-target-safe.txt");
+      writeFileSync(outsideTarget, "outside stays\n");
+      symlinkSync("../outside-target-safe.txt", join(repoA, "escape-link"));
+      mkdirSync(join(repoA, "empty-dir", "nested-empty"), { recursive: true });
+      engA.createSession(sid, repoA);
+      engB.projects.add(repoB);
+      const first = await moveSession(A.base, sid, idB);
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      const bTreeBefore = hashTree(repoB, { excludeGit: true });
+      const back = await moveSession(B.base, sid, idA);
+      const loc = String((engA.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+      const afterTree = hashTree(repoA, { excludeGit: true });
+      check(
+        "reuse preserves a 3 MB ignored file skipped on transfer",
+        first.done?.step === "done" &&
+          back.done?.step === "done" &&
+          loc === repoA &&
+          existsSync(join(repoA, "ignored-3mb.bin")) &&
+          readFileSync(join(repoA, "ignored-3mb.bin")).equals(bigBytes),
+        `step=${back.done?.step} err=${back.done?.error ?? ""} loc=${loc} big=${existsSync(join(repoA, "ignored-3mb.bin"))}`,
+      );
+      let symlinkPreserved = false;
+      try {
+        symlinkPreserved =
+          lstatSync(join(repoA, "escape-link")).isSymbolicLink() &&
+          readlinkSync(join(repoA, "escape-link")) === "../outside-target-safe.txt" &&
+          readFileSync(outsideTarget, "utf8") === "outside stays\n";
+      } catch {
+        symlinkPreserved = false;
+      }
+      check(
+        "reuse preserves an outside-pointing symlink and its target",
+        symlinkPreserved,
+        `link=${existsSync(join(repoA, "escape-link"))} target=${readFileSync(outsideTarget, "utf8").trim()}`,
+      );
+      let emptyDirPreserved = false;
+      try {
+        emptyDirPreserved =
+          lstatSync(join(repoA, "empty-dir")).isDirectory() &&
+          lstatSync(join(repoA, "empty-dir", "nested-empty")).isDirectory() &&
+          readdirSync(join(repoA, "empty-dir")).length === 1 &&
+          readdirSync(join(repoA, "empty-dir", "nested-empty")).length === 0;
+      } catch {
+        emptyDirPreserved = false;
+      }
+      check(
+        "reuse preserves empty directories",
+        emptyDirPreserved,
+        `outer=${existsSync(join(repoA, "empty-dir"))} inner=${existsSync(join(repoA, "empty-dir", "nested-empty"))}`,
+      );
+      check(
+        "reuse safe assets: complete checkout tree hashes identical before/after move back",
+        mapsEqual(afterTree, beforeTree),
+        mapDiff(afterTree, beforeTree),
+      );
+      check(
+        "reuse safe assets: destination B worktree matches before (source untouched by move back)",
+        mapsEqual(hashTree(repoB, { excludeGit: true }), bTreeBefore),
+        mapDiff(hashTree(repoB, { excludeGit: true }), bTreeBefore),
+      );
+      // Backup retention and naming in move result.
+      const srcRec = (await listMoves(B.base)).find((m) => m.moveID === back.moveID);
+      const dstRec = (await listMoves(A.base)).find((m) => m.moveID === back.moveID);
+      const bp = srcRec?.backupPath ?? "";
+      let manifestOk = false;
+      try {
+        const m = JSON.parse(readFileSync(join(bp, "backup.json"), "utf8")) as {
+          createdAt?: number;
+          entries?: Array<{ backupFile?: string; sha256?: string }>;
+        };
+        manifestOk =
+          typeof m.createdAt === "number" &&
+          Date.now() - m.createdAt < 7 * 24 * 60 * 60 * 1000 &&
+          Array.isArray(m.entries) &&
+          m.entries.length > 0 &&
+          m.entries.every(
+            (e) =>
+              typeof e.backupFile === "string" &&
+              typeof e.sha256 === "string" &&
+              existsSync(join(bp, e.backupFile)) &&
+              sha256(readFileSync(join(bp, e.backupFile))) === e.sha256,
+          );
+      } catch {
+        manifestOk = false;
+      }
+      check(
+        "reuse backup: durable 7-day backup dir named in move result and hash-verified",
+        bp.includes(join("opencode-webui", "move-backups", back.moveID)) &&
+          existsSync(join(bp, "backup.json")) &&
+          srcRec?.backupPath === dstRec?.backupPath &&
+          manifestOk,
+        `src=${srcRec?.backupPath ?? ""} dst=${dstRec?.backupPath ?? ""} manifest=${manifestOk}`,
+      );
+    }
+
+    // 5c-2: .env on the way back over an unencrypted link must not delete A's .env.
+    {
+      const sid = "ses_reuse_unencrypted";
+      const repoA = join(A.home, "work", "reuse-unenc");
+      const repoB = join(B.home, "work", "reuse-unenc");
+      initRepo(repoA);
+      writeFileSync(join(repoA, ".gitignore"), ".env\nignored.log\n");
+      writeFileSync(join(repoA, "tracked.txt"), "base\n");
+      const base = commitAll(repoA, "base");
+      cloneAtBase(repoB, repoA, base);
+      writeFileSync(join(repoA, "tracked.txt"), "dirty unenc\n");
+      writeFileSync(join(repoA, ".env"), "ENV=A\n");
+      writeFileSync(join(repoA, "ignored.log"), "log A\n");
+      engA.createSession(sid, repoA);
+      engB.projects.add(repoB);
+      const first = await moveSession(A.base, sid, idB);
+      const bGotEnv = existsSync(join(repoB, ".env")) && readFileSync(join(repoB, ".env"), "utf8") === "ENV=A\n";
+      writeFileSync(join(repoB, ".env"), "ENV=B-not-sent-back\n");
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      B = await restartWithPeerEncryption(B, idA, false);
+      const online = await waitOnline();
+      const back = await moveSession(B.base, sid, idA);
+      const loc = String((engA.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+      const afterTree = hashTree(repoA, { excludeGit: true });
+      const destNote = (engA.synthetics.get(sid) ?? []).join("\n");
+      check(
+        "reuse unencrypted return: .env present on B but skipped back is not deleted on A",
+        first.done?.step === "done" &&
+          bGotEnv &&
+          online &&
+          back.done?.step === "done" &&
+          loc === repoA &&
+          existsSync(join(repoA, ".env")) &&
+          readFileSync(join(repoA, ".env"), "utf8") === "ENV=A\n" &&
+          mapsEqual(afterTree, beforeTree) &&
+          destNote.includes(".env") &&
+          destNote.includes("encrypted"),
+        `step=${back.done?.step} err=${back.done?.error ?? ""} loc=${loc} env=${existsSync(join(repoA, ".env")) ? readFileSync(join(repoA, ".env"), "utf8").trim() : "missing"} diff=${mapDiff(afterTree, beforeTree)}`,
+      );
+      B = await restartWithPeerEncryption(B, idA, true);
+      if (!(await waitOnline())) throw new Error("B/A did not reconnect after restoring encryption");
+    }
+
+    // 5c-3: nested git repository forces a separate worktree, original intact.
+    {
+      const sid = "ses_reuse_nestedrepo";
+      const repoA = join(A.home, "work", "reuse-nested");
+      const repoB = join(B.home, "work", "reuse-nested");
+      initRepo(repoA);
+      writeFileSync(join(repoA, "tracked.txt"), "base\n");
+      const base = commitAll(repoA, "base");
+      cloneAtBase(repoB, repoA, base);
+      writeFileSync(join(repoA, "tracked.txt"), "dirty nested parent\n");
+      const nested = join(repoA, "nested");
+      mkdirSync(nested, { recursive: true });
+      initRepo(nested, "https://example.test/org/nested.git");
+      writeFileSync(join(nested, "nested-file.txt"), "nested inner\n");
+      commitAll(nested, "nested base");
+      engA.createSession(sid, repoA);
+      engB.projects.add(repoB);
+      const first = await moveSession(A.base, sid, idB);
+      writeFileSync(join(repoB, "tracked.txt"), "B edits parent\n");
+      writeFileSync(join(repoB, "from-b.txt"), "B new file\n");
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      const back = await moveSession(B.base, sid, idA);
+      const loc = String((engA.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+      const afterTree = hashTree(repoA, { excludeGit: true });
+      check(
+        "reuse nested git repository: uses a separate worktree and preserves original repo tree",
+        first.done?.step === "done" &&
+          back.done?.step === "done" &&
+          loc !== repoA &&
+          loc.startsWith(join(A.home, "work", "reuse-nested-main-")) &&
+          existsSync(join(repoA, "nested", "nested-file.txt")) &&
+          readFileSync(join(repoA, "nested", "nested-file.txt"), "utf8") === "nested inner\n" &&
+          mapsEqual(afterTree, beforeTree) &&
+          readFileSync(join(loc, "tracked.txt"), "utf8") === "B edits parent\n" &&
+          readFileSync(join(loc, "from-b.txt"), "utf8") === "B new file\n",
+        `step=${back.done?.step} err=${back.done?.error ?? ""} loc=${loc} diff=${mapDiff(afterTree, beforeTree)}`,
+      );
+    }
+
+    // 5c-4: file created between backup check and write -> separate worktree, file kept.
+    {
+      const sid = "ses_reuse_created_late";
+      const repoA = join(A.home, "work", "reuse-late");
+      const repoB = join(B.home, "work", "reuse-late");
+      initRepo(repoA);
+      writeFileSync(join(repoA, "tracked.txt"), "base\n");
+      const base = commitAll(repoA, "base");
+      cloneAtBase(repoB, repoA, base);
+      writeFileSync(join(repoA, "tracked.txt"), "dirty late A\n");
+      engA.createSession(sid, repoA);
+      engB.projects.add(repoB);
+      const first = await moveSession(A.base, sid, idB);
+      writeFileSync(join(repoB, "tracked.txt"), "B late work\n");
+      writeFileSync(join(repoB, "from-b.txt"), "from B late\n");
+      const hookDir = mkdtempSync(join(SCRATCH, "hook-late-"));
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: hookDir });
+      if (!(await waitOnline())) throw new Error("A/B did not reconnect for late-file hook test");
+      const start = await startMove(B.base, { sessionID: sid, to: idA, continue: false, by: "user" });
+      const moveID = String(start.body.moveID ?? "");
+      const ready = await waitHook(hookDir, "after-backup");
+      let expectedTree = beforeTree;
+      if (ready) {
+        writeFileSync(join(repoA, "from-b.txt"), "user file during move\n");
+        expectedTree = hashTree(repoA, { excludeGit: true });
+        releaseHook(hookDir, "after-backup");
+      }
+      const done = await waitStep(B.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+      A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: undefined });
+      if (!(await waitOnline())) throw new Error("A/B did not reconnect after late-file hook test");
+      const loc = String((engA.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+      const afterTree = hashTree(repoA, { excludeGit: true });
+      check(
+        "reuse file created between check and write: falls back to worktree without overwriting it",
+        first.done?.step === "done" &&
+          ready &&
+          done?.step === "done" &&
+          loc !== repoA &&
+          loc.startsWith(join(A.home, "work", "reuse-late-main-")) &&
+          existsSync(join(repoA, "from-b.txt")) &&
+          readFileSync(join(repoA, "from-b.txt"), "utf8") === "user file during move\n" &&
+          mapsEqual(afterTree, expectedTree) &&
+          readFileSync(join(loc, "from-b.txt"), "utf8") === "from B late\n" &&
+          readFileSync(join(loc, "tracked.txt"), "utf8") === "B late work\n",
+        `ready=${ready} step=${done?.step} err=${done?.error ?? ""} loc=${loc} diff=${mapDiff(afterTree, expectedTree)}`,
+      );
+    }
+
+    // 5c-5: files deleted on the other machine are deleted here; unsent files stay.
+    {
+      const sid = "ses_reuse_deleted";
+      const repoA = join(A.home, "work", "reuse-deleted");
+      const repoB = join(B.home, "work", "reuse-deleted");
+      initRepo(repoA);
+      writeFileSync(join(repoA, ".gitignore"), "ignored.log\nignored-*.bin\n");
+      writeFileSync(join(repoA, "tracked.txt"), "base\n");
+      writeFileSync(join(repoA, "delete-me.txt"), "delete base\n");
+      const base = commitAll(repoA, "base");
+      cloneAtBase(repoB, repoA, base);
+      writeFileSync(join(repoA, "tracked.txt"), "dirty deleted case\n");
+      writeFileSync(join(repoA, "untracked-del.txt"), "delete untracked\n");
+      writeFileSync(join(repoA, "ignored.log"), "delete ignored\n");
+      writeFileSync(join(repoA, "ignored-3mb.bin"), patterned(3 * 1024 * 1024, 17));
+      engA.createSession(sid, repoA);
+      engB.projects.add(repoB);
+      const first = await moveSession(A.base, sid, idB);
+      rmSync(join(repoB, "delete-me.txt"));
+      rmSync(join(repoB, "untracked-del.txt"));
+      rmSync(join(repoB, "ignored.log"));
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      const expectedTree = { ...beforeTree };
+      delete expectedTree["delete-me.txt"];
+      delete expectedTree["untracked-del.txt"];
+      delete expectedTree["ignored.log"];
+      const back = await moveSession(B.base, sid, idA);
+      const afterTree = hashTree(repoA, { excludeGit: true });
+      check(
+        "reuse deletion on other machine: deletes sent files only, preserves unsent ignored file",
+        first.done?.step === "done" &&
+          back.done?.step === "done" &&
+          !existsSync(join(repoA, "delete-me.txt")) &&
+          !existsSync(join(repoA, "untracked-del.txt")) &&
+          !existsSync(join(repoA, "ignored.log")) &&
+          existsSync(join(repoA, "ignored-3mb.bin")) &&
+          mapsEqual(afterTree, expectedTree),
+        `step=${back.done?.step} err=${back.done?.error ?? ""} diff=${mapDiff(afterTree, expectedTree)}`,
+      );
+    }
+
+    // 5c-6: killed proxy at each reuse phase restores the checkout at next boot.
+    for (const phase of ["after-backup", "half-write", "before-commit"]) {
+      const sid = `ses_reuse_kill_${phase.replace(/-/g, "_")}`;
+      const repoA = join(A.home, "work", `reuse-kill-${phase}`);
+      const repoB = join(B.home, "work", `reuse-kill-${phase}`);
+      initRepo(repoA);
+      writeFileSync(join(repoA, ".gitignore"), ".env\nignored.log\nignored-*.bin\n");
+      writeFileSync(join(repoA, "tracked.txt"), "base\n");
+      writeFileSync(join(repoA, "staged.txt"), "base staged\n");
+      writeFileSync(join(repoA, "old.txt"), "old base\n");
+      const base = commitAll(repoA, "base");
+      cloneAtBase(repoB, repoA, base);
+      writeFileSync(join(repoA, "tracked.txt"), "dirty before kill\n");
+      writeFileSync(join(repoA, "staged.txt"), "staged before kill\n");
+      runGit(repoA, ["add", "staged.txt"]);
+      writeFileSync(join(repoA, "staged.txt"), "staged+work before kill\n");
+      writeFileSync(join(repoA, "untracked.txt"), "untracked before kill\n");
+      writeFileSync(join(repoA, ".env"), "ENV=KILL_A\n");
+      writeFileSync(join(repoA, "ignored.log"), "ignored kill A\n");
+      writeFileSync(join(repoA, "ignored-3mb.bin"), patterned(3 * 1024 * 1024, 19));
+      engA.createSession(sid, repoA);
+      engB.projects.add(repoB);
+      const first = await moveSession(A.base, sid, idB);
+      writeFileSync(join(repoB, "tracked.txt"), "B work after kill fixture\n");
+      writeFileSync(join(repoB, "staged.txt"), "B staged\n");
+      runGit(repoB, ["add", "staged.txt"]);
+      writeFileSync(join(repoB, "staged.txt"), "B staged+work\n");
+      writeFileSync(join(repoB, "from-b-kill.txt"), "from B kill\n");
+      rmSync(join(repoB, "old.txt"));
+      writeFileSync(join(repoB, ".env"), "ENV=KILL_B\n");
+      writeFileSync(join(repoB, "ignored.log"), "ignored kill B\n");
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      const beforeStatus = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+      const beforeHead = runGit(repoA, ["rev-parse", "HEAD"]);
+      const beforeBranch = runGit(repoA, ["symbolic-ref", "--short", "HEAD"]);
+      const beforeStaged = runGit(repoA, ["show", ":staged.txt"]);
+
+      const hookDir = mkdtempSync(join(SCRATCH, `hook-kill-${phase}-`));
+      A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: hookDir });
+      if (!(await waitOnline())) throw new Error(`A/B did not reconnect for kill test ${phase}`);
+      if (phase === "half-write" || phase === "before-commit") releaseHook(hookDir, "after-backup");
+      if (phase === "before-commit") releaseHook(hookDir, "half-write");
+      const start = await startMove(B.base, { sessionID: sid, to: idA, continue: false, by: "user" });
+      const moveID = String(start.body.moveID ?? "");
+      const ready = await waitHook(hookDir, phase);
+      let killed = false;
+      if (ready) {
+        await crashProxy(A);
+        killed = true;
+        A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: undefined });
+        if (!(await waitOnline())) throw new Error(`A/B did not reconnect after kill restore ${phase}`);
+      } else {
+        A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: undefined });
+        if (!(await waitOnline())) throw new Error(`A/B did not reconnect without hook ${phase}`);
+      }
+      await waitStep(B.base, moveID, (m) => m.step === "done" || m.step === "failed", 15_000);
+      const afterTree = hashTree(repoA, { excludeGit: true });
+      const afterStatus = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+      const afterHead = runGit(repoA, ["rev-parse", "HEAD"]);
+      const afterBranch = runGit(repoA, ["symbolic-ref", "--short", "HEAD"]);
+      const afterStaged = runGit(repoA, ["show", ":staged.txt"]);
+      const backupFile = join(A.env.XDG_STATE_HOME!, "opencode-webui", "move-backups", moveID, "backup.json");
+      check(
+        `reuse kill at ${phase}: next start restores full checkout tree, refs, index and keeps backup`,
+        first.done?.step === "done" &&
+          ready &&
+          killed &&
+          mapsEqual(afterTree, beforeTree) &&
+          afterStatus === beforeStatus &&
+          afterHead === beforeHead &&
+          afterBranch === beforeBranch &&
+          afterStaged === beforeStaged &&
+          existsSync(backupFile),
+        `ready=${ready} killed=${killed} first=${first.done?.step}/${first.done?.error ?? ""} hookFiles=${existsSync(hookDir) ? readdirSync(hookDir).join(",") : "none"} diff=${mapDiff(afterTree, beforeTree)} status=${afterStatus.replace(/\n/g, " | ")} head=${afterHead === beforeHead} branch=${afterBranch === beforeBranch} staged=${afterStaged === beforeStaged} backup=${existsSync(backupFile)}`,
+      );
+    }
+  }
+
+  // ---- Scenario 6: waiting, cancel, cancel-after-import-begins ------------
+  {
+    const sidWait = "ses_move_wait";
+    const dirWaitA = join(A.home, "work", "waitdir");
+    mkdirSync(dirWaitA, { recursive: true });
+    writeFileSync(join(dirWaitA, "w.txt"), "wait\n");
+    engA.createSession(sidWait, dirWaitA);
+    engA.setActive(sidWait, true);
+    const res = await startMove(A.base, { sessionID: sidWait, to: idB, continue: false, by: "user" });
+    const moveID = String(res.body.moveID ?? "");
+    const waiting = await waitStep(A.base, moveID, (m) => m.step === "waiting", 5000);
+    await sleep(300);
+    const destDirWait = join(B.home, "work", "waitdir");
+    const stillWaiting = await getMove(A.base, moveID);
+    check(
+      "moving while running: waits in state waiting, nothing on destination yet",
+      res.status === 200 && waiting !== null && stillWaiting?.step === "waiting" && stillWaiting.cancelable === true && !existsSync(destDirWait) && !engB.hasSession(sidWait),
+      JSON.stringify(stillWaiting),
+    );
+    const cancel = await jsonGet<{ ok?: boolean }>(`${A.base}/api/webui/machines/moves/${moveID}/cancel`, { method: "POST" });
+    const cancelled = await waitStep(A.base, moveID, (m) => m.step === "cancelled", 8000);
+    const promptAfterCancel = await jsonGet<{ data?: unknown }>(`${A.base}/api/session/${sidWait}/prompt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "after cancel" }),
+    });
+    const marksAfterCancel = await movedMarks(A.base);
+    check(
+      "cancel while waiting: cancels cleanly, destination untouched, source usable/unmarked",
+      cancel.status === 200 && cancelled?.step === "cancelled" && !existsSync(destDirWait) && !engB.hasSession(sidWait) && promptAfterCancel.status === 200 && marksAfterCancel[sidWait] === undefined,
+      `cancel=${cancel.status} step=${cancelled?.step} prompt=${promptAfterCancel.status}`,
+    );
+    // Second attempt: turn ends while waiting, move continues.
+    const res2 = await startMove(A.base, { sessionID: sidWait, to: idB, by: "user" });
+    const moveID2 = String(res2.body.moveID ?? "");
+    await waitStep(A.base, moveID2, (m) => m.step === "waiting", 5000);
+    engA.setActive(sidWait, false);
+    const doneWait = await waitStep(A.base, moveID2, (m) => m.step === "done" || m.step === "failed", 30_000);
+    check(
+      "moving while running: resumes after the turn ends and completes",
+      doneWait?.step === "done" && existsSync(destDirWait) && engB.hasSession(sidWait),
+      JSON.stringify(doneWait),
+    );
+
+    // Cancel rejected once import begins.
+    const sidHold = "ses_move_hold";
+    const dirHoldA = join(A.home, "work", "holddir");
+    mkdirSync(dirHoldA, { recursive: true });
+    writeFileSync(join(dirHoldA, "h.txt"), "hold\n");
+    engA.createSession(sidHold, dirHoldA);
+    engB.holdImport = true;
+    engB.importReached = false;
+    const resHold = await startMove(A.base, { sessionID: sidHold, to: idB, by: "user" });
+    const moveHoldID = String(resHold.body.moveID ?? "");
+    const reached = await pollUntil(() => engB.importReached, 20_000, 50);
+    const cancelHold = await jsonGet<{ error?: string }>(`${A.base}/api/webui/machines/moves/${moveHoldID}/cancel`, { method: "POST" });
+    if (engB.releaseImport) engB.releaseImport();
+    engB.releaseImport = null;
+    const doneHold = await waitStep(A.base, moveHoldID, (m) => m.step === "done" || m.step === "failed", 30_000);
+    check(
+      "cancel after import begins: rejected (409), move finishes",
+      reached && cancelHold.status === 409 && typeof cancelHold.body.error === "string" && doneHold?.step === "done" && engB.hasSession(sidHold),
+      `reached=${reached} cancel=${cancelHold.status} step=${doneHold?.step} err=${doneHold?.error ?? ""}`,
+    );
+  }
+
+  // ---- Scenario 7: failure midway cleans up everything --------------------
+  {
+    const sid = "ses_move_fail";
+    const repoA = join(A.home, "work", "failrepo");
+    const repoB = join(B.home, "work", "failrepo");
+    initRepo(repoA);
+    writeFileSync(join(repoA, "f.txt"), "base\n");
+    const base = commitAll(repoA, "base");
+    writeFileSync(join(repoA, "f.txt"), "source ahead\n");
+    commitAll(repoA, "ahead");
+    writeFileSync(join(repoA, "f.txt"), "dirty before failure\n");
+    writeFileSync(join(repoA, "newfail.txt"), "untracked before failure\n");
+    engA.createSession(sid, repoA);
+    cloneAtBase(repoB, repoA, base);
+    engB.projects.add(repoB);
+    const destBefore = hashTree(repoB, { excludeGit: true });
+    const destStatusBefore = runGit(repoB, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    const destHeadBefore = runGit(repoB, ["rev-parse", "HEAD"]);
+    engB.failImportIds.add(sid);
+    const res = await startMove(A.base, { sessionID: sid, to: idB, continue: true, instruction: "should not run", by: "user" });
+    const moveID = String(res.body.moveID ?? "");
+    const failedMove = await waitStep(A.base, moveID, (m) => m.step === "failed" || m.step === "done", 40_000);
+    const marksAfterFailA = await movedMarks(A.base);
+    const marksAfterFailB = await movedMarks(B.base);
+    const promptOk = await jsonGet<{ data?: unknown }>(`${A.base}/api/session/${sid}/prompt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "still usable after failed move" }),
+    });
+    const destHeadAfter = runGit(repoB, ["rev-parse", "HEAD"]);
+    const destStatusAfter = runGit(repoB, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    const destTreeAfter = hashTree(repoB, { excludeGit: true });
+    const stagingRoot = join(B.env.XDG_STATE_HOME!, "opencode-webui", "move-staging");
+    const stagingLeft = existsSync(stagingRoot) ? readdirSync(stagingRoot) : [];
+    check(
+      "failure midway: move fails with error, source usable and unmarked",
+      failedMove?.step === "failed" &&
+        typeof failedMove.error === "string" &&
+        failedMove.error.includes("injected import failure") &&
+        marksAfterFailA[sid] === undefined &&
+        marksAfterFailB[sid] === undefined &&
+        promptOk.status === 200 &&
+        !(engB.prompts.get(sid) ?? []).length &&
+        !(engB.synthetics.get(sid) ?? []).length,
+      JSON.stringify({ step: failedMove?.step, err: failedMove?.error, p: promptOk.status }),
+    );
+    check(
+      "failure midway: destination files rolled back (ff head/status/tree byte-equal, no staged leftovers)",
+      destHeadAfter === destHeadBefore && destStatusAfter === destStatusBefore && mapsEqual(destTreeAfter, destBefore) && stagingLeft.length === 0,
+      `head=${destHeadAfter}/${destHeadBefore} status=${destStatusAfter} staging=${stagingLeft.join(",")} diff=${mapDiff(destTreeAfter, destBefore)}`,
+    );
+  }
+
+  // ---- Scenario 8: forged tar/bundle path traversal -----------------------
+  {
+    const fromPayload = {
+      moveID: "mov_forgedtar_1",
+      sessionID: "ses_forged_tar",
+      from: { id: idA, name: "A" },
+      by: "user",
+      continue: false,
+      protocolVersion: 1,
+      sourceHome: A.home,
+      sessionDir: join(A.home, "work", "forgedtar"),
+      sessionRelHome: "work/forgedtar",
+      sessionRelInRepo: null,
+      noFiles: false,
+      estimatedBytes: 10,
+      git: null,
+    };
+    const planTar = await jsonGet<Record<string, unknown>>(`${B.base}/api/webui/move/dest/plan`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...fromPayload, repoChoice: null }),
+    });
+    const forgedTar = writeTarForge([{ name: "../escaped-from-tar.txt", content: "pwn\n" }]);
+    const upTar = await fetch(`${B.base}/api/webui/move/dest/stage?moveID=mov_forgedtar_1&name=non-git.tar`, {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+      body: forgedTar as unknown as BodyInit,
+    });
+    await upTar.text();
+    const applyTar = await jsonGet<{ error?: string }>(`${B.base}/api/webui/move/dest/apply-files`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ moveID: "mov_forgedtar_1", nonGit: true }),
+    });
+    check(
+      "path traversal in forged tar: rejected and nothing escapes destination",
+      planTar.status === 200 &&
+        upTar.status === 200 &&
+        applyTar.status >= 400 &&
+        /unsafe path|refusing|escapes/.test(applyTar.body.error ?? "") &&
+        !existsSync(join(B.home, "work", "escaped-from-tar.txt")) &&
+        !existsSync(join(B.home, "escaped-from-tar.txt")) &&
+        !existsSync(join(dirname(B.home), "escaped-from-tar.txt")),
+      `apply=${applyTar.status} ${applyTar.body.error ?? ""}`,
+    );
+
+    // Forged git bundle (garbage bytes + fake commit ids).
+    const forgeGitPayload = {
+      moveID: "mov_forgedgit_1",
+      sessionID: "ses_forged_git",
+      from: { id: idA, name: "A" },
+      by: "user",
+      continue: false,
+      protocolVersion: 1,
+      sourceHome: A.home,
+      sessionDir: join(A.home, "work", "forgedgit"),
+      sessionRelHome: "work/forgedgit",
+      sessionRelInRepo: "",
+      noFiles: false,
+      estimatedBytes: 10,
+      git: {
+        repoRelHome: "work/forgedgit",
+        sessionRelInRepo: "",
+        rootCommit: "1".repeat(40),
+        remote: null,
+        branch: "main",
+        head: "a".repeat(40),
+      },
+    };
+    const planGit = await jsonGet<Record<string, unknown>>(`${B.base}/api/webui/move/dest/plan`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ...forgeGitPayload,
+        repoChoice: { kind: "create", repoRelHome: "work/forgedgit", sessionRelInRepo: "", sourceBranch: "main" },
+      }),
+    });
+    const upGit = await fetch(`${B.base}/api/webui/move/dest/stage?moveID=mov_forgedgit_1&name=repo.bundle`, {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+      body: new TextEncoder().encode("../../not-a-real-bundle"),
+    });
+    await upGit.text();
+    const applyGit = await jsonGet<{ error?: string }>(`${B.base}/api/webui/move/dest/apply-files`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        moveID: "mov_forgedgit_1",
+        git: {
+          sourceHead: "a".repeat(40),
+          sourceBranch: "main",
+          workCommit: "b".repeat(40),
+          stagedTree: "c".repeat(40),
+          stagedCommit: "d".repeat(40),
+        },
+      }),
+    });
+    check(
+      "path traversal in forged bundle: rejected, no repo created, no escape",
+      planGit.status === 200 && upGit.status === 200 && applyGit.status >= 400 && !existsSync(join(B.home, "work", "forgedgit")) && !existsSync(join(B.home, "forgedgit")),
+      `plan=${planGit.status} apply=${applyGit.status} ${applyGit.body.error ?? ""}`,
+    );
+    // Agent get-files destination path traversal + existing path.
+    const agentInfo = JSON.parse(readFileSync(join(B.env.XDG_STATE_HOME!, "opencode-webui", "move-agent.json"), "utf8")) as { token: string };
+    // Use a known B session from the wait scenario.
+    const bSession = "ses_move_wait";
+    const sessDirB = String((engB.sessions.get(bSession)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    const traverse = await jsonGet<{ error?: string }>(`${B.base}/api/webui/move/agent/get-files`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${agentInfo.token}` },
+      body: JSON.stringify({ sessionID: bSession, from: idA, paths: [join(A.home, "work", "waitdir", "w.txt")], destination: "../../escape-dest.txt" }),
+    });
+    check(
+      "agent get-files: destination must stay a new path under session directory",
+      traverse.status === 400 && !existsSync(join(dirname(sessDirB), "escape-dest.txt")),
+      `status=${traverse.status} ${traverse.body.error ?? ""}`,
+    );
+  }
+
+  // ---- Scenario 9: agent tools (plugin source) + get-files + .env ---------
+  {
+    const sid = "ses_agent_move";
+    const dirA = join(A.home, "work", "agentdir");
+    mkdirSync(join(dirA, "sub"), { recursive: true });
+    writeFileSync(join(dirA, "a.txt"), "from A\n");
+    writeFileSync(join(dirA, "sub", "b.txt"), "sub B\n");
+    writeFileSync(join(dirA, ".env"), "AGENT_SECRET=1\n");
+    writeFileSync(join(dirA, "ignored.log"), "ignored\n");
+    writeFileSync(join(dirA, ".gitignore"), ".env\nignored.log\n");
+    engA.createSession(sid, dirA);
+    // Set up plugin tools from the embedded source with a stub api.
+    const mod: { exports: { setup: (api: unknown) => Promise<void> } } = { exports: { setup: async () => undefined } };
+    const req = createRequire(import.meta.url);
+    new Function("require", "module", "exports", MACHINE_ENGINE_PLUGIN_SOURCE)(req, mod, mod.exports);
+    const tools: Array<{ name: string; execute: (args: Record<string, unknown>, ctx: Record<string, unknown>) => Promise<Record<string, unknown>> }> = [];
+    await mod.exports.setup({ tool: { transform: async (fn: (t: { add: (tool: unknown) => void }) => void) => fn({ add: (tool: unknown) => tools.push(tool as (typeof tools)[number]) }) } });
+    const prevState = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = A.env.XDG_STATE_HOME!;
+    const tool = (name: string) => tools.find((t) => t.name === name);
+    const listOut = await tool("machines_list")!.execute({}, { sessionID: sid });
+    check("agent tool machines_list: lists self and paired machine", String(listOut.output ?? "").includes(idA) && String(listOut.output ?? "").includes(idB) && String(listOut.output ?? "").includes("online=true"), String(listOut.output).slice(0, 140));
+    // session_move by agent waits for turn end then continues by:agent, continue:true
+    engA.setActive(sid, true);
+    const moveOut = await tool("session_move")!.execute({ to: idB, instruction: "agent driven move" }, { sessionID: sid });
+    const moveIdMatch = /Move (mov_[A-Za-z0-9_-]+) scheduled/.exec(String(moveOut.output ?? ""));
+    const agentMoveID = moveIdMatch?.[1] ?? "";
+    const waitingAgent = await waitStep(A.base, agentMoveID, (m) => m.step === "waiting", 5000);
+    engA.setActive(sid, false);
+    const doneAgent = await waitStep(A.base, agentMoveID, (m) => m.step === "done" || m.step === "failed", 30_000);
+    check(
+      "agent tool session_move: by agent, continue true, waits for turn end, continues on destination",
+      !!waitingAgent && doneAgent?.step === "done" && doneAgent?.by === "agent" && doneAgent?.continue === true && (engB.prompts.get(sid) ?? []).includes("agent driven move") && (engB.synthetics.get(sid) ?? []).some((t) => t.includes("by agent")),
+      `wait=${waitingAgent?.step} done=${doneAgent?.step} by=${doneAgent?.by} prompts=${JSON.stringify(engB.prompts.get(sid) ?? [])}`,
+    );
+    // machine_get_files from B's proxy (destination) into new path under session dir.
+    const stateB = B.env.XDG_STATE_HOME!;
+    process.env.XDG_STATE_HOME = stateB;
+    // Session now lives on B at B.home/work/agentdir
+    const destDirB = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    const filesOut = await tool("machine_get_files")!.execute(
+      { from: idA, paths: [join(dirA, "a.txt"), join(dirA, ".env"), join(dirA, "ignored.log")], destination: "fetched" },
+      { sessionID: sid },
+    );
+    check(
+      "agent tool machine_get_files: copies files and ignored .env over encrypted loopback into a new path",
+      String(filesOut.output ?? "").startsWith("Copied") &&
+        readFileSync(join(destDirB, "fetched", "a.txt"), "utf8") === "from A\n" &&
+        readFileSync(join(destDirB, "fetched", ".env"), "utf8") === "AGENT_SECRET=1\n",
+      String(filesOut.output ?? "").slice(0, 200),
+    );
+    const sizePaths = REALISTIC_SIZES.map((size) => {
+      const p = join(dirA, `gf-${size}.bin`);
+      writeFileSync(p, patterned(size, 11));
+      return p;
+    });
+    const sizesOut = await tool("machine_get_files")!.execute(
+      { from: idA, paths: sizePaths, destination: "fetched-sizes" },
+      { sessionID: sid },
+    );
+    const sizeMismatches: string[] = [];
+    for (const size of REALISTIC_SIZES) {
+      const name = `gf-${size}.bin`;
+      try {
+        if (!readFileSync(join(destDirB, "fetched-sizes", name)).equals(patterned(size, 11))) sizeMismatches.push(`${name}: differs`);
+      } catch (e) {
+        sizeMismatches.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    check(
+      "agent tool machine_get_files: realistic 0..3MB files round-trip byte-for-byte",
+      String(sizesOut.output ?? "").startsWith("Copied") && sizeMismatches.length === 0,
+      sizeMismatches.join("; ") || String(sizesOut.output ?? "").slice(0, 160),
+    );
+    const existingOut = await tool("machine_get_files")!.execute(
+      { from: idA, paths: [join(dirA, "a.txt")], destination: "fetched/a.txt" },
+      { sessionID: sid },
+    );
+    check("agent tool machine_get_files: refuses existing destination path", String(existingOut.output ?? "").startsWith("Error:"), String(existingOut.output).slice(0, 120));
+    if (prevState === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevState;
+  }
+
+  // ---- Scenario 9b: quoted/spaced/non-ASCII names keep working modes ----
+  {
+    const sid = "ses_move_weirdnames";
+    const repoA = join(A.home, "work", "weirdnames");
+    const repoB = join(B.home, "work", "weirdnames");
+    initRepo(repoA);
+    writeFileSync(join(repoA, "base.txt"), "base\n");
+    const base = commitAll(repoA, "base");
+    const spacedName = "  spaced exec  ";
+    const weirdName = 'سري\n"quote" 😀.secret';
+    writeFileSync(join(repoA, spacedName), "#!/bin/sh\necho exec\n");
+    chmodSync(join(repoA, spacedName), 0o750);
+    writeFileSync(join(repoA, weirdName), "secret\n");
+    chmodSync(join(repoA, weirdName), 0o600);
+    cloneAtBase(repoB, repoA, base);
+    engA.createSession(sid, repoA);
+    engB.projects.add(repoB);
+    const res = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
+    const moveID = String(res.body.moveID ?? "");
+    const done = await waitStep(A.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const loc = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    let spacedMode = 0;
+    let weirdMode = 0;
+    let spacedContent = "";
+    let weirdContent = "";
+    try {
+      spacedMode = statSync(join(repoB, spacedName)).mode & 0o777;
+      weirdMode = statSync(join(repoB, weirdName)).mode & 0o777;
+      spacedContent = readFileSync(join(repoB, spacedName), "utf8");
+      weirdContent = readFileSync(join(repoB, weirdName), "utf8");
+    } catch {
+      /* caught by check */
+    }
+    check(
+      "weird git names: spaces/newline/quote/unicode files arrive with 0750 and 0600 modes and content",
+      done?.step === "done" &&
+        loc === repoB &&
+        spacedMode === 0o750 &&
+        weirdMode === 0o600 &&
+        spacedContent === "#!/bin/sh\necho exec\n" &&
+        weirdContent === "secret\n",
+      `step=${done?.step} err=${done?.error ?? ""} loc=${loc} modes=${spacedMode.toString(8)},${weirdMode.toString(8)}`,
+    );
+  }
+
+  // ---- Scenario 10: unencrypted link refuses .env + machine_get_files -----
+  {
+    // Re-classify A's peer B as unencrypted by editing A's state file and restarting A.
+    const raw = JSON.parse(readFileSync(A.stateFile, "utf8")) as { peers: Record<string, { encrypted?: boolean }> };
+    if (raw.peers[idB]) raw.peers[idB]!.encrypted = false;
+    writeFileSync(A.stateFile, JSON.stringify(raw, null, 2) + "\n", { mode: 0o600 });
+    A = await restartProxy(A);
+    const reconnected = await pollUntil(async () => {
+      const a = await machines(A.base);
+      const b = await machines(B.base);
+      return !!a.machines.find((m) => m.id === idB && m.online === true) && !!b.machines.find((m) => m.id === idA && m.online === true);
+    }, 20_000, 100);
+    const listA = await machines(A.base);
+    const bEntry = listA.machines.find((m) => m.id === idB);
+    check("unencrypted fixture: peer B reconnects with encrypted=false on A", reconnected && bEntry?.encrypted === false, JSON.stringify(bEntry));
+    const sid = "ses_move_unencrypted";
+    const dirA = join(A.home, "work", "private");
+    mkdirSync(dirA, { recursive: true });
+    writeFileSync(join(dirA, "public.txt"), "public file\n");
+    writeFileSync(join(dirA, ".env"), "TOP_SECRET=1\n");
+    engA.createSession(sid, dirA);
+    const res = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
+    const moveID = String(res.body.moveID ?? "");
+    const done = await waitStep(A.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const loc = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    const note = (engA.synthetics.get(sid) ?? []).join("\n");
+    check(
+      "unencrypted link: .env is not sent and is listed as not transferred; normal files still move",
+      done?.step === "done" && readFileSync(join(loc, "public.txt"), "utf8") === "public file\n" && !existsSync(join(loc, ".env")) && note.includes(".env") && note.includes("needs an encrypted link"),
+      `step=${done?.step} err=${done?.error ?? ""} loc=${loc} note=${note.slice(0, 220)}`,
+    );
+    // machine_get_files from B (its view of link may say encrypted true, but source A enforces its own link flag)
+    const mod: { exports: { setup: (api: unknown) => Promise<void> } } = { exports: { setup: async () => undefined } };
+    const req = createRequire(import.meta.url);
+    new Function("require", "module", "exports", MACHINE_ENGINE_PLUGIN_SOURCE)(req, mod, mod.exports);
+    const tools: Array<{ name: string; execute: (args: Record<string, unknown>, ctx: Record<string, unknown>) => Promise<Record<string, unknown>> }> = [];
+    await mod.exports.setup({ tool: { transform: async (fn: (t: { add: (tool: unknown) => void }) => void) => fn({ add: (tool: unknown) => tools.push(tool as (typeof tools)[number]) }) } });
+    const prevState = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = B.env.XDG_STATE_HOME!;
+    const out = await tools
+      .find((t) => t.name === "machine_get_files")!
+      .execute({ from: idA, paths: [join(dirA, "public.txt"), join(dirA, ".env")], destination: "fetched-unenc" }, { sessionID: sid });
+    const destDirB = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    check(
+      "machine_get_files over unencrypted link: .env skipped and reported, normal file copied",
+      String(out.output ?? "").startsWith("Copied") &&
+        readFileSync(join(destDirB, "fetched-unenc", "public.txt"), "utf8") === "public file\n" &&
+        !existsSync(join(destDirB, "fetched-unenc", ".env")) &&
+        String(out.output ?? "").includes(".env") &&
+        String(out.output ?? "").includes("encrypted"),
+      String(out.output ?? "").slice(0, 220),
+    );
+    if (prevState === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = prevState;
+  }
+}
+
+function pathExistsDir(p: string): boolean {
+  try {
+    return lstatSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+try {
+  await run();
+} catch (err) {
+  failed++;
+  const msg = `FAIL setup/fatal — ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`;
+  failures.push(msg);
+  console.log(msg);
+} finally {
+  for (const s of sseReaders) {
+    try {
+      s.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  for (const name of [...proxies.keys()]) await stopProxy(name);
+  for (const eng of enginesList) eng.stop();
+  try {
+    mkdirSync(EVIDENCE_DIR, { recursive: true });
+    writeFileSync(join(EVIDENCE_DIR, "move-check-last.txt"), `passed=${passed} failed=${failed}\n${failures.join("\n")}\n`);
+  } catch {
+    /* ignore */
+  }
+  try {
+    rmSync(SCRATCH, { recursive: true, force: true });
+  } catch {
+    /* ignore */
+  }
+}
+
+console.log(`\nmove-check: ${passed} passed, ${failed} failed`);
+if (failed > 0) process.exit(1);
