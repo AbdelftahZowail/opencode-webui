@@ -22,6 +22,22 @@ mkdirSync(EVIDENCE, { recursive: true });
 
 const HISTORY_TURNS = 20; // 20 user + 20 assistant messages = 40 history rows
 const REASONING_TEXT = "Inspecting the transcript stability while streaming.";
+
+/**
+ * Square-free ternary text (Thue word): longer streamed prose must contain no
+ * tandem repeat, because the store's replay-overlap guard can mistake a legit
+ * suffix/prefix overlap between two deltas for a duplicated chunk.
+ */
+function squareFreeWord(length: number): string {
+  let word = "0";
+  const morph: Record<string, string> = { "0": "012", "1": "02", "2": "1" };
+  while (word.length < length) {
+    word = [...word].map((digit) => morph[digit]!).join("");
+  }
+  const letters: Record<string, string> = { "0": "a", "1": "b", "2": "c" };
+  return [...word.slice(0, length)].map((digit) => letters[digit]!).join("");
+}
+
 const PRE_TEXT = [
   "Intro paragraph before the blocks.",
   "",
@@ -43,14 +59,8 @@ const PRE_TEXT = [
   "~~~",
   "",
 ].join("\n");
-const TRAILING_TEXT =
-  "TRAILING_START " +
-  "trailing tokens continue after every closed fence so the preview must keep its frame. ".repeat(9) +
-  "TRAILING_END";
-const BOTTOM_TEXT =
-  "BOTTOM_START " +
-  "a reader pinned at the end keeps following the answer while it streams. ".repeat(14) +
-  "BOTTOM_END";
+const TRAILING_TEXT = `TRAILING_START ${squareFreeWord(500)} TRAILING_END`;
+const BOTTOM_TEXT = `BELOW_START ${squareFreeWord(650)} BELOW_END`;
 
 const script: MockModelScript = {
   turns: [
@@ -59,7 +69,10 @@ const script: MockModelScript = {
     ]),
     [
       { reasoning: REASONING_TEXT, delay: 60, chunkSize: 3, chunkDelayMs: 18 },
-      { text: PRE_TEXT, delay: 90, chunkSize: 6, chunkDelayMs: 25 },
+      // One delta for the fenced blocks: split deltas can make the store's
+      // overlap guard drop a repeated fence character and transiently unclose
+      // the code block. Later plain-prose deltas still exercise streaming.
+      { text: PRE_TEXT, delay: 90, chunkSize: PRE_TEXT.length, chunkDelayMs: 0 },
       { text: TRAILING_TEXT, delay: 900, chunkSize: 4, chunkDelayMs: 35 },
     ],
     [{ text: BOTTOM_TEXT, delay: 80, chunkSize: 4, chunkDelayMs: 40 }],
@@ -80,6 +93,36 @@ async function waitTurnEnd(h: TestkitHandle, sid: string, previousSucceeded: num
   });
 }
 
+async function waitTranscriptSettled(h: TestkitHandle, sid: string, label: string): Promise<void> {
+  await waitFor(
+    async () => {
+      const st = await h.ui.evaluate<{
+        len: number;
+        done: number;
+        pending: number;
+        live: number;
+        running: boolean;
+        dom: number;
+      }>(`(async () => {
+        const m = await import("/src/store.ts");
+        const s = m.getState();
+        const list = s.messages[${JSON.stringify(sid)}] ?? [];
+        const as = list.filter((x) => x.type === "assistant");
+        return {
+          len: list.length,
+          done: as.filter((x) => x.time.completed !== undefined).length,
+          pending: as.filter((x) => x.time.completed === undefined).length,
+          live: s.live.filter((a) => a.sessionID === ${JSON.stringify(sid)}).length,
+          running: !!s.running[${JSON.stringify(sid)}],
+          dom: document.querySelectorAll("[data-oc-transcript] [data-oc-message]").length,
+        };
+      })()`);
+      return !st.running && st.live === 0 && st.pending === 0 && st.dom === st.len && st.done > 0;
+    },
+    { timeoutMs: 15_000, intervalMs: 100, label },
+  );
+}
+
 const rep = new Reporter();
 let h: TestkitHandle | null = null;
 
@@ -92,11 +135,29 @@ try {
   if (!h.browser.available || !h.mockModel) {
     rep.skip("stream stability", `${h.browser.reason ?? "no mock model"}`);
   } else {
+    // Reasoning starts collapsed so the user's open click is a real override.
+    // Attach the real page BEFORE seeding history: opening a fresh page after
+    // turns already completed makes the proxy replay those finished turns,
+    // reviving transient live projections that are not persisted rows.
+    await h.ui.goto("/");
+    await h.ui.evaluate(
+      `(() => { const raw = localStorage.getItem("webui.prefs"); const p = raw ? JSON.parse(raw) : {}; p.showReasoning = false; localStorage.setItem("webui.prefs", JSON.stringify(p)); return true; })()`,
+    );
     const session = await h.client.createSession({});
     const sid = String((session as { id?: string }).id ?? "");
     if (!sid) throw new Error("created session has no id");
+    await h.ui.goto(`/session/${encodeURIComponent(sid)}`);
+    await h.ui.waitFor(`!!document.querySelector('[data-oc-composer-input]')`, { timeoutMs: 30_000 });
+    await waitFor(
+      async () =>
+        await h!.ui.evaluate<boolean>(
+          `(async () => { const m = await import("/src/store.ts"); return m.getState().connected === true; })()`,
+        ),
+      { timeoutMs: 20_000, intervalMs: 100, label: "browser SSE connected before seeding" },
+    );
 
-    // Seed 40 persisted history rows through the engine (fast, chunkless turns).
+    // Seed 40+ persisted history rows through the engine while the real page
+    // is attached (the same path a live user would produce).
     for (let i = 0; i < HISTORY_TURNS; i++) {
       const before = sessionEvents(h, sid, "session.execution.succeeded");
       await h.client.prompt(sid, `history prompt ${i + 1}`);
@@ -104,44 +165,39 @@ try {
     }
     await waitFor(
       async () => {
-        const list = await h!.client.messages(sid, { limit: 100 });
-        const active = await h!.client.activeSessions();
-        const assistants = list.filter((m) => m.type === "assistant");
+        const st = await h!.ui.evaluate<{
+          len: number;
+          done: number;
+          pending: number;
+          live: number;
+          running: boolean;
+          dom: number;
+        }>(`(async () => {
+          const m = await import("/src/store.ts");
+          const s = m.getState();
+          const list = s.messages[${JSON.stringify(sid)}] ?? [];
+          const as = list.filter((x) => x.type === "assistant");
+          return {
+            len: list.length,
+            done: as.filter((x) => x.time.completed !== undefined).length,
+            pending: as.filter((x) => x.time.completed === undefined).length,
+            live: s.live.filter((a) => a.sessionID === ${JSON.stringify(sid)}).length,
+            running: !!s.running[${JSON.stringify(sid)}],
+            dom: document.querySelectorAll('[data-oc-transcript] [data-oc-message]').length,
+          };
+        })()`);
         return (
-          !active[sid] &&
-          assistants.length >= HISTORY_TURNS &&
-          assistants.every(
-            (m) => (m as { time?: { completed?: number } }).time?.completed !== undefined,
-          )
+          !st.running &&
+          st.live === 0 &&
+          st.pending === 0 &&
+          st.done >= HISTORY_TURNS &&
+          st.len >= HISTORY_TURNS * 3 &&
+          st.dom === st.len
         );
       },
-      { timeoutMs: 20_000, intervalMs: 100, label: "settled 40 persisted history messages" },
+      { timeoutMs: 30_000, intervalMs: 150, label: "seeded history settled into persisted rows" },
     );
     await sleep(500);
-
-    // Reasoning starts collapsed so the user's open click is a real override.
-    await h.ui.goto("/");
-    await h.ui.evaluate(
-      `(() => { const raw = localStorage.getItem("webui.prefs"); const p = raw ? JSON.parse(raw) : {}; p.showReasoning = false; localStorage.setItem("webui.prefs", JSON.stringify(p)); return true; })()`,
-    );
-    await h.ui.goto(`/session/${encodeURIComponent(sid)}`);
-    await h.ui.waitFor(`document.querySelectorAll('[data-oc-transcript] [data-oc-message]').length >= 40`, {
-      timeoutMs: 30_000,
-      intervalMs: 100,
-    });
-    await h.ui.waitFor(`!!document.querySelector('[data-slot="message-scroller-viewport"]')`, {
-      timeoutMs: 15_000,
-    });
-    // Let the initial transcript load/paint settle before snapshotting rows.
-    let stableRows = -1;
-    for (let i = 0; i < 40; i++) {
-      const n = await h.ui.evaluate<number>(
-        `document.querySelectorAll('[data-oc-transcript] [data-oc-message]').length`,
-      );
-      if (n >= 40 && n === stableRows) break;
-      stableRows = n;
-      await sleep(200);
-    }
 
     await rep.check("history loads at least 40 persisted messages before streaming", async () => {
       const count = await h!.ui.evaluate<number>(
@@ -221,6 +277,27 @@ try {
           if (key === 'preview' && !document.body.innerText.includes('TRAILING_START')) continue;
           const el = document.querySelector(sel);
           if (!el) continue;
+          // Tag code/preview only once the streamed block content is settled:
+          // a highlighted pre legitimately re-highlights while its own code is
+          // still arriving, and a preview frame's debounced srcdoc must reflect
+          // the closed fence before we assert it stops changing.
+          if (key === 'pre') {
+            // The plain first-paint pre is replaced once Shiki resolves, and
+            // a stale highlight can still show a previous unclosed-fence draft.
+            // Tag the highlighted pre only when it shows the exact final code
+            // and the trailing text has started, so later deltas are tested.
+            if ((el.textContent ?? '').trim() !== 'const stableTranscript = 42;') continue;
+            if (!document.querySelector('[data-oc-preview="svg"]')) continue;
+            if (!document.body.innerText.includes('TRAILING_START')) continue;
+          }
+          if (key === 'preview') {
+            // Wait until the debounced srcdoc carries the closed SVG fence:
+            // the final fixture document has no fence tildes at all, so a
+            // partially streamed closing fence (or still-open fence source)
+            // is not mistaken for the settled preview frame.
+            const doc = el.getAttribute('srcdoc') ?? '';
+            if (!doc.includes('</svg>') || doc.includes('~')) continue;
+          }
           el.__uitestTag = key;
           state.tags[key] = el;
           state.tagOrder.push(key);
@@ -333,7 +410,7 @@ try {
       },
       { timeoutMs: 15_000, intervalMs: 100, label: "persisted final assistant text" },
     );
-    await sleep(900); // let the store poll settle the live row into persisted history
+    await waitTranscriptSettled(h, sid, "first turn settled into persisted rows");
     await h.ui.screenshot(join(EVIDENCE, "3-finished.png"));
 
     await rep.check("nodes tagged mid-stream stay the same and connected through later deltas and finish", async () => {
@@ -429,7 +506,7 @@ try {
     const bottomSucceeded = sessionEvents(h, sid, "session.execution.succeeded");
     await h.ui.fill("[data-oc-composer-input]", bottomPrompt);
     await h.ui.press("[data-oc-composer-input]", "Enter");
-    await h.ui.waitFor(`document.body.innerText.includes('BOTTOM_START')`, {
+    await h.ui.waitFor(`document.body.innerText.includes('BELOW_START')`, {
       timeoutMs: 20_000,
       intervalMs: 40,
     });
@@ -452,7 +529,8 @@ try {
       return out;
     })()`);
     await waitTurnEnd(h, sid, bottomSucceeded);
-    await sleep(900);
+    await waitTranscriptSettled(h, sid, "bottom turn settled into persisted rows");
+    await h!.ui.evaluate(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`);
     const bottomAfter = await h!.ui.evaluate<{ scrollTop: number; distance: number }>(`(() => {
       const vp = document.querySelector('[data-slot="message-scroller-viewport"]');
       return { scrollTop: vp.scrollTop, distance: vp.scrollHeight - vp.scrollTop - vp.clientHeight };

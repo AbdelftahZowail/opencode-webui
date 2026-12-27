@@ -106,3 +106,52 @@ and Settings › Security edit the same file; `resolveConfig()` returns per-key
   holds a SHA-256 `passwordHash`; `WEBUI_PASSWORD` stays plaintext env and wins.
 - Proxy-owned routes: `GET/PUT /api/webui/settings` and
   `POST /api/webui/settings/restart` (behind the normal auth gate).
+
+## Run in the background / at login
+
+`opencode-webui` itself is a foreground process. The lifecycle plugin starts it
+in the background when OpenCode activates its plugins (detached, fire-and-forget),
+and `opencode-webui restart` also starts a background copy.
+
+Verified on Linux: a plain `Bun.spawn(...).unref()` background child (what
+`server/setup.ts`'s `spawnDetached` uses for `restart`/`update`) survives the
+parent exiting but **not a terminal hangup/logout** when launched from an
+interactive session; the lifecycle plugin's Node `detached: true` spawn does
+survive (it starts a new session). For a command you run yourself and want to
+survive logout, start it in a new session (or with `nohup`):
+
+```sh
+setsid opencode-webui >"$HOME/.local/state/opencode-webui/webui.log" 2>&1 < /dev/null &
+# or: nohup opencode-webui >"$HOME/.local/state/opencode-webui/webui.log" 2>&1 < /dev/null &
+```
+
+For a supervised service that starts at boot and stays up without an active
+login, use a systemd user unit and enable lingering for your user:
+
+```ini
+# ~/.config/systemd/user/opencode-webui.service
+[Unit]
+Description=OpenCode WebUI proxy
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/opencode-webui
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now opencode-webui.service
+loginctl enable-linger "$USER"
+```
+
+`loginctl enable-linger` keeps the user's systemd manager (and the service)
+running after logout and starts it at boot; without lingering the user session
+— and services bound to it — stops when the last login ends. `systemctl --user
+status opencode-webui` shows the service. (If you installed the binary
+somewhere else, point `ExecStart` at that path.)
