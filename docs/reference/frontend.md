@@ -104,9 +104,15 @@ lifecycle and keeps an ordered live projection:
 - **Connection state** (`ReconnectOverlay` + store): starts optimistic
   (`connected: true`, `serviceOK: true`), so a healthy page never flashes an
   overlay. SSE closes, errors and stalls are reported through `onClose`;
-  `onOpen` restores the stream state. A drop probes health and reconnects
-  immediately (backoff only after repeated failed attempts). A failed health
-  probe (`/api/webui/status`, verified against the engine with
+  `onOpen` restores the stream state and always refreshes sessions, queues
+  and replay (events landing between a resume's replay read and the new
+  stream opening are recovered even when the open is within 2s of resume).
+  A connection that lived at least 5s reconnects immediately after a drop;
+  one that opens-and-closes at once, or fails to open, backs off 1s → 2s →
+  4s → 5s instead of hot-looping. Automatic nudges (health poller, resume)
+  only end a backoff wait and never abort an in-progress attempt younger
+  than 15s, so a slow proxy (~8s to answer `/api/event`) still connects. A
+  failed health probe (`/api/webui/status`, verified against the engine with
   `/api/session/active`) or a failed reconnect attempt shows a thin fixed
   top strip (`role="status"`, `aria-live="polite"`, `Retry now`,
   `data-oc-reconnect-state="service" | "stream"`) that covers no control and
@@ -134,13 +140,15 @@ lifecycle and keeps an ordered live projection:
   switches back if the user is still on that unchanged draft (otherwise just
   refreshes the list), and composer text edited in flight is never cleared.
 - **Return / resume**: `visibilitychange` (visible), `pageshow` (persisted,
-  bfcache) and `online` are deduplicated within 1s and immediately reconnect
-  the stream and refetch, in parallel, every mounted pane's messages, the
-  session list, the queues and the replay. No waiting for the poll cadence or
-  the stall watchdog. Content already on screen stays while the update merges
-  in one step; a scrolled-up reader keeps their position. Per-session request
-  sequences discard older responses so a slow earlier load never overwrites a
-  newer one.
+  bfcache) and `online` are deduplicated within 1s and refetch, in parallel,
+  every mounted pane's messages, the session list, the queues and the replay.
+  A still-open stream that received bytes in the last 16s is left alone (not
+  torn down); a closed stream or one silent for 16s+ reconnects or wakes its
+  backoff wait. No waiting for the poll cadence or the stall watchdog.
+  Content already on screen stays while the update merges in one step; a
+  scrolled-up reader keeps their position. Per-session request sequences
+  discard older responses so a slow earlier load never overwrites a newer
+  one.
 - **Fresh open / reload loading**: until the current messages arrive the
   transcript area shows a loading state (including the composer, whose
   draft stays editable and persisted); a restored local live snapshot is
@@ -148,8 +156,12 @@ lifecycle and keeps an ordered live projection:
   Retry button instead of old content. The newest message page publishes
   first (leaving the loading state as soon as it lands); older cursor pages
   merge in add-only, with the mounted transcript window shifted and its
-  anchor preserved so a scrolled reader doesn't move. Concurrent polls update
-  the newest rows without cancelling the older-page backfill.
+  anchor preserved so a scrolled reader doesn't move. The scroll anchor is
+  captured only while an older-page backfill is pending (plus scroll updates
+  during that window) and the layout correction runs only for an actual
+  prepend — steady-state renders and scrolling do no anchor layout reads.
+  Concurrent polls update the newest rows without cancelling the older-page
+  backfill.
 - **Request coalescing**: simultaneous session-list/active-map, queue and
   replay reads share one in-flight request (later-event callers still get a
   fetch started after their event); full message loads and session-detail

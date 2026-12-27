@@ -188,9 +188,18 @@ const INIT = `(() => {
     holdOlderMessage: false,
     olderHeld: false,
     olderResolvers: [],
+    holdEventOpenMs: 0,
+    anchorQueries: 0,
     fetchLog: [],
     events: [],
     active: new Set(),
+  };
+  const origQS = Element.prototype.querySelector;
+  Element.prototype.querySelector = function(selector) {
+    try {
+      if (typeof selector === "string" && selector.startsWith("[data-oc-transcript] [data-message-id=")) rc.anchorQueries++;
+    } catch {}
+    return origQS.call(this, selector);
   };
   window.__rcDropSockets = () => {
     let n = 0;
@@ -220,6 +229,11 @@ const INIT = `(() => {
     if (url.includes("/api/event") || isMessages) rc.active.add(rec);
     const run = async () => {
       try {
+        if (url.includes("/api/event") && rc.holdEventOpenMs > 0) {
+          const holdMs = rc.holdEventOpenMs;
+          rc.holdEventOpenMs = 0;
+          await sleep(holdMs);
+        }
         if (isMessages) {
           if (rc.failMessages) {
             return new Response(JSON.stringify({ error: "simulated offline" }), {
@@ -584,6 +598,25 @@ try {
   check("reload loads current messages", reloadLoaded, JSON.stringify(await snap()));
   await ev(`(() => { const raw = JSON.parse(localStorage.getItem("webui.drafts") || "{}"); delete raw[${JSON.stringify(sid)}]; localStorage.setItem("webui.drafts", JSON.stringify(raw)); return true; })()`);
 
+  // ---- 3b. steady-state scrolling does no transcript layout reads --------
+  {
+    // Let any older-page backfill finish first, then scroll within the loaded
+    // transcript with no backfill pending: captureAnchor must not run.
+    await waitExpr(`window.__rc.olderMessageResponses > 0`, 8000);
+    await sleep(500);
+    await ev(`(() => { const vp = document.querySelector('[data-slot="message-scroller-viewport"]'); if (vp) vp.scrollTop = Math.round(vp.scrollHeight * 0.55); return true; })()`);
+    await sleep(150);
+    await ev(`window.__rc.anchorQueries = 0`);
+    for (let i = 0; i < 12; i++) {
+      await ev(`(() => { const vp = document.querySelector('[data-slot="message-scroller-viewport"]'); if (!vp) return; vp.scrollTop = Math.round(vp.scrollHeight * ${0.45 + (i % 4) * 0.05}); vp.dispatchEvent(new Event("scroll", { bubbles: true })); return true; })()`);
+      await sleep(35);
+    }
+    await sleep(150);
+    const steadyAnchorQueries = Number(await ev(`window.__rc.anchorQueries`));
+    check("point 9: steady-state scrolling does not capture anchors (no anchor layout reads)", steadyAnchorQueries === 0, `anchorQueries=${steadyAnchorQueries}`);
+    await scrollToBottom();
+  }
+
   // ---- 4. hidden return (frozen lifecycle, sockets dropped) --------------
   await sleep(400);
   await ev(`(() => {
@@ -677,8 +710,8 @@ try {
   const bfQuick = (needle: string) => bfAfter.some((f) => f.url.includes(needle) && f.wall - bfReturnAt < 800);
   check("bfcache restore: pageshow persisted + newest message arrives", bfPersisted && bfLoaded, `persisted=${bfPersisted} loaded=${bfLoaded}`);
   check(
-    "bfcache restore: stream + session list + queues + messages + replay refetched",
-    bfQuick("/api/event") &&
+    "bfcache restore: recent stream kept + session list + queues + messages + replay refetched",
+    !bfQuick("/api/event") &&
       bfQuick("/api/session?") &&
       bfQuick("/api/permission/request") &&
       bfQuick(`/api/session/${sid}/message?limit=200&order=desc`) &&
@@ -733,6 +766,32 @@ try {
     held && newestApplied && afterStale.marker === live4.expected && afterStale.rows > 0,
     `held=${held} applied=${newestApplied} marker=${afterStale.marker} wanted=${live4.expected} seqA=${seqAReturn}`,
   );
+
+  // ---- 7b. replay still fetched after a late stream open (within 2s) ---
+  {
+    await sleep(500);
+    const dropAt = Date.now();
+    await ev(`window.__rc.holdEventOpenMs = 900; window.__rcDropSockets();`);
+    const openedRequest = await waitExpr(
+      `window.__rc.fetchLog.some((f) => f.url.includes("/api/event") && f.wall >= ${dropAt})`,
+      5000,
+    );
+    const requestLoggedAt = Date.now();
+    const resumeAt = Date.now();
+    await ev(`window.dispatchEvent(new Event("online"))`);
+    await sleep(1_300);
+    const replayLog = await evJson<{ fetchLog: Array<{ url: string; wall: number }> }>(
+      `JSON.stringify({ fetchLog: window.__rc.fetchLog })`,
+    );
+    const replays = replayLog.fetchLog.filter(
+      (f) => f.wall >= resumeAt - 10 && f.url.includes(`/api/webui/replay?sessionID=${sid}`),
+    );
+    check(
+      "point 8: replay is fetched again when the stream opens after a resume (<2s window)",
+      openedRequest && replays.length >= 2 && replays[1]!.wall - resumeAt >= 500 && replays[1]!.wall - resumeAt < 2_000,
+      JSON.stringify({ openedRequest, resumeAt, requestLoggedAt, replays: replays.map((f) => ({ dt: f.wall - resumeAt, url: f.url.replace(proxyUrl, "") })) }),
+    );
+  }
 
   // ---- 8. newest page publishes first; older backfill keeps scroll ------
   {
@@ -845,6 +904,33 @@ try {
     } finally {
       await cdp.call("Page.removeScriptToEvaluateOnNewDocument", { identifier: holdScript.identifier }).catch(() => {});
     }
+  }
+
+  // ---- 3c. return keeps a stream with bytes in the last 16 s ------------
+  {
+    await sleep(300);
+    const eventCountBefore = Number(await ev(
+      `window.__rc.fetchLog.filter((f) => f.url.includes("/api/event")).length`,
+    ));
+    // Age the current attempt past the 15 s nudge threshold while a fresh SSE
+    // byte (the live message below) keeps its byte age under 16 s.
+    await ev(`(() => {
+      const realNow = Date.now;
+      window.__realNow = realNow;
+      Date.now = () => realNow() + 20_000;
+      return true;
+    })()`);
+    await addLiveMessage();
+    await sleep(450);
+    await ev(`window.dispatchEvent(new Event("online"))`);
+    await sleep(1_700);
+    const eventCountAfter = Number(await ev(
+      `window.__rc.fetchLog.filter((f) => f.url.includes("/api/event")).length`,
+    ));
+    await ev(`(() => { if (window.__realNow) { Date.now = window.__realNow; delete window.__realNow; } return true; })()`);
+    check("point 8: return does not tear down a stream that received bytes in the last 16 s",
+      eventCountAfter === eventCountBefore,
+      `eventStreamFetches ${eventCountBefore} -> ${eventCountAfter}`);
   }
 
   // ---- 9. one request sequence per session detail (out-of-order) --------

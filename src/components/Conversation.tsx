@@ -546,6 +546,7 @@ function TranscriptScroller({
   const scrollable = useMessageScrollerScrollable();
   const { visibleMessageIds } = useMessageScrollerVisibility();
   const [win, setWin] = useState<ScrollWin>(() => initialWindow(sessionID, total));
+  const backfillPending = useStore((s) => !!s.backfillPending[sessionID]);
 
   // Latest values for the stable handlers/effects below.
   const messagesRef = useRef(messages);
@@ -558,6 +559,8 @@ function TranscriptScroller({
   const anchorRef = useRef<{ id: string; offset: number } | null>(null);
   const pendingPrependRef = useRef<{ id: string; offset: number } | null>(null);
   const prependRafRef = useRef(0);
+  const backfillPendingRef = useRef(backfillPending);
+  backfillPendingRef.current = backfillPending;
   const captureAnchor = useCallback((vp: HTMLElement) => {
     const host = hostRef.current;
     if (!host) return;
@@ -579,6 +582,16 @@ function TranscriptScroller({
     }
     anchorRef.current = null;
   }, []);
+
+  // Capture the scroll anchor once the newest page is visible and older
+  // history pages are still fetching — right before they are prepended.
+  // Steady-state renders and scrolling never force a layout read.
+  useLayoutEffect(() => {
+    if (!backfillPending) return;
+    const host = hostRef.current;
+    const vp = host?.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]');
+    if (vp) captureAnchor(vp);
+  }, [backfillPending, sessionID, captureAnchor]);
 
   // A live entry retiring into history must not leave a frame without its
   // persisted row: derive the effective window in the same render.
@@ -646,40 +659,37 @@ function TranscriptScroller({
   // above it (the headless scroller's own prepend restore is not reliable
   // when the visible window grows at the same time).
   useLayoutEffect(() => {
+    const pending = pendingPrependRef.current;
+    if (!pending) return;
+    pendingPrependRef.current = null;
     const host = hostRef.current;
     const vp = host?.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]');
     if (!host || !vp) return;
-    const pending = pendingPrependRef.current;
-    pendingPrependRef.current = null;
-    if (pending) {
-      if (prependRafRef.current) cancelAnimationFrame(prependRafRef.current);
-      const fix = () => {
-        const row = host.querySelector<HTMLElement>(
-          `[data-oc-transcript] [data-message-id="${CSS.escape(pending.id)}"]`,
-        );
-        if (!row) return;
-        const offset = row.getBoundingClientRect().top - vp.getBoundingClientRect().top;
-        const delta = offset - pending.offset;
-        if (Math.abs(delta) > 0.5) vp.scrollTop += delta;
-      };
-      // Content-visibility rows above the anchor get their real heights over
-      // the next frames; re-anchor until the layout settles (or the reader
-      // starts scrolling — the wheel/touch listeners cancel this).
-      let frames = 0;
+    if (prependRafRef.current) cancelAnimationFrame(prependRafRef.current);
+    const fix = () => {
+      const row = host.querySelector<HTMLElement>(
+        `[data-oc-transcript] [data-message-id="${CSS.escape(pending.id)}"]`,
+      );
+      if (!row) return;
+      const offset = row.getBoundingClientRect().top - vp.getBoundingClientRect().top;
+      const delta = offset - pending.offset;
+      if (Math.abs(delta) > 0.5) vp.scrollTop += delta;
+    };
+    // Content-visibility rows above the anchor get their real heights over
+    // the next frames; re-anchor until the layout settles (or the reader
+    // starts scrolling — the wheel/touch listeners cancel this).
+    let frames = 0;
+    fix();
+    const settle = () => {
       fix();
-      const settle = () => {
-        fix();
-        frames++;
-        if (frames < 8) {
-          prependRafRef.current = requestAnimationFrame(settle);
-        } else {
-          prependRafRef.current = 0;
-          captureAnchor(vp);
-        }
-      };
-      prependRafRef.current = requestAnimationFrame(settle);
-    }
-    captureAnchor(vp);
+      frames++;
+      if (frames < 8) {
+        prependRafRef.current = requestAnimationFrame(settle);
+      } else {
+        prependRafRef.current = 0;
+      }
+    };
+    prependRafRef.current = requestAnimationFrame(settle);
   });
 
   useEffect(() => {
@@ -732,7 +742,9 @@ function TranscriptScroller({
 
   // Backfill in 60-row chunks when a scroll nears either edge.
   const onScroll = useCallback((vp: HTMLElement) => {
-    captureAnchor(vp);
+    // Only a pending older-history backfill needs the anchor kept fresh;
+    // ordinary scrolling must not force layout work on every scroll event.
+    if (backfillPendingRef.current) captureAnchor(vp);
     const count = totalRef.current;
     const nearTop = vp.scrollTop < WINDOW_EDGE;
     const nearBottom = vp.scrollTop + vp.clientHeight > vp.scrollHeight - WINDOW_EDGE;

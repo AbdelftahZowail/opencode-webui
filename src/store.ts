@@ -20,7 +20,7 @@ import {
   type WorktreeDirectory,
   type WorktreeRemoveInput,
 } from "./api/client";
-import { connectEvents, reconnectEventsNow, sseStale, type V2Event } from "./api/events";
+import { connectEvents, reconnectEventsNow, sseByteAgeMs, sseStale, type V2Event } from "./api/events";
 import { fireHooks } from "./extensions/hooks";
 import { promptFilesToHistory } from "./lib/attachments";
 import { clearDraft, loadDraft, saveDraft } from "./lib/drafts";
@@ -392,6 +392,12 @@ export interface State {
   messages: Record<string, MessageInfo[]>;
   /** Per-session initial-load status for the loading/error gate. */
   messageLoad: Record<string, { status: "loading" | "ready" | "error"; loaded: boolean; error?: string }>;
+  /**
+   * Sessions whose older history pages are still being fetched (value = the
+   * load request id owning the backfill). The transcript captures its scroll
+   * anchor only while this is set, then clears it when backfill finishes.
+   */
+  backfillPending: Record<string, number>;
   sessionDetails: Record<string, SessionInfo>;
   /**
    * Live streaming projections — one entry-set PER mounted session (each
@@ -648,6 +654,7 @@ const initialState: State = {
   activeIDs: [],
   messages: {},
   messageLoad: {},
+  backfillPending: {},
   sessionDetails: {},
   live: [],
   running: {},
@@ -1288,6 +1295,26 @@ export function loadMessages(sessionID: string, opts: { after?: number } = {}): 
   return promise;
 }
 
+function markBackfillPending(sessionID: string, request: number | null): void {
+  const current = state.backfillPending[sessionID];
+  if (request === null) {
+    if (current === undefined) return;
+    const next = { ...state.backfillPending };
+    delete next[sessionID];
+    setState({ backfillPending: next });
+    return;
+  }
+  if (current === request) return;
+  setState({ backfillPending: { ...state.backfillPending, [sessionID]: request } });
+}
+
+function clearBackfillPending(sessionID: string, request: number): void {
+  if (state.backfillPending[sessionID] !== request) return;
+  const next = { ...state.backfillPending };
+  delete next[sessionID];
+  setState({ backfillPending: next });
+}
+
 async function runLoadMessages(sessionID: string) {
   const request = beginLoadRequest(sessionID);
   const prior = state.messageLoad[sessionID];
@@ -1325,19 +1352,26 @@ async function runLoadMessages(sessionID: string) {
     setState({
       messageLoad: { ...state.messageLoad, [sessionID]: { status: "ready", loaded: true } },
     });
-    while (cursor && pages < 5 && firstChunk.length === 200) {
-      const res: { data: MessageInfo[]; cursor?: { next?: string | null; previous?: string | null } } =
-        await api.messagesWithCursor(sessionID, 200, cursor);
-      if (!loadIsCurrent(sessionID, request)) return;
-      const chunk = res.data as MessageInfo[];
-      pages++;
-      if (chunk.length === 0) break;
-      total += chunk.length;
-      cursor = res.cursor?.next;
-      // Older pages only ever fill in missing rows; never overwrite newer state.
-      applyBackfilledMessages(sessionID, [...chunk].reverse());
-      if (!loadIsCurrent(sessionID, request)) return;
-      if (chunk.length < 200) break;
+    if (cursor && pages < 5 && firstChunk.length === 200) {
+      markBackfillPending(sessionID, request);
+      try {
+        while (cursor && pages < 5 && firstChunk.length === 200) {
+          const res: { data: MessageInfo[]; cursor?: { next?: string | null; previous?: string | null } } =
+            await api.messagesWithCursor(sessionID, 200, cursor);
+          if (!loadIsCurrent(sessionID, request)) return;
+          const chunk = res.data as MessageInfo[];
+          pages++;
+          if (chunk.length === 0) break;
+          total += chunk.length;
+          cursor = res.cursor?.next;
+          // Older pages only ever fill in missing rows; never overwrite newer state.
+          applyBackfilledMessages(sessionID, [...chunk].reverse());
+          if (!loadIsCurrent(sessionID, request)) return;
+          if (chunk.length < 200) break;
+        }
+      } finally {
+        clearBackfillPending(sessionID, request);
+      }
     }
   } catch (err) {
     if (!loadIsCurrent(sessionID, request)) return;
@@ -3404,7 +3438,10 @@ export function resumeConnection(): void {
   const now = Date.now();
   if (now - lastResumeAt < 1_000) return;
   lastResumeAt = now;
-  reconnectEventsNow();
+  // Do not tear down a still-open stream that received bytes in the last
+  // 16 s; a closed/dead socket (or one silent for >=16 s / never connected)
+  // reconnects (or wakes the backoff wait) as before.
+  if (!state.connected || !(sseByteAgeMs() < 16_000)) reconnectEventsNow();
   void verifyUnconfirmedSends();
   void refreshSessions();
   void refreshQueues();
@@ -3458,7 +3495,7 @@ async function probeService(): Promise<boolean> {
 export function retryConnection(): void {
   void probeService();
   void verifyUnconfirmedSends();
-  reconnectEventsNow();
+  reconnectEventsNow({ force: true });
 }
 
 function installConnectionListeners(): void {
@@ -3535,20 +3572,14 @@ export function startStore() {
       // Retry pending draft-session cleanups through the same verified
       // two-read rule (never an unchecked delete on reconnect).
       for (const sid of draftCleanups.keys()) void checkDraftSessionCleanup(sid);
-      // A resume already kicked the parallel refetches a moment ago; skip
-      // duplicating them when its reconnect lands.
-      if (Date.now() - lastResumeAt >= 2_000) {
-        void refreshSessions();
-        void refreshQueues();
-        // (Re)connected: pull anything the dead window swallowed. The engine
-        // does not replay a fresh subscription for us — the proxy recorder
-        // does, and `since=<lastReplayID>` trims each pull to genuinely unseen
-        // events, so a no-loss reconnect costs one near-empty request per
-        // target. (A gap-based skip was tried and reverted: a 20s stall
-        // "ends" a moment before its reconnect, so gap math read it as a
-        // harmless blip and skipped exactly the pulls that mattered.)
-        for (const sid of replayTargets()) void fetchReplay(sid);
-      }
+      void refreshSessions();
+      void refreshQueues();
+      // Always pull replay after open: events can land between a resume's
+      // replay read and the new stream actually opening, and skipping here
+      // (the old 2 s resume rule) lost everything in that window until the
+      // poll. `since=<lastReplayID>` trims each pull to genuinely unseen
+      // events, so this costs one near-empty request per target on reconnect.
+      for (const sid of replayTargets()) void fetchReplay(sid);
     },
     onClose: () => {
       const wasConnected = state.connected;
