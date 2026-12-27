@@ -183,6 +183,11 @@ const INIT = `(() => {
     releaseHeldMessage: null,
     messageRequests: 0,
     messageResponses: 0,
+    olderMessageRequests: 0,
+    olderMessageResponses: 0,
+    holdOlderMessage: false,
+    olderHeld: false,
+    olderResolvers: [],
     fetchLog: [],
     events: [],
     active: new Set(),
@@ -199,10 +204,12 @@ const INIT = `(() => {
     const url = typeof input === "string" ? input : (input && input.url) || String(input);
     const method = (init && init.method) || "GET";
     const isMessages = method === "GET" && /\\/api\\/session\\/[^/]+\\/message\\?limit=200&order=desc/.test(url);
+    const isOlderMessages = method === "GET" && /\\/api\\/session\\/[^/]+\\/message\\?/.test(url) && /[?&]cursor=/.test(url);
     const entry = { url, method, wall: Date.now(), t: Math.round(performance.now()) };
     rc.fetchLog.push(entry);
     if (rc.fetchLog.length > 1200) rc.fetchLog.splice(0, 400);
     if (isMessages) rc.messageRequests++;
+    if (isOlderMessages) rc.olderMessageRequests++;
     const c = new AbortController();
     if (init && init.signal) {
       if (init.signal.aborted) c.abort();
@@ -228,11 +235,19 @@ const INIT = `(() => {
             return res;
           }
         }
+        if (isOlderMessages && rc.holdOlderMessage) {
+          rc.olderHeld = true;
+          await new Promise((resolve) => { rc.olderResolvers.push(resolve); });
+        }
         return await origFetch.call(window, input, nextInit);
       } finally {
-        if (!url.includes("/api/event") && !isMessages) rc.active.delete(rec);
+        if (!url.includes("/api/event") && !isMessages && !isOlderMessages) rc.active.delete(rec);
         if (isMessages) {
           rc.messageResponses++;
+          rc.active.delete(rec);
+        }
+        if (isOlderMessages) {
+          rc.olderMessageResponses++;
           rc.active.delete(rec);
         }
       }
@@ -692,7 +707,120 @@ try {
     `held=${held} applied=${newestApplied} marker=${afterStale.marker} wanted=${live4.expected} seqA=${seqAReturn}`,
   );
 
-  // ---- 8. one request sequence per session detail (out-of-order) --------
+  // ---- 8. newest page publishes first; older backfill keeps scroll ------
+  {
+    const holdScript = await cdp.call("Page.addScriptToEvaluateOnNewDocument", {
+      source: "if (window.__rc) window.__rc.holdOlderMessage = true;",
+    });
+    try {
+      await cdp.call("Page.navigate", { url: sessionUrl });
+      await waitExpr(`!!window.__rc`, 8000);
+      // Newest page is published while the older cursor page is still held.
+      const newestVisible = await waitExpr(
+        `(() => {
+          const rows = [...document.querySelectorAll("[data-oc-transcript] [data-message-id]")];
+          return rows.some((r) => (r.innerText || "").includes("RESUME_SEED_ANSWER_159"));
+        })()`,
+        12000,
+      );
+      await sleep(300);
+      const state = await evJson<{
+        olderHeld: boolean;
+        olderResponses: number;
+        olderRequests: number;
+        loading: boolean;
+      }>(`JSON.stringify({
+        olderHeld: !!(window.__rc && window.__rc.olderHeld),
+        olderResponses: window.__rc ? window.__rc.olderMessageResponses : -1,
+        olderRequests: window.__rc ? window.__rc.olderMessageRequests : -1,
+        loading: !!document.querySelector("[data-oc-messages-loading]"),
+      })`);
+      check(
+        "newest page shows before older history pages arrive",
+        newestVisible && state.olderHeld && state.olderResponses === 0 && state.olderRequests > 0 && !state.loading,
+        JSON.stringify(state),
+      );
+
+      // Scroll to the top of the newest page (reader not at the bottom), so
+      // the backfill prepends older rows above the mounted window.
+      for (let i = 0; i < 10; i++) {
+        const atNewestTop = await ev(`(() => {
+          const vp = document.querySelector('[data-slot="message-scroller-viewport"]');
+          if (!vp) return false;
+          vp.scrollTop = 0;
+          vp.dispatchEvent(new Event("scroll", { bubbles: true }));
+          const rows = [...document.querySelectorAll("[data-oc-transcript] [data-message-id]")];
+          return rows.some((r) => (r.innerText || "").includes("RESUME_SEED_USER_060")) && vp.scrollTop < 4;
+        })()`);
+        await sleep(200);
+        if (atNewestTop && i >= 2) break;
+      }
+      const anchorBefore = await evJson<{ id: string; top: number; rectTop: number } | null>(
+        `(() => {
+          const vp = document.querySelector('[data-slot="message-scroller-viewport"]');
+          if (!vp) return null;
+          const vr = vp.getBoundingClientRect();
+          for (const r of document.querySelectorAll("[data-oc-transcript] [data-message-id]")) {
+            const rr = r.getBoundingClientRect();
+            if (rr.bottom > vr.top && rr.top < vr.bottom) {
+              return JSON.stringify({ id: r.getAttribute("data-message-id"), top: Math.round(rr.top), rectTop: Math.round(rr.top - vr.top) });
+            }
+          }
+          return null;
+        })()`,
+      );
+      await ev(`(() => {
+        window.__rc.holdOlderMessage = false;
+        for (const resolve of window.__rc.olderResolvers.splice(0)) resolve();
+      })()`);
+      const olderDone = await waitExpr(
+        `window.__rc && window.__rc.olderMessageResponses > 0`,
+        10000,
+      );
+      await sleep(500);
+      const anchorAfter = await evJson<{ id: string; top: number; rectTop: number } | null>(
+        anchorBefore
+          ? `(() => {
+              const row = document.querySelector('[data-oc-transcript] [data-message-id="${anchorBefore.id}"]');
+              const vp = document.querySelector('[data-slot="message-scroller-viewport"]');
+              if (!row || !vp) return null;
+              const rr = row.getBoundingClientRect();
+              const vr = vp.getBoundingClientRect();
+              return JSON.stringify({ id: row.getAttribute("data-message-id"), top: Math.round(rr.top), rectTop: Math.round(rr.top - vr.top) });
+            })()`
+          : "null",
+      );
+      check(
+        "older history backfill does not move what the reader sees",
+        olderDone &&
+          !!anchorBefore &&
+          !!anchorAfter &&
+          anchorBefore.id === anchorAfter.id &&
+          Math.abs(anchorBefore.rectTop - anchorAfter.rectTop) <= 3,
+        `before=${JSON.stringify(anchorBefore)} after=${JSON.stringify(anchorAfter)} done=${olderDone}`,
+      );
+
+      // Older rows are reachable after backfill.
+      let oldestSeen = false;
+      for (let i = 0; i < 8 && !oldestSeen; i++) {
+        await ev(`(() => {
+          const vp = document.querySelector('[data-slot="message-scroller-viewport"]');
+          if (!vp) return;
+          vp.scrollTop = 0;
+          vp.dispatchEvent(new Event("scroll", { bubbles: true }));
+        })()`);
+        await sleep(160);
+        oldestSeen = (await ev(
+          `!![...document.querySelectorAll("[data-oc-transcript] [data-message-id]")].find((r) => (r.innerText || "").includes("RESUME_SEED_USER_000"))`,
+        )) === true;
+      }
+      check("older history pages are backfilled into the transcript", oldestSeen, `rows=${(await snap()).rows}`);
+    } finally {
+      await cdp.call("Page.removeScriptToEvaluateOnNewDocument", { identifier: holdScript.identifier }).catch(() => {});
+    }
+  }
+
+  // ---- 9. one request sequence per session detail (out-of-order) --------
   check(
     "no uncaught page errors",
     cdp.consoleLines.filter((l) => l.startsWith("exception:") && !/AbortError/.test(l)).length === 0,

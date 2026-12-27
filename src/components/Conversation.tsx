@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowUp, Check, Copy, Menu, X } from "lucide-react";
 import {
   applyRevertView,
@@ -552,6 +552,33 @@ function TranscriptScroller({
   messagesRef.current = messages;
   const totalRef = useRef(total);
   totalRef.current = total;
+  const visibleIdsRef = useRef(visibleMessageIds);
+  visibleIdsRef.current = visibleMessageIds;
+  const hostRef = useRef<HTMLDivElement>(null);
+  const anchorRef = useRef<{ id: string; offset: number } | null>(null);
+  const pendingPrependRef = useRef<{ id: string; offset: number } | null>(null);
+  const prependRafRef = useRef(0);
+  const captureAnchor = useCallback((vp: HTMLElement) => {
+    const host = hostRef.current;
+    if (!host) return;
+    const vr = vp.getBoundingClientRect();
+    const record = (row: HTMLElement) => {
+      const rr = row.getBoundingClientRect();
+      if (rr.bottom <= vr.top || rr.top >= vr.bottom) return false;
+      anchorRef.current = { id: row.getAttribute("data-message-id")!, offset: rr.top - vr.top };
+      return true;
+    };
+    for (const id of visibleIdsRef.current) {
+      const row = host.querySelector<HTMLElement>(
+        `[data-oc-transcript] [data-message-id="${CSS.escape(id)}"]`,
+      );
+      if (row && record(row)) return;
+    }
+    for (const row of host.querySelectorAll<HTMLElement>("[data-oc-transcript] [data-message-id]")) {
+      if (record(row)) return;
+    }
+    anchorRef.current = null;
+  }, []);
 
   // A live entry retiring into history must not leave a frame without its
   // persisted row: derive the effective window in the same render.
@@ -566,11 +593,43 @@ function TranscriptScroller({
   // the window already reaches it, leave history rows alone otherwise.
   const winSessionRef = useRef(sessionID);
   const prevTotalRef = useRef(total);
+  const prevFirstIdRef = useRef<string | null>(messages[0]?.id ?? null);
+  const prevLastIdRef = useRef<string | null>(messages[messages.length - 1]?.id ?? null);
   const sessionSwitchedThisRender = winSessionRef.current !== sessionID;
-  let effectiveWin =
-    !sessionSwitchedThisRender && prevTotalRef.current !== total
-      ? resolveWindow(win, prevTotalRef.current, total)
-      : win;
+  let effectiveWin = win;
+  if (!sessionSwitchedThisRender && prevTotalRef.current !== total) {
+    const prevTotal = prevTotalRef.current;
+    let prepended = 0;
+    if (total > prevTotal && prevFirstIdRef.current) {
+      const idx = messages.findIndex((m) => m.id === prevFirstIdRef.current);
+      if (
+        idx > 0 &&
+        idx <= total - prevTotal &&
+        messages[idx + prevTotal - 1]?.id === prevLastIdRef.current
+      ) {
+        prepended = idx;
+      }
+    }
+    if (prepended > 0) {
+      // Older history was prepended (backfill after the newest page published):
+      // shift the mounted window by the same delta so the same rows stay
+      // mounted and the reader's position is untouched.
+      pendingPrependRef.current = anchorRef.current;
+      if (total <= WINDOW_THRESHOLD) {
+        effectiveWin = { start: 0, end: total };
+      } else {
+        const appended = total - (prevTotal + prepended);
+        let start = win.start + prepended;
+        let end = win.end + prepended + (win.end >= prevTotal ? appended : 0);
+        if (!scrollable.start) start = Math.max(0, start - WINDOW_BACKFILL);
+        start = Math.max(0, Math.min(start, total));
+        end = Math.max(start, Math.min(end, total));
+        effectiveWin = { start, end };
+      }
+    } else {
+      effectiveWin = resolveWindow(win, prevTotal, total);
+    }
+  }
   if (retiredLiveIds.length > 0 && messages.length > 0) {
     let start = effectiveWin.start;
     let end = effectiveWin.end;
@@ -583,9 +642,74 @@ function TranscriptScroller({
     if (start !== effectiveWin.start || end !== effectiveWin.end) effectiveWin = { start, end };
   }
 
+  // Keep the row the reader was looking at fixed when older rows are mounted
+  // above it (the headless scroller's own prepend restore is not reliable
+  // when the visible window grows at the same time).
+  useLayoutEffect(() => {
+    const host = hostRef.current;
+    const vp = host?.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]');
+    if (!host || !vp) return;
+    const pending = pendingPrependRef.current;
+    pendingPrependRef.current = null;
+    if (pending) {
+      if (prependRafRef.current) cancelAnimationFrame(prependRafRef.current);
+      const fix = () => {
+        const row = host.querySelector<HTMLElement>(
+          `[data-oc-transcript] [data-message-id="${CSS.escape(pending.id)}"]`,
+        );
+        if (!row) return;
+        const offset = row.getBoundingClientRect().top - vp.getBoundingClientRect().top;
+        const delta = offset - pending.offset;
+        if (Math.abs(delta) > 0.5) vp.scrollTop += delta;
+      };
+      // Content-visibility rows above the anchor get their real heights over
+      // the next frames; re-anchor until the layout settles (or the reader
+      // starts scrolling — the wheel/touch listeners cancel this).
+      let frames = 0;
+      fix();
+      const settle = () => {
+        fix();
+        frames++;
+        if (frames < 8) {
+          prependRafRef.current = requestAnimationFrame(settle);
+        } else {
+          prependRafRef.current = 0;
+          captureAnchor(vp);
+        }
+      };
+      prependRafRef.current = requestAnimationFrame(settle);
+    }
+    captureAnchor(vp);
+  });
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const cancelPrepend = () => {
+      if (prependRafRef.current) {
+        cancelAnimationFrame(prependRafRef.current);
+        prependRafRef.current = 0;
+      }
+    };
+    host.addEventListener("wheel", cancelPrepend, { passive: true });
+    host.addEventListener("touchmove", cancelPrepend, { passive: true });
+    host.addEventListener("keydown", cancelPrepend);
+    return () => {
+      cancelPrepend();
+      host.removeEventListener("wheel", cancelPrepend);
+      host.removeEventListener("touchmove", cancelPrepend);
+      host.removeEventListener("keydown", cancelPrepend);
+    };
+  }, []);
+
   useEffect(() => {
     windowMemory.set(sessionID, { start: effectiveWin.start, end: effectiveWin.end });
   }, [sessionID, effectiveWin.start, effectiveWin.end]);
+
+  useEffect(() => {
+    prevFirstIdRef.current = messages[0]?.id ?? null;
+    prevLastIdRef.current = messages[messages.length - 1]?.id ?? null;
+  }, [messages]);
 
   useEffect(() => {
     if (winSessionRef.current !== sessionID) {
@@ -608,6 +732,7 @@ function TranscriptScroller({
 
   // Backfill in 60-row chunks when a scroll nears either edge.
   const onScroll = useCallback((vp: HTMLElement) => {
+    captureAnchor(vp);
     const count = totalRef.current;
     const nearTop = vp.scrollTop < WINDOW_EDGE;
     const nearBottom = vp.scrollTop + vp.clientHeight > vp.scrollHeight - WINDOW_EDGE;
@@ -618,7 +743,7 @@ function TranscriptScroller({
       if (nearBottom && end < count) end = Math.min(count, end + WINDOW_BACKFILL);
       return start === w.start && end === w.end ? w : { start, end };
     });
-  }, []);
+  }, [captureAnchor]);
 
   // Expand the mounted window to include one message (rail jumps, search hits).
   const reveal = useCallback((id: string) => {
@@ -709,7 +834,7 @@ function TranscriptScroller({
   };
 
   return (
-    <div className="relative flex flex-1 flex-col overflow-hidden">
+    <div ref={hostRef} className="relative flex flex-1 flex-col overflow-hidden">
       <MessageScroller className="flex-1">
         <MessageScrollerViewport
           preserveScrollOnPrepend
