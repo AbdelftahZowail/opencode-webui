@@ -23,6 +23,7 @@ import {
 import { connectEvents, reconnectEventsNow, sseStale, type V2Event } from "./api/events";
 import { fireHooks } from "./extensions/hooks";
 import { promptFilesToHistory } from "./lib/attachments";
+import { clearDraft, loadDraft, saveDraft } from "./lib/drafts";
 import { log } from "./lib/log";
 import { VCS_DIFF_CONTEXT_LINES, type DiffSource } from "./lib/sessionDiff";
 import { getDismissedUpdateVersion } from "./lib/updateNotice";
@@ -3531,12 +3532,9 @@ export function startStore() {
       // service is marked down, confirm with a probe (success clears it).
       if (!state.serviceOK) void probeService();
       void verifyUnconfirmedSends();
-      for (const sid of orphanDraftDeletes) {
-        void api
-          .deleteSession(sid)
-          .then(() => { orphanDraftDeletes.delete(sid); void refreshSessions(); })
-          .catch(() => undefined);
-      }
+      // Retry pending draft-session cleanups through the same verified
+      // two-read rule (never an unchecked delete on reconnect).
+      for (const sid of draftCleanups.keys()) void checkDraftSessionCleanup(sid);
       // A resume already kicked the parallel refetches a moment ago; skip
       // duplicating them when its reconnect lands.
       if (Date.now() - lastResumeAt >= 2_000) {
@@ -5029,7 +5027,6 @@ export async function sendPromptTo(
   }
   commitRevertOptimistically(sessionID);
   const beforeIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
-  const sentAt = Date.now();
   const optimisticID = appendOptimisticUserMessage(sessionID, text, files);
   markPending(sessionID);
   try {
@@ -5050,7 +5047,11 @@ export async function sendPromptTo(
   } catch (err) {
     clearPending(sessionID);
     removeOptimisticUserMessage(sessionID, optimisticID);
-    recordSendFailure(sessionID, text, err, { beforeIDs, sentAt });
+    recordSendFailure(sessionID, text, err, {
+      beforeIDs,
+      beforeInboxIDs: knownInboxBaseline(sessionID),
+      kind: "prompt",
+    });
     throw err;
   }
 }
@@ -5119,7 +5120,6 @@ async function admitWhileBusy(
 ) {
   const key = `pend_${Date.now().toString(36)}_${++pendingSendSeq}`;
   const beforeIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
-  const sentAt = Date.now();
   pushPendingSend(sessionID, {
     key,
     text,
@@ -5154,7 +5154,11 @@ async function admitWhileBusy(
     // with the admitted item by text on the next poll tick.
   } catch (err) {
     removePendingSend(sessionID, key);
-    recordSendFailure(sessionID, text, err, { beforeIDs, sentAt });
+    recordSendFailure(sessionID, text, err, {
+      beforeIDs,
+      beforeInboxIDs: knownInboxBaseline(sessionID),
+      kind: "prompt",
+    });
     throw err;
   }
 }
@@ -5214,6 +5218,7 @@ function samePendingList(a: PendingSend[], b: PendingSend[]): boolean {
 // Exported for scripts/uitest/* regression harnesses (store-replay style).
 export async function reconcileInbox(sessionID: string, history?: MessageInfo[]) {
   const res = await api.inboxList(sessionID);
+  lastInboxIDs.set(sessionID, inboxIDsOf(res.data));
   const server = res.data.filter((i) => i.type === "user");
   const serverIDs = new Set(server.map((i) => i.id));
   const before = state.pending[sessionID] ?? [];
@@ -5354,7 +5359,6 @@ export async function sendCommand(name: string, args?: string, targetSessionID?:
   commitRevertOptimistically(sid);
   const sentText = args ? `/${name} ${args}` : `/${name}`;
   const beforeIDs = new Set((state.messages[sid] ?? []).map((m) => m.id));
-  const sentAt = Date.now();
   const optimisticID = appendOptimisticUserMessage(sid, sentText);
   markPending(sid);
   try {
@@ -5362,7 +5366,13 @@ export async function sendCommand(name: string, args?: string, targetSessionID?:
   } catch (err) {
     clearPending(sid);
     removeOptimisticUserMessage(sid, optimisticID);
-    recordSendFailure(sid, sentText, err, { beforeIDs, sentAt });
+    recordSendFailure(sid, sentText, err, {
+      beforeIDs,
+      beforeInboxIDs: knownInboxBaseline(sid),
+      kind: "command",
+      commandName: name,
+      commandArgs: args ?? "",
+    });
     throw err;
   }
 }
@@ -5376,7 +5386,6 @@ export async function sendShell(command: string, targetSessionID?: string) {
   commitRevertOptimistically(sid);
   const sentText = `!${command}`;
   const beforeIDs = new Set((state.messages[sid] ?? []).map((m) => m.id));
-  const sentAt = Date.now();
   const optimisticID = appendOptimisticUserMessage(sid, sentText);
   markPending(sid);
   try {
@@ -5384,7 +5393,12 @@ export async function sendShell(command: string, targetSessionID?: string) {
   } catch (err) {
     clearPending(sid);
     removeOptimisticUserMessage(sid, optimisticID);
-    recordSendFailure(sid, sentText, err, { beforeIDs, sentAt });
+    recordSendFailure(sid, sentText, err, {
+      beforeIDs,
+      beforeInboxIDs: knownInboxBaseline(sid),
+      kind: "shell",
+      shellCommand: command,
+    });
     throw err;
   }
 }
@@ -5581,93 +5595,337 @@ function recordSendError(sessionID: string, err: unknown) {
   });
 }
 
+type SendCheckKind = "prompt" | "shell" | "command";
+
 interface UnconfirmedSend {
   sessionID: string;
   uiSessionID: string;
+  kind: SendCheckKind;
   text: string;
+  /** Unprefixed command for shell sends. */
+  shellCommand?: string;
+  /** Engine command name/args for expanded-command matching. */
+  commandName?: string;
+  commandArgs?: string;
   beforeIDs: Set<string>;
-  sentAt: number;
+  beforeInboxIDs: Set<string>;
+  failedAt: number;
   baseType: string;
   baseMessage: string;
 }
 
+const SEND_RECHECK_MS = 10_000;
+const SEND_RECHECK_INTERVAL_MS = 1_000;
+const DRAFT_DELETE_RECHECK_MS = 5_000;
+
 const unconfirmedSends: UnconfirmedSend[] = [];
 let verifyUnconfirmedInFlight = false;
+let verifyTimer: ReturnType<typeof setTimeout> | null = null;
+/** Last known inbox item ids per session (baseline for "new inbox item" matches). */
+const lastInboxIDs = new Map<string, Set<string>>();
+
+interface SessionProbe {
+  ok: boolean;
+  gone?: boolean;
+  messages: MessageInfo[];
+  inbox: InboxInfo[];
+  active: boolean;
+}
 
 /**
- * A send with no definite not-delivered signal may have reached the engine
- * before the connection broke: check the session's transcript/inbox once the
- * connection is back before claiming it was not sent.
+ * A successful read after a failure: transcript page, inbox, and whether the
+ * engine reports the session active. Any failed leg makes the whole read
+ * inconclusive (we never delete on a partial/error read).
+ */
+async function probeSessionState(sessionID: string): Promise<SessionProbe> {
+  try {
+    const [msgs, inbox, active] = await Promise.all([
+      api.messages(sessionID, 100),
+      api.inboxList(sessionID),
+      api.activeSessions(),
+    ]);
+    const activeMap = (active as { data?: Record<string, unknown> } | undefined)?.data ?? {};
+    return {
+      ok: true,
+      messages: msgs.data ?? [],
+      inbox: inbox.data ?? [],
+      active: Object.prototype.hasOwnProperty.call(activeMap, sessionID),
+    };
+  } catch (err) {
+    const status = (err as { status?: number } | null)?.status;
+    return { ok: false, gone: status === 404, messages: [], inbox: [], active: false };
+  }
+}
+
+function inboxIDsOf(items: InboxInfo[]): Set<string> {
+  return new Set(items.map((i) => i.id).filter(Boolean));
+}
+
+function knownInboxBaseline(sessionID: string): Set<string> {
+  const ids = new Set(lastInboxIDs.get(sessionID) ?? []);
+  for (const row of state.pending[sessionID] ?? []) {
+    if (row.inboxID) ids.add(row.inboxID);
+  }
+  return ids;
+}
+
+function matchesSendDelivery(check: UnconfirmedSend, probe: SessionProbe): "yes" | "ambiguous" | "no" {
+  const newMessages = probe.messages.filter(
+    (m) => !check.beforeIDs.has(m.id) && !m.id.startsWith("msg_local_"),
+  );
+  if (check.kind === "shell") {
+    const cmd = check.shellCommand ?? check.text.replace(/^!/, "");
+    const hit = newMessages.some(
+      (m) =>
+        m.type === "shell" &&
+        (m.command === cmd || m.command === check.text || `!${m.command}` === check.text),
+    );
+    return hit ? "yes" : "no";
+  }
+  const newUserMessages = newMessages.filter((m) => m.type === "user");
+  if (check.kind === "command") {
+    const args = (check.commandArgs ?? "").trim();
+    const exact = newUserMessages.some(
+      (m) =>
+        m.text === check.text ||
+        (args.length > 0 && m.text === `${check.commandName ?? ""} ${args}`.trim()) ||
+        (!args && check.commandName !== undefined && m.text === `/${check.commandName}`),
+    );
+    if (exact) return "yes";
+    // Engine commands expand into a template the client doesn't know. A new
+    // user message may be that expansion (or another client's prompt): never
+    // report it delivered, and never claim "not sent" in that case.
+    if (newUserMessages.length > 0) return "ambiguous";
+    return "no";
+  }
+  // Prompt (idle or busy admission): exact content match on new transcript
+  // rows (id not in beforeIDs) or new inbox items. No clock comparisons.
+  if (newUserMessages.some((m) => m.text === check.text)) return "yes";
+  const inboxHit = probe.inbox.some(
+    (i) =>
+      i.type === "user" &&
+      inboxItemText(i) === check.text &&
+      !check.beforeInboxIDs.has(i.id),
+  );
+  if (inboxHit) return "yes";
+  return "no";
+}
+
+function setSendErrorForCheck(check: UnconfirmedSend, error: StructuredError): void {
+  setState({ sendErrors: { ...state.sendErrors, [check.uiSessionID]: error } });
+}
+
+function clearUnconfirmedError(check: UnconfirmedSend): void {
+  if (state.sendErrors[check.uiSessionID]?.type === "send-unconfirmed") clearSendError(check.uiSessionID);
+}
+
+function cancelDraftCleanup(sid: string): void {
+  const entry = draftCleanups.get(sid);
+  if (entry?.timer) clearTimeout(entry.timer);
+  draftCleanups.delete(sid);
+}
+
+function finishUnconfirmed(check: UnconfirmedSend, outcome: "delivered" | "not-sent" | "cannot-confirm"): void {
+  const idx = unconfirmedSends.indexOf(check);
+  if (idx !== -1) unconfirmedSends.splice(idx, 1);
+  const prepared = preparedDrafts.has(check.sessionID);
+  if (outcome === "delivered") {
+    cancelDraftCleanup(check.sessionID);
+    clearUnconfirmedError(check);
+    if (prepared) commitPreparedDraft(check.sessionID, { late: true });
+    void loadMessages(check.sessionID, { after: nowTick() });
+    void refreshSessions();
+    return;
+  }
+  if (outcome === "not-sent") {
+    setSendErrorForCheck(check, {
+      type: check.baseType,
+      message: `Not sent — ${check.baseMessage}`,
+    });
+    if (prepared) abandonPreparedDraft(check.sessionID, { notBefore: check.failedAt + SEND_RECHECK_MS });
+    return;
+  }
+  setSendErrorForCheck(check, {
+    type: "send-unconfirmed",
+    message: "Could not confirm whether this was sent. Check the conversation before sending again.",
+  });
+  if (prepared) {
+    // Keep the session in doubt; show it in the list rather than deleting it.
+    detachPreparedDraft(check.sessionID);
+    void refreshSessions();
+  }
+}
+
+function scheduleVerifyTimer(delay: number): void {
+  if (verifyTimer) return;
+  verifyTimer = setTimeout(() => {
+    verifyTimer = null;
+    void verifyUnconfirmedSends();
+  }, Math.max(0, delay));
+}
+
+/**
+ * A send without a definite not-delivered answer may have reached the engine:
+ * re-read transcript/inbox/active for at least 10 s (also on reconnect) before
+ * reporting anything. Event ids + content match only; no browser-clock vs
+ * engine-clock comparisons.
  */
 async function verifyUnconfirmedSends(): Promise<void> {
   if (verifyUnconfirmedInFlight || unconfirmedSends.length === 0) return;
   verifyUnconfirmedInFlight = true;
   try {
     for (const check of [...unconfirmedSends]) {
-      const idx = unconfirmedSends.indexOf(check);
-      if (idx === -1) continue;
-      let msgs: { data?: MessageInfo[] };
-      let inbox: { data?: InboxInfo[] };
-      try {
-        [msgs, inbox] = await Promise.all([
-          api.messages(check.sessionID, 100),
-          api.inboxList(check.sessionID),
-        ]);
-      } catch {
-        continue; // still offline — check again on the next reconnect
+      if (!unconfirmedSends.includes(check)) continue;
+      const probe = await probeSessionState(check.sessionID);
+      if (!unconfirmedSends.includes(check)) continue;
+      if (probe.gone) {
+        finishUnconfirmed(check, "not-sent");
+        continue;
       }
-      const list = msgs.data ?? [];
-      const persistedNew = list.some(
-        (m) =>
-          m.type === "user" &&
-          !m.id.startsWith("msg_local_") &&
-          !check.beforeIDs.has(m.id) &&
-          (m.time?.created ?? 0) >= check.sentAt - 5_000,
-      );
-      const exact = list.some((m) => m.type === "user" && m.text === check.text);
-      const inboxHit = (inbox.data ?? []).some(
-        (i) =>
-          i.type === "user" &&
-          (inboxItemText(i) === check.text || (i.timeCreated ?? 0) >= check.sentAt - 5_000),
-      );
-      const found = persistedNew || exact || inboxHit;
-      unconfirmedSends.splice(idx, 1);
-      if (found) {
-        if (state.sendErrors[check.uiSessionID]?.type === "send-unconfirmed") clearSendError(check.uiSessionID);
-        if (preparedDraft?.sid === check.sessionID) commitPreparedDraft(check.sessionID);
-        void loadMessages(check.sessionID, { after: nowTick() });
-      } else {
-        if (state.sendErrors[check.uiSessionID]?.type === "send-unconfirmed") {
-          setState({
-            sendErrors: {
-              ...state.sendErrors,
-              [check.uiSessionID]: { type: check.baseType, message: `Not sent — ${check.baseMessage}` },
-            },
-          });
-        }
-        if (preparedDraft?.sid === check.sessionID) abortPreparedDraft(check.sessionID);
+      if (!probe.ok) {
+        if (Date.now() - check.failedAt >= SEND_RECHECK_MS) finishUnconfirmed(check, "cannot-confirm");
+        continue;
       }
+      lastInboxIDs.set(check.sessionID, inboxIDsOf(probe.inbox));
+      const match = matchesSendDelivery(check, probe);
+      if (match === "yes") {
+        finishUnconfirmed(check, "delivered");
+        continue;
+      }
+      if (Date.now() - check.failedAt < SEND_RECHECK_MS) continue;
+      // At/past the 10 s recheck window: decide only when evidence is clean.
+      const activeOrAmbiguous = probe.active || match === "ambiguous";
+      if (activeOrAmbiguous) finishUnconfirmed(check, "cannot-confirm");
+      else finishUnconfirmed(check, "not-sent");
     }
   } finally {
     verifyUnconfirmedInFlight = false;
+    if (unconfirmedSends.length > 0) {
+      const due = Math.min(...unconfirmedSends.map((c) => c.failedAt + SEND_RECHECK_MS));
+      const wait = Math.max(0, Math.min(SEND_RECHECK_INTERVAL_MS, due - Date.now()));
+      scheduleVerifyTimer(wait);
+    }
   }
+}
+
+// ---- safe deletion of a draft-created empty session ----------------------
+//
+// A prepared/orphan draft session may only be deleted after a successful read
+// taken after the failure shows no messages, no inbox items and not active,
+// AND a second successful read at least 5 s later shows the same. Any doubt
+// keeps the session.
+
+interface DraftCleanup {
+  firstEmptyAt: number | null;
+  notBefore: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  inFlight: boolean;
+}
+
+const draftCleanups = new Map<string, DraftCleanup>();
+
+function scheduleDraftCleanup(sid: string, delay: number): void {
+  const entry = draftCleanups.get(sid);
+  if (!entry) return;
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    void checkDraftSessionCleanup(sid);
+  }, Math.max(0, delay));
+}
+
+async function checkDraftSessionCleanup(sid: string): Promise<void> {
+  const entry = draftCleanups.get(sid);
+  if (!entry || entry.inFlight) return;
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  entry.inFlight = true;
+  try {
+    const probe = await probeSessionState(sid);
+    if (!draftCleanups.has(sid)) return;
+    if (!probe.ok) {
+      if (probe.gone) {
+        draftCleanups.delete(sid);
+        return;
+      }
+      scheduleDraftCleanup(sid, 1_000); // inconclusive: keep, retry
+      return;
+    }
+    lastInboxIDs.set(sid, inboxIDsOf(probe.inbox));
+    const empty = probe.messages.length === 0 && probe.inbox.length === 0 && !probe.active;
+    if (!empty) {
+      draftCleanups.delete(sid);
+      void refreshSessions(); // kept: user may have a delivered message here
+      return;
+    }
+    const now = Date.now();
+    if (entry.firstEmptyAt === null) entry.firstEmptyAt = now;
+    const secondReadAt = Math.max(entry.firstEmptyAt + DRAFT_DELETE_RECHECK_MS, entry.notBefore);
+    if (now < secondReadAt) {
+      scheduleDraftCleanup(sid, secondReadAt - now);
+      return;
+    }
+    try {
+      await api.deleteSession(sid);
+      draftCleanups.delete(sid);
+      void refreshSessions();
+    } catch (err) {
+      const status = (err as { status?: number } | null)?.status;
+      if (status === 404) {
+        draftCleanups.delete(sid);
+        return;
+      }
+      // Deletion failed (e.g. proxy/network blip): keep verifying before any retry.
+      scheduleDraftCleanup(sid, 1_000);
+    }
+  } finally {
+    entry.inFlight = false;
+  }
+}
+
+function requestDraftSessionCleanup(sid: string, opts: { notBefore?: number } = {}): void {
+  if (!sid || isDraftSession(sid)) return;
+  const existing = draftCleanups.get(sid);
+  if (existing) {
+    if (opts.notBefore !== undefined) existing.notBefore = Math.max(existing.notBefore, opts.notBefore);
+    if (!existing.inFlight && !existing.timer) scheduleDraftCleanup(sid, 0);
+    return;
+  }
+  draftCleanups.set(sid, {
+    firstEmptyAt: null,
+    notBefore: opts.notBefore ?? 0,
+    timer: null,
+    inFlight: false,
+  });
+  void checkDraftSessionCleanup(sid);
 }
 
 function recordSendFailure(
   sessionID: string,
   text: string,
   err: unknown,
-  ctx: { beforeIDs?: Set<string>; sentAt?: number; definite?: boolean } = {},
+  ctx: {
+    beforeIDs?: Set<string>;
+    beforeInboxIDs?: Set<string>;
+    definite?: boolean;
+    kind?: SendCheckKind;
+    shellCommand?: string;
+    commandName?: string;
+    commandArgs?: string;
+  } = {},
 ) {
   const base = structuredSendError(err);
   const status = (err as { status?: unknown } | null)?.status;
   if (typeof status !== "number" || status >= 500) void probeService();
+  // Only a 4xx engine answer or a failed session creation (ctx.definite) is
+  // definite. Network errors, timeouts, 5xx (502/503/504/524) and a dead
+  // serviceOK flag may all have admitted the prompt engine-side.
   const definite =
     ctx.definite === true ||
-    !state.serviceOK ||
-    (typeof status === "number" &&
-      ((status >= 400 && status < 500) || status === 502 || status === 503 || status === 504));
-  const uiSessionID = preparedDraft?.sid === sessionID ? DRAFT_SESSION_ID : sessionID;
+    (typeof status === "number" && status >= 400 && status < 500);
+  const uiSessionID = preparedDrafts.has(sessionID) ? DRAFT_SESSION_ID : sessionID;
   if (definite) {
     const error: StructuredError = { type: base.type, message: `Not sent — ${base.message}` };
     console.warn("send failed:", error.type, error.message);
@@ -5680,12 +5938,23 @@ function recordSendFailure(
       [uiSessionID]: { type: "send-unconfirmed", message: "Checking whether this message was delivered…" },
     },
   });
+  const failedAt = Date.now();
+  if (preparedDrafts.has(sessionID)) {
+    // Safe-delete verification starts observing right away, but never deletes
+    // before the send recheck window has passed.
+    requestDraftSessionCleanup(sessionID, { notBefore: failedAt + SEND_RECHECK_MS });
+  }
   unconfirmedSends.push({
     sessionID,
     uiSessionID,
+    kind: ctx.kind ?? "prompt",
     text,
+    shellCommand: ctx.shellCommand,
+    commandName: ctx.commandName,
+    commandArgs: ctx.commandArgs,
     beforeIDs: ctx.beforeIDs ?? new Set(),
-    sentAt: ctx.sentAt ?? Date.now(),
+    beforeInboxIDs: ctx.beforeInboxIDs ?? knownInboxBaseline(sessionID),
+    failedAt,
     baseType: base.type,
     baseMessage: base.message,
   });
@@ -6043,21 +6312,41 @@ interface PreparedDraft {
   workspace: string | null;
   draftMessages: MessageInfo[];
   draftPick: ModelRef | undefined;
+  /** Raw draft text that was sent, so a late commit only clears it when unchanged. */
+  draftText: string;
 }
 
-let preparedDraft: PreparedDraft | null = null;
-const orphanDraftDeletes = new Set<string>();
+const preparedDrafts = new Map<string, PreparedDraft>();
+let latestPreparedSid: string | null = null;
+
+function draftTextMatches(d: PreparedDraft): boolean {
+  if (typeof localStorage === "undefined") return true;
+  try {
+    return loadDraft(DRAFT_SESSION_ID) === d.draftText;
+  } catch {
+    return false;
+  }
+}
+
+function clearDraftIfUnchanged(d: PreparedDraft): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    if (loadDraft(DRAFT_SESSION_ID) === d.draftText) clearDraft(DRAFT_SESSION_ID);
+  } catch {
+    /* storage unavailable */
+  }
+}
 
 /**
  * Composer draft send: create the real session without leaving the draft
- * surface yet, so a failed first send can drop the empty session and keep the
- * typed text/attachments/pastes exactly where they were.
+ * surface yet, so a failed first send can keep the typed text/attachments/
+ * pastes exactly where they were and clean up an empty session safely later.
  */
 export async function prepareDraftSend(text: string): Promise<string> {
   if (!isDraftSession(state.currentSessionID) && state.draftWorkspace === null) {
     throw new Error("no draft session");
   }
-  if (materializing || preparedDraft) throw new Error("draft already materializing");
+  if (materializing) throw new Error("draft already materializing");
   materializing = true;
   try {
     const directory = state.draftWorkspace;
@@ -6078,25 +6367,80 @@ export async function prepareDraftSend(text: string): Promise<string> {
       throw err;
     }
     const draftPick = state.pendingModels[DRAFT_SESSION_ID];
-    preparedDraft = {
+    preparedDrafts.set(sid, {
       sid,
       workspace: directory,
       draftMessages: state.messages[DRAFT_SESSION_ID] ?? [],
       draftPick,
-    };
+      draftText: text,
+    });
+    latestPreparedSid = sid;
     if (draftPick) setState({ pendingModels: { ...state.pendingModels, [sid]: draftPick } });
     return sid;
   } finally {
-    if (!preparedDraft) materializing = false;
+    // Session creation is done; other new sessions are never blocked while
+    // this send (or its late confirmation) is in flight.
+    materializing = false;
   }
 }
 
-/** Commit a successfully prepared draft: switch the surface to the real session. */
-export function commitPreparedDraft(sid: string): void {
-  if (!preparedDraft || preparedDraft.sid !== sid) return;
-  const d = preparedDraft;
-  preparedDraft = null;
-  materializing = false;
+/** Remove a prepared draft's local bookkeeping without switching or deleting. */
+function detachPreparedDraft(sid: string): PreparedDraft | undefined {
+  const d = preparedDrafts.get(sid);
+  if (!d) return undefined;
+  preparedDrafts.delete(sid);
+  if (latestPreparedSid === sid) latestPreparedSid = null;
+  const messages = { ...state.messages };
+  delete messages[sid];
+  setState({
+    pendingModels: withoutSession(state.pendingModels, sid),
+    messages,
+  });
+  return d;
+}
+
+function abandonPreparedDraft(sid: string, opts: { notBefore?: number } = {}): void {
+  const d = detachPreparedDraft(sid);
+  if (!d) return;
+  // Deletion is never done straight away: requestDraftSessionCleanup requires
+  // two successful empty + inactive reads at least 5 s apart (and after
+  // notBefore). If in doubt the session is kept.
+  requestDraftSessionCleanup(sid, opts);
+}
+
+/**
+ * Commit a successfully prepared draft: switch the surface to the real session.
+ * `late` is used when an unconfirmed send is confirmed after the fact: only
+ * switch if the user is still on that exact draft with unchanged text; never
+ * clear text that changed meanwhile.
+ */
+export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}): void {
+  const d = preparedDrafts.get(sid);
+  if (!d) return;
+  const sameDraft =
+    state.currentSessionID === DRAFT_SESSION_ID &&
+    state.draftWorkspace === d.workspace &&
+    latestPreparedSid === sid &&
+    draftTextMatches(d);
+  if (opts.late && !sameDraft) {
+    preparedDrafts.delete(sid);
+    if (latestPreparedSid === sid) latestPreparedSid = null;
+    clearDraftIfUnchanged(d);
+    void refreshSessions();
+    return;
+  }
+  // If the user edited the draft while this send was in flight, carry that
+  // buffer onto the target session so the composer's session-change restore
+  // keeps it (never cleared, never stranded under the draft key).
+  let draftNow: string | null = null;
+  try {
+    draftNow = typeof localStorage !== "undefined" ? loadDraft(DRAFT_SESSION_ID) : null;
+  } catch {
+    draftNow = null;
+  }
+  const draftChanged = draftNow !== null && draftNow !== d.draftText;
+  preparedDrafts.delete(sid);
+  if (latestPreparedSid === sid) latestPreparedSid = null;
   seenEventIDs.clear();
   const nextPanes = withMainPaneSession(sid);
   const draftMessages = state.messages[DRAFT_SESSION_ID] ?? d.draftMessages;
@@ -6117,35 +6461,27 @@ export function commitPreparedDraft(sid: string): void {
   });
   rememberLastSession(sid);
   if (typeof window !== "undefined") updateSessionHistory(sid, "replace");
-  void import("./lib/drafts")
-    .then((m) => m.clearDraft(DRAFT_SESSION_ID))
-    .catch(() => undefined);
+  if (draftChanged) {
+    try {
+      if (draftNow) saveDraft(sid, draftNow);
+      clearDraft(DRAFT_SESSION_ID);
+    } catch {
+      /* storage unavailable — composer state still holds the buffer */
+    }
+  } else {
+    clearDraftIfUnchanged(d);
+  }
   void refreshSessions();
   void loadSessionDetail(sid);
   void fetchReplay(sid);
   ensureSessionWait(sid);
 }
 
-function abortPreparedDraft(sid: string): void {
-  if (!preparedDraft || preparedDraft.sid !== sid) return;
-  preparedDraft = null;
-  materializing = false;
-  const messages = { ...state.messages };
-  delete messages[sid];
-  setState({
-    pendingModels: withoutSession(state.pendingModels, sid),
-    messages,
-  });
-  void api.deleteSession(sid).catch(() => {
-    orphanDraftDeletes.add(sid);
-  });
-}
-
-/** Composer catch for a failed first send: drop the empty session unless an unconfirmed check is still pending. */
+/** Composer catch for a failed first send: safe cleanup unless unconfirmed check owns it. */
 export function preparedDraftSendFailed(sid: string): void {
-  if (!preparedDraft || preparedDraft.sid !== sid) return;
+  if (!preparedDrafts.has(sid)) return;
   if (unconfirmedSends.some((c) => c.sessionID === sid)) return;
-  abortPreparedDraft(sid);
+  abandonPreparedDraft(sid, { notBefore: Date.now() });
 }
 
 export async function newSession(options: { history?: "push" | "replace" } = {}) {

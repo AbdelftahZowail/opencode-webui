@@ -995,6 +995,7 @@ export function Composer({
   }
 
   async function submit(opts?: SendPromptOptions) {
+    const submittedRaw = text;
     const value = text.trim();
     // Image-only sends (empty text) are allowed — the engine takes {text,
     // files} and a bare attachment prompt is meaningful.
@@ -1115,7 +1116,8 @@ export function Composer({
       // back never reaches here), and subagents are excluded — the engine owns
       // their model.
       if (!parentID && intendedModel) recordModelUsed(intendedModel);
-      setText("");
+      // Never clear text the user typed while the send was in flight.
+      setText((cur) => (cur === submittedRaw ? "" : cur));
       setPickedFiles([]);
       setAttachments([]);
       setPasteBlocks([]);
@@ -1126,7 +1128,7 @@ export function Composer({
       // KEPT (cleared only after a successful send) so they're never lost
       // silently; the strip above the input shows they're still staged.
       if (preparedSid) preparedDraftSendFailed(preparedSid);
-      setText(value);
+      setText((cur) => (cur === submittedRaw ? value : cur));
     } finally {
       setBusy(false);
       refocusComposer();

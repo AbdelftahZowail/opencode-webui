@@ -5,7 +5,8 @@
  * - a transient SSE drop that heals at once shows nothing
  * - engine stop/start: strip appears only after a real failed probe, clears
  *   without refresh; failed sends keep text/attachments/pastes, remove the
- *   optimistic turn, say "Not sent" and never resend later
+ *   optimistic turn, start unconfirmed ("Checking…"), and only after a clean
+ *   >=10 s recheck say "Not sent" — never resent later
  * - every send kind fails cleanly (prompt, files, command, shell, draft)
  * - proxy stop/start: strip is a thin non-blocking status line, page stays
  *   usable, recovery clears without reload
@@ -378,11 +379,11 @@ try {
   await sleep(250);
   await clickSend();
   const failedPrompt = await waitExpr(
-    `!!document.querySelector("[data-oc-send-error]") && /not sent/i.test(document.querySelector("[data-oc-send-error]").innerText)`,
+    `!!document.querySelector("[data-oc-send-error]") && /checking whether this message was delivered/i.test(document.querySelector("[data-oc-send-error]").innerText)`,
     10000,
   );
   const stripShown = await waitExpr(`!!document.querySelector("[data-oc-reconnect]")`, 10000);
-  check("engine down: failed prompt says it was not sent", failedPrompt, await sendErrorText());
+  check("engine down: failed prompt is unconfirmed (Checking…), not falsely Not sent", failedPrompt, await sendErrorText());
   check("engine down: strip appears after failed probe", stripShown && (await stripInfo()).state === "service", JSON.stringify(await stripInfo()));
 
   const st = await stripInfo();
@@ -434,23 +435,20 @@ try {
   // Plain prompt kind.
   await setComposer("plain prompt while down");
   await clickSend();
-  await waitExpr(`/not sent/i.test(document.querySelector("[data-oc-send-error]")?.innerText || "")`, 5000);
-  await sleep(250);
-  check("plain prompt: text restored + Not sent", (await composerValue()) === "plain prompt while down" && (await rowCount()) === rowsBefore, await composerValue());
+  await sleep(500);
+  check("plain prompt: text restored + Checking (not Not sent)", (await composerValue()) === "plain prompt while down" && (await rowCount()) === rowsBefore && /checking whether this message was delivered/i.test(await sendErrorText()), `${await composerValue()} err=${await sendErrorText()}`);
 
   // Engine command kind.
   await setComposer(`/${commandName} arg`);
   await clickSend();
-  await waitExpr(`/not sent/i.test(document.querySelector("[data-oc-send-error]")?.innerText || "")`, 5000);
-  await sleep(250);
-  check("command: text restored + Not sent + no optimistic row", (await composerValue()) === `/${commandName} arg` && (await rowCount()) === rowsBefore, `${await composerValue()} rows=${await rowCount()}`);
+  await sleep(500);
+  check("command: text restored + Checking + no optimistic row", (await composerValue()) === `/${commandName} arg` && (await rowCount()) === rowsBefore && /checking whether this message was delivered/i.test(await sendErrorText()), `${await composerValue()} rows=${await rowCount()} err=${await sendErrorText()}`);
 
   // Shell kind.
   await setComposer("!echo hi");
   await clickSend();
-  await waitExpr(`/not sent/i.test(document.querySelector("[data-oc-send-error]")?.innerText || "")`, 5000);
-  await sleep(250);
-  check("shell: text restored + Not sent + no optimistic row", (await composerValue()) === "!echo hi" && (await rowCount()) === rowsBefore, await composerValue());
+  await sleep(500);
+  check("shell: text restored + Checking + no optimistic row", (await composerValue()) === "!echo hi" && (await rowCount()) === rowsBefore && /checking whether this message was delivered/i.test(await sendErrorText()), `${await composerValue()} err=${await sendErrorText()}`);
 
   // New draft session kind: must not leave an empty session behind.
   await ev(`(() => { history.pushState({}, "", "/new-session"); window.dispatchEvent(new PopStateEvent("popstate")); return true; })()`);
@@ -485,6 +483,11 @@ try {
   // Back to the seeded session; reload its transcript fresh.
   await ev(`(() => { history.pushState({}, "", ${JSON.stringify(`/session/${sessionID}`)}); window.dispatchEvent(new PopStateEvent("popstate")); return true; })()`);
   await waitExpr(`document.querySelectorAll("[data-oc-transcript] [data-message-id]").length >= 2`, 10000);
+  const settledNotSent = await waitExpr(
+    `/not sent/i.test(document.querySelector("[data-oc-send-error]")?.innerText || "")`,
+    15000,
+  );
+  check("unconfirmed engine-down sends settle to Not sent after 10 s recheck + engine return", settledNotSent, await sendErrorText());
   await ev(`window.__persistCheck = "still-here"`);
 
   // Proxy stop/start: strip appears, page stays usable, recovery needs no reload.

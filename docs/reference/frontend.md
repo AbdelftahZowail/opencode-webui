@@ -116,11 +116,23 @@ lifecycle and keeps an ordered live projection:
   traffic runs while healthy.
 - **Failed sends**: the optimistic `msg_local_` turn is removed, the compact
   composer text, collapsed pastes and attachments stay staged, and
-  `SendErrorStrip` shows "Not sent — …". An ambiguous transport/5xx failure
-  is verified against the session's transcript/inbox after reconnecting
-  before declaring it not sent; nothing is retried automatically. A first
-  send from the draft creates the server session only as part of the send and
-  deletes it if the send fails (no empty session left behind).
+  `SendErrorStrip` reports the outcome; nothing is retried automatically.
+  Only a 4xx engine answer or a failed session creation is a definite
+  `Not sent — …`. Transport failures, 5xx (including 502/503/504/524) and a
+  down health flag are unconfirmed: the strip says "Checking whether this
+  message was delivered…" and rechecks transcript, inbox and active state
+  every second for at least 10 s before deciding. Delivery matches only new
+  transcript ids by content (prompt text, shell `type:"shell"` command, or
+  exact slash command / expanded-command ambiguity); older same-text rows,
+  another client's rows and inbox items are never matched by clock
+  comparison. Undecidable cases say "Could not confirm whether this was sent.
+  Check the conversation before sending again." A draft-created session is
+  deleted only after two successful reads at least 5 s apart both show no
+  messages, no inbox items and not active (never on a failed/partial read),
+  and pending cleanups are rechecked on reconnect. While a prepared draft is
+  unconfirmed it does not block other new sessions; a late confirmation only
+  switches back if the user is still on that unchanged draft (otherwise just
+  refreshes the list), and composer text edited in flight is never cleared.
 - **Return / resume**: `visibilitychange` (visible), `pageshow` (persisted,
   bfcache) and `online` are deduplicated within 1s and immediately reconnect
   the stream and refetch, in parallel, every mounted pane's messages, the
