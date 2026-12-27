@@ -161,7 +161,10 @@ lifecycle and keeps an ordered live projection:
   during that window) and the layout correction runs only for an actual
   prepend — steady-state renders and scrolling do no anchor layout reads.
   Concurrent polls update the newest rows without cancelling the older-page
-  backfill.
+  backfill. Derived `message.appended` events for the loaded history flush
+  once per message in chronological order when the load settles (matching the
+  old one-batch apply), so backfilled old rows are never re-emitted or
+  duplicated.
 - **Request coalescing**: simultaneous session-list/active-map, queue and
   replay reads share one in-flight request (later-event callers still get a
   fetch started after their event); full message loads and session-detail

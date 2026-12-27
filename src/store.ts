@@ -1330,66 +1330,81 @@ async function runLoadMessages(sessionID: string) {
   let cursor: string | null | undefined = undefined;
   let pages = 0;
   let total = 0;
+  // message.appended is emitted once per added message after the load
+  // settles, in chronological order — the same total/order master produced
+  // when it applied the full history in one batch (progressive pages still
+  // merge into state immediately for the UI).
+  const addedThisLoad: MessageInfo[] = [];
+  const onAdded = (m: MessageInfo) => {
+    addedThisLoad.push(m);
+  };
   try {
-    const first: { data: MessageInfo[]; cursor?: { next?: string | null; previous?: string | null } } =
-      await api.messages(sessionID, 200);
-    if (!loadIsCurrent(sessionID, request)) return;
-    const firstChunk = first.data as MessageInfo[];
-    pages = 1;
-    total += firstChunk.length;
-    cursor = first.cursor?.next;
-    log("load", `messages ${sessionID}: newest page ${firstChunk.length}`);
-    // api.messages returns desc order; reverse the page to ascending. If a
-    // poll (a newer, smaller 50-message read) raced us, don't overwrite its
-    // fresher rows — add only what the transcript is missing.
-    if (messageRequests.get(sessionID) === request) {
-      applyFetchedMessages(sessionID, [...firstChunk].reverse());
-    } else {
-      applyBackfilledMessages(sessionID, [...firstChunk].reverse());
-    }
-    if (!loadIsCurrent(sessionID, request)) return;
-    published = true;
-    setState({
-      messageLoad: { ...state.messageLoad, [sessionID]: { status: "ready", loaded: true } },
-    });
-    if (cursor && pages < 5 && firstChunk.length === 200) {
-      markBackfillPending(sessionID, request);
-      try {
-        while (cursor && pages < 5 && firstChunk.length === 200) {
-          const res: { data: MessageInfo[]; cursor?: { next?: string | null; previous?: string | null } } =
-            await api.messagesWithCursor(sessionID, 200, cursor);
-          if (!loadIsCurrent(sessionID, request)) return;
-          const chunk = res.data as MessageInfo[];
-          pages++;
-          if (chunk.length === 0) break;
-          total += chunk.length;
-          cursor = res.cursor?.next;
-          // Older pages only ever fill in missing rows; never overwrite newer state.
-          applyBackfilledMessages(sessionID, [...chunk].reverse());
-          if (!loadIsCurrent(sessionID, request)) return;
-          if (chunk.length < 200) break;
-        }
-      } finally {
-        clearBackfillPending(sessionID, request);
+    try {
+      const first: { data: MessageInfo[]; cursor?: { next?: string | null; previous?: string | null } } =
+        await api.messages(sessionID, 200);
+      if (!loadIsCurrent(sessionID, request)) return;
+      const firstChunk = first.data as MessageInfo[];
+      pages = 1;
+      total += firstChunk.length;
+      cursor = first.cursor?.next;
+      log("load", `messages ${sessionID}: newest page ${firstChunk.length}`);
+      // api.messages returns desc order; reverse the page to ascending. If a
+      // poll (a newer, smaller 50-message read) raced us, don't overwrite its
+      // fresher rows — add only what the transcript is missing.
+      if (messageRequests.get(sessionID) === request) {
+        applyFetchedMessages(sessionID, [...firstChunk].reverse(), { onAdded });
+      } else {
+        applyBackfilledMessages(sessionID, [...firstChunk].reverse(), { onAdded });
       }
-    }
-  } catch (err) {
-    if (!loadIsCurrent(sessionID, request)) return;
-    if (!published) {
-      console.warn("loadMessages failed:", err);
+      if (!loadIsCurrent(sessionID, request)) return;
+      published = true;
       setState({
-        messageLoad: {
-          ...state.messageLoad,
-          [sessionID]: { status: "error", loaded: false, error: err instanceof Error ? err.message : String(err) },
-        },
+        messageLoad: { ...state.messageLoad, [sessionID]: { status: "ready", loaded: true } },
       });
-    } else {
-      console.warn("loadMessages refresh failed:", err);
+      if (cursor && pages < 5 && firstChunk.length === 200) {
+        markBackfillPending(sessionID, request);
+        try {
+          while (cursor && pages < 5 && firstChunk.length === 200) {
+            const res: { data: MessageInfo[]; cursor?: { next?: string | null; previous?: string | null } } =
+              await api.messagesWithCursor(sessionID, 200, cursor);
+            if (!loadIsCurrent(sessionID, request)) return;
+            const chunk = res.data as MessageInfo[];
+            pages++;
+            if (chunk.length === 0) break;
+            total += chunk.length;
+            cursor = res.cursor?.next;
+            // Older pages only ever fill in missing rows; never overwrite newer state.
+            applyBackfilledMessages(sessionID, [...chunk].reverse(), { onAdded });
+            if (!loadIsCurrent(sessionID, request)) return;
+            if (chunk.length < 200) break;
+          }
+        } finally {
+          clearBackfillPending(sessionID, request);
+        }
+      }
+    } catch (err) {
+      if (!loadIsCurrent(sessionID, request)) return;
+      if (!published) {
+        console.warn("loadMessages failed:", err);
+        setState({
+          messageLoad: {
+            ...state.messageLoad,
+            [sessionID]: { status: "error", loaded: false, error: err instanceof Error ? err.message : String(err) },
+          },
+        });
+      } else {
+        console.warn("loadMessages refresh failed:", err);
+      }
+      return;
     }
-    return;
+    if (!loadIsCurrent(sessionID, request)) return;
+    log("load", `messages ${sessionID}: ${total} (${pages} pages)`);
+  } finally {
+    if (addedThisLoad.length > 0) {
+      addedThisLoad.sort(compareMessageTime);
+      for (const m of addedThisLoad) publishMessageAppended(sessionID, m);
+    }
   }
-  if (!loadIsCurrent(sessionID, request)) return;
-  log("load", `messages ${sessionID}: ${total} (${pages} pages)`);
 }
 
 /** Retry a failed initial message load (shown by Conversation's error state). */
@@ -1428,6 +1443,17 @@ function loadIsCurrent(sessionID: string, request: number): boolean {
 
 function isUnfinishedAssistant(message: MessageInfo | undefined): boolean {
   return message?.type === "assistant" && message.time.completed === undefined;
+}
+
+function publishMessageAppended(sessionID: string, m: MessageInfo) {
+  publishEvent("message.appended", {
+    sessionID,
+    payload: { sessionID, messageID: m.id, type: m.type },
+  });
+}
+
+function compareMessageTime(a: MessageInfo, b: MessageInfo): number {
+  return a.time.created - b.time.created || a.id.localeCompare(b.id);
 }
 
 // ---- per-pane live scoping ----------------------------------------------
@@ -1966,7 +1992,11 @@ function mergeFetchedMessages(sessionID: string, history: MessageInfo[]): Messag
   );
 }
 
-function applyFetchedMessages(sessionID: string, history: MessageInfo[]) {
+function applyFetchedMessages(
+  sessionID: string,
+  history: MessageInfo[],
+  opts: { onAdded?: (m: MessageInfo) => void } = {},
+) {
   hydrateLiveFromHistory(sessionID, history);
   const prevIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
   const merged = mergeFetchedMessages(sessionID, history);
@@ -1974,12 +2004,9 @@ function applyFetchedMessages(sessionID: string, history: MessageInfo[]) {
   // this session's transcript. Fires for a batch on session adopt (correct —
   // those messages did get appended) and once per new turn thereafter.
   for (const m of merged) {
-    if (!prevIDs.has(m.id)) {
-      publishEvent("message.appended", {
-        sessionID,
-        payload: { sessionID, messageID: m.id, type: m.type },
-      });
-    }
+    if (prevIDs.has(m.id)) continue;
+    if (opts.onAdded) opts.onAdded(m);
+    else publishMessageAppended(sessionID, m);
   }
   if (!isPaneSession(sessionID)) {
     // Background (unmounted) session: merge the transcript AND retire its
@@ -2083,7 +2110,11 @@ function applyFetchedMessages(sessionID: string, history: MessageInfo[]) {
  * anything: it only adds unseen older rows at the front, keeping the existing
  * transcript (and what the reader sees) intact.
  */
-function applyBackfilledMessages(sessionID: string, older: MessageInfo[]) {
+function applyBackfilledMessages(
+  sessionID: string,
+  older: MessageInfo[],
+  opts: { onAdded?: (m: MessageInfo) => void } = {},
+) {
   if (older.length === 0) return;
   const existing = state.messages[sessionID] ?? [];
   const byID = new Map(existing.map((m) => [m.id, m]));
@@ -2094,15 +2125,11 @@ function applyBackfilledMessages(sessionID: string, older: MessageInfo[]) {
     added.push(m);
   }
   if (added.length === 0) return;
-  const next = [...byID.values()].sort(
-    (a, b) => a.time.created - b.time.created || a.id.localeCompare(b.id),
-  );
+  const next = [...byID.values()].sort(compareMessageTime);
   setState({ messages: { ...state.messages, [sessionID]: next } });
   for (const m of added) {
-    publishEvent("message.appended", {
-      sessionID,
-      payload: { sessionID, messageID: m.id, type: m.type },
-    });
+    if (opts.onAdded) opts.onAdded(m);
+    else publishMessageAppended(sessionID, m);
   }
 }
 
