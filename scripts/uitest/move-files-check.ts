@@ -8,6 +8,7 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -23,7 +24,7 @@ import {
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { extractTarSafely, walkDirectoryForArchive, writeTarFile } from "../../server/machines/moveFiles";
+import { extractTarSafely, removeCreated, walkDirectoryForArchive, writeTarFile } from "../../server/machines/moveFiles";
 import { buildGitSnapshot, gitHasLfs } from "../../server/machines/moveGit";
 
 const SCRATCH = mkdtempSync(join(tmpdir(), "webui-move-files-check-"));
@@ -346,11 +347,55 @@ async function point4(): Promise<void> {
   );
 }
 
+function point8(): void {
+  if (!shouldRun("8")) return;
+  const root = join(SCRATCH, "p8");
+  mkdirSync(root, { recursive: true });
+  // Created file and symlink are removed; symlink target survives.
+  const target = join(root, "target.txt");
+  writeFileSync(target, "target\n");
+  const createdFile = join(root, "made.txt");
+  writeFileSync(createdFile, "made\n");
+  const createdLink = join(root, "made-link");
+  symlinkSync(target, createdLink);
+  removeCreated([createdFile, createdLink]);
+  check(
+    "8a. removeCreated deletes created files and symlinks without touching targets",
+    !existsSync(createdFile) && !existsSync(createdLink) && existsSync(target) && readFileSync(target, "utf8") === "target\n",
+    `file=${existsSync(createdFile)} link=${existsSync(createdLink)} target=${existsSync(target)}`,
+  );
+
+  // Created empty dirs are removed; a dir with somebody else's file survives.
+  const emptyParent = join(root, "empty-a");
+  const emptyChild = join(root, "empty-a", "empty-b");
+  mkdirSync(emptyChild, { recursive: true });
+  removeCreated([emptyParent, emptyChild]);
+  const intruded = join(root, "intruded");
+  mkdirSync(join(intruded, "nested"), { recursive: true });
+  const foreign = join(intruded, "nested", "foreign.txt");
+  const foreignTop = join(intruded, "foreign-top.txt");
+  writeFileSync(foreign, "keep nested\n");
+  writeFileSync(foreignTop, "keep top\n");
+  removeCreated([intruded, join(intruded, "nested")]);
+  check(
+    "8b. removeCreated removes empty dirs but never recursively deletes foreign files",
+    !existsSync(emptyParent) &&
+      existsSync(intruded) &&
+      lstatSync(intruded).isDirectory() &&
+      existsSync(foreign) &&
+      readFileSync(foreign, "utf8") === "keep nested\n" &&
+      existsSync(foreignTop) &&
+      readFileSync(foreignTop, "utf8") === "keep top\n",
+    `empty=${existsSync(emptyParent)} intruded=${existsSync(intruded)} foreign=${existsSync(foreign)} top=${existsSync(foreignTop)}`,
+  );
+}
+
 try {
   await point1();
   await point2();
   await point3();
   await point4();
+  point8();
 } catch (err) {
   failed++;
   console.log(`FAIL setup/fatal — ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);

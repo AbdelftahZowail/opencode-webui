@@ -4,7 +4,7 @@
  * No shell, no tar binary — incoming archives are validated entry by entry.
  */
 
-import { lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmdirSync, rmSync, symlinkSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 
@@ -769,19 +769,21 @@ export async function extractTarSafely(tarPath: string, destRoot: string): Promi
   return { created, entries };
 }
 
-/** Remove created files/symlinks first, then directories if empty. */
+/** Remove created files/symlinks first, then directories only if still empty. */
 export function removeCreated(created: string[]): void {
   for (let i = created.length - 1; i >= 0; i--) {
     const p = created[i]!;
+    let st;
     try {
-      lstatSync(p);
+      st = lstatSync(p);
     } catch {
       continue;
     }
     try {
-      rmSync(p, { recursive: true, force: true });
+      if (st.isDirectory()) rmdirSync(p);
+      else rmSync(p, { force: true });
     } catch {
-      /* best effort */
+      /* best effort: a non-empty directory keeps files somebody else added */
     }
   }
 }
