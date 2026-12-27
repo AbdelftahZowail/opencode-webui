@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowUp, Check, Copy, Menu, X } from "lucide-react";
 import {
   applyRevertView,
@@ -55,6 +55,12 @@ import {
   type RevertDetail,
   type TurnTokenStep,
 } from "../lib/grouping";
+import {
+  estimateMessageHeight,
+  getRowHeight,
+  setRowHeight,
+  type HeightMessage,
+} from "../lib/rowHeights";
 
 /** In-pane navigation: goes through the focused pane's surface. */
 type NavigateFn = (sessionID: string | null) => void;
@@ -511,12 +517,140 @@ function TranscriptScroller({
   const scrollable = useMessageScrollerScrollable();
   const { visibleMessageIds } = useMessageScrollerVisibility();
   const [win, setWin] = useState<ScrollWin>(() => initialWindow(sessionID, total));
+  const [layoutWidth, setLayoutWidth] = useState(() =>
+    typeof window !== "undefined" ? Math.round(window.innerWidth) : 800,
+  );
+  const width = layoutWidth || 800;
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const observedRef = useRef(new Map<Element, string>());
+  const rowRORef = useRef<ResizeObserver | null>(null);
+  const padTopRef = useRef(16);
 
   // Latest values for the stable handlers/effects below.
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const totalRef = useRef(total);
   totalRef.current = total;
+  const widthRef = useRef(width);
+  widthRef.current = width;
+  const sessionRef = useRef(sessionID);
+  sessionRef.current = sessionID;
+
+  // Remember realized row heights (feeding contain-intrinsic-size) and keep
+  // the visible content stationary when a row above it changes size.
+  const syncHeights = useCallback((compensate = true) => {
+    const wrap = wrapperRef.current;
+    if (!wrap) return;
+    const vp = wrap.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]');
+    const content = wrap.querySelector<HTMLElement>("[data-oc-transcript]");
+    if (!vp || !content) return;
+    const rows = Array.from(content.querySelectorAll<HTMLElement>("[data-message-id]"));
+    if (rows.length === 0) return;
+    const session = sessionRef.current;
+    const wBucket = widthRef.current;
+    const list = messagesRef.current;
+    const idToIndex = new Map<string, number>();
+    for (let i = 0; i < list.length; i++) idToIndex.set(list[i]!.id, i);
+    padTopRef.current = parseFloat(getComputedStyle(content).paddingTop) || 0;
+    const vpTop = vp.getBoundingClientRect().top;
+    let anchorPos = rows.length;
+    const heights = new Array<number>(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i]!.getBoundingClientRect();
+      heights[i] = r.height;
+      if (anchorPos === rows.length && r.bottom > vpTop + 0.5) anchorPos = i;
+    }
+    let deltaAbove = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const el = rows[i]!;
+      const id = el.getAttribute("data-message-id");
+      if (!id) continue;
+      const rendered =
+        typeof el.checkVisibility === "function"
+          ? el.checkVisibility({
+              contentVisibilityAuto: true,
+              opacityProperty: false,
+              visibilityProperty: false,
+            } as CheckVisibilityOptions)
+          : true;
+      if (!rendered) continue;
+      const h = heights[i]!;
+      const idx = idToIndex.get(id);
+      const persisted = idx !== undefined;
+      const prevH = persisted ? getRowHeight(session, wBucket, id) ?? estimateMessageHeight(list[idx] as HeightMessage, wBucket) : getRowHeight(session, wBucket, id);
+      const first = prevH === undefined;
+      const delta = h - (first ? h : prevH!);
+      if (first || Math.abs(delta) > 0.25) {
+        if (i < anchorPos) deltaAbove += delta;
+        setRowHeight(session, wBucket, id, h);
+        el.style.containIntrinsicSize = `auto ${h}px`;
+      } else {
+        const want = `auto ${h}px`;
+        if (el.style.containIntrinsicSize !== want) el.style.containIntrinsicSize = want;
+      }
+    }
+    if (compensate && Math.abs(deltaAbove) > 0.5) vp.scrollTop += deltaAbove;
+  }, []);
+  const syncHeightsRef = useRef(syncHeights);
+  syncHeightsRef.current = syncHeights;
+
+  useEffect(() => {
+    const wrap = wrapperRef.current;
+    const vp = wrap?.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]');
+    if (!vp) return;
+    const update = () => {
+      const w = Math.round(vp.clientWidth);
+      if (w > 0 && Math.abs(w - widthRef.current) > 1) setLayoutWidth(w);
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(update);
+    ro.observe(vp);
+    return () => ro.disconnect();
+  }, [sessionID]);
+
+  const layoutDeps = `${sessionID}|${win.start}|${win.end}`;
+  useLayoutEffect(() => {
+    const wrap = wrapperRef.current;
+    if (!wrap) return;
+    const vp = wrap.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]');
+    const content = wrap.querySelector<HTMLElement>("[data-oc-transcript]");
+    if (!vp || !content) return;
+    const w = Math.round(vp.clientWidth);
+    if (w > 0 && Math.abs(w - widthRef.current) > 1) setLayoutWidth(w);
+    padTopRef.current = parseFloat(getComputedStyle(content).paddingTop) || 0;
+    if (!rowRORef.current && typeof ResizeObserver !== "undefined") {
+      rowRORef.current = new ResizeObserver(() => syncHeightsRef.current(true));
+    }
+    const ro = rowRORef.current;
+    const rows = Array.from(content.querySelectorAll<HTMLElement>("[data-message-id]"));
+    const current = new Set<Element>(rows);
+    if (ro) {
+      for (const el of [...observedRef.current.keys()]) {
+        if (!current.has(el)) {
+          ro.unobserve(el);
+          observedRef.current.delete(el);
+        }
+      }
+      for (const el of rows) {
+        if (!observedRef.current.has(el)) {
+          observedRef.current.set(el, el.getAttribute("data-message-id") ?? "");
+          ro.observe(el);
+        }
+      }
+    }
+    syncHeightsRef.current(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layoutDeps, total, live.length, width]);
+
+  useEffect(
+    () => () => {
+      rowRORef.current?.disconnect();
+      rowRORef.current = null;
+      observedRef.current.clear();
+    },
+    [],
+  );
 
   // A live entry retiring into history must not leave a frame without its
   // persisted row: derive the effective window in the same render.
@@ -674,7 +808,7 @@ function TranscriptScroller({
   };
 
   return (
-    <div className="relative flex flex-1 flex-col overflow-hidden">
+    <div ref={wrapperRef} className="relative flex flex-1 flex-col overflow-hidden">
       <MessageScroller className="flex-1">
         <MessageScrollerViewport
           preserveScrollOnPrepend
@@ -692,6 +826,7 @@ function TranscriptScroller({
             live={live}
             running={running}
             win={effectiveWin}
+            width={width}
             revertDetail={revertDetail}
           />
         </MessageScrollerViewport>
@@ -919,6 +1054,8 @@ interface TranscriptProps {
   running: boolean;
   /** Mounted-row window (R9 tail mount + backfill). */
   win: ScrollWin;
+  /** Layout width bucket for cached row heights. */
+  width: number;
   /** Staged-revert detail banner data, or null. */
   revertDetail: RevertDetail | null;
 }
@@ -933,6 +1070,7 @@ function areTranscriptsEqual(a: TranscriptProps, b: TranscriptProps): boolean {
   return (
     a.sessionID === b.sessionID &&
     a.running === b.running &&
+    a.width === b.width &&
     a.win.start === b.win.start &&
     a.win.end === b.win.end &&
     revertKey(a.revertDetail) === revertKey(b.revertDetail) &&
@@ -946,7 +1084,7 @@ function areTranscriptsEqual(a: TranscriptProps, b: TranscriptProps): boolean {
  * polls must not touch the DOM at all, so the scroller's MutationObserver
  * never fires and its autoscroll/stick cycle stays quiescent.
  */
-const TranscriptList = React.memo(function TranscriptList({ sessionID, messages, live, running, win, revertDetail }: TranscriptProps) {
+const TranscriptList = React.memo(function TranscriptList({ sessionID, messages, live, running, win, width, revertDetail }: TranscriptProps) {
   const start = Math.min(win.start, messages.length);
   const end = Math.min(win.end, messages.length);
   const liveAssistants = liveNotPersisted(messages, live);
@@ -1001,8 +1139,16 @@ const TranscriptList = React.memo(function TranscriptList({ sessionID, messages,
             const steps = turnSteps(block);
             if (steps.length > 0) turnTokens = steps;
           }
+          const rowHeight =
+            getRowHeight(sessionID, width, message.id) ??
+            estimateMessageHeight(message as HeightMessage, width);
           rows.push(
-            <MessageScrollerItem key={message.id} messageId={message.id} id={`msg-${message.id}`}>
+            <MessageScrollerItem
+              key={message.id}
+              messageId={message.id}
+              id={`msg-${message.id}`}
+              style={{ containIntrinsicSize: `auto ${rowHeight}px` } as React.CSSProperties}
+            >
               <MessageItem message={message} compact={compact} sessionID={sessionID} isTail={isTail} responseText={responseText} turnTokens={turnTokens} />
             </MessageScrollerItem>,
           );
@@ -1033,14 +1179,19 @@ const TranscriptList = React.memo(function TranscriptList({ sessionID, messages,
             const compact = prevLiveAssistant;
             prevLiveAssistant = true;
             const isTail = k === renderable.length - 1;
+            const liveMessage = liveAssistantMessage(assistant);
+            const liveHeight =
+              getRowHeight(sessionID, width, assistant.id) ??
+              estimateMessageHeight(liveMessage as HeightMessage, width);
             rows.push(
               <MessageScrollerItem
                 key={assistant.id}
                 messageId={assistant.id}
                 id={`msg-${assistant.id}`}
+                style={{ containIntrinsicSize: `auto ${liveHeight}px` } as React.CSSProperties}
               >
                 <MessageItem
-                  message={liveAssistantMessage(assistant)}
+                  message={liveMessage}
                   compact={compact}
                   sessionID={sessionID}
                   isTail={isTail}
