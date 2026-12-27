@@ -23,6 +23,7 @@ import {
   resolveLaunchCommand,
   runSetupCli,
   setupStatus,
+  spawnDetached,
   stabilizeEntryUrl,
   uninstallSetup,
 } from "../../server/setup";
@@ -84,6 +85,42 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
   check("bun: execPath + absolute script", plain.cmd[0] === process.execPath && plain.cmd[1] === "/opt/app/server/index.ts", plain.cmd.join(" "));
   const spacey = resolveLaunchCommand("file:///opt/my%20app/server/index.ts");
   check("url with spaces is decoded", spacey.cmd[1] === "/opt/my app/server/index.ts", spacey.cmd[1] ?? "(none)");
+}
+
+// ---------------------------------------------------------------------------
+// spawnDetached — CLI restart/update children must survive terminal hangup
+// ---------------------------------------------------------------------------
+{
+  const tmp = mkdtempSync(join(tmpdir(), "webui-detach-check-"));
+  const pidFile = join(tmp, "child.pid");
+  let childPid: number | null = null;
+  try {
+    const started = spawnDetached({
+      cmd: ["/bin/sh", "-c", `echo $$ > '${pidFile}'; exec sleep 10`],
+      display: "sleep 10",
+    });
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && !existsSync(pidFile)) Bun.sleepSync(20);
+    const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8").trim()) : 0;
+    if (Number.isInteger(pid) && pid > 0) childPid = pid;
+    const sidOf = (p: number) => {
+      const out = Bun.spawnSync(["ps", "-o", "sid=", "-p", String(p)]).stdout.toString().trim();
+      const n = Number(out);
+      return Number.isFinite(n) ? n : 0;
+    };
+    const childSid = pid > 0 ? sidOf(pid) : 0;
+    const parentSid = sidOf(process.pid);
+    check(
+      "spawnDetached starts a new session (setsid) so a closed terminal cannot kill restart/update",
+      started && pid > 0 && childSid > 0 && parentSid > 0 && childSid === pid && childSid !== parentSid,
+      `pid=${pid} childSession=${childSid} parentSession=${parentSid}`,
+    );
+  } finally {
+    if (childPid) {
+      try { process.kill(childPid, "SIGTERM"); } catch { /* already gone */ }
+    }
+    rmSync(tmp, { recursive: true, force: true });
+  }
 }
 
 // ---------------------------------------------------------------------------
