@@ -46,7 +46,9 @@ about the shipped frontend and its streaming model.
   2.5s), second press aborts. Esc yields to the focused composer and to
   open overlays.
 - **Composer drafts** (`src/lib/drafts.ts`): unsent input is silently saved
-  per session (localStorage) and restored when the session returns.
+  per session (localStorage) and restored when the session returns. The
+  skill catalog (`/api/skill`) loads lazily once, on first slash-menu or
+  skills-picker need, not at composer mount.
 - **Split view** (`panes` in the store): the routed main surface plus up to
   3 pinned sessions, each a fully interactive Conversation+Composer.
   Exactly ONE pane is focused and owns the global single-session machinery;
@@ -76,8 +78,14 @@ lifecycle and keeps an ordered live projection:
   replay a fresh `/api/event` subscription — a browser that attaches,
   reloads or reconnects mid-run pulls the gap from
   `GET /api/webui/replay?sessionID=X` (`fetchReplay`, on session adopt +
-  SSE reconnect) and feeds it through the normal event path, with id-based
-  dedupe and overlap-safe delta appends. `bun run check:swap` tracks
+  SSE reconnect) and feeds it through the normal event path, with exact
+  id-based dedupe and per-part delta provenance (applied event ids plus the
+  seeded-prefix position from a restored snapshot) — never text-overlap
+  guessing, which corrupted repeated characters like "hel"+"lo" or "1"+"1".
+  Per-part provenance is persisted with the reload snapshot and survives
+  `seenEventIDs` clears on session switch/commit, so live text stays an exact
+  prefix and equals the final text across random splits, replay overlap,
+  reload, session switch and reconnect. `bun run check:swap` tracks
   whether the engine's durable per-session log can replace the recorder.
   Browsers never open their own engine `/api/event` passthrough: every tab
   attaches to the recorder's single engine subscription (N tabs → 1 engine
@@ -99,6 +107,75 @@ lifecycle and keeps an ordered live projection:
   timers. One 1s loop picks a tier — LIVE ~2s, IDLE ~12s, HIDDEN ~60s —
   and runs registered pollers with jitter and in-flight guards.
   Components never own `setInterval`.
+- **Connection state** (`ReconnectOverlay` + store): starts optimistic
+  (`connected: true`, `serviceOK: true`), so a healthy page never flashes an
+  overlay. SSE closes, errors and stalls are reported through `onClose`;
+  `onOpen` restores the stream state and always refreshes sessions, queues
+  and replay (events landing between a resume's replay read and the new
+  stream opening are recovered even when the open is within 2s of resume).
+  A connection that lived at least 5s reconnects immediately after a drop;
+  one that opens-and-closes at once, or fails to open, backs off 1s → 2s →
+  4s → 5s instead of hot-looping. Automatic nudges (health poller, resume)
+  only end a backoff wait and never abort an in-progress attempt younger
+  than 15s, so a slow proxy (~8s to answer `/api/event`) still connects. A
+  failed health probe (`/api/webui/status`, verified against the engine with
+  `/api/session/active`) or a failed reconnect attempt shows a thin fixed
+  top strip (`role="status"`, `aria-live="polite"`, `Retry now`,
+  `data-oc-reconnect-state="service" | "stream"`) that covers no control and
+  does not shift layout. While down, the scheduler rechecks roughly every 5s
+  (also immediately on `online`, visible tab and stream drop); a successful
+  probe or stream open clears it without a page refresh. No periodic health
+  traffic runs while healthy.
+- **Failed sends**: the optimistic `msg_local_` turn is removed, the compact
+  composer text, collapsed pastes and attachments stay staged, and
+  `SendErrorStrip` reports the outcome; nothing is retried automatically.
+  Only a 4xx engine answer or a failed session creation is a definite
+  `Not sent — …`. Transport failures, 5xx (including 502/503/504/524) and a
+  down health flag are unconfirmed: the strip says "Checking whether this
+  message was delivered…" and rechecks transcript, inbox and active state
+  every second for at least 10 s before deciding. Delivery matches only new
+  transcript ids by content (prompt text, shell `type:"shell"` command, or
+  exact slash command / expanded-command ambiguity); older same-text rows,
+  another client's rows and inbox items are never matched by clock
+  comparison. Undecidable cases say "Could not confirm whether this was sent.
+  Check the conversation before sending again." A draft-created session is
+  deleted only after two successful reads at least 5 s apart both show no
+  messages, no inbox items and not active (never on a failed/partial read),
+  and pending cleanups are rechecked on reconnect. While a prepared draft is
+  unconfirmed it does not block other new sessions; a late confirmation only
+  switches back if the user is still on that unchanged draft (otherwise just
+  refreshes the list), and composer text edited in flight is never cleared.
+- **Return / resume**: `visibilitychange` (visible), `pageshow` (persisted,
+  bfcache) and `online` are deduplicated within 1s and refetch, in parallel,
+  every mounted pane's messages, the session list, the queues and the replay.
+  A still-open stream that received bytes in the last 16s is left alone (not
+  torn down); a closed stream or one silent for 16s+ reconnects or wakes its
+  backoff wait. No waiting for the poll cadence or the stall watchdog.
+  Content already on screen stays while the update merges in one step; a
+  scrolled-up reader keeps their position. Per-session request sequences
+  discard older responses so a slow earlier load never overwrites a newer
+  one.
+- **Fresh open / reload loading**: until the current messages arrive the
+  transcript area shows a loading state (including the composer, whose
+  draft stays editable and persisted); a restored local live snapshot is
+  never presented as current history. A failed load shows the error and a
+  Retry button instead of old content. The newest message page publishes
+  first (leaving the loading state as soon as it lands); older cursor pages
+  merge in add-only, with the mounted transcript window shifted and its
+  anchor preserved so a scrolled reader doesn't move. The scroll anchor is
+  captured only while an older-page backfill is pending (plus scroll updates
+  during that window) and the layout correction runs only for an actual
+  prepend — steady-state renders and scrolling do no anchor layout reads.
+  Concurrent polls update the newest rows without cancelling the older-page
+  backfill. Derived `message.appended` events for the loaded history flush
+  once per message in chronological order when the load settles (matching the
+  old one-batch apply), so backfilled old rows are never re-emitted or
+  duplicated.
+- **Request coalescing**: simultaneous session-list/active-map, queue and
+  replay reads share one in-flight request (later-event callers still get a
+  fetch started after their event); full message loads and session-detail
+  loads keep one in-flight promise per session, with event/mutation callers
+  requesting a fresh load.
 - **Poll fallback** (`store.pollOnce`): on the LIVE tier, WATCHED sessions'
   messages (mounted panes + focused session) are fetched and reconciled;
   background sessions rebuild on adopt (`loadMessages` + `fetchReplay`) so a

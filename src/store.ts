@@ -20,9 +20,10 @@ import {
   type WorktreeDirectory,
   type WorktreeRemoveInput,
 } from "./api/client";
-import { connectEvents, sseStale, type V2Event } from "./api/events";
+import { connectEvents, reconnectEventsNow, sseByteAgeMs, sseStale, type V2Event } from "./api/events";
 import { fireHooks } from "./extensions/hooks";
 import { promptFilesToHistory } from "./lib/attachments";
+import { clearDraft, loadDraft, saveDraft } from "./lib/drafts";
 import { log } from "./lib/log";
 import { VCS_DIFF_CONTEXT_LINES, type DiffSource } from "./lib/sessionDiff";
 import { getDismissedUpdateVersion } from "./lib/updateNotice";
@@ -274,6 +275,20 @@ export type LiveContentPart =
   | { type: "reasoning"; ordinal: number; text: string }
   | { type: "tool"; tool: LiveTool };
 
+/**
+ * Per-part stream provenance for exact delta replay de-duplication.
+ * `seen` holds recent delta event ids applied (or skipped as part of a seed);
+ * `pos` is cumulative delta characters processed from the stream start;
+ * `seed` is the prefix length already present in a restored snapshot before
+ * any events were known; `ended` marks an authoritative `.ended` payload.
+ */
+export interface LiveStreamLane {
+  seen: string[];
+  pos: number;
+  seed: number;
+  ended?: boolean;
+}
+
 export interface LiveAssistant {
   /** Which session's pane owns this entry — every helper scopes by it. */
   sessionID: string;
@@ -284,6 +299,8 @@ export interface LiveAssistant {
   text: string;
   reasoning: string;
   tools: Map<string, LiveTool>;
+  /** Per content-part delta provenance (keyed by livePartKey). */
+  streams?: Record<string, LiveStreamLane>;
   finish?: string;
   cost?: number;
   error?: StructuredError;
@@ -383,10 +400,20 @@ export function emptyDiffState(): SessionDiffState {
 export interface State {
   connected: boolean;
   serviceOK: boolean;
+  /** A reconnect attempt actually failed (the strip's stream-state evidence). */
+  streamFailed: boolean;
   sessions: SessionInfo[];
   sessionsCursor: string | null;
   activeIDs: string[];
   messages: Record<string, MessageInfo[]>;
+  /** Per-session initial-load status for the loading/error gate. */
+  messageLoad: Record<string, { status: "loading" | "ready" | "error"; loaded: boolean; error?: string }>;
+  /**
+   * Sessions whose older history pages are still being fetched (value = the
+   * load request id owning the backfill). The transcript captures its scroll
+   * anchor only while this is set, then clears it when backfill finishes.
+   */
+  backfillPending: Record<string, number>;
   sessionDetails: Record<string, SessionInfo>;
   /**
    * Live streaming projections — one entry-set PER mounted session (each
@@ -633,12 +660,17 @@ function saveTabs() {
 }
 
 const initialState: State = {
-  connected: false,
-  serviceOK: false,
+  // Optimistic until a check or reconnect attempt really fails; one failed
+  // probe at the wrong moment must never blank a working UI.
+  connected: true,
+  serviceOK: true,
+  streamFailed: false,
   sessions: [],
   sessionsCursor: null,
   activeIDs: [],
   messages: {},
+  messageLoad: {},
+  backfillPending: {},
   sessionDetails: {},
   live: [],
   running: {},
@@ -878,9 +910,14 @@ function updateSessionHistory(sessionID: string | null, mode: "push" | "replace"
 // ---- refresh helpers ----------------------------------------------------
 
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+let refreshDueAfter = 0;
 function debouncedRefreshSessions() {
+  refreshDueAfter = nowTick();
   if (refreshTimer) clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(() => void refreshSessions(), 400);
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    void refreshSessions({ after: refreshDueAfter });
+  }, 400);
 }
 
 const SESSION_PAGE = 100;
@@ -915,10 +952,61 @@ export function lastLiveSignalAt(sessionID: string): number {
   return lastLiveSignal.get(sessionID) ?? 0;
 }
 
-export async function refreshSessions() {
+function nowTick(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
+/**
+ * Coalesce an in-flight read: concurrent callers share one request, while a
+ * caller that passes `after` (a later event's timestamp) waits for a fetch
+ * that starts after that event instead of joining a stale flight.
+ */
+class CoalescedRead {
+  private inflight: { promise: Promise<void>; startedAt: number } | null = null;
+  private queued: Promise<void> | null = null;
+  private queuedAfter = 0;
+  constructor(private readonly run: () => Promise<void>) {}
+
+  call(after = 0): Promise<void> {
+    if (this.inflight && this.inflight.startedAt >= after) return this.inflight.promise;
+    if (this.inflight) {
+      this.queuedAfter = Math.max(this.queuedAfter, after);
+      if (!this.queued) {
+        const base = this.inflight.promise;
+        this.queued = base
+          .catch(() => undefined)
+          .then(() => {
+            const nextAfter = this.queuedAfter;
+            this.queued = null;
+            this.queuedAfter = 0;
+            return this.call(nextAfter);
+          });
+      }
+      return this.queued;
+    }
+    const startedAt = nowTick();
+    const promise = this.run()
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.inflight?.promise === promise) this.inflight = null;
+      });
+    this.inflight = { promise, startedAt };
+    return promise;
+  }
+}
+
+const refreshSessionsRead = new CoalescedRead(() => doRefreshSessions());
+
+export function refreshSessions(opts?: { after?: number } | void): Promise<void> {
+  return refreshSessionsRead.call((opts as { after?: number } | undefined)?.after ?? 0);
+}
+
+async function doRefreshSessions() {
   try {
-    const res = await api.listSessions({ limit: Math.max(SESSION_PAGE, state.sessions.length + 1) });
-    const active = await api.activeSessions();
+    const [res, active] = await Promise.all([
+      api.listSessions({ limit: Math.max(SESSION_PAGE, state.sessions.length + 1) }),
+      api.activeSessions(),
+    ]);
     const activeKeys = new Set(Object.keys(active.data));
     const now = Date.now();
     const running = { ...state.running };
@@ -1014,7 +1102,13 @@ export async function loadMoreSessions() {
   }
 }
 
-async function refreshQueues() {
+const refreshQueuesRead = new CoalescedRead(() => doRefreshQueues());
+
+function refreshQueues(opts: { after?: number } = {}): Promise<void> {
+  return refreshQueuesRead.call(opts.after ?? 0);
+}
+
+async function doRefreshQueues() {
   // Independent fetches: one failing endpoint must never blank the others
   // (a single rejected Promise.all here used to silently kill ALL queue
   // loads — the "request popup never shows" bug).
@@ -1190,42 +1284,156 @@ async function refreshQueues() {
   // native `question.asked` events feed state.questions directly.
 }
 
-export async function loadMessages(sessionID: string) {
-  if (isDraftSession(sessionID)) return; // nothing exists server-side yet
-  const request = beginMessageRequest(sessionID);
-  // Fetch up to 200 per page and follow cursor to get full history (up to ~500) so the rail / search see all user messages.
-  let all: typeof api.messages extends (a: string, b: number) => Promise<infer R> ? R extends { data: infer D } ? D : never : never = [] as never;
+interface InflightRead {
+  promise: Promise<void>;
+  startedAt: number;
+}
+
+const messageLoads = new Map<string, InflightRead>();
+
+/**
+ * One in-flight history load per session: simultaneous callers (boot's
+ * selectSession + Conversation mount + prefetch) share it. A caller whose
+ * `after` tick is newer than the flight's start (an event, a send, a resume)
+ * starts a fresh load instead of joining stale data — the existing sequence
+ * guard discards the older response.
+ */
+export function loadMessages(sessionID: string, opts: { after?: number } = {}): Promise<void> {
+  if (isDraftSession(sessionID)) return Promise.resolve(); // nothing exists server-side yet
+  const existing = messageLoads.get(sessionID);
+  if (existing && existing.startedAt >= (opts.after ?? 0)) return existing.promise;
+  const entry: InflightRead = { promise: Promise.resolve(), startedAt: nowTick() };
+  const promise = runLoadMessages(sessionID).finally(() => {
+    if (messageLoads.get(sessionID) === entry) messageLoads.delete(sessionID);
+  });
+  entry.promise = promise;
+  messageLoads.set(sessionID, entry);
+  return promise;
+}
+
+function markBackfillPending(sessionID: string, request: number | null): void {
+  const current = state.backfillPending[sessionID];
+  if (request === null) {
+    if (current === undefined) return;
+    const next = { ...state.backfillPending };
+    delete next[sessionID];
+    setState({ backfillPending: next });
+    return;
+  }
+  if (current === request) return;
+  setState({ backfillPending: { ...state.backfillPending, [sessionID]: request } });
+}
+
+function clearBackfillPending(sessionID: string, request: number): void {
+  if (state.backfillPending[sessionID] !== request) return;
+  const next = { ...state.backfillPending };
+  delete next[sessionID];
+  setState({ backfillPending: next });
+}
+
+async function runLoadMessages(sessionID: string) {
+  const request = beginLoadRequest(sessionID);
+  const prior = state.messageLoad[sessionID];
+  const loadedBefore = prior?.loaded === true;
+  if (!loadedBefore && prior?.status !== "loading") {
+    setState({ messageLoad: { ...state.messageLoad, [sessionID]: { status: "loading", loaded: false } } });
+  }
+  // Fetch up to 200 per page and follow cursor to get full history (up to ~500)
+  // so the rail / search see all user messages. Page 1 is the NEWEST page:
+  // publish it (and leave the loading gate) as soon as it lands, then backfill
+  // older pages into the transcript without replacing what is already shown.
+  let published = loadedBefore;
   let cursor: string | null | undefined = undefined;
   let pages = 0;
+  let total = 0;
+  // message.appended is emitted once per added message after the load
+  // settles, in chronological order — the same total/order master produced
+  // when it applied the full history in one batch (progressive pages still
+  // merge into state immediately for the UI).
+  const addedThisLoad: MessageInfo[] = [];
+  const onAdded = (m: MessageInfo) => {
+    addedThisLoad.push(m);
+  };
   try {
-    do {
-      const res: { data: MessageInfo[]; cursor?: { next?: string | null; previous?: string | null } } = cursor
-        ? await api.messagesWithCursor(sessionID, 200, cursor)
-        : await api.messages(sessionID, 200);
-      if (messageRequests.get(sessionID) !== request) return;
-      const chunk = res.data as MessageInfo[];
-      // api.messages returns desc order; accumulate then reverse once at end.
-      (all as MessageInfo[]).push(...chunk);
-      cursor = (res as { cursor?: { next?: string | null } }).cursor?.next;
-      pages++;
-      if (chunk.length < 200) break;
-    } while (cursor && pages < 5);
-  } catch (err) {
-    if ((all as MessageInfo[]).length === 0) {
-      console.warn("loadMessages failed:", err);
+    try {
+      const first: { data: MessageInfo[]; cursor?: { next?: string | null; previous?: string | null } } =
+        await api.messages(sessionID, 200);
+      if (!loadIsCurrent(sessionID, request)) return;
+      const firstChunk = first.data as MessageInfo[];
+      pages = 1;
+      total += firstChunk.length;
+      cursor = first.cursor?.next;
+      log("load", `messages ${sessionID}: newest page ${firstChunk.length}`);
+      // api.messages returns desc order; reverse the page to ascending. If a
+      // poll (a newer, smaller 50-message read) raced us, don't overwrite its
+      // fresher rows — add only what the transcript is missing.
+      if (messageRequests.get(sessionID) === request) {
+        applyFetchedMessages(sessionID, [...firstChunk].reverse(), { onAdded });
+      } else {
+        applyBackfilledMessages(sessionID, [...firstChunk].reverse(), { onAdded });
+      }
+      if (!loadIsCurrent(sessionID, request)) return;
+      published = true;
+      setState({
+        messageLoad: { ...state.messageLoad, [sessionID]: { status: "ready", loaded: true } },
+      });
+      if (cursor && pages < 5 && firstChunk.length === 200) {
+        markBackfillPending(sessionID, request);
+        try {
+          while (cursor && pages < 5 && firstChunk.length === 200) {
+            const res: { data: MessageInfo[]; cursor?: { next?: string | null; previous?: string | null } } =
+              await api.messagesWithCursor(sessionID, 200, cursor);
+            if (!loadIsCurrent(sessionID, request)) return;
+            const chunk = res.data as MessageInfo[];
+            pages++;
+            if (chunk.length === 0) break;
+            total += chunk.length;
+            cursor = res.cursor?.next;
+            // Older pages only ever fill in missing rows; never overwrite newer state.
+            applyBackfilledMessages(sessionID, [...chunk].reverse(), { onAdded });
+            if (!loadIsCurrent(sessionID, request)) return;
+            if (chunk.length < 200) break;
+          }
+        } finally {
+          clearBackfillPending(sessionID, request);
+        }
+      }
+    } catch (err) {
+      if (!loadIsCurrent(sessionID, request)) return;
+      if (!published) {
+        console.warn("loadMessages failed:", err);
+        setState({
+          messageLoad: {
+            ...state.messageLoad,
+            [sessionID]: { status: "error", loaded: false, error: err instanceof Error ? err.message : String(err) },
+          },
+        });
+      } else {
+        console.warn("loadMessages refresh failed:", err);
+      }
       return;
     }
-    console.warn("loadMessages partial failure, using", (all as MessageInfo[]).length, "messages:", err);
+    if (!loadIsCurrent(sessionID, request)) return;
+    log("load", `messages ${sessionID}: ${total} (${pages} pages)`);
+  } finally {
+    if (addedThisLoad.length > 0) {
+      addedThisLoad.sort(compareMessageTime);
+      for (const m of addedThisLoad) publishMessageAppended(sessionID, m);
+    }
   }
-  if (messageRequests.get(sessionID) !== request) return;
-  const history = [...(all as MessageInfo[])].reverse();
-  log("load", `messages ${sessionID}: ${history.length} (${pages} pages)`);
-  applyFetchedMessages(sessionID, history);
+}
+
+/** Retry a failed initial message load (shown by Conversation's error state). */
+export function retryMessages(sessionID: string): void {
+  if (isDraftSession(sessionID)) return;
+  setState({ messageLoad: { ...state.messageLoad, [sessionID]: { status: "loading", loaded: false } } });
+  void loadMessages(sessionID, { after: nowTick() });
 }
 
 // ---- live message helpers ----------------------------------------------
 
 const messageRequests = new Map<string, number>();
+const loadRequests = new Map<string, number>();
 
 function beginMessageRequest(sessionID: string): number {
   const request = (messageRequests.get(sessionID) ?? 0) + 1;
@@ -1233,8 +1441,35 @@ function beginMessageRequest(sessionID: string): number {
   return request;
 }
 
+/**
+ * Full-history loads have their own latest-wins sequence. A poll still bumps
+ * the shared `messageRequests` sequence (it is a newer read of the newest
+ * rows), but it must not cancel a full load's backfill of older pages —
+ * only a newer loadMessages does that.
+ */
+function beginLoadRequest(sessionID: string): number {
+  const request = beginMessageRequest(sessionID);
+  loadRequests.set(sessionID, request);
+  return request;
+}
+
+function loadIsCurrent(sessionID: string, request: number): boolean {
+  return loadRequests.get(sessionID) === request;
+}
+
 function isUnfinishedAssistant(message: MessageInfo | undefined): boolean {
   return message?.type === "assistant" && message.time.completed === undefined;
+}
+
+function publishMessageAppended(sessionID: string, m: MessageInfo) {
+  publishEvent("message.appended", {
+    sessionID,
+    payload: { sessionID, messageID: m.id, type: m.type },
+  });
+}
+
+function compareMessageTime(a: MessageInfo, b: MessageInfo): number {
+  return a.time.created - b.time.created || a.id.localeCompare(b.id);
 }
 
 // ---- per-pane live scoping ----------------------------------------------
@@ -1318,13 +1553,45 @@ function pruneLiveForPanes(panes: SplitPane[]): LiveAssistant[] {
 // execution.succeeded), so a hard refresh mid-stream loses the first half.
 // SSE is volatile with no replay. The only fix is client-side persistence:
 // every live mutation snapshots the session's projection to localStorage, and
-// a reload restores it before history seeding. Subsequent deltas append via
-// appendStreamDelta's overlap handling.
+// a reload restores it (with per-part delta provenance) before history
+// seeding. Subsequent deltas append exactly — duplicate event ids are
+// skipped, never guessed from text overlap.
 
 const LIVE_STORAGE_PREFIX = "webui.live.";
+/** Recent delta event ids retained per lane (covers the proxy recorder ring). */
+const STREAM_SEEN_MAX = 600;
 
 function liveStorageKey(sessionID: string): string {
   return `${LIVE_STORAGE_PREFIX}${sessionID}`;
+}
+
+function cloneLane(lane: LiveStreamLane): LiveStreamLane {
+  return { ...lane, seen: [...lane.seen] };
+}
+
+/** A part seeded from a stored snapshot (history/localStorage/old format). */
+function laneFromSnapshot(text: string, ended = false): LiveStreamLane {
+  return { seen: [], pos: 0, seed: text.length, ...(ended ? { ended: true } : {}) };
+}
+
+/**
+ * Apply one delta's provenance to a lane and return how many leading chars of
+ * `delta` are already represented by the seeded snapshot (to drop).
+ * Exact duplicate event ids are dropped whole; positional overlap only applies
+ * while replaying into a snapshot's un-attributed prefix.
+ */
+function advanceLane(lane: LiveStreamLane, deltaLength: number, eventId: string | undefined): number {
+  if (lane.ended) return deltaLength;
+  const id = eventId ?? "";
+  if (id && lane.seen.includes(id)) return deltaLength;
+  if (id) {
+    lane.seen.push(id);
+    if (lane.seen.length > STREAM_SEEN_MAX) lane.seen.splice(0, lane.seen.length - STREAM_SEEN_MAX);
+  }
+  const start = lane.pos;
+  lane.pos = start + deltaLength;
+  if (lane.seed > start) return Math.min(deltaLength, lane.seed - start);
+  return 0;
 }
 
 function persistLiveForSession(sessionID: string) {
@@ -1371,6 +1638,11 @@ function persistLiveForSession(sessionID: string) {
               },
             }
           : { type: p.type as "text" | "reasoning", ordinal: p.ordinal, text: p.text },
+      ),
+      streams: Object.fromEntries(
+        Object.entries(a.streams ?? {})
+          .filter(([key]) => a.content.some((p) => livePartKey(p) === key))
+          .map(([key, lane]) => [key, cloneLane(lane)]),
       ),
     }));
     localStorage.setItem(liveStorageKey(sessionID), JSON.stringify(serialized));
@@ -1467,6 +1739,37 @@ function tryRestoreLiveFromStorage(sessionID: string): boolean {
           content.push({ type: p.type as "text" | "reasoning", ordinal: p.ordinal as number, text: p.text as string });
         }
       }
+      const streams: Record<string, LiveStreamLane> = {};
+      const rawStreams =
+        entry.streams && typeof entry.streams === "object"
+          ? (entry.streams as Record<string, unknown>)
+          : null;
+      if (rawStreams) {
+        for (const [key, value] of Object.entries(rawStreams)) {
+          if (!value || typeof value !== "object") continue;
+          const v = value as Record<string, unknown>;
+          const seen = Array.isArray(v.seen)
+            ? (v.seen as unknown[]).filter((x): x is string => typeof x === "string")
+            : [];
+          streams[key] = {
+            seen: seen.slice(-STREAM_SEEN_MAX),
+            pos: typeof v.pos === "number" && Number.isFinite(v.pos) && v.pos >= 0 ? v.pos : 0,
+            seed: typeof v.seed === "number" && Number.isFinite(v.seed) && v.seed >= 0 ? v.seed : 0,
+            ...(v.ended === true ? { ended: true } : {}),
+          };
+        }
+      }
+      // Old snapshots without tracking metadata: treat their text as a seeded
+      // prefix and let replay deltas skip the already-present characters.
+      for (const part of content) {
+        const key = livePartKey(part);
+        if (streams[key]) continue;
+        if (part.type === "tool") {
+          streams[key] = laneFromSnapshot(part.tool.inputText, part.tool.status !== "streaming");
+        } else {
+          streams[key] = laneFromSnapshot(part.text);
+        }
+      }
       const base: LiveAssistant = {
         sessionID: entry.sessionID as string,
         id: entry.id as string,
@@ -1476,6 +1779,7 @@ function tryRestoreLiveFromStorage(sessionID: string): boolean {
         text: "",
         reasoning: "",
         tools,
+        streams,
         finish: entry.finish as string | undefined,
         cost: entry.cost as number | undefined,
         error: entry.error as StructuredError | undefined,
@@ -1537,10 +1841,17 @@ function persistedToolToLive(tool: ToolPart): LiveTool {
 
 function liveAssistantFromPersisted(sessionID: string, message: AssistantMessage): LiveAssistant {
   const ordinal = { text: 0, reasoning: 0 };
+  const streams: Record<string, LiveStreamLane> = {};
   const content = message.content.map((part): LiveContentPart => {
-    if (part.type === "tool") return { type: "tool", tool: persistedToolToLive(part) };
+    if (part.type === "tool") {
+      const tool = persistedToolToLive(part);
+      streams[`tool:${tool.id}`] = laneFromSnapshot(tool.inputText, tool.status !== "streaming");
+      return { type: "tool", tool };
+    }
     const currentOrdinal = ordinal[part.type]++;
-    return { type: part.type, ordinal: currentOrdinal, text: part.text };
+    const livePart: LiveContentPart = { type: part.type, ordinal: currentOrdinal, text: part.text };
+    streams[livePartKey(livePart)] = laneFromSnapshot(part.text);
+    return livePart;
   });
   const assistant: LiveAssistant = {
     sessionID,
@@ -1551,6 +1862,7 @@ function liveAssistantFromPersisted(sessionID: string, message: AssistantMessage
     text: "",
     reasoning: "",
     tools: new Map(),
+    streams,
     finish: message.finish,
     cost: message.cost,
     error: message.error,
@@ -1560,82 +1872,128 @@ function liveAssistantFromPersisted(sessionID: string, message: AssistantMessage
   return withLiveContent(assistant, content);
 }
 
-function mergeStreamText(base: string, current: string): string {
-  if (!base) return current;
-  if (!current) return base;
-  if (current.startsWith(base) || base.endsWith(current)) return current.length >= base.length ? current : base;
-  if (base.startsWith(current)) return base;
-  return `${base}${current}`;
+function livePartKey(part: LiveContentPart): string {
+  return part.type === "tool" ? `tool:${part.tool.id}` : `${part.type}:${part.ordinal}`;
 }
 
 /**
- * Append one streaming delta onto a buffered part, tolerating REPLAYED
- * deltas. Measured on engine 1.18.23 a FRESH /api/event subscription
- * receives only future events, so a page load's seeded parts normally meet
- * zero duplicates; this guard covers engines/modes that resend a tail on
- * (re)connect, where seenEventIDs cannot help across a reload. A chunk
- * already contained in the buffer's tail contributes nothing; a chunk
- * straddling the tail appends only its non-overlapping remainder.
- * Pathological overlaps self-heal at the next part boundary —
- * text/reasoning/input `.ended` events REPLACE the buffer authoritatively,
- * and the 2s poll re-merges the persisted snapshot over the live parts.
+ * Merge a persisted snapshot part with its live twin WITHOUT text guessing.
+ * Both are prefixes of the same stream: keep the longer one when it strictly
+ * extends the other; keep live provenance when the texts agree. A persisted
+ * longer prefix becomes a positional seed for replay deltas.
  */
-function appendStreamDelta(base: string, chunk: string): string {
-  if (!chunk) return base;
-  if (!base) return chunk;
-  if (base.endsWith(chunk)) return base;
-  const maxOverlap = Math.min(base.length, chunk.length - 1);
-  for (let k = maxOverlap; k > 0; k--) {
-    if (base.endsWith(chunk.slice(0, k))) return base + chunk.slice(k);
+function mergePersistedText(
+  persistedText: string,
+  currentText: string,
+  currentLane: LiveStreamLane,
+  ended: boolean,
+): { text: string; lane: LiveStreamLane } {
+  const finishLane = (lane: LiveStreamLane): LiveStreamLane =>
+    ended && !lane.ended ? { ...lane, ended: true } : lane;
+  if (currentText === persistedText || currentText.startsWith(persistedText)) {
+    return { text: currentText, lane: finishLane(cloneLane(currentLane)) };
   }
-  return base + chunk;
-}
-
-function livePartKey(part: LiveContentPart): string {
-  return part.type === "tool" ? `tool:${part.tool.id}` : `${part.type}:${part.ordinal}`;
+  if (persistedText.startsWith(currentText)) {
+    // Keep the live event cursor/ids: the longer persisted prefix only raises
+    // the seed length, so overlapping replay/next deltas skip what it already
+    // contains without resetting stream position or provenance.
+    const lane: LiveStreamLane = {
+      ...cloneLane(currentLane),
+      seed: Math.max(currentLane.seed, persistedText.length),
+      ...(ended && !currentLane.ended ? { ended: true } : currentLane.ended ? { ended: true } : {}),
+    };
+    return { text: persistedText, lane };
+  }
+  // Conflicting snapshots: keep the longer exact snapshot (never concatenate).
+  if (currentText.length >= persistedText.length) {
+    return { text: currentText, lane: finishLane(cloneLane(currentLane)) };
+  }
+  const lane: LiveStreamLane = {
+    ...cloneLane(currentLane),
+    seed: Math.max(currentLane.seed, persistedText.length),
+    ...(ended && !currentLane.ended ? { ended: true } : currentLane.ended ? { ended: true } : {}),
+  };
+  return { text: persistedText, lane };
 }
 
 function mergePersistedIntoLive(live: LiveAssistant, message: AssistantMessage): LiveAssistant {
   const persisted = liveAssistantFromPersisted(live.sessionID, message);
   if (live.content.length === 0) {
-    return { ...persisted, id: live.id, started: live.started, sessionID: live.sessionID };
+    return {
+      ...persisted,
+      id: live.id,
+      started: live.started,
+      sessionID: live.sessionID,
+      streams: { ...(live.streams ?? {}), ...(persisted.streams ?? {}) },
+    };
   }
 
+  const liveStreams = live.streams ?? {};
+  const persistedStreams = persisted.streams ?? {};
+  const streams: Record<string, LiveStreamLane> = {};
   const currentByKey = new Map(live.content.map((part) => [livePartKey(part), part]));
   const content = persisted.content.map((part) => {
-    const current = currentByKey.get(livePartKey(part));
-    if (!current) return part;
+    const key = livePartKey(part);
+    const current = currentByKey.get(key);
+    if (!current) {
+      const lane = persistedStreams[key];
+      if (lane) streams[key] = cloneLane(lane);
+      return part;
+    }
     if (part.type === "tool" && current.type === "tool") {
       const persistedTool = part.tool;
       const currentTool = current.tool;
+      const mergedStatus =
+        currentTool.status === "streaming" && persistedTool.status !== "streaming"
+          ? persistedTool.status
+          : currentTool.status;
+      const merged = mergePersistedText(
+        persistedTool.inputText,
+        currentTool.inputText,
+        liveStreams[key] ?? laneFromSnapshot(currentTool.inputText),
+        mergedStatus !== "streaming",
+      );
+      streams[key] = merged.lane;
       return {
         type: "tool" as const,
         tool: {
           ...persistedTool,
           ...currentTool,
-          inputText: mergeStreamText(persistedTool.inputText, currentTool.inputText),
+          inputText: merged.text,
           input: currentTool.input ?? persistedTool.input,
-          status:
-            currentTool.status === "streaming" && persistedTool.status !== "streaming"
-              ? persistedTool.status
-              : currentTool.status,
+          status: mergedStatus,
           content: currentTool.content ?? persistedTool.content,
           metadata: currentTool.metadata ?? persistedTool.metadata,
           error: currentTool.error ?? persistedTool.error,
           executed: currentTool.executed ?? persistedTool.executed,
           created: persistedTool.created ?? currentTool.created,
-          ran: currentTool.ran ?? persistedTool.ran,
-          completed: currentTool.completed ?? persistedTool.completed,
+          ran: persistedTool.ran ?? currentTool.ran,
+          completed: persistedTool.completed ?? currentTool.completed,
         },
       };
     }
     if (part.type !== "tool" && current.type !== "tool") {
-      return { ...part, text: mergeStreamText(part.text, current.text) };
+      const merged = mergePersistedText(
+        part.text,
+        current.text,
+        liveStreams[key] ?? laneFromSnapshot(current.text),
+        false,
+      );
+      streams[key] = merged.lane;
+      return { ...part, text: merged.text };
     }
+    const lane = liveStreams[key] ?? persistedStreams[key];
+    if (lane) streams[key] = cloneLane(lane);
     return part;
   });
   const persistedKeys = new Set(content.map(livePartKey));
-  content.push(...live.content.filter((part) => !persistedKeys.has(livePartKey(part))));
+  for (const part of live.content) {
+    const key = livePartKey(part);
+    if (persistedKeys.has(key)) continue;
+    content.push(part);
+    const lane = liveStreams[key];
+    if (lane) streams[key] = cloneLane(lane);
+  }
   return withLiveContent(
     {
       ...live,
@@ -1645,6 +2003,7 @@ function mergePersistedIntoLive(live: LiveAssistant, message: AssistantMessage):
       cost: live.cost ?? persisted.cost,
       error: live.error ?? persisted.error,
       completed: live.completed ?? persisted.completed,
+      streams,
     },
     content,
   );
@@ -1773,7 +2132,11 @@ function mergeFetchedMessages(sessionID: string, history: MessageInfo[]): Messag
   );
 }
 
-function applyFetchedMessages(sessionID: string, history: MessageInfo[]) {
+function applyFetchedMessages(
+  sessionID: string,
+  history: MessageInfo[],
+  opts: { onAdded?: (m: MessageInfo) => void } = {},
+) {
   hydrateLiveFromHistory(sessionID, history);
   const prevIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
   const merged = mergeFetchedMessages(sessionID, history);
@@ -1781,12 +2144,9 @@ function applyFetchedMessages(sessionID: string, history: MessageInfo[]) {
   // this session's transcript. Fires for a batch on session adopt (correct —
   // those messages did get appended) and once per new turn thereafter.
   for (const m of merged) {
-    if (!prevIDs.has(m.id)) {
-      publishEvent("message.appended", {
-        sessionID,
-        payload: { sessionID, messageID: m.id, type: m.type },
-      });
-    }
+    if (prevIDs.has(m.id)) continue;
+    if (opts.onAdded) opts.onAdded(m);
+    else publishMessageAppended(sessionID, m);
   }
   if (!isPaneSession(sessionID)) {
     // Background (unmounted) session: merge the transcript AND retire its
@@ -1884,6 +2244,35 @@ function applyFetchedMessages(sessionID: string, history: MessageInfo[]) {
   }
 }
 
+/**
+ * Merge older history pages (fetched after the newest page was published).
+ * Unlike applyFetchedMessages this NEVER touches live projections or retires
+ * anything: it only adds unseen older rows at the front, keeping the existing
+ * transcript (and what the reader sees) intact.
+ */
+function applyBackfilledMessages(
+  sessionID: string,
+  older: MessageInfo[],
+  opts: { onAdded?: (m: MessageInfo) => void } = {},
+) {
+  if (older.length === 0) return;
+  const existing = state.messages[sessionID] ?? [];
+  const byID = new Map(existing.map((m) => [m.id, m]));
+  const added: MessageInfo[] = [];
+  for (const m of older) {
+    if (byID.has(m.id)) continue;
+    byID.set(m.id, m);
+    added.push(m);
+  }
+  if (added.length === 0) return;
+  const next = [...byID.values()].sort(compareMessageTime);
+  setState({ messages: { ...state.messages, [sessionID]: next } });
+  for (const m of added) {
+    if (opts.onAdded) opts.onAdded(m);
+    else publishMessageAppended(sessionID, m);
+  }
+}
+
 function ensureLiveAssistant(sessionID: string, id: string, started = Date.now()): LiveAssistant {
   // Match session too: "pending" placeholders exist one PER session while two
   // panes stream simultaneously; real message ids are globally unique anyway.
@@ -1903,6 +2292,7 @@ function ensureLiveAssistant(sessionID: string, id: string, started = Date.now()
         text: "",
         reasoning: "",
         tools: new Map<string, LiveTool>(),
+        streams: {},
         started,
       };
   setState({
@@ -1955,26 +2345,73 @@ function ensureLiveContentPart(
   const existing = assistant.content.find((part) => part.type === type && part.ordinal === ordinal);
   if (existing) return existing;
   const part: LiveContentPart = { type, ordinal, text: "" };
-  patchLiveAssistant(assistantID, { content: [...assistant.content, part] });
+  const key = `${type}:${ordinal}`;
+  const streams = assistant.streams?.[key]
+    ? assistant.streams
+    : { ...(assistant.streams ?? {}), [key]: laneFromSnapshot("") };
+  patchLiveAssistant(assistantID, { content: [...assistant.content, part], streams });
   return part;
 }
 
-function patchLiveContentPart(
+/** Append one text/reasoning delta using exact event-id + seed-position dedupe. */
+function appendLiveContentDelta(
+  assistantID: string,
+  type: "text" | "reasoning",
+  ordinal: number,
+  delta: string,
+  eventId: string | undefined,
+) {
+  const assistant = state.live.find((m) => m.id === assistantID);
+  if (!assistant) return;
+  if (!delta) return;
+  const key = `${type}:${ordinal}`;
+  let currentText = "";
+  let found = false;
+  const currentContent = assistant.content.map((part) => {
+    if (part.type !== type || part.ordinal !== ordinal) return part;
+    found = true;
+    currentText = part.text;
+    return part;
+  });
+  const baseLane = assistant.streams?.[key] ?? laneFromSnapshot(currentText);
+  const lane = cloneLane(baseLane);
+  const skip = advanceLane(lane, delta.length, eventId);
+  const add = skip >= delta.length ? "" : delta.slice(skip);
+  const content: LiveContentPart[] = found
+    ? currentContent.map((part) =>
+        part.type === type && part.ordinal === ordinal ? { ...part, text: currentText + add } : part,
+      )
+    : [...assistant.content, { type, ordinal, text: add }];
+  patchLiveAssistant(assistantID, {
+    content,
+    streams: { ...(assistant.streams ?? {}), [key]: lane },
+  });
+}
+
+/** Authoritative `.ended` payload replaces the text and freezes further deltas. */
+function endLiveContentPart(
   assistantID: string,
   type: "text" | "reasoning",
   ordinal: number,
   text: string,
-  mode: "append" | "replace",
 ) {
   const assistant = state.live.find((m) => m.id === assistantID);
   if (!assistant) return;
-  const content = assistant.content.map((part) => {
-    if (part.type !== type || part.ordinal !== ordinal) return part;
-    // Append goes through the replay-safe merge: seeded parts (mid-run page
-    // load) and post-reconnect duplicate deltas must not double-append.
-    return { ...part, text: mode === "append" ? appendStreamDelta(part.text, text) : text };
+  const key = `${type}:${ordinal}`;
+  const base = assistant.streams?.[key];
+  const lane: LiveStreamLane = {
+    seen: base ? [...base.seen] : [],
+    pos: text.length,
+    seed: text.length,
+    ended: true,
+  };
+  const content = assistant.content.map((part) =>
+    part.type === type && part.ordinal === ordinal ? { ...part, text } : part,
+  );
+  patchLiveAssistant(assistantID, {
+    content,
+    streams: { ...(assistant.streams ?? {}), [key]: lane },
   });
-  patchLiveAssistant(assistantID, { content });
 }
 
 function ensureLiveTool(sessionID: string, assistantID: string, toolID: string, name?: string): LiveTool {
@@ -1988,13 +2425,23 @@ function ensureLiveTool(sessionID: string, assistantID: string, toolID: string, 
     status: "streaming",
     created: Date.now(),
   };
+  const key = `tool:${toolID}`;
+  const streams = assistant.streams?.[key]
+    ? assistant.streams
+    : { ...(assistant.streams ?? {}), [key]: laneFromSnapshot("") };
   patchLiveAssistant(assistantID, {
     content: [...assistant.content, { type: "tool", tool }],
+    streams,
   });
   return tool;
 }
 
-function patchLiveTool(assistantID: string, toolID: string, patch: Partial<LiveTool>) {
+function patchLiveTool(
+  assistantID: string,
+  toolID: string,
+  patch: Partial<LiveTool>,
+  extra: Partial<LiveAssistant> = {},
+) {
   const assistant = state.live.find((m) => m.id === assistantID);
   if (!assistant) return;
   const tool = assistant.tools.get(toolID);
@@ -2007,10 +2454,81 @@ function patchLiveTool(assistantID: string, toolID: string, patch: Partial<LiveT
   ) as Partial<LiveTool>;
   const updated = { ...tool, ...applied };
   patchLiveAssistant(assistantID, {
+    ...extra,
     content: assistant.content.map((part) =>
       part.type === "tool" && part.tool.id === toolID ? { type: "tool", tool: updated } : part,
     ),
   });
+}
+
+/** Append one tool-input delta with the same exact lane tracking as text. */
+function appendLiveToolDelta(
+  assistantID: string,
+  toolID: string,
+  delta: string,
+  eventId: string | undefined,
+) {
+  const assistant = state.live.find((m) => m.id === assistantID);
+  if (!assistant || !delta) return;
+  const tool = assistant.tools.get(toolID);
+  if (!tool) return;
+  const key = `tool:${toolID}`;
+  const baseLane = assistant.streams?.[key] ?? laneFromSnapshot(tool.inputText);
+  const lane = cloneLane(baseLane);
+  const skip = advanceLane(lane, delta.length, eventId);
+  const add = skip >= delta.length ? "" : delta.slice(skip);
+  patchLiveTool(
+    assistantID,
+    toolID,
+    { inputText: tool.inputText + add },
+    { streams: { ...(assistant.streams ?? {}), [key]: lane } },
+  );
+}
+
+/** Authoritative `tool.input.ended`: replace input text, parse, freeze lane. */
+function endLiveToolInput(assistantID: string, toolID: string, text: string, parsed: unknown) {
+  const assistant = state.live.find((m) => m.id === assistantID);
+  if (!assistant) return;
+  const tool = assistant.tools.get(toolID);
+  if (!tool) return;
+  const key = `tool:${toolID}`;
+  const base = assistant.streams?.[key];
+  const lane: LiveStreamLane = {
+    seen: base ? [...base.seen] : [],
+    pos: text.length,
+    seed: text.length,
+    ended: true,
+  };
+  patchLiveTool(
+    assistantID,
+    toolID,
+    {
+      input: parsed,
+      inputText: text,
+      status: tool.status === "streaming" ? "running" : tool.status,
+    },
+    { streams: { ...(assistant.streams ?? {}), [key]: lane } },
+  );
+}
+
+/** `tool.called` carrying the complete parsed input: authoritative, freeze lane. */
+function setLiveToolCalledInput(assistantID: string, toolID: string, input: unknown, inputText: string, extraPatch: Partial<LiveTool> = {}) {
+  const assistant = state.live.find((m) => m.id === assistantID);
+  if (!assistant) return;
+  const key = `tool:${toolID}`;
+  const base = assistant.streams?.[key];
+  const lane: LiveStreamLane = {
+    seen: base ? [...base.seen] : [],
+    pos: inputText.length,
+    seed: inputText.length,
+    ended: true,
+  };
+  patchLiveTool(
+    assistantID,
+    toolID,
+    { input, inputText, ...extraPatch },
+    { streams: { ...(assistant.streams ?? {}), [key]: lane } },
+  );
 }
 
 /**
@@ -2094,11 +2612,34 @@ function adoptPendingAssistant(sessionID: string, id: string, patch: Pick<LiveAs
 
 // ---- authoritative session detail & model pinning -----------------------
 
-export async function loadSessionDetail(sessionID: string) {
+const detailRequests = new Map<string, number>();
+
+const detailLoads = new Map<string, InflightRead>();
+
+/** One in-flight detail fetch per session; `after` asks for a post-event refresh. */
+export function loadSessionDetail(
+  sessionID: string,
+  opts: { after?: number; fresh?: boolean } = {},
+): Promise<void> {
   // The draft has no server-side session; fetching would just 404-log.
-  if (isDraftSession(sessionID)) return;
+  if (isDraftSession(sessionID)) return Promise.resolve();
+  const existing = detailLoads.get(sessionID);
+  if (!opts.fresh && existing && existing.startedAt >= (opts.after ?? 0)) return existing.promise;
+  const entry: InflightRead = { promise: Promise.resolve(), startedAt: nowTick() };
+  const promise = runLoadSessionDetail(sessionID).finally(() => {
+    if (detailLoads.get(sessionID) === entry) detailLoads.delete(sessionID);
+  });
+  entry.promise = promise;
+  detailLoads.set(sessionID, entry);
+  return promise;
+}
+
+async function runLoadSessionDetail(sessionID: string) {
+  const request = (detailRequests.get(sessionID) ?? 0) + 1;
+  detailRequests.set(sessionID, request);
   try {
     const res = await api.getSession(sessionID);
+    if (detailRequests.get(sessionID) !== request) return;
     const detail = res.data;
     // First-sight adoption only: if a revert event or local action already
     // set/cleared the marker, a fetched detail (whose snapshot may predate
@@ -2113,6 +2654,7 @@ export async function loadSessionDetail(sessionID: string) {
       ...(markers !== state.revertMarkers ? { revertMarkers: markers } : {}),
     });
   } catch (err) {
+    if (detailRequests.get(sessionID) !== request) return;
     console.warn("loadSessionDetail failed:", err);
   }
 }
@@ -2195,7 +2737,7 @@ async function ensureSessionModel(sessionID: string) {
 // ---- settle live messages after execution finishes ----------------------
 
 async function settleLiveMessages(sessionID: string) {
-  await loadMessages(sessionID);
+  await loadMessages(sessionID, { after: nowTick() });
   const liveIDs = liveForSession(sessionID)
     .filter((m) => m.id !== "pending")
     .map((m) => m.id);
@@ -2204,7 +2746,7 @@ async function settleLiveMessages(sessionID: string) {
   const missing = liveIDs.filter((id) => !history.some((h) => h.id === id));
   if (missing.length > 0) {
     // The write may have lagged the finish event; retry once shortly after.
-    setTimeout(() => void loadMessages(sessionID), 1500);
+    setTimeout(() => void loadMessages(sessionID, { after: nowTick() }), 1500);
   }
 }
 
@@ -2372,7 +2914,15 @@ export function handleEvent(event: V2Event) {
   // already-live) — two sessions interleave on one SSE stream, so a reconnect
   // replay must not double-append either pane's text deltas.
   const shouldTrackForReplay = eventSessionID ? shouldTrackLive(eventSessionID) || isPaneSession(eventSessionID) : false;
-  if (event.id && eventSessionID && shouldTrackForReplay && seenEventIDs.has(event.id)) return;
+  // Stream deltas are deduped by their per-part lane (exact event ids +
+  // seeded-position), not dropped globally: a lane re-seeded from a stored
+  // snapshot still needs every delta to keep its character position aligned
+  // even when the event id was globally seen before the seed.
+  const isStreamDelta =
+    type === "session.text.delta" ||
+    type === "session.reasoning.delta" ||
+    type === "session.tool.input.delta";
+  if (event.id && eventSessionID && shouldTrackForReplay && seenEventIDs.has(event.id) && !isStreamDelta) return;
   if (event.id && eventSessionID && shouldTrackForReplay) {
     // Bounded: replay protection only matters for RECENT events; a long-lived
     // tab must not grow this set without limit. Cleared wholesale (reconnect
@@ -2412,9 +2962,9 @@ export function handleEvent(event: V2Event) {
     case "session.usage.updated":
       debouncedRefreshSessions();
       if (eventSessionID && (state.messages[eventSessionID]?.length ?? 0) > 0) {
-        void loadMessages(eventSessionID);
+        void loadMessages(eventSessionID, { after: nowTick() });
       }
-      if (type !== "session.usage.updated") void loadSessionDetail(data.sessionID);
+      if (type !== "session.usage.updated") void loadSessionDetail(data.sessionID, { after: nowTick() });
       break;
 
     case "session.revert.staged": {
@@ -2425,9 +2975,9 @@ export function handleEvent(event: V2Event) {
       if (eventSessionID && staged) setRevertMarker(eventSessionID, staged);
       debouncedRefreshSessions();
       if (eventSessionID && (state.messages[eventSessionID]?.length ?? 0) > 0) {
-        void loadMessages(eventSessionID);
+        void loadMessages(eventSessionID, { after: nowTick() });
       }
-      if (eventSessionID) void loadSessionDetail(data.sessionID);
+      if (eventSessionID) void loadSessionDetail(data.sessionID, { after: nowTick() });
       break;
     }
 
@@ -2456,8 +3006,8 @@ export function handleEvent(event: V2Event) {
       }
       debouncedRefreshSessions();
       if (eventSessionID) {
-        void loadMessages(eventSessionID);
-        void loadSessionDetail(eventSessionID);
+        void loadMessages(eventSessionID, { after: nowTick() });
+        void loadSessionDetail(eventSessionID, { after: nowTick() });
       }
       break;
     }
@@ -2466,15 +3016,15 @@ export function handleEvent(event: V2Event) {
       if (eventSessionID) setRevertMarker(eventSessionID, null);
       debouncedRefreshSessions();
       if (eventSessionID && (state.messages[eventSessionID]?.length ?? 0) > 0) {
-        void loadMessages(eventSessionID);
+        void loadMessages(eventSessionID, { after: nowTick() });
       }
-      if (eventSessionID) void loadSessionDetail(data.sessionID);
+      if (eventSessionID) void loadSessionDetail(data.sessionID, { after: nowTick() });
       break;
 
     case "session.agent.selected":
     case "session.model.selected":
       debouncedRefreshSessions();
-      void loadSessionDetail(data.sessionID);
+      void loadSessionDetail(data.sessionID, { after: nowTick() });
       break;
 
     case "session.inbox.enqueued": {
@@ -2687,13 +3237,13 @@ export function handleEvent(event: V2Event) {
     case "session.text.delta":
       if (forLive(data.sessionID) && data.assistantMessageID) {
         ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0);
-        patchLiveContentPart(data.assistantMessageID, "text", data.ordinal ?? 0, data.delta ?? "", "append");
+        appendLiveContentDelta(data.assistantMessageID, "text", data.ordinal ?? 0, data.delta ?? "", event.id);
       }
       break;
     case "session.text.ended":
       if (forLive(data.sessionID) && data.assistantMessageID) {
         ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0);
-        patchLiveContentPart(data.assistantMessageID, "text", data.ordinal ?? 0, data.text ?? "", "replace");
+        endLiveContentPart(data.assistantMessageID, "text", data.ordinal ?? 0, data.text ?? "");
       }
       break;
 
@@ -2706,13 +3256,13 @@ export function handleEvent(event: V2Event) {
     case "session.reasoning.delta":
       if (forLive(data.sessionID) && data.assistantMessageID) {
         ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0);
-        patchLiveContentPart(data.assistantMessageID, "reasoning", data.ordinal ?? 0, data.delta ?? "", "append");
+        appendLiveContentDelta(data.assistantMessageID, "reasoning", data.ordinal ?? 0, data.delta ?? "", event.id);
       }
       break;
     case "session.reasoning.ended":
       if (forLive(data.sessionID) && data.assistantMessageID) {
         ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0);
-        patchLiveContentPart(data.assistantMessageID, "reasoning", data.ordinal ?? 0, data.text ?? "", "replace");
+        endLiveContentPart(data.assistantMessageID, "reasoning", data.ordinal ?? 0, data.text ?? "");
       }
       break;
 
@@ -2725,28 +3275,19 @@ export function handleEvent(event: V2Event) {
     case "session.tool.input.delta":
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
         ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
-        const tool = state.live.find((m) => m.id === data.assistantMessageID)?.tools.get(data.id);
-        patchLiveTool(data.assistantMessageID, data.id, {
-          // Replay-safe append (see appendStreamDelta): seeded tools from a
-          // mid-run page load must not double-accumulate replayed JSON.
-          inputText: appendStreamDelta(tool?.inputText ?? "", data.delta ?? ""),
-        });
+        appendLiveToolDelta(data.assistantMessageID, data.id, data.delta ?? "", event.id);
       }
       break;
     case "session.tool.input.ended":
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
-        const tool = ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
+        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
         let parsed: unknown;
         try {
           parsed = JSON.parse(data.text ?? "");
         } catch {
           parsed = data.text;
         }
-        patchLiveTool(data.assistantMessageID, data.id, {
-          input: parsed,
-          inputText: data.text ?? "",
-          status: tool.status === "streaming" ? "running" : tool.status,
-        });
+        endLiveToolInput(data.assistantMessageID, data.id, data.text ?? "", parsed);
       }
       break;
     case "session.tool.called":
@@ -2763,13 +3304,25 @@ export function handleEvent(event: V2Event) {
       });
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
         const tool = ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
-        patchLiveTool(data.assistantMessageID, data.id, {
-          input: data.input,
-          inputText: data.input === undefined ? tool.inputText : JSON.stringify(data.input),
+        const extraPatch: Partial<LiveTool> = {
           status: tool.status === "streaming" ? "running" : tool.status,
           executed: data.executed,
           ran: event.created,
-        });
+        };
+        if (data.input !== undefined) {
+          setLiveToolCalledInput(
+            data.assistantMessageID,
+            data.id,
+            data.input,
+            JSON.stringify(data.input),
+            extraPatch,
+          );
+        } else {
+          patchLiveTool(data.assistantMessageID, data.id, {
+            ...extraPatch,
+            inputText: tool.inputText,
+          });
+        }
       }
       break;
     case "session.tool.progress":
@@ -2913,20 +3466,20 @@ export function handleEvent(event: V2Event) {
     // so the running block appears instantly and output "streams" via poll.
     case "session.shell.started":
     case "session.shell.ended":
-      if (eventSessionID) void loadMessages(eventSessionID);
+      if (eventSessionID) void loadMessages(eventSessionID, { after: nowTick() });
       break;
     case "session.compaction.started":
     case "session.compaction.ended":
     case "session.compaction.failed":
       if (eventSessionID) {
-        void loadMessages(eventSessionID);
-        void loadSessionDetail(eventSessionID);
+        void loadMessages(eventSessionID, { after: nowTick() });
+        void loadSessionDetail(eventSessionID, { after: nowTick() });
       }
       break;
 
     default:
       if (type.startsWith("form.") || type.startsWith("question.") || type === "session.skill.activated") {
-        void refreshQueues();
+        void refreshQueues({ after: nowTick() });
       }
       break;
   }
@@ -2939,15 +3492,25 @@ export function handleEvent(event: V2Event) {
 // or reconnected mid-run missed everything before that moment (the "stream
 // starts seconds late" bug). The proxy records session events for us; pull
 // the ones we have not seen and feed them through the normal event path:
-// seenEventIDs drops anything already processed, appendStreamDelta makes the
-// appends overlap-safe, and out-of-order delivery cannot garble text because
-// replayed events are always OLDER than everything processed after the
-// reconnect point (SSE + replay are both in-order per session).
+// seenEventIDs drops already-processed non-delta events; delta events go
+// through exact per-part lane tracking (event ids + seeded-prefix position),
+// so replaying an overlap is a no-op and repeated characters cannot be
+// mistaken for duplicates.
 
 const lastReplayID = new Map<string, string>();
+const replayReads = new Map<string, CoalescedRead>();
 
-export async function fetchReplay(sessionID: string) {
-  if (!sessionID || isDraftSession(sessionID)) return;
+export function fetchReplay(sessionID: string, opts: { after?: number } = {}): Promise<void> {
+  if (!sessionID || isDraftSession(sessionID)) return Promise.resolve();
+  let reader = replayReads.get(sessionID);
+  if (!reader) {
+    reader = new CoalescedRead(() => doFetchReplay(sessionID));
+    replayReads.set(sessionID, reader);
+  }
+  return reader.call(opts.after ?? 0);
+}
+
+async function doFetchReplay(sessionID: string) {
   noteLogHead(sessionID); // dormant v2 cursor tracking — see note at the map
   try {
     const res = await api.webuiReplay(sessionID, lastReplayID.get(sessionID));
@@ -3168,6 +3731,106 @@ function enqueueEvent(event: V2Event) {
   }, 16);
 }
 
+const HEALTH_RECHECK_MS = 5_000;
+let healthProbeSeq = 0;
+let connectionListenersInstalled = false;
+let lastResumeAt = 0;
+
+/**
+ * Page return (visible tab, bfcache restore, online): reconnect the stream
+ * and refetch every mounted pane, the session list, the queues and replay at
+ * once in parallel; repeated return signals inside 1s collapse into one.
+ */
+export function resumeConnection(): void {
+  const now = Date.now();
+  if (now - lastResumeAt < 1_000) return;
+  lastResumeAt = now;
+  // Do not tear down a still-open stream that received bytes in the last
+  // 16 s; a closed/dead socket (or one silent for >=16 s / never connected)
+  // reconnects (or wakes the backoff wait) as before.
+  if (!state.connected || !(sseByteAgeMs() < 16_000)) reconnectEventsNow();
+  void verifyUnconfirmedSends();
+  void refreshSessions();
+  void refreshQueues();
+  const paneSessions = new Set<string>();
+  for (const pane of state.panes) {
+    if (pane.sessionID && !isDraftSession(pane.sessionID)) paneSessions.add(pane.sessionID);
+  }
+  if (state.currentSessionID && !isDraftSession(state.currentSessionID)) paneSessions.add(state.currentSessionID);
+  for (const sid of paneSessions) void loadMessages(sid, { after: nowTick() });
+  for (const sid of replayTargets()) void fetchReplay(sid);
+}
+
+function connectionDown(): boolean {
+  return !state.serviceOK || !state.connected || state.streamFailed;
+}
+
+/**
+ * One health probe. Results are latest-wins: a probe started before a stream
+ * opened (or before a newer probe) must not resurrect stale failure state.
+ */
+async function probeService(): Promise<boolean> {
+  const seq = ++healthProbeSeq;
+  try {
+    const h = await api.health();
+    if (seq !== healthProbeSeq) return h.ok;
+    if (h.ok) {
+      const wasDown = !state.serviceOK;
+      setState({ serviceOK: true });
+      if (wasDown) {
+        void refreshSessions();
+        void refreshQueues();
+        for (const sid of watchedSessionIDs()) {
+          if (isDraftSession(sid)) continue;
+          void loadSessionDetail(sid, { after: nowTick() });
+          void loadMessages(sid, { after: nowTick() });
+          void fetchReplay(sid);
+        }
+      }
+      if (!state.connected) reconnectEventsNow();
+    } else {
+      setState({ serviceOK: false });
+    }
+    return h.ok;
+  } catch {
+    if (seq === healthProbeSeq) setState({ serviceOK: false });
+    return false;
+  }
+}
+
+/** Manual retry from the reconnect strip (and programmatic nudge). */
+export function retryConnection(): void {
+  void probeService();
+  void verifyUnconfirmedSends();
+  reconnectEventsNow({ force: true });
+}
+
+function installConnectionListeners(): void {
+  if (connectionListenersInstalled || typeof window === "undefined") return;
+  connectionListenersInstalled = true;
+  const wake = () => {
+    if (!connectionDown()) return;
+    void probeService();
+  };
+  window.addEventListener("online", () => {
+    if (document.hidden) return;
+    resumeConnection();
+    wake();
+  });
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
+      resumeConnection();
+      wake();
+    });
+  }
+  window.addEventListener("pageshow", (event) => {
+    if (!(event as PageTransitionEvent).persisted || document.hidden) return;
+    resumeConnection();
+    wake();
+  });
+}
+
 export function startStore() {
   if (started) return;
   started = true;
@@ -3203,25 +3866,42 @@ export function startStore() {
   // Product notices (announcements + release notes) from the hub, once at boot.
   // Fail-open and silent: nothing renders when the hub is unreachable.
   void checkNotices();
-  void api
-    .health()
-    .then((h) => setState({ serviceOK: h.ok }))
-    .catch(() => setState({ serviceOK: false }));
+  installConnectionListeners();
+  void probeService();
   void connectEvents((env) => enqueueEvent(env.data), {
     onOpen: () => {
-      setState({ connected: true });
+      setState({ connected: true, streamFailed: false });
+      // The SSE route is served by the proxy even while the engine is down:
+      // an open stream proves the stream recovered, not the service. If the
+      // service is marked down, confirm with a probe (success clears it).
+      if (!state.serviceOK) void probeService();
+      void verifyUnconfirmedSends();
+      // Retry pending draft-session cleanups through the same verified
+      // two-read rule (never an unchecked delete on reconnect).
+      for (const sid of draftCleanups.keys()) void checkDraftSessionCleanup(sid);
       void refreshSessions();
       void refreshQueues();
-      // (Re)connected: pull anything the dead window swallowed. The engine
-      // does not replay a fresh subscription for us — the proxy recorder
-      // does, and `since=<lastReplayID>` trims each pull to genuinely unseen
-      // events, so a no-loss reconnect costs one near-empty request per
-      // target. (A gap-based skip was tried and reverted: a 20s stall
-      // "ends" a moment before its reconnect, so gap math read it as a
-      // harmless blip and skipped exactly the pulls that mattered.)
+      // Always pull replay after open: events can land between a resume's
+      // replay read and the new stream actually opening, and skipping here
+      // (the old 2 s resume rule) lost everything in that window until the
+      // poll. `since=<lastReplayID>` trims each pull to genuinely unseen
+      // events, so this costs one near-empty request per target on reconnect.
       for (const sid of replayTargets()) void fetchReplay(sid);
     },
-  }).then(() => setState({ connected: false }));
+    onClose: () => {
+      const wasConnected = state.connected;
+      setState({ connected: false });
+      if (wasConnected) {
+        // Drop seen while up: a probe + immediate reconnect decide whether
+        // this is a real outage; a drop that heals shows nothing.
+        void probeService();
+      } else {
+        // A reconnect attempt failed while already down: confirmed failure.
+        setState({ streamFailed: true });
+        void probeService();
+      }
+    },
+  }).catch(() => setState({ connected: false, streamFailed: true }));
   startPolling();
 }
 
@@ -3278,6 +3958,15 @@ function startPolling() {
     minInterval: 10_000,
     intervals: { live: 10_000, idle: 20_000, hidden: 60_000 },
     run: () => refreshSessions(),
+  });
+  // Connection recheck: only probes while service/stream is actually down;
+  // a healthy connection costs one boolean check, no request.
+  registerPoller({
+    name: "health",
+    minInterval: HEALTH_RECHECK_MS,
+    intervals: { live: HEALTH_RECHECK_MS, idle: HEALTH_RECHECK_MS, hidden: HEALTH_RECHECK_MS },
+    whenHidden: true,
+    run: () => (connectionDown() ? probeService() : undefined),
   });
 }
 
@@ -3932,7 +4621,7 @@ export async function refreshWorktrees() {
  */
 export async function moveSessionToDirectory(sessionID: string, directory: string) {
   await api.moveSession(sessionID, directory);
-  await loadSessionDetail(sessionID);
+  await loadSessionDetail(sessionID, { after: nowTick() });
   await refreshSessions();
 }
 
@@ -4000,7 +4689,7 @@ export async function updateSessionPermissionRules(
   permissions: PermissionRuleset,
 ) {
   await api.sessionPermissionRules(sessionID, permissions);
-  await loadSessionDetail(sessionID);
+  await loadSessionDetail(sessionID, { after: nowTick() });
 }
 
 /** P4 — the project's saved ("always allow") permissions. */
@@ -4675,7 +5364,8 @@ export async function sendPromptTo(
     return;
   }
   commitRevertOptimistically(sessionID);
-  appendOptimisticUserMessage(sessionID, text, files);
+  const beforeIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
+  const optimisticID = appendOptimisticUserMessage(sessionID, text, files);
   markPending(sessionID);
   try {
     if (files && files.length > 0) await api.promptWithFiles(sessionID, text, files, delivery);
@@ -4694,7 +5384,12 @@ export async function sendPromptTo(
     }
   } catch (err) {
     clearPending(sessionID);
-    recordSendError(sessionID, err);
+    removeOptimisticUserMessage(sessionID, optimisticID);
+    recordSendFailure(sessionID, text, err, {
+      beforeIDs,
+      beforeInboxIDs: knownInboxBaseline(sessionID),
+      kind: "prompt",
+    });
     throw err;
   }
 }
@@ -4762,6 +5457,7 @@ async function admitWhileBusy(
   files?: PromptFile[],
 ) {
   const key = `pend_${Date.now().toString(36)}_${++pendingSendSeq}`;
+  const beforeIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
   pushPendingSend(sessionID, {
     key,
     text,
@@ -4796,7 +5492,11 @@ async function admitWhileBusy(
     // with the admitted item by text on the next poll tick.
   } catch (err) {
     removePendingSend(sessionID, key);
-    recordSendError(sessionID, err);
+    recordSendFailure(sessionID, text, err, {
+      beforeIDs,
+      beforeInboxIDs: knownInboxBaseline(sessionID),
+      kind: "prompt",
+    });
     throw err;
   }
 }
@@ -4856,6 +5556,7 @@ function samePendingList(a: PendingSend[], b: PendingSend[]): boolean {
 // Exported for scripts/uitest/* regression harnesses (store-replay style).
 export async function reconcileInbox(sessionID: string, history?: MessageInfo[]) {
   const res = await api.inboxList(sessionID);
+  lastInboxIDs.set(sessionID, inboxIDsOf(res.data));
   const server = res.data.filter((i) => i.type === "user");
   const serverIDs = new Set(server.map((i) => i.id));
   const before = state.pending[sessionID] ?? [];
@@ -4987,38 +5688,55 @@ function assertRealTarget(sid: string | null | undefined): sid is string {
   return true;
 }
 
-export async function sendCommand(name: string, args?: string) {
-  const sid = state.currentSessionID;
+export async function sendCommand(name: string, args?: string, targetSessionID?: string) {
+  const sid = targetSessionID ?? state.currentSessionID;
   if (!sid) return;
   assertRealTarget(sid);
   log("send", `command ${sid}: /${name} ${args ?? ""}`.trim());
   await ensureSessionModel(sid);
   commitRevertOptimistically(sid);
-  appendOptimisticUserMessage(sid, args ? `/${name} ${args}` : `/${name}`);
+  const sentText = args ? `/${name} ${args}` : `/${name}`;
+  const beforeIDs = new Set((state.messages[sid] ?? []).map((m) => m.id));
+  const optimisticID = appendOptimisticUserMessage(sid, sentText);
   markPending(sid);
   try {
     await api.runCommand(sid, name, args);
   } catch (err) {
     clearPending(sid);
-    recordSendError(sid, err);
+    removeOptimisticUserMessage(sid, optimisticID);
+    recordSendFailure(sid, sentText, err, {
+      beforeIDs,
+      beforeInboxIDs: knownInboxBaseline(sid),
+      kind: "command",
+      commandName: name,
+      commandArgs: args ?? "",
+    });
     throw err;
   }
 }
 
-export async function sendShell(command: string) {
-  const sid = state.currentSessionID;
+export async function sendShell(command: string, targetSessionID?: string) {
+  const sid = targetSessionID ?? state.currentSessionID;
   if (!sid) return;
   assertRealTarget(sid);
   log("send", `shell ${sid}: !${command.slice(0, 60)}`);
   await ensureSessionModel(sid);
   commitRevertOptimistically(sid);
-  appendOptimisticUserMessage(sid, `!${command}`);
+  const sentText = `!${command}`;
+  const beforeIDs = new Set((state.messages[sid] ?? []).map((m) => m.id));
+  const optimisticID = appendOptimisticUserMessage(sid, sentText);
   markPending(sid);
   try {
     await api.sessionShell(sid, command);
   } catch (err) {
     clearPending(sid);
-    recordSendError(sid, err);
+    removeOptimisticUserMessage(sid, optimisticID);
+    recordSendFailure(sid, sentText, err, {
+      beforeIDs,
+      beforeInboxIDs: knownInboxBaseline(sid),
+      kind: "shell",
+      shellCommand: command,
+    });
     throw err;
   }
 }
@@ -5153,9 +5871,10 @@ async function drainQueuedPending(sessionID: string) {
   }
 }
 
-function appendOptimisticUserMessage(sid: string, text: string, files?: PromptFile[]) {
+function appendOptimisticUserMessage(sid: string, text: string, files?: PromptFile[]): string {
+  const id = `msg_local_${Date.now()}`;
   const optimistic: MessageInfo = {
-    id: `msg_local_${Date.now()}`,
+    id,
     type: "user",
     text,
     time: { created: Date.now() },
@@ -5163,6 +5882,15 @@ function appendOptimisticUserMessage(sid: string, text: string, files?: PromptFi
   };
   setState({
     messages: { ...state.messages, [sid]: [...(state.messages[sid] ?? []), optimistic] },
+  });
+  return id;
+}
+
+function removeOptimisticUserMessage(sid: string, id: string) {
+  const list = state.messages[sid];
+  if (!list?.some((m) => m.id === id)) return;
+  setState({
+    messages: { ...state.messages, [sid]: list.filter((m) => m.id !== id) },
   });
 }
 
@@ -5183,23 +5911,392 @@ function clearPending(sid: string) {
   setState({ queued: { ...state.queued, [sid]: false } });
 }
 
-function recordSendError(sessionID: string, err: unknown) {
+function structuredSendError(err: unknown): StructuredError {
   const message = err instanceof Error ? err.message : String(err);
   let detail: unknown;
   if (err && typeof err === "object" && "payload" in (err as Record<string, unknown>)) {
     detail = (err as { payload?: unknown }).payload;
   }
-  const error: StructuredError =
-    detail && typeof detail === "object" && "message" in (detail as Record<string, unknown>)
-      ? {
-          type: String((detail as { name?: unknown }).name ?? "error"),
-          message: String((detail as { message?: unknown }).message ?? message),
-        }
-      : { type: "request-failed", message };
+  return detail && typeof detail === "object" && "message" in (detail as Record<string, unknown>)
+    ? {
+        type: String((detail as { name?: unknown }).name ?? "error"),
+        message: String((detail as { message?: unknown }).message ?? message),
+      }
+    : { type: "request-failed", message };
+}
+
+function recordSendError(sessionID: string, err: unknown) {
+  const error = structuredSendError(err);
   console.warn("send failed:", error.type, error.message);
   setState({
     sendErrors: { ...state.sendErrors, [sessionID]: error },
   });
+}
+
+type SendCheckKind = "prompt" | "shell" | "command";
+
+interface UnconfirmedSend {
+  sessionID: string;
+  uiSessionID: string;
+  kind: SendCheckKind;
+  text: string;
+  /** Unprefixed command for shell sends. */
+  shellCommand?: string;
+  /** Engine command name/args for expanded-command matching. */
+  commandName?: string;
+  commandArgs?: string;
+  beforeIDs: Set<string>;
+  beforeInboxIDs: Set<string>;
+  failedAt: number;
+  baseType: string;
+  baseMessage: string;
+}
+
+const SEND_RECHECK_MS = 10_000;
+const SEND_RECHECK_INTERVAL_MS = 1_000;
+const DRAFT_DELETE_RECHECK_MS = 5_000;
+
+const unconfirmedSends: UnconfirmedSend[] = [];
+let verifyUnconfirmedInFlight = false;
+let verifyTimer: ReturnType<typeof setTimeout> | null = null;
+/** Last known inbox item ids per session (baseline for "new inbox item" matches). */
+const lastInboxIDs = new Map<string, Set<string>>();
+
+interface SessionProbe {
+  ok: boolean;
+  gone?: boolean;
+  messages: MessageInfo[];
+  inbox: InboxInfo[];
+  active: boolean;
+}
+
+/**
+ * A successful read after a failure: transcript page, inbox, and whether the
+ * engine reports the session active. Any failed leg makes the whole read
+ * inconclusive (we never delete on a partial/error read).
+ */
+async function probeSessionState(sessionID: string): Promise<SessionProbe> {
+  try {
+    const [msgs, inbox, active] = await Promise.all([
+      api.messages(sessionID, 100),
+      api.inboxList(sessionID),
+      api.activeSessions(),
+    ]);
+    const activeMap = (active as { data?: Record<string, unknown> } | undefined)?.data ?? {};
+    return {
+      ok: true,
+      messages: msgs.data ?? [],
+      inbox: inbox.data ?? [],
+      active: Object.prototype.hasOwnProperty.call(activeMap, sessionID),
+    };
+  } catch (err) {
+    const status = (err as { status?: number } | null)?.status;
+    return { ok: false, gone: status === 404, messages: [], inbox: [], active: false };
+  }
+}
+
+function inboxIDsOf(items: InboxInfo[]): Set<string> {
+  return new Set(items.map((i) => i.id).filter(Boolean));
+}
+
+function knownInboxBaseline(sessionID: string): Set<string> {
+  const ids = new Set(lastInboxIDs.get(sessionID) ?? []);
+  for (const row of state.pending[sessionID] ?? []) {
+    if (row.inboxID) ids.add(row.inboxID);
+  }
+  return ids;
+}
+
+function matchesSendDelivery(check: UnconfirmedSend, probe: SessionProbe): "yes" | "ambiguous" | "no" {
+  const newMessages = probe.messages.filter(
+    (m) => !check.beforeIDs.has(m.id) && !m.id.startsWith("msg_local_"),
+  );
+  if (check.kind === "shell") {
+    const cmd = check.shellCommand ?? check.text.replace(/^!/, "");
+    const hit = newMessages.some(
+      (m) =>
+        m.type === "shell" &&
+        (m.command === cmd || m.command === check.text || `!${m.command}` === check.text),
+    );
+    return hit ? "yes" : "no";
+  }
+  const newUserMessages = newMessages.filter((m) => m.type === "user");
+  if (check.kind === "command") {
+    const args = (check.commandArgs ?? "").trim();
+    const exact = newUserMessages.some(
+      (m) =>
+        m.text === check.text ||
+        (args.length > 0 && m.text === `${check.commandName ?? ""} ${args}`.trim()) ||
+        (!args && check.commandName !== undefined && m.text === `/${check.commandName}`),
+    );
+    if (exact) return "yes";
+    // Engine commands expand into a template the client doesn't know. A new
+    // user message may be that expansion (or another client's prompt): never
+    // report it delivered, and never claim "not sent" in that case.
+    if (newUserMessages.length > 0) return "ambiguous";
+    return "no";
+  }
+  // Prompt (idle or busy admission): exact content match on new transcript
+  // rows (id not in beforeIDs) or new inbox items. No clock comparisons.
+  if (newUserMessages.some((m) => m.text === check.text)) return "yes";
+  const inboxHit = probe.inbox.some(
+    (i) =>
+      i.type === "user" &&
+      inboxItemText(i) === check.text &&
+      !check.beforeInboxIDs.has(i.id),
+  );
+  if (inboxHit) return "yes";
+  return "no";
+}
+
+function setSendErrorForCheck(check: UnconfirmedSend, error: StructuredError): void {
+  setState({ sendErrors: { ...state.sendErrors, [check.uiSessionID]: error } });
+}
+
+function clearUnconfirmedError(check: UnconfirmedSend): void {
+  if (state.sendErrors[check.uiSessionID]?.type === "send-unconfirmed") clearSendError(check.uiSessionID);
+}
+
+function cancelDraftCleanup(sid: string): void {
+  const entry = draftCleanups.get(sid);
+  if (entry?.timer) clearTimeout(entry.timer);
+  draftCleanups.delete(sid);
+}
+
+function finishUnconfirmed(check: UnconfirmedSend, outcome: "delivered" | "not-sent" | "cannot-confirm"): void {
+  const idx = unconfirmedSends.indexOf(check);
+  if (idx !== -1) unconfirmedSends.splice(idx, 1);
+  const prepared = preparedDrafts.has(check.sessionID);
+  if (outcome === "delivered") {
+    cancelDraftCleanup(check.sessionID);
+    clearUnconfirmedError(check);
+    if (prepared) commitPreparedDraft(check.sessionID, { late: true });
+    void loadMessages(check.sessionID, { after: nowTick() });
+    void refreshSessions();
+    return;
+  }
+  if (outcome === "not-sent") {
+    setSendErrorForCheck(check, {
+      type: check.baseType,
+      message: `Not sent — ${check.baseMessage}`,
+    });
+    if (prepared) abandonPreparedDraft(check.sessionID, { notBefore: check.failedAt + SEND_RECHECK_MS });
+    return;
+  }
+  setSendErrorForCheck(check, {
+    type: "send-unconfirmed",
+    message: "Could not confirm whether this was sent. Check the conversation before sending again.",
+  });
+  if (prepared) {
+    // Keep the session in doubt; show it in the list rather than deleting it.
+    detachPreparedDraft(check.sessionID);
+    void refreshSessions();
+  }
+}
+
+function scheduleVerifyTimer(delay: number): void {
+  if (verifyTimer) return;
+  verifyTimer = setTimeout(() => {
+    verifyTimer = null;
+    void verifyUnconfirmedSends();
+  }, Math.max(0, delay));
+}
+
+/**
+ * A send without a definite not-delivered answer may have reached the engine:
+ * re-read transcript/inbox/active for at least 10 s (also on reconnect) before
+ * reporting anything. Event ids + content match only; no browser-clock vs
+ * engine-clock comparisons.
+ */
+async function verifyUnconfirmedSends(): Promise<void> {
+  if (verifyUnconfirmedInFlight || unconfirmedSends.length === 0) return;
+  verifyUnconfirmedInFlight = true;
+  try {
+    for (const check of [...unconfirmedSends]) {
+      if (!unconfirmedSends.includes(check)) continue;
+      const probe = await probeSessionState(check.sessionID);
+      if (!unconfirmedSends.includes(check)) continue;
+      if (probe.gone) {
+        finishUnconfirmed(check, "not-sent");
+        continue;
+      }
+      if (!probe.ok) {
+        if (Date.now() - check.failedAt >= SEND_RECHECK_MS) finishUnconfirmed(check, "cannot-confirm");
+        continue;
+      }
+      lastInboxIDs.set(check.sessionID, inboxIDsOf(probe.inbox));
+      const match = matchesSendDelivery(check, probe);
+      if (match === "yes") {
+        finishUnconfirmed(check, "delivered");
+        continue;
+      }
+      if (Date.now() - check.failedAt < SEND_RECHECK_MS) continue;
+      // At/past the 10 s recheck window: decide only when evidence is clean.
+      const activeOrAmbiguous = probe.active || match === "ambiguous";
+      if (activeOrAmbiguous) finishUnconfirmed(check, "cannot-confirm");
+      else finishUnconfirmed(check, "not-sent");
+    }
+  } finally {
+    verifyUnconfirmedInFlight = false;
+    if (unconfirmedSends.length > 0) {
+      const due = Math.min(...unconfirmedSends.map((c) => c.failedAt + SEND_RECHECK_MS));
+      const wait = Math.max(0, Math.min(SEND_RECHECK_INTERVAL_MS, due - Date.now()));
+      scheduleVerifyTimer(wait);
+    }
+  }
+}
+
+// ---- safe deletion of a draft-created empty session ----------------------
+//
+// A prepared/orphan draft session may only be deleted after a successful read
+// taken after the failure shows no messages, no inbox items and not active,
+// AND a second successful read at least 5 s later shows the same. Any doubt
+// keeps the session.
+
+interface DraftCleanup {
+  firstEmptyAt: number | null;
+  notBefore: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  inFlight: boolean;
+}
+
+const draftCleanups = new Map<string, DraftCleanup>();
+
+function scheduleDraftCleanup(sid: string, delay: number): void {
+  const entry = draftCleanups.get(sid);
+  if (!entry) return;
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    void checkDraftSessionCleanup(sid);
+  }, Math.max(0, delay));
+}
+
+async function checkDraftSessionCleanup(sid: string): Promise<void> {
+  const entry = draftCleanups.get(sid);
+  if (!entry || entry.inFlight) return;
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  entry.inFlight = true;
+  try {
+    const probe = await probeSessionState(sid);
+    if (!draftCleanups.has(sid)) return;
+    if (!probe.ok) {
+      if (probe.gone) {
+        draftCleanups.delete(sid);
+        return;
+      }
+      scheduleDraftCleanup(sid, 1_000); // inconclusive: keep, retry
+      return;
+    }
+    lastInboxIDs.set(sid, inboxIDsOf(probe.inbox));
+    const empty = probe.messages.length === 0 && probe.inbox.length === 0 && !probe.active;
+    if (!empty) {
+      draftCleanups.delete(sid);
+      void refreshSessions(); // kept: user may have a delivered message here
+      return;
+    }
+    const now = Date.now();
+    if (entry.firstEmptyAt === null) entry.firstEmptyAt = now;
+    const secondReadAt = Math.max(entry.firstEmptyAt + DRAFT_DELETE_RECHECK_MS, entry.notBefore);
+    if (now < secondReadAt) {
+      scheduleDraftCleanup(sid, secondReadAt - now);
+      return;
+    }
+    try {
+      await api.deleteSession(sid);
+      draftCleanups.delete(sid);
+      void refreshSessions();
+    } catch (err) {
+      const status = (err as { status?: number } | null)?.status;
+      if (status === 404) {
+        draftCleanups.delete(sid);
+        return;
+      }
+      // Deletion failed (e.g. proxy/network blip): keep verifying before any retry.
+      scheduleDraftCleanup(sid, 1_000);
+    }
+  } finally {
+    entry.inFlight = false;
+  }
+}
+
+function requestDraftSessionCleanup(sid: string, opts: { notBefore?: number } = {}): void {
+  if (!sid || isDraftSession(sid)) return;
+  const existing = draftCleanups.get(sid);
+  if (existing) {
+    if (opts.notBefore !== undefined) existing.notBefore = Math.max(existing.notBefore, opts.notBefore);
+    if (!existing.inFlight && !existing.timer) scheduleDraftCleanup(sid, 0);
+    return;
+  }
+  draftCleanups.set(sid, {
+    firstEmptyAt: null,
+    notBefore: opts.notBefore ?? 0,
+    timer: null,
+    inFlight: false,
+  });
+  void checkDraftSessionCleanup(sid);
+}
+
+function recordSendFailure(
+  sessionID: string,
+  text: string,
+  err: unknown,
+  ctx: {
+    beforeIDs?: Set<string>;
+    beforeInboxIDs?: Set<string>;
+    definite?: boolean;
+    kind?: SendCheckKind;
+    shellCommand?: string;
+    commandName?: string;
+    commandArgs?: string;
+  } = {},
+) {
+  const base = structuredSendError(err);
+  const status = (err as { status?: unknown } | null)?.status;
+  if (typeof status !== "number" || status >= 500) void probeService();
+  // Only a 4xx engine answer or a failed session creation (ctx.definite) is
+  // definite. Network errors, timeouts, 5xx (502/503/504/524) and a dead
+  // serviceOK flag may all have admitted the prompt engine-side.
+  const definite =
+    ctx.definite === true ||
+    (typeof status === "number" && status >= 400 && status < 500);
+  const uiSessionID = preparedDrafts.has(sessionID) ? DRAFT_SESSION_ID : sessionID;
+  if (definite) {
+    const error: StructuredError = { type: base.type, message: `Not sent — ${base.message}` };
+    console.warn("send failed:", error.type, error.message);
+    setState({ sendErrors: { ...state.sendErrors, [uiSessionID]: error } });
+    return;
+  }
+  setState({
+    sendErrors: {
+      ...state.sendErrors,
+      [uiSessionID]: { type: "send-unconfirmed", message: "Checking whether this message was delivered…" },
+    },
+  });
+  const failedAt = Date.now();
+  if (preparedDrafts.has(sessionID)) {
+    // Safe-delete verification starts observing right away, but never deletes
+    // before the send recheck window has passed.
+    requestDraftSessionCleanup(sessionID, { notBefore: failedAt + SEND_RECHECK_MS });
+  }
+  unconfirmedSends.push({
+    sessionID,
+    uiSessionID,
+    kind: ctx.kind ?? "prompt",
+    text,
+    shellCommand: ctx.shellCommand,
+    commandName: ctx.commandName,
+    commandArgs: ctx.commandArgs,
+    beforeIDs: ctx.beforeIDs ?? new Set(),
+    beforeInboxIDs: ctx.beforeInboxIDs ?? knownInboxBaseline(sessionID),
+    failedAt,
+    baseType: base.type,
+    baseMessage: base.message,
+  });
+  void verifyUnconfirmedSends();
 }
 
 export async function activateSkill(id: string) {
@@ -5504,7 +6601,6 @@ export async function createRealSession(directory: string | null): Promise<strin
 }
 
 export async function materializeDraft(text: string): Promise<string> {
-  void text;
   if (!isDraftSession(state.currentSessionID) && state.draftWorkspace === null) {
     throw new Error("no draft session");
   }
@@ -5513,7 +6609,13 @@ export async function materializeDraft(text: string): Promise<string> {
   try {
     const directory = state.draftWorkspace;
     log("session", `draft -> create (workspace=${directory ?? "default"})`);
-    const sid = await createRealSession(directory);
+    let sid: string;
+    try {
+      sid = await createRealSession(directory);
+    } catch (err) {
+      recordSendFailure(DRAFT_SESSION_ID, text, err, { definite: true });
+      throw err;
+    }
     // Carry any optimistic user copy across so the transcript never blanks
     // between the draft surface and the real session.
     const draftMessages = state.messages[DRAFT_SESSION_ID] ?? [];
@@ -5541,6 +6643,183 @@ export async function materializeDraft(text: string): Promise<string> {
   } finally {
     materializing = false;
   }
+}
+
+interface PreparedDraft {
+  sid: string;
+  workspace: string | null;
+  draftMessages: MessageInfo[];
+  draftPick: ModelRef | undefined;
+  /** Raw draft text that was sent, so a late commit only clears it when unchanged. */
+  draftText: string;
+}
+
+const preparedDrafts = new Map<string, PreparedDraft>();
+let latestPreparedSid: string | null = null;
+
+function draftTextMatches(d: PreparedDraft): boolean {
+  if (typeof localStorage === "undefined") return true;
+  try {
+    return loadDraft(DRAFT_SESSION_ID) === d.draftText;
+  } catch {
+    return false;
+  }
+}
+
+function clearDraftIfUnchanged(d: PreparedDraft): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    if (loadDraft(DRAFT_SESSION_ID) === d.draftText) clearDraft(DRAFT_SESSION_ID);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/**
+ * Composer draft send: create the real session without leaving the draft
+ * surface yet, so a failed first send can keep the typed text/attachments/
+ * pastes exactly where they were and clean up an empty session safely later.
+ */
+export async function prepareDraftSend(text: string): Promise<string> {
+  if (!isDraftSession(state.currentSessionID) && state.draftWorkspace === null) {
+    throw new Error("no draft session");
+  }
+  if (materializing) throw new Error("draft already materializing");
+  materializing = true;
+  try {
+    const directory = state.draftWorkspace;
+    log("session", `draft -> prepare (workspace=${directory ?? "default"})`);
+    let sid: string;
+    try {
+      const model = await resolveDefaultModel();
+      const res = await api.createSession({
+        title: null,
+        agent: null,
+        model: model ?? null,
+        location: directory ? { directory } : null,
+      });
+      sid = res.data.id;
+      if (model) log("model", `new session ${sid} -> ${model.providerID}/${model.id}`);
+    } catch (err) {
+      recordSendFailure(DRAFT_SESSION_ID, text, err, { definite: true });
+      throw err;
+    }
+    const draftPick = state.pendingModels[DRAFT_SESSION_ID];
+    preparedDrafts.set(sid, {
+      sid,
+      workspace: directory,
+      draftMessages: state.messages[DRAFT_SESSION_ID] ?? [],
+      draftPick,
+      draftText: text,
+    });
+    latestPreparedSid = sid;
+    if (draftPick) setState({ pendingModels: { ...state.pendingModels, [sid]: draftPick } });
+    return sid;
+  } finally {
+    // Session creation is done; other new sessions are never blocked while
+    // this send (or its late confirmation) is in flight.
+    materializing = false;
+  }
+}
+
+/** Remove a prepared draft's local bookkeeping without switching or deleting. */
+function detachPreparedDraft(sid: string): PreparedDraft | undefined {
+  const d = preparedDrafts.get(sid);
+  if (!d) return undefined;
+  preparedDrafts.delete(sid);
+  if (latestPreparedSid === sid) latestPreparedSid = null;
+  const messages = { ...state.messages };
+  delete messages[sid];
+  setState({
+    pendingModels: withoutSession(state.pendingModels, sid),
+    messages,
+  });
+  return d;
+}
+
+function abandonPreparedDraft(sid: string, opts: { notBefore?: number } = {}): void {
+  const d = detachPreparedDraft(sid);
+  if (!d) return;
+  // Deletion is never done straight away: requestDraftSessionCleanup requires
+  // two successful empty + inactive reads at least 5 s apart (and after
+  // notBefore). If in doubt the session is kept.
+  requestDraftSessionCleanup(sid, opts);
+}
+
+/**
+ * Commit a successfully prepared draft: switch the surface to the real session.
+ * `late` is used when an unconfirmed send is confirmed after the fact: only
+ * switch if the user is still on that exact draft with unchanged text; never
+ * clear text that changed meanwhile.
+ */
+export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}): void {
+  const d = preparedDrafts.get(sid);
+  if (!d) return;
+  const sameDraft =
+    state.currentSessionID === DRAFT_SESSION_ID &&
+    state.draftWorkspace === d.workspace &&
+    latestPreparedSid === sid &&
+    draftTextMatches(d);
+  if (opts.late && !sameDraft) {
+    preparedDrafts.delete(sid);
+    if (latestPreparedSid === sid) latestPreparedSid = null;
+    clearDraftIfUnchanged(d);
+    void refreshSessions();
+    return;
+  }
+  // If the user edited the draft while this send was in flight, carry that
+  // buffer onto the target session so the composer's session-change restore
+  // keeps it (never cleared, never stranded under the draft key).
+  let draftNow: string | null = null;
+  try {
+    draftNow = typeof localStorage !== "undefined" ? loadDraft(DRAFT_SESSION_ID) : null;
+  } catch {
+    draftNow = null;
+  }
+  const draftChanged = draftNow !== null && draftNow !== d.draftText;
+  preparedDrafts.delete(sid);
+  if (latestPreparedSid === sid) latestPreparedSid = null;
+  seenEventIDs.clear();
+  const nextPanes = withMainPaneSession(sid);
+  const draftMessages = state.messages[DRAFT_SESSION_ID] ?? d.draftMessages;
+  const sidMessages = state.messages[sid] ?? [];
+  const combined = [...draftMessages, ...sidMessages].sort(
+    (a, b) => a.time.created - b.time.created || a.id.localeCompare(b.id),
+  );
+  let pendingModels = withoutSession(state.pendingModels, DRAFT_SESSION_ID);
+  if (d.draftPick && !pendingModels[sid]) pendingModels = { ...pendingModels, [sid]: d.draftPick };
+  setState({
+    currentSessionID: sid,
+    panes: nextPanes,
+    focusedPane: MAIN_PANE,
+    draftWorkspace: null,
+    live: pruneLiveForPanes(nextPanes),
+    messages: { ...state.messages, [sid]: combined, [DRAFT_SESSION_ID]: [] },
+    pendingModels,
+  });
+  rememberLastSession(sid);
+  if (typeof window !== "undefined") updateSessionHistory(sid, "replace");
+  if (draftChanged) {
+    try {
+      if (draftNow) saveDraft(sid, draftNow);
+      clearDraft(DRAFT_SESSION_ID);
+    } catch {
+      /* storage unavailable — composer state still holds the buffer */
+    }
+  } else {
+    clearDraftIfUnchanged(d);
+  }
+  void refreshSessions();
+  void loadSessionDetail(sid);
+  void fetchReplay(sid);
+  ensureSessionWait(sid);
+}
+
+/** Composer catch for a failed first send: safe cleanup unless unconfirmed check owns it. */
+export function preparedDraftSendFailed(sid: string): void {
+  if (!preparedDrafts.has(sid)) return;
+  if (unconfirmedSends.some((c) => c.sessionID === sid)) return;
+  abandonPreparedDraft(sid, { notBefore: Date.now() });
 }
 
 export async function newSession(options: { history?: "push" | "replace" } = {}) {
@@ -5605,8 +6884,8 @@ export async function undoSession(sessionID: string) {
     // Mirror the staged cut immediately — the SSE event confirms later.
     setRevertMarker(sessionID, lastUser.id);
   } finally {
-    void loadSessionDetail(sessionID);
-    void loadMessages(sessionID);
+    void loadSessionDetail(sessionID, { after: nowTick() });
+    void loadMessages(sessionID, { after: nowTick() });
     debouncedRefreshSessions();
   }
   setState({ revertPrompt: lastUser.text ?? null });
@@ -5631,8 +6910,8 @@ export async function redoSession(sessionID: string) {
       setRevertMarker(sessionID, nextUser.id);
     }
   } finally {
-    void loadSessionDetail(sessionID);
-    void loadMessages(sessionID);
+    void loadSessionDetail(sessionID, { after: nowTick() });
+    void loadMessages(sessionID, { after: nowTick() });
     debouncedRefreshSessions();
   }
 }
@@ -5654,8 +6933,8 @@ export async function commitPendingEdit(sessionID: string) {
   try {
     await api.revertStage(sessionID, pending.messageID);
   } finally {
-    void loadSessionDetail(sessionID);
-    void loadMessages(sessionID);
+    void loadSessionDetail(sessionID, { after: nowTick() });
+    void loadMessages(sessionID, { after: nowTick() });
     debouncedRefreshSessions();
   }
   // The engine auto-commits a staged revert when the NEXT prompt arrives

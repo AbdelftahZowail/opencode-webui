@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Archive, ClipboardPaste, ListTree, Paperclip, Pencil, Send, Square, Terminal, X } from "lucide-react";
 import { api } from "../api/client";
 import type { PromptFile, PtyInfo, ShellInfo } from "../api/client";
@@ -26,9 +26,11 @@ import {
   interrupt,
   isDraftSession,
   loadSessionDetail,
-  materializeDraft,
   moveSessionToDirectory,
   newSession,
+  prepareDraftSend,
+  commitPreparedDraft,
+  preparedDraftSendFailed,
   closeRunsPanel,
   openDiffViewer,
   openRunsPanel,
@@ -41,7 +43,6 @@ import {
   selectSession,
   sendCommand,
   sendPromptTo,
-  sendPromptWithFiles,
   sendShell,
   signalUI,
   startDraftSession,
@@ -426,13 +427,24 @@ export function Composer({
   const runsPanelOpen = useStore((s) => s.runsPanelOpen);
   const [skillsMenu, setSkillsMenu] = useState(false);
   const skillsMenuRef = useDismiss(skillsMenu, () => setSkillsMenu(false));
+  const skillsRequestedRef = useRef(false);
+  /** The skill catalog is ~638 KB: only fetch it on first need (slash menu or skills picker). */
+  const ensureSkills = useCallback(() => {
+    if (skillsRequestedRef.current) return;
+    skillsRequestedRef.current = true;
+    void api
+      .skills()
+      .then(setSkills)
+      .catch(() => {
+        skillsRequestedRef.current = false;
+      });
+  }, []);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
   const pendingEdit = useStore((s) => s.pendingEdit);
   const isEditingThisSession = pendingEdit?.sessionID === sessionID;
 
   useEffect(() => {
     void api.commands().then(setCommands);
-    void api.skills().then(setSkills);
     void loadModels().then(setModels);
     void loadAgents().then(setAgents);
   }, []);
@@ -544,6 +556,12 @@ export function Composer({
     !/^\S+\s+\S/.test(slashRegion) &&
     dismissedAt !== slashRegion;
   const slashQuery = slashRegion.slice(1);
+
+  // Skills enter both the slash menu and the skills picker; load the catalog
+  // lazily on first open instead of at composer mount.
+  useEffect(() => {
+    if (isSlash || skillsMenu) ensureSkills();
+  }, [isSlash, skillsMenu, ensureSkills]);
 
   /**
    * R8 `session.cd`: resolve a typed directory (`~`, `~/`, `../`, absolute are
@@ -831,7 +849,7 @@ export function Composer({
     if (primaries.length === 0) return;
     const idx = primaries.findIndex((a) => a.id === currentAgent);
     const next = primaries[(((idx === -1 ? 0 : idx) + dir) % primaries.length + primaries.length) % primaries.length]!;
-    void switchAgent(sessionID, next.id).then(() => void loadSessionDetail(sessionID));
+    void switchAgent(sessionID, next.id).then(() => void loadSessionDetail(sessionID, { fresh: true }));
   }
 
   /**
@@ -968,15 +986,16 @@ export function Composer({
   async function resolveSendTarget(): Promise<string | null> {
     if (isDraftSession(sessionID)) {
       try {
-        return await materializeDraft(text);
+        return await prepareDraftSend(text);
       } catch {
-        return null;
+        return null; // error is already recorded on the draft for SendErrorStrip
       }
     }
     return sessionID || null;
   }
 
   async function submit(opts?: SendPromptOptions) {
+    const submittedRaw = text;
     const value = text.trim();
     // Image-only sends (empty text) are allowed — the engine takes {text,
     // files} and a bare attachment prompt is meaningful.
@@ -987,6 +1006,7 @@ export function Composer({
     const outgoing = expandAllPastes(value, pasteBlocks);
     setBusy(true);
     setHistIdx(null);
+    let preparedSid: string | null = null;
     try {
       // Classify a leading slash ONCE. A "/" only reaches the engine as a
       // slash command when its first token is an actual command in the loaded
@@ -1024,6 +1044,7 @@ export function Composer({
       // any of the send kinds below may run.
       const sid = await resolveSendTarget();
       if (!sid) return;
+      if (isDraftSession(sessionID)) preparedSid = sid;
       // Staged edit: commit the revert only when the user actually sends (accident-free).
       const pending = getState().pendingEdit;
       if (pending && pending.sessionID === sid) {
@@ -1053,11 +1074,11 @@ export function Composer({
         stBefore.sessionDetails[sid]?.model ??
         stBefore.sessions.find((s) => s.id === sid)?.model;
       if (shellMode) {
-        await sendShell(outgoing.startsWith("!") ? outgoing.slice(1) : outgoing);
+        await sendShell(outgoing.startsWith("!") ? outgoing.slice(1) : outgoing, sid);
       } else if (value.startsWith("!")) {
-        await sendShell(outgoing.slice(1));
+        await sendShell(outgoing.slice(1), sid);
       } else if (isEngineCommand) {
-        await sendCommand(slashName, slashArgs || undefined);
+        await sendCommand(slashName, slashArgs || undefined, sid);
       } else if (pickedFiles.length > 0 || attachments.length > 0) {
         // A draft has no server-side location yet — its workspace only lives
         // in the store, so fall back to it for @file URI resolution.
@@ -1080,18 +1101,23 @@ export function Composer({
           files.push(attachmentPromptFile(att));
         }
         if (files.length > 0) {
-          await sendPromptWithFiles(outgoing, files, opts);
+          await sendPromptTo(sid, outgoing, { ...opts, files });
         } else {
           await sendPromptTo(sid, outgoing, opts);
         }
       } else {
         await sendPromptTo(sid, outgoing, opts);
       }
+      if (preparedSid) {
+        commitPreparedDraft(preparedSid);
+        preparedSid = null;
+      }
       // lastUsed/recents: only a COMMITTED send counts (a dirty pick switched
       // back never reaches here), and subagents are excluded — the engine owns
       // their model.
       if (!parentID && intendedModel) recordModelUsed(intendedModel);
-      setText("");
+      // Never clear text the user typed while the send was in flight.
+      setText((cur) => (cur === submittedRaw ? "" : cur));
       setPickedFiles([]);
       setAttachments([]);
       setPasteBlocks([]);
@@ -1101,7 +1127,8 @@ export function Composer({
       // the user can retry without retyping. Attachments are deliberately
       // KEPT (cleared only after a successful send) so they're never lost
       // silently; the strip above the input shows they're still staged.
-      setText(value);
+      if (preparedSid) preparedDraftSendFailed(preparedSid);
+      setText((cur) => (cur === submittedRaw ? value : cur));
     } finally {
       setBusy(false);
       refocusComposer();
