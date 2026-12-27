@@ -1006,6 +1006,67 @@ async function run(): Promise<void> {
       JSON.stringify(rejected.body),
     );
     check("prompt to moved session: fake engine never saw the blocked prompt", !(engA.prompts.get(session1) ?? []).includes("should not run on A"));
+    // Every turn-starting/changing route is blocked on the moved-away copy; reads still work.
+    const routeProbes: Array<{ method: string; path: string; body?: unknown }> = [
+      { method: "POST", path: `/api/session/${session1}/prompt`, body: { text: "blocked prompt" } },
+      { method: "POST", path: `/api/session/${session1}/command`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/shell`, body: { command: "echo nope" } },
+      { method: "POST", path: `/api/session/${session1}/synthetic`, body: { text: "nope" } },
+      { method: "POST", path: `/api/session/${session1}/compact`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/revert/stage`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/revert/commit`, body: {} },
+      { method: "DELETE", path: `/api/session/${session1}/revert` },
+      { method: "POST", path: `/api/session/${session1}/generate`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/background`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/interrupt`, body: {} },
+      { method: "PATCH", path: `/api/session/${session1}/inbox/msg_inbox`, body: { delivery: "steer" } },
+      { method: "DELETE", path: `/api/session/${session1}/inbox/msg_inbox` },
+      { method: "POST", path: `/api/session/${session1}/form`, body: {} },
+      { method: "DELETE", path: `/api/session/${session1}/form/frm_1` },
+      { method: "POST", path: `/api/session/${session1}/form/frm_1/reply`, body: { answer: {} } },
+      { method: "POST", path: `/api/session/${session1}/permission`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/permission/per_1/reply`, body: { reply: "once" } },
+      { method: "POST", path: `/api/session/${session1}/agent`, body: { agent: "plan" } },
+      { method: "POST", path: `/api/session/${session1}/model`, body: {} },
+      { method: "PUT", path: `/api/session/${session1}/environment`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/fork`, body: {} },
+      { method: "POST", path: `/api/session/${session1}/move`, body: {} },
+      { method: "PATCH", path: `/api/session/${session1}`, body: { title: "renamed" } },
+      { method: "POST", path: `/api/experimental/session/${session1}/skill`, body: {} },
+      { method: "POST", path: `/api/experimental/session/${session1}/terminal`, body: {} },
+      { method: "PUT", path: `/api/experimental/session/${session1}/instructions/entries/key1`, body: {} },
+      { method: "DELETE", path: `/api/experimental/session/${session1}/instructions/entries/key1` },
+    ];
+    const routeFailures: string[] = [];
+    for (const probe of routeProbes) {
+      const res = await jsonGet<{ error?: string; movedTo?: string }>(`${A.base}${probe.path}`, {
+        method: probe.method,
+        ...(probe.body !== undefined
+          ? { headers: { "content-type": "application/json" }, body: JSON.stringify(probe.body) }
+          : {}),
+      });
+      if (res.status !== 409 || res.body.movedTo !== idB || typeof res.body.error !== "string") {
+        routeFailures.push(`${probe.method} ${probe.path}: status=${res.status} body=${JSON.stringify(res.body).slice(0, 80)}`);
+      }
+    }
+    const readInfo = await jsonGet<{ data?: Record<string, unknown> }>(`${A.base}/api/session/${session1}`);
+    const readExport = await jsonGet<{ data?: Record<string, unknown> }>(`${A.base}/api/experimental/session/${session1}/export`);
+    const viewProbe = await jsonGet<Record<string, unknown>>(`${A.base}/api/session/${session1}/view`, { method: "POST" });
+    const waitProbe = await jsonGet<Record<string, unknown>>(`${A.base}/api/experimental/session/${session1}/wait`, { method: "POST" });
+    check(
+      "moved-away session: every turn-starting/changing route returns 409 with movedTo",
+      routeFailures.length === 0,
+      routeFailures.slice(0, 6).join(" | "),
+    );
+    check(
+      "moved-away session: reading and view/wait stay allowed (not 409)",
+      readInfo.status === 200 &&
+        readExport.status === 200 &&
+        viewProbe.status !== 409 &&
+        waitProbe.status !== 409 &&
+        !(engA.prompts.get(session1) ?? []).includes("blocked prompt"),
+      `info=${readInfo.status} export=${readExport.status} view=${viewProbe.status} wait=${waitProbe.status}`,
+    );
 
     // ---- Move back updates the same session ------------------------------
     engB.appendMessage(session1, { id: "msg_b_work", time: { created: Date.now() }, type: "user", text: "work done on B" });

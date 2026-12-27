@@ -181,6 +181,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
   // Rotate a per-boot agent bearer token in a 0600 state file.
   const agentToken = randomBytes(32).toString("base64url");
+  // Per-boot secret so only the move manager's own local engine calls bypass
+  // the moved-away session route guard.
+  const internalHeaderToken = randomBytes(32).toString("base64url");
   writeJsonAtomic(moveAgentFilePath(), { url: `http://127.0.0.1:${deps.port}`, token: agentToken });
 
   const peerFiles: PeerFilesApi = createPeerFiles({
@@ -265,7 +268,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
   // ---- Local engine helpers -------------------------------------------------
 
   async function engineRequest(path: string, init: RequestInit = {}): Promise<Response> {
-    return deps.localRequest(path, init);
+    const headers = new Headers(init.headers);
+    headers.set("x-webui-move-internal", internalHeaderToken);
+    return deps.localRequest(path, { ...init, headers });
   }
 
   async function engineJson(
@@ -2074,24 +2079,36 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const path = url.pathname;
     const method = req.method.toUpperCase();
 
-    // Block prompts to a session marked as moved away.
-    const promptMatch = /^\/api\/session\/([^/]+)\/prompt$/.exec(path);
-    if (promptMatch && method === "POST") {
+    // Block every non-read session route on a session marked as moved away.
+    // Reading (GET/HEAD) stays allowed; view/wait are read-like markers and
+    // DELETE of the stale source copy is needed by import/cleanup flows.
+    const sessionRoute = /^(\/api\/(session|experimental\/session))\/([^/]+)(\/.*)?$/.exec(path);
+    const internalMoveCall = req.headers.get("x-webui-move-internal") === internalHeaderToken;
+    if (sessionRoute && method !== "GET" && method !== "HEAD" && !internalMoveCall) {
+      const kind = sessionRoute[2]!;
+      const rawId = sessionRoute[3]!;
       let sid: string;
       try {
-        sid = decodeURIComponent(promptMatch[1]!);
+        sid = decodeURIComponent(rawId);
       } catch {
-        sid = promptMatch[1]!;
+        sid = rawId;
       }
       const mark = marksFile.marks[sid];
       if (mark?.movedTo) {
-        return Response.json(
-          {
-            error: `session was moved to ${mark.movedTo}; reclaim it here to continue locally`,
-            movedTo: mark.movedTo,
-          },
-          { status: 409 },
-        );
+        const tail = sessionRoute[4] ?? "";
+        const allowed =
+          (kind === "session" && method === "DELETE" && tail === "") ||
+          (kind === "session" && method === "POST" && tail === "/view") ||
+          (kind === "experimental/session" && method === "POST" && tail === "/wait");
+        if (!allowed) {
+          return Response.json(
+            {
+              error: `session was moved to ${mark.movedTo}; reclaim it here to continue locally`,
+              movedTo: mark.movedTo,
+            },
+            { status: 409 },
+          );
+        }
       }
     }
 

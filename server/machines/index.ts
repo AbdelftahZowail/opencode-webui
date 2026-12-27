@@ -1690,7 +1690,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       path.startsWith("/api/webui/machines/moves") ||
       path === "/api/webui/machines/moved" ||
       path.startsWith("/api/webui/machines/moved/") ||
-      /^\/api\/session\/[^/]+\/prompt$/.test(path);
+      ((path.startsWith("/api/session/") || path.startsWith("/api/experimental/session/")) &&
+        method !== "GET" &&
+        method !== "HEAD");
     if (moves && movePath) {
       const moveRes = await moves.handleAuthedRoute(req, url, srv, trusted);
       if (moveRes !== null) return moveRes;

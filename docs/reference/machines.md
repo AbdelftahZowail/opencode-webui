@@ -231,9 +231,15 @@ and an existing target directory is given a suffixed name instead.
 - `POST /api/webui/machines/moved/<sessionID>/reclaim` → `{ ok, reclaimed,
   movedTo, destinationUpdated }`. Clears a moved-away mark so this machine can
   take the session back; when the destination is online it is told to mark its
-  copy `{ movedTo: <this machine>, at }` so its prompts are blocked too.
-- `POST /api/session/<sessionID>/prompt` to a session marked as moved away is
-  rejected by the proxy with `409 { error, movedTo }` until reclaimed.
+  copy `{ movedTo: <this machine>, at }` so turn-starting/changing routes are
+  blocked too.
+- Every non-read session route on a session marked as moved away is rejected
+  by the proxy with `409 { error, movedTo }` until reclaimed: prompt, command,
+  shell, synthetic, compact, revert stage/commit/clear, generate, background,
+  interrupt, inbox form/permission mutations, agent/model/environment switches,
+  fork/move, experimental skill/terminal/instructions, and session PATCH.
+  Reading (GET/HEAD, plus view/wait markers and deleting the stale source copy),
+  and the move manager's own per-boot-token internal engine calls, stay allowed.
 
 Every move step change emits `{ "type": "webui.move", "data": { moveID,
 sessionID, from, to, step, by, progress, error? } }` to attached browser event
@@ -297,15 +303,19 @@ session ids, it is replaced only when its copy is marked as moved away to the
 source machine (`{ movedTo: <source id> }`; a child of a moved root inherits
 that rule); otherwise the move fails with a clear 409 message.
 
-At the mark step both sessions get a synthetic message (added with the
-engine's synthetic-message API without starting a turn): from where to where,
-when, who moved it (user or agent), the new directory, and what was and was
-not transferred. The destination note also says old paths, services and tool
-results belong to the previous machine and must be re-checked, and that
-`machine_get_files` can fetch more local-only files while the other machine is
-online. The source gets `{ movedTo, at }` and the destination `{ movedFrom,
-at }` in the same step. Moving back replaces the older marked copy and
-updates the marks to point at the new active machine.
+At the mark step both sessions get a synthetic note (admitted through the
+engine's synthetic-message API with `resume: false`, so no turn is started):
+from where to where, when, who moved it (user or agent), the new directory,
+and what was and was not transferred. The destination note also says old
+paths, services and tool results belong to the previous machine and must be
+re-checked, and that `machine_get_files` can fetch more local-only files while
+the other machine is online. On a real engine the synthetic input is queued in
+the session inbox and drains into projected messages when the session next
+runs; the destination continuation drains it immediately, while on the source
+copy it stays pending in the inbox until that session runs/reclaims. The
+source gets `{ movedTo, at }` and the destination `{ movedFrom, at }` in the
+same step. Moving back replaces the older marked copy and updates the marks to
+point at the new active machine.
 
 With `continue: true`, the destination posts a prompt on the moved session:
 the supplied instruction, or `Briefly say what was in flight, then continue.`
