@@ -108,6 +108,7 @@ function StatusStrip({ sessionID }: { sessionID?: string | null }) {
   const snap = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   const [expanded, setExpanded] = useState(false);
   const [approvalBusy, setApprovalBusy] = useState(false);
+  const [resumeBusy, setResumeBusy] = useState(false);
   useEffect(() => {
     if (!sessionID) setExpanded(false);
   }, [sessionID]);
@@ -142,6 +143,21 @@ function StatusStrip({ sessionID }: { sessionID?: string | null }) {
       /* next refresh shows the persisted decision */
     }
     setApprovalBusy(false);
+    void refreshStatuses();
+  };
+  const resumeChecks = async (): Promise<void> => {
+    if (resumeBusy) return;
+    setResumeBusy(true);
+    try {
+      await fetch("/api/webui/ext/status/resume", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionID }),
+      });
+    } catch {
+      /* next refresh shows the persisted state */
+    }
+    setResumeBusy(false);
     void refreshStatuses();
   };
 
@@ -225,6 +241,35 @@ function StatusStrip({ sessionID }: { sessionID?: string | null }) {
                 Don't allow
               </button>
             </div>
+          </div>
+        )}
+        {status.longTask?.checksStopped && (
+          <div
+            data-status-stopped
+            data-status-stop-reason={status.longTask.checksStopped}
+            className="flex flex-wrap items-center gap-2 border-t border-border px-3 py-2 text-[11px]"
+          >
+            <span className="min-w-0 flex-1 font-medium text-[var(--text-strong)]">
+              Checks stopped
+              <span className="font-normal text-[var(--text-weaker)]">
+                {" "}
+                ·{" "}
+                {status.longTask.checksStopped === "unchanged"
+                  ? "8 checks without change"
+                  : status.longTask.checksStopped === "expired"
+                    ? "24-hour limit"
+                    : "session archived"}
+              </span>
+            </span>
+            <button
+              data-status-resume
+              type="button"
+              disabled={resumeBusy}
+              onClick={() => void resumeChecks()}
+              className="h-6 rounded border border-border bg-secondary px-2 text-[11px] font-medium text-secondary-foreground disabled:opacity-50"
+            >
+              Resume checks
+            </button>
           </div>
         )}
         {expanded && (

@@ -74,6 +74,8 @@ const BACKOFF_MS = 15 * 60_000;
 const RESULT_SCHEMA_TIMEOUT_MS = 5_000;
 const MAX_PROBE_FILE_BYTES = 1024 * 1024;
 const MAX_COMMAND_OUTPUT_BYTES = 64 * 1024;
+const MAX_UNCHANGED_CHECKS = 8;
+const MAX_LONG_TASK_MS = 24 * 60 * 60_000;
 
 type ParsedProbe = { kind: "file"; path: string } | { kind: "cmd"; command: string };
 
@@ -448,7 +450,26 @@ function applyCheck(lt: LongTask, milestones: Milestone[], now: number, baseMs: 
   }
   lt.lastCheckAt = now;
   lt.lastCheckKind = kind;
+  if (lt.unchangedChecks >= MAX_UNCHANGED_CHECKS) {
+    lt.checksStopped = "unchanged";
+    lt.checksStoppedAt = now;
+    lt.nextCheckAt = now + BACKOFF_MS;
+    return;
+  }
   lt.nextCheckAt = now + (lt.unchangedChecks >= 3 ? BACKOFF_MS : baseMs);
+}
+
+function stopChecks(sessionID: string, declaredAt: number | undefined, reason: "unchanged" | "expired" | "archived"): void {
+  const state = loadState();
+  const rec = state.statuses[sessionID];
+  const lt = rec?.longTask;
+  if (!rec || !lt || lt.checksStopped) return;
+  if (declaredAt !== undefined && lt.declaredAt !== declaredAt) return;
+  const now = Date.now();
+  lt.checksStopped = reason;
+  lt.checksStoppedAt = now;
+  rec.updatedAt = now;
+  saveState(state);
 }
 
 async function tick(): Promise<void> {
@@ -457,7 +478,21 @@ async function tick(): Promise<void> {
   if (!cfg.enabled) return;
   const baseMs = intervalMs(cfg);
   const now = Date.now();
-  const due = Object.values(initial.statuses).filter((r) => r.longTask !== null && now >= r.longTask.nextCheckAt);
+  let expired = false;
+  for (const rec of Object.values(initial.statuses)) {
+    const lt = rec.longTask;
+    if (!lt || lt.checksStopped) continue;
+    if (now - lt.declaredAt >= MAX_LONG_TASK_MS) {
+      lt.checksStopped = "expired";
+      lt.checksStoppedAt = now;
+      rec.updatedAt = now;
+      expired = true;
+    }
+  }
+  if (expired) saveState(initial);
+  const due = Object.values(initial.statuses).filter(
+    (r) => r.longTask !== null && !r.longTask.checksStopped && now >= r.longTask.nextCheckAt,
+  );
   if (due.length === 0) return;
 
   let active: Record<string, unknown> | null = null;
@@ -476,6 +511,11 @@ async function tick(): Promise<void> {
     const sessionID = snapshot.sessionID;
     const current = loadState().statuses[sessionID];
     if (!current?.longTask) continue;
+    if (current.longTask.checksStopped) continue;
+    if (Date.now() >= current.longTask.declaredAt + MAX_LONG_TASK_MS) {
+      stopChecks(sessionID, snapshotTask.declaredAt, "expired");
+      continue;
+    }
     if (Date.now() < current.longTask.nextCheckAt) continue;
     if (current.longTask.declaredAt !== snapshotTask.declaredAt) continue;
 
@@ -731,6 +771,28 @@ async function handleBrowser(req: Request, url: URL): Promise<Response> {
     return Response.json({ ok: true, status: publicStatus(rec) });
   }
 
+  if (req.method === "POST" && suffix === "resume") {
+    const body = await readJson(req);
+    if (!body) return Response.json({ error: "invalid body" }, { status: 400 });
+    const sessionID = sanitizeString(body.sessionID, 200);
+    if (!sessionID) return Response.json({ error: "sessionID required" }, { status: 400 });
+    const state = loadState();
+    const rec = state.statuses[sessionID];
+    const lt = rec?.longTask;
+    if (!rec || !lt) return Response.json({ error: "no long task for session" }, { status: 404 });
+    const now = Date.now();
+    lt.checksStopped = undefined;
+    lt.checksStoppedAt = undefined;
+    lt.declaredAt = now;
+    lt.lastCheckAt = now;
+    lt.nextCheckAt = now + intervalMs(state.config);
+    lt.unchangedChecks = 0;
+    lt.lastFingerprint = milestoneFingerprint(rec.milestones, lt.probePercent);
+    rec.updatedAt = now;
+    saveState(state);
+    return Response.json({ ok: true, status: publicStatus(rec) });
+  }
+
   return Response.json({ error: "not found" }, { status: 404 });
 }
 
@@ -739,9 +801,37 @@ export default {
     { method: "GET", path: "statuses", handler: (req: Request, ctx: { url: URL }) => handleBrowser(req, ctx.url) },
     { method: "POST", path: "config", handler: (req: Request, ctx: { url: URL }) => handleBrowser(req, ctx.url) },
     { method: "POST", path: "approval", handler: (req: Request, ctx: { url: URL }) => handleBrowser(req, ctx.url) },
+    { method: "POST", path: "resume", handler: (req: Request, ctx: { url: URL }) => handleBrowser(req, ctx.url) },
   ],
   onEvent: (evt: { type?: string; data?: unknown }) => {
     const data = (evt.data ?? {}) as Record<string, unknown>;
+    if (evt.type === "session.updated" || evt.type === "session.archived") {
+      const info =
+        data.info && typeof data.info === "object" && !Array.isArray(data.info)
+          ? (data.info as Record<string, unknown>)
+          : data;
+      const time =
+        info.time && typeof info.time === "object" && !Array.isArray(info.time)
+          ? (info.time as Record<string, unknown>)
+          : undefined;
+      const archived = time?.archived ?? info.archived ?? data.archived;
+      const sessionID =
+        typeof data.sessionID === "string"
+          ? data.sessionID
+          : typeof info.id === "string"
+            ? info.id
+            : "";
+      if (
+        sessionID &&
+        archived !== undefined &&
+        archived !== null &&
+        archived !== false &&
+        archived !== 0
+      ) {
+        stopChecks(sessionID, undefined, "archived");
+      }
+      return;
+    }
     if (evt.type === "session.deleted") {
       const sessionID = typeof data.sessionID === "string" ? data.sessionID : "";
       if (!sessionID) return;

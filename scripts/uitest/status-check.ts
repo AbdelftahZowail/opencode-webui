@@ -10,7 +10,7 @@
  */
 
 import { createRequire } from "node:module";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Reporter, expect, start, type TestkitHandle } from "../testkit/harness";
 
@@ -89,6 +89,7 @@ interface PublicStatus {
     probeCommand?: string;
     probeApproval?: "pending" | "approved" | "denied";
     probePercent?: number;
+    declaredAt: number;
     lastCheckAt: number;
     nextCheckAt: number;
     unchangedChecks: number;
@@ -138,6 +139,16 @@ function pidAlive(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+function statusStatePath(): string {
+  return join(h!.paths.state, "opencode-webui", "status", "state.json");
+}
+
+function writeStatusState(state: unknown): void {
+  const file = statusStatePath();
+  writeFileSync(file, JSON.stringify(state), { mode: 0o600 });
+  chmodSync(file, 0o600);
 }
 
 try {
@@ -527,6 +538,123 @@ try {
       sidPrompt,
     );
     expect((await getStatus(sidPrompt))?.longTask === null, "omitted long_task clears probing").toBe(true);
+  });
+
+  await rep.check("checks stop after 8 unchanged checks, 24h or archive; Resume checks restarts", async () => {
+    const sidStop = await createSession("Status stop session");
+    await h!.ui.goto(`/session/${encodeURIComponent(sidStop)}`);
+    await h!.ui.waitForSelector("[data-oc-composer-input]", { timeoutMs: 15_000 });
+    writeFileSync(progressFile, "22%");
+    await statusUpdate(
+      {
+        milestones: [{ title: "Stop work", percent: 50, state: "in_progress" }],
+        long_task: { label: "Stop build", probe: "file:status-progress.txt" },
+      },
+      sidStop,
+    );
+    // The browser half syncs manifest defaults when a page activates, which
+    // reschedules the task to 5 minutes. Wait for activation/render, then set
+    // the fast test interval.
+    await h!.ui.waitForSelector("[data-status-strip]", { timeoutMs: 10_000 });
+    await sleep(300);
+    await setConfig(true, 0.02);
+    await h!.waitFor(async () => {
+      const st = await getStatus(sidStop);
+      return st?.longTask?.probePercent === 22 ? st : false;
+    }, { timeoutMs: 15_000, label: "stop-test file probe 22" });
+
+    const stateFile = statusStatePath();
+    const raw = JSON.parse(readFileSync(stateFile, "utf8")) as {
+      statuses: Record<string, { longTask?: { unchangedChecks?: number; nextCheckAt?: number; declaredAt?: number; checksStopped?: string } }>;
+    };
+    const rec = raw.statuses[sidStop];
+    expect(Boolean(rec?.longTask), "stop test long task exists").toBe(true);
+    rec!.longTask!.unchangedChecks = 7;
+    rec!.longTask!.nextCheckAt = Date.now() - 10;
+    writeStatusState(raw);
+    const stopped = await h!.waitFor(async () => {
+      const st = await getStatus(sidStop);
+      return st?.longTask?.checksStopped === "unchanged" ? st : false;
+    }, { timeoutMs: 10_000, label: "checks stop after 8 unchanged" });
+    expect((stopped.longTask?.unchangedChecks ?? 0) >= 8, "stopped at 8 unchanged checks").toBe(true);
+    await h!.ui.waitForSelector("[data-status-stopped]", { timeoutMs: 10_000 });
+    expect(await h!.ui.text("[data-status-stopped]")).toContain("Checks stopped");
+    expect(await h!.ui.text("[data-status-resume]")).toContain("Resume checks");
+    const stoppedShot = await h!.ui.screenshot(join(EVIDENCE, "checks-stopped.png"));
+    console.log(`[evidence] ${stoppedShot}`);
+    await h!.ui.click("[data-status-resume]");
+    await h!.waitFor(async () => {
+      const st = await getStatus(sidStop);
+      return st?.longTask && !st.longTask.checksStopped && st.longTask.declaredAt > Date.now() - 10_000 ? st : false;
+    }, { timeoutMs: 10_000, label: "Resume checks clears stopped state" });
+    await h!.ui.waitFor(`!document.querySelector("[data-status-stopped]")`, { timeoutMs: 10_000 });
+
+    // 24h limit is enforced even when nextCheckAt is in the future.
+    const rawExpire = JSON.parse(readFileSync(stateFile, "utf8")) as typeof raw;
+    const recExpire = rawExpire.statuses[sidStop]!.longTask!;
+    recExpire.declaredAt = Date.now() - 24 * 60 * 60_000 - 1_000;
+    recExpire.nextCheckAt = Date.now() + 60_000;
+    writeStatusState(rawExpire);
+    await h!.waitFor(async () => {
+      const st = await getStatus(sidStop);
+      return st?.longTask?.checksStopped === "expired" ? st : false;
+    }, { timeoutMs: 10_000, label: "checks stop after 24h" });
+    await h!.ui.waitForSelector('[data-status-stopped][data-status-stop-reason="expired"]', { timeoutMs: 10_000 });
+    const resumeRes = await proxyJSON("/api/webui/ext/status/resume", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionID: sidStop }),
+    });
+    expect(resumeRes.status, `resume route HTTP ${resumeRes.status}`).toBe(200);
+    const resumed = await getStatus(sidStop);
+    expect(resumed?.longTask?.checksStopped === undefined, "resume clears the 24h stop").toBe(true);
+    expect((resumed?.longTask?.declaredAt ?? 0) > Date.now() - 10_000, "resume restarts the declaration window").toBe(true);
+
+    // Archiving stops checks and keeps the strip state; deleting removes it.
+    const sidArch = await createSession("Status archive session");
+    await h!.ui.goto(`/session/${encodeURIComponent(sidArch)}`);
+    await statusUpdate(
+      {
+        milestones: [{ title: "Archive work", percent: 30, state: "in_progress" }],
+        long_task: { label: "Archive build", probe: "file:status-progress.txt" },
+      },
+      sidArch,
+    );
+    await h!.ui.waitForSelector("[data-status-strip]", { timeoutMs: 10_000 });
+    // The current engine contract has no archive route (session.update accepts
+    // title/metadata/permissions only). Exercise the proxy event tap with an
+    // archived session.updated event from a separate extension module instance
+    // sharing the same XDG_STATE_HOME.
+    const serverMod = (await import(join(EXT_DIR, "server.ts"))) as {
+      default: {
+        onEvent: (evt: { type?: string; data?: unknown }) => void;
+        dispose?: () => void;
+      };
+    };
+    try {
+      serverMod.default.onEvent({
+        type: "session.updated",
+        data: { sessionID: sidArch, info: { id: sidArch, time: { archived: Date.now() } } },
+      });
+      await h!.waitFor(async () => {
+        const st = await getStatus(sidArch);
+        return st?.longTask?.checksStopped === "archived" ? st : false;
+      }, { timeoutMs: 10_000, label: "archive stops checks" });
+      await h!.ui.waitForSelector('[data-status-stopped][data-status-stop-reason="archived"]', { timeoutMs: 10_000 });
+      const archiveShot = await h!.ui.screenshot(join(EVIDENCE, "checks-stopped-archived.png"));
+      console.log(`[evidence] ${archiveShot}`);
+      await h!.client.deleteSession(sidArch);
+      await h!.waitFor(async () => (await getStatus(sidArch)) === undefined, {
+        timeoutMs: 10_000,
+        label: "deleted session status removed",
+      });
+    } finally {
+      try {
+        serverMod.default.dispose?.();
+      } catch {
+        /* already disposed */
+      }
+    }
   });
 
   await rep.check("artifacts saved", async () => {
