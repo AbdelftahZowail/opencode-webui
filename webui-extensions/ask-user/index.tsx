@@ -290,7 +290,7 @@ function RequestCard({ req }: { req: RequestMeta }) {
               ) : (
                 <input
                   data-ask-user-field={f.key}
-                  type={f.type === "password" ? "password" : "text"}
+                  type="text"
                   placeholder={f.placeholder}
                   className="h-8 w-full rounded-lg border border-input bg-transparent px-2 text-sm text-foreground"
                   value={String(fields[f.key] ?? "")}

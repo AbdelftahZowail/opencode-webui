@@ -27,7 +27,7 @@ type Status = "open" | "answered" | "timed_out" | "forgotten" | "cancelled";
 interface FieldDef {
   key: string;
   label?: string;
-  type?: "text" | "textarea" | "password" | "choice" | "boolean";
+  type?: "text" | "textarea" | "choice" | "boolean";
   options?: string[];
   placeholder?: string;
   required?: boolean;
@@ -407,6 +407,17 @@ function sanitizeString(value: unknown, max = 4000): string {
   return typeof value === "string" ? value.trim().slice(0, max) : "";
 }
 
+function hasPasswordField(raw: unknown): boolean {
+  return Array.isArray(raw) && raw.some((item) => {
+    if (!item || typeof item !== "object") return false;
+    const type = (item as Record<string, unknown>).type;
+    return typeof type === "string" && type.toLowerCase() === "password";
+  });
+}
+
+const PASSWORD_FIELD_ERROR =
+  'Password fields are not supported: info field values appear in the card, state, and transcript. Use kind "secret" so the value is saved to a 0600 file and never appears in chat.';
+
 function parseFields(raw: unknown): FieldDef[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const out: FieldDef[] = [];
@@ -420,7 +431,7 @@ function parseFields(raw: unknown): FieldDef[] | undefined {
     const field: FieldDef = { key };
     const label = sanitizeString(f.label, 200);
     if (label) field.label = label;
-    if (typeof f.type === "string" && ["text", "textarea", "password", "choice", "boolean"].includes(f.type)) {
+    if (typeof f.type === "string" && ["text", "textarea", "choice", "boolean"].includes(f.type)) {
       field.type = f.type as FieldDef["type"];
     }
     if (Array.isArray(f.options)) {
@@ -471,6 +482,9 @@ function writeSecretFile(value: string): string {
 }
 
 function answerInfo(rec: RequestRecord, body: Record<string, unknown>): AnswerRecord {
+  if ((rec.fields ?? []).some((def) => (def.type as string | undefined) === "password")) {
+    throw new Error(PASSWORD_FIELD_ERROR);
+  }
   const text = sanitizeString(body.text, 4000);
   const rawFields = body.fields && typeof body.fields === "object" && !Array.isArray(body.fields) ? (body.fields as Record<string, unknown>) : {};
   const fields: Record<string, string | boolean | string[]> = {};
@@ -569,6 +583,7 @@ async function handleBridge(req: Request, url: URL): Promise<Response> {
     const kindRaw = sanitizeString(body.kind, 20);
     const kind: Kind = kindRaw === "secret" || kindRaw === "action" ? kindRaw : "info";
     if (!sessionID || !title) return Response.json({ error: "sessionID and title required" }, { status: 400 });
+    if (hasPasswordField(body.fields)) return Response.json({ error: PASSWORD_FIELD_ERROR }, { status: 400 });
     const now = Date.now();
     const rawMinutes = typeof body.timeoutMinutes === "number" && Number.isFinite(body.timeoutMinutes) ? body.timeoutMinutes : DEFAULT_TIMEOUT_MIN;
     const timeoutMinutes = Math.min(1440, Math.max(0.005, rawMinutes));

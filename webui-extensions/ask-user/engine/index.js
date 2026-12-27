@@ -16,7 +16,7 @@ const DEFAULT_TIMEOUT_MIN = 30;
 
 const SYSTEM_HINT =
   "The `tools.ask_user` tool asks the user for information, a secret, or an action while you keep working. " +
-  "Use it instead of plain chat text when you are blocked on the user: kind info (text or choices in fields), " +
+  "Use it instead of plain chat text when you are blocked on the user: kind info (text or choices in fields; never a password type), " +
   "kind secret (the value is saved to a 0600 file; use the returned path with $(cat '<path>') without printing it), " +
   "or kind action (Done / Can't do it plus an optional note). wait:false returns at once and the answer arrives later as a message. " +
   "Use `tools.user_progress` for a short progress readout the app can show while a long step runs.";
@@ -76,7 +76,7 @@ function cleanField(f) {
   if (!key) return null;
   const out = { key };
   if (typeof f.label === "string" && f.label.trim()) out.label = f.label.trim();
-  if (typeof f.type === "string" && ["text", "textarea", "password", "choice", "select", "boolean"].includes(f.type)) {
+  if (typeof f.type === "string" && ["text", "textarea", "choice", "select", "boolean"].includes(f.type)) {
     out.type = f.type === "select" ? "choice" : f.type;
   }
   if (Array.isArray(f.options)) {
@@ -93,6 +93,12 @@ async function runAsk(args, context) {
 
   const title = typeof args.title === "string" ? args.title.trim() : "";
   if (!title) return output("ask_user: `title` is required.");
+  const rawFields = Array.isArray(args.fields) ? args.fields : [];
+  if (rawFields.some((f) => f && typeof f === "object" && typeof f.type === "string" && f.type.toLowerCase() === "password")) {
+    return output(
+      'ask_user: info fields cannot have type "password"; their values are shown to the user in chat/transcript. Use kind:"secret" instead (the value is saved to a 0600 file and never appears in chat).',
+    );
+  }
   const kind = ["info", "secret", "action"].includes(args.kind) ? args.kind : "info";
   const fields = Array.isArray(args.fields) ? args.fields.map(cleanField).filter(Boolean) : undefined;
   const timeoutMinutes =
@@ -237,7 +243,7 @@ async function setup(api) {
           kind: { type: "string", enum: ["info", "secret", "action"], description: "What is needed from the user." },
           fields: {
             type: "array",
-            description: "Optional input fields for info requests (text, textarea, choice with options, boolean).",
+            description: "Optional input fields for info requests (text, textarea, choice with options, boolean). Password fields are not supported; use kind secret for secrets.",
             items: {
               type: "object",
               properties: {

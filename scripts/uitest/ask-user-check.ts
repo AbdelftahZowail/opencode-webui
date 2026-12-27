@@ -239,6 +239,98 @@ try {
     await h!.ui.waitFor(`!document.querySelector("[data-ask-user-card]")`, { timeoutMs: 10_000 });
   });
 
+  await rep.check("password field type is rejected — secret value never reaches messages/events/logs/API/state", async () => {
+    const sid = await createSession("Ask user password field session");
+    sessionsUsed.push(sid);
+    await h!.ui.goto(`/session/${encodeURIComponent(sid)}`);
+    await h!.ui.waitForSelector("[data-oc-composer-input]", { timeoutMs: 30_000 });
+    const sentinel = `WEBUI_PASSWORD_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+
+    // The engine tool rejects a password field with an explanation to use secret.
+    const toolOut = await runTool(
+      "ask_user",
+      {
+        title: "Password rejected",
+        kind: "info",
+        fields: [{ key: "pw", label: "Password", type: "password", placeholder: sentinel }],
+        wait: true,
+        timeoutMinutes: 1,
+      },
+      sid,
+    );
+    expect(toolOut).toContain('cannot have type "password"');
+    expect(toolOut).toContain('kind:"secret"');
+    expect(toolOut.includes(sentinel), "rejection never echoes the field placeholder").toBe(false);
+    await new Promise((r) => setTimeout(r, 300));
+    const afterTool = await proxyJSON("/api/webui/ext/ask-user/requests");
+    expect(afterTool.text.includes("Password rejected"), "no request is created for a password field").toBe(false);
+    expect(
+      await h!.ui.evaluate<boolean>(`!document.querySelector("[data-ask-user-card]")`),
+      "no browser card is rendered for a rejected password field",
+    ).toBe(true);
+
+    // Direct bridge requests with a password field are rejected too.
+    const b = await bridgeFile();
+    const directReq = await fetch(`${b.url}/request`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${b.token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        sessionID: sid,
+        title: "Password bypass",
+        kind: "info",
+        fields: [{ key: "pw", label: "Password", type: "password", placeholder: sentinel }],
+      }),
+    });
+    const directText = await directReq.text();
+    const directBody = JSON.parse(directText) as { error?: string };
+    expect(directReq.status, `bridge password field HTTP ${directReq.status}`).toBe(400);
+    expect(directBody.error ?? "").toContain('kind "secret"');
+    expect(directText.includes(sentinel), "bridge rejection never echoes the placeholder").toBe(false);
+    const afterDirect = await proxyJSON("/api/webui/ext/ask-user/requests");
+    expect(afterDirect.text.includes("Password bypass")).toBe(false);
+
+    // Defense in depth: a legacy persisted password field cannot accept a value.
+    const stateFile = join(h!.paths.state, "opencode-webui", "ask-user", "state.json");
+    const state = JSON.parse(readFileSync(stateFile, "utf8")) as {
+      requests: Array<Record<string, unknown>>;
+    };
+    const legacyId = `legacy${Date.now().toString(36)}`;
+    state.requests.push({
+      id: legacyId,
+      sessionID: sid,
+      sessionTitle: "Legacy password session",
+      kind: "info",
+      title: "Legacy password",
+      fields: [{ key: "pw", label: "Password", type: "password", required: true }],
+      urgent: false,
+      wait: true,
+      timeoutMinutes: 30,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 30 * 60_000,
+      status: "open",
+      secretFile: null,
+    });
+    writeFileSync(stateFile, JSON.stringify(state), { mode: 0o600 });
+    chmodSync(stateFile, 0o600);
+    const answer = await proxyJSON("/api/webui/ext/ask-user/answer", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: legacyId, fields: { pw: sentinel }, text: sentinel }),
+    });
+    expect(answer.status, `legacy password answer HTTP ${answer.status}`).toBe(400);
+    expect((answer.json as { error?: string })?.error ?? "").toContain('kind "secret"');
+    expect(answer.text.includes(sentinel), "rejection response never echoes the submitted value").toBe(false);
+    const cleaned = JSON.parse(readFileSync(stateFile, "utf8")) as {
+      requests: Array<{ id: string }>;
+    };
+    cleaned.requests = cleaned.requests.filter((r) => r.id !== legacyId);
+    writeFileSync(stateFile, JSON.stringify(cleaned), { mode: 0o600 });
+    chmodSync(stateFile, 0o600);
+
+    const hits = await grepEvidence(sentinel, sessionsUsed);
+    expect(hits.join(", "), "password-field value never reaches messages/events/logs/API/state/DOM").toBe("");
+  });
+
   await rep.check("action request — Done / Can't do it + note, extension page lists all sessions", async () => {
     const sid = await createSession("Ask user action session");
     sessionsUsed.push(sid);
