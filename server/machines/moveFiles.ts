@@ -76,7 +76,7 @@ export function safeRelativePath(raw: string, opts: { allowEmpty?: boolean } = {
   for (const part of s.split("/")) {
     if (part === "" || part === ".") continue;
     if (part === "..") return null;
-    if (part.length > 255) return null;
+    if (Buffer.byteLength(part) > 255) return null;
     parts.push(part);
   }
   if (parts.length === 0) return opts.allowEmpty ? "" : null;
@@ -298,11 +298,25 @@ function octal(value: number, width: number): string {
   return s.padStart(width - 1, "0") + "\0";
 }
 
+const UTF8_ENCODER = new TextEncoder();
+
+/** Longest valid UTF-8 prefix of `str` whose encoded size is <= max bytes. */
+function truncateUtf8(str: string, max: number): string {
+  const bytes = UTF8_ENCODER.encode(str);
+  if (bytes.byteLength <= max) return str;
+  let end = max;
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
+  return new TextDecoder().decode(bytes.subarray(0, end));
+}
+
 function makeHeader(name: string, size: number, mode: number, type: string, linkname = "", mtime = 0): Uint8Array {
   const buf = new Uint8Array(512);
   const put = (offset: number, str: string, max: number): void => {
-    const bytes = new TextEncoder().encode(str);
-    buf.set(bytes.subarray(0, max), offset);
+    const bytes = UTF8_ENCODER.encode(str);
+    if (bytes.byteLength > max) {
+      throw new Error(`tar header field exceeds ${max} bytes: ${truncateUtf8(str, 40)}`);
+    }
+    buf.set(bytes, offset);
   };
   put(0, name, 100);
   put(100, octal(mode & 0o7777, 8), 8);
@@ -323,11 +337,20 @@ function makeHeader(name: string, size: number, mode: number, type: string, link
 }
 
 function splitUstarName(name: string): { name: string; prefix: string } | null {
-  if (name.length <= 100) return { name, prefix: "" };
-  if (name.length <= 255) {
-    const slash = name.lastIndexOf("/", 155);
-    if (slash > 0 && name.length - slash - 1 <= 100 && slash <= 155) {
-      return { prefix: name.slice(0, slash), name: name.slice(slash + 1) };
+  const bytes = UTF8_ENCODER.encode(name);
+  if (bytes.byteLength <= 100) return { name, prefix: "" };
+  if (bytes.byteLength > 256) return null;
+  // USTAR prefix (155 bytes) + "/" + name (100 bytes). Split only on ASCII
+  // slash bytes so both sides stay on UTF-8 code point boundaries.
+  for (let i = bytes.byteLength - 1; i >= 1; i--) {
+    if (bytes[i] !== 0x2f) continue;
+    const prefixLen = i;
+    const nameLen = bytes.byteLength - i - 1;
+    if (prefixLen <= 155 && nameLen > 0 && nameLen <= 100) {
+      return {
+        prefix: new TextDecoder().decode(bytes.subarray(0, i)),
+        name: new TextDecoder().decode(bytes.subarray(i + 1)),
+      };
     }
   }
   return null;
@@ -358,14 +381,15 @@ export async function writeTarFile(outPath: string, entries: ArchiveEntry[], opt
       if (type === "0" && !st.isFile()) throw new Error(`unsupported file type: ${entry.name}`);
       const split = splitUstarName(name);
       if (!split) {
-        const longName = new TextEncoder().encode(name + "\0");
+        const longName = UTF8_ENCODER.encode(name + "\0");
         await write(makeHeader("././@LongLink", longName.byteLength, 0o644, "L", "", mtime));
         await write(longName);
         const pad = (512 - (longName.byteLength % 512)) % 512;
         if (pad) await write(new Uint8Array(pad));
       }
-      if (linkname.length > 100) {
-        const longLink = new TextEncoder().encode(linkname + "\0");
+      const linkBytes = UTF8_ENCODER.encode(linkname);
+      if (linkBytes.byteLength > 100) {
+        const longLink = UTF8_ENCODER.encode(linkname + "\0");
         await write(makeHeader("././@LongLink", longLink.byteLength, 0o644, "K", "", mtime));
         await write(longLink);
         const pad = (512 - (longLink.byteLength % 512)) % 512;
@@ -373,16 +397,17 @@ export async function writeTarFile(outPath: string, entries: ArchiveEntry[], opt
       }
       if (type === "0" && linkname.length > 0) throw new Error("invalid linkname");
       const hdr = makeHeader(
-        split ? split.name : name.slice(0, 100),
+        split ? split.name : truncateUtf8(name, 100),
         type === "0" ? st.size : 0,
         mode,
         type,
-        linkname.slice(0, 100),
+        linkBytes.byteLength > 100 ? truncateUtf8(linkname, 100) : linkname,
         mtime,
       );
       if (split && split.prefix) {
-        const pref = new TextEncoder().encode(split.prefix);
-        hdr.set(pref.subarray(0, 155), 345);
+        const pref = UTF8_ENCODER.encode(split.prefix);
+        if (pref.byteLength > 155) throw new Error("tar prefix exceeds 155 bytes");
+        hdr.set(pref, 345);
       }
       await write(hdr);
       if (type === "0") {
@@ -440,22 +465,28 @@ function parseOctalOrBase256(buf: Uint8Array, offset: number, length: number): n
 
 function parsePax(data: Uint8Array): { path?: string; linkpath?: string } {
   const out: { path?: string; linkpath?: string } = {};
-  const text = new TextDecoder().decode(data);
+  const decoder = new TextDecoder();
   let pos = 0;
-  while (pos < text.length) {
-    const sp = text.indexOf(" ", pos);
-    if (sp < 0) throw new Error("invalid PAX record");
-    const len = Number(text.slice(pos, sp));
-    if (!Number.isInteger(len) || len <= 0) throw new Error("invalid PAX length");
-    const record = text.slice(sp + 1, pos + len - 1);
-    const eq = record.indexOf("=");
+  while (pos < data.byteLength) {
+    let sp = pos;
+    while (sp < data.byteLength && data[sp] !== 0x20) sp++;
+    if (sp >= data.byteLength || sp === pos) throw new Error("invalid PAX record");
+    const lenText = decoder.decode(data.subarray(pos, sp));
+    if (!/^[0-9]+$/.test(lenText)) throw new Error("invalid PAX length");
+    const len = Number(lenText);
+    if (!Number.isSafeInteger(len) || len <= 0) throw new Error("invalid PAX length");
+    const end = pos + len;
+    if (end > data.byteLength || end <= sp + 1) throw new Error("invalid PAX record length");
+    if (data[end - 1] !== 0x0a) throw new Error("invalid PAX record terminator");
+    const record = data.subarray(sp + 1, end - 1);
+    const eq = record.indexOf(0x3d);
     if (eq >= 0) {
-      const key = record.slice(0, eq);
-      const value = record.slice(eq + 1);
+      const key = decoder.decode(record.subarray(0, eq));
+      const value = decoder.decode(record.subarray(eq + 1));
       if (key === "path") out.path = value;
       else if (key === "linkpath") out.linkpath = value;
     }
-    pos += len;
+    pos = end;
   }
   return out;
 }
