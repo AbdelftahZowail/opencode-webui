@@ -131,7 +131,16 @@ lifecycle and keeps an ordered live projection:
   transcript area shows a loading state (including the composer, whose
   draft stays editable and persisted); a restored local live snapshot is
   never presented as current history. A failed load shows the error and a
-  Retry button instead of old content.
+  Retry button instead of old content. The newest message page publishes
+  first (leaving the loading state as soon as it lands); older cursor pages
+  merge in add-only, with the mounted transcript window shifted and its
+  anchor preserved so a scrolled reader doesn't move. Concurrent polls update
+  the newest rows without cancelling the older-page backfill.
+- **Request coalescing**: simultaneous session-list/active-map, queue and
+  replay reads share one in-flight request (later-event callers still get a
+  fetch started after their event); full message loads and session-detail
+  loads keep one in-flight promise per session, with event/mutation callers
+  requesting a fresh load.
 - **Poll fallback** (`store.pollOnce`): on the LIVE tier, WATCHED sessions'
   messages (mounted panes + focused session) are fetched and reconciled;
   background sessions rebuild on adopt (`loadMessages` + `fetchReplay`) so a

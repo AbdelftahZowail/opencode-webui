@@ -321,8 +321,10 @@ What is painted between first content and the newest message:
 
 ## 7. Proposals outside file ownership (measured gain)
 
-`src/store.ts` is owned by another worker; not edited. Measured from
-`flow-vps-tunnel-after`/`phone-vps-slow-after` (per boot):
+Proposals 1–4 (`src/store.ts`) and 5 (`src/components/Composer.tsx`) were
+implemented on 2026-12-27 in separate commits; proposals 6–9 remain outside
+this work. Measured from `flow-vps-tunnel-after`/`phone-vps-slow-after`
+(per boot):
 
 1. `src/store.ts:920-921` — `refreshSessions` awaits `api.listSessions(...)`
    then `api.activeSessions()` serially. Parallelize with `Promise.all`; saves
@@ -345,6 +347,11 @@ What is painted between first content and the newest message:
    the newest page as soon as it arrives (and backfilling older pages) would
    paint the newest message at the first page's arrival (~1.0 s in the VPS
    trace vs 2.45 s transcript after) instead of after all pages.
+   **Implemented:** `refreshSessions` starts list/active in parallel; the
+   other boot reads coalesce in flight with an event-time guard; message and
+   detail loads share one in-flight promise per session; the newest message
+   page publishes before older pages, which merge add-only and keep the
+   reader's scroll anchor. Verification and figures are in section 7a.
 5. `src/components/Composer.tsx:434-437` — `/api/skill` (638 KB → 138 KB br)
    and `/api/command` are fetched at mount; skills are only needed when the
    skills picker opens. Deferring `/api/skill` saves 138 KB compressed (~0.7 s
