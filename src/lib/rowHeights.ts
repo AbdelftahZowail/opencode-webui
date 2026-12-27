@@ -1,12 +1,11 @@
 /**
  * Per-message row height memory for the windowed transcript.
  *
- * Off-screen `content-visibility:auto` rows are laid out at their
- * `contain-intrinsic-size`. Remembering the measured height of every row the
- * reader has actually seen lets the intrinsic size match reality on return and
- * lets the virtual window's spacers add up to the same height as the rows they
- * replace. Heights depend on the transcript width, so buckets are keyed by
- * session + rounded width.
+ * Unmounted rows live behind fixed-height spacers, which need a height before
+ * the row has ever been laid out. Remembering the measured height of every row
+ * the reader has actually seen makes those spacers match the real rows on
+ * return (and keeps scroll compensation exact). Heights depend on the
+ * transcript width, so buckets are keyed by session + rounded width.
  */
 
 const buckets = new Map<string, Map<string, number>>();

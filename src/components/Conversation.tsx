@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { ArrowUp, Check, Copy, Menu, X } from "lucide-react";
 import {
   applyRevertView,
@@ -29,7 +30,6 @@ import {
   MessageScrollerViewport,
   useMessageScroller,
   useMessageScrollerScrollable,
-  useMessageScrollerVisibility,
 } from "./ui/message-scroller";
 import { Badge } from "./ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
@@ -70,12 +70,11 @@ type NavigateFn = (sessionID: string | null) => void;
  * Scroll `viewport` until `element` sits at the requested alignment.
  *
  * A single `scrollTo`/`scrollIntoView` is unreliable in this transcript: the
- * items are `content-visibility:auto`, so a far element's measured offset is
- * only an ESTIMATE (skipped items report their intrinsic placeholder size), and
- * the target drifts as the neighbourhood renders — the "click once, wait, click
- * again" miss. Nudging by the measured delta forces the neighbourhood to
- * render, which makes the next measurement exact, so it lands within a frame or
- * two. Returns a cancel function; a real user scroll (wheel/touch) cancels it.
+ * mounted window positions rows with measured/estimated heights, so a far
+ * element's offset can drift as its neighbourhood mounts and resolves — the
+ * "click once, wait, click again" miss. Nudging by the measured delta forces
+ * the neighbourhood to mount and settle, so it lands within a frame or two.
+ * Returns a cancel function; a real user scroll (wheel/touch) cancels it.
  */
 function convergeScroll(
   viewport: HTMLElement,
@@ -105,9 +104,9 @@ function convergeScroll(
         ? er.top - (vr.top + (vr.height - er.height) / 2)
         : er.top - vr.top - margin;
     if (Math.abs(delta) <= 2) {
-      // A single zero is not enough: aligning to a content-visibility ESTIMATE
-      // can read as aligned, then shift by thousands of px when the buffer
-      // renders the items above. Only finish once the position HOLDS.
+      // A single zero is not enough: aligning to an estimated row height can
+      // read as aligned, then shift by thousands of px when rows above mount.
+      // Only finish once the position HOLDS.
       if (++stable >= 15) return cancel();
       raf = requestAnimationFrame(tick);
       return;
@@ -261,8 +260,8 @@ export function Conversation({
       cancelHighlight.current();
       // If we have a query, highlight the matched substring and scroll to it;
       // otherwise fall back to scrolling the message block itself. Either way we
-      // CONVERGE (see convergeScroll) so a content-visibility estimate can't
-      // leave the hit off screen — the search-click twin of the rail's jump.
+      // CONVERGE (see convergeScroll) so a height estimate can't leave the hit
+      // off screen — the search-click twin of the rail's jump.
       if (highlightQuery) {
         const mark = highlightIn(container, highlightQuery);
         if (mark) {
@@ -446,12 +445,12 @@ function ScrollToEndOnUserSend({
 const GAP = 24;
 /** Below this total estimated row weight the transcript mounts every row. */
 const FULL_MOUNT_WEIGHT = 350;
-/** Viewport-heights of rows kept mounted on each side of the visible range. */
-const WINDOW_BUFFER_FACTOR = 4;
+/** Rows kept mounted beyond the visible range on each side. */
+const WINDOW_BUFFER_ROWS = 1;
 /** Estimated mounted-element budget for the window (one message can hold many tool cards). */
 const WINDOW_WEIGHT_BUDGET = 1200;
 /** Hard cap on mounted persisted rows, independent of estimates. */
-const WINDOW_MAX_ROWS = 80;
+const WINDOW_MAX_ROWS = 32;
 
 interface ScrollWin {
   start: number;
@@ -469,12 +468,18 @@ interface RowModel {
 /** Topmost-visible row + at-end flag per session (the scroll anchor). */
 const anchorMemory = new Map<string, { topId: string | null; atEnd: boolean }>();
 
+
 function estimateViewportHeight(): number {
   if (typeof window === "undefined") return 600;
   return Math.max(320, window.innerHeight * 0.68);
 }
 
-function layoutModel(messages: MessageInfo[], sessionID: string, width: number): RowModel {
+function layoutModel(
+  messages: MessageInfo[],
+  sessionID: string,
+  width: number,
+  prev?: { messages: MessageInfo[]; model: RowModel },
+): RowModel {
   const n = messages.length;
   const heights = new Array<number>(n);
   const weights = new Array<number>(n);
@@ -484,7 +489,14 @@ function layoutModel(messages: MessageInfo[], sessionID: string, width: number):
   weightPrefix[0] = 0;
   for (let i = 0; i < n; i++) {
     const message = messages[i]!;
-    const h = getRowHeight(sessionID, width, message.id) ?? estimateMessageHeight(message as HeightMessage, width);
+    const reused =
+      prev && i < prev.messages.length && prev.messages[i] === message
+        ? prev.model.heights[i]
+        : undefined;
+    const h =
+      getRowHeight(sessionID, width, message.id) ??
+      reused ??
+      estimateMessageHeight(message as HeightMessage, width);
     const w = messageWeight(message as HeightMessage);
     heights[i] = h;
     weights[i] = w;
@@ -492,6 +504,32 @@ function layoutModel(messages: MessageInfo[], sessionID: string, width: number):
     weightPrefix[i + 1] = weightPrefix[i]! + w;
   }
   return { total: n, heights, weights, prefix, weightPrefix };
+}
+
+/**
+ * The mounted window for a visible row range: the visible rows plus up to
+ * WINDOW_BUFFER_ROWS rows on each side, bounded by the row/weight budget. As
+ * scrolling crosses a row boundary the window slides by one row (mount one /
+ * unmount one) instead of replacing the whole buffer at once.
+ */
+function windowAround(model: RowModel, visStart: number, visEnd: number, n: number): ScrollWin {
+  let s = visStart;
+  let e = visEnd + 1;
+  let accW = model.weightPrefix[e]! - model.weightPrefix[s]!;
+  const budget = Math.max(WINDOW_WEIGHT_BUDGET, accW);
+  for (let k = 0; k < WINDOW_BUFFER_ROWS && s > 0 && e - s < WINDOW_MAX_ROWS; k++) {
+    const w = model.weights[s - 1]!;
+    if (accW + w > budget) break;
+    s--;
+    accW += w;
+  }
+  for (let k = 0; k < WINDOW_BUFFER_ROWS && e < n && e - s < WINDOW_MAX_ROWS; k++) {
+    const w = model.weights[e]!;
+    if (accW + w > budget) break;
+    e++;
+    accW += w;
+  }
+  return { start: s, end: e };
 }
 
 function tailWindowFor(
@@ -504,27 +542,14 @@ function tailWindowFor(
   if (total === 0) return { start: 0, end: 0 };
   const model = layoutModel(messages, sessionID, width);
   if (model.weightPrefix[total]! <= FULL_MOUNT_WEIGHT) return { start: 0, end: total };
-  const buffer = Math.max(600, viewportH * WINDOW_BUFFER_FACTOR);
-  const target = Math.max(320, viewportH) + buffer;
-  let start = total;
+  // Rows needed to fill the viewport at the tail, plus the buffer above.
+  let s = total;
   let accH = 0;
-  let accW = 0;
-  for (let i = total - 1; i >= 0; i--) {
-    const rh = model.heights[i]!;
-    const rw = model.weights[i]!;
-    if (
-      start < total &&
-      (accH + rh + GAP > target ||
-        accW + rw > WINDOW_WEIGHT_BUDGET ||
-        total - start >= WINDOW_MAX_ROWS)
-    ) {
-      break;
-    }
-    start = i;
-    accH += rh + GAP;
-    accW += rw;
+  while (s > 0 && accH < Math.max(320, viewportH)) {
+    s--;
+    accH += model.heights[s]! + GAP;
   }
-  return { start, end: total };
+  return windowAround(model, s, total - 1, total);
 }
 
 function initialWindow(
@@ -558,7 +583,6 @@ function TranscriptScroller({
   const total = messages.length;
   const { scrollToEnd, scrollToMessage } = useMessageScroller();
   const scrollable = useMessageScrollerScrollable();
-  const { visibleMessageIds } = useMessageScrollerVisibility();
   const [layoutWidth, setLayoutWidth] = useState(() =>
     typeof window !== "undefined" ? Math.round(window.innerWidth) : 800,
   );
@@ -571,6 +595,8 @@ function TranscriptScroller({
   const observedRef = useRef(new Map<Element, string>());
   const rowRORef = useRef<ResizeObserver | null>(null);
   const padTopRef = useRef(16);
+  const viewportHRef = useRef(estimateViewportHeight());
+  const railUpdateRef = useRef<((topId: string | null) => void) | null>(null);
 
   // Latest values for the stable handlers/effects below.
   const messagesRef = useRef(messages);
@@ -584,24 +610,35 @@ function TranscriptScroller({
   const totalRef = useRef(total);
   totalRef.current = total;
 
-  const model = useMemo(
-    () => layoutModel(messages, sessionID, width),
-    // Cache writes only happen alongside a height-changing resize/commit; when
-    // the window changes we recompute so spacers use the latest measured heights.
-    [messages, sessionID, width, win.start, win.end],
-  );
-  const modelRef = useRef<RowModel>(model);
-  modelRef.current = model;
+  const modelCacheRef = useRef<{ messages: MessageInfo[]; sessionID: string; width: number; model: RowModel } | null>(null);
+  const modelRef = useRef<RowModel | null>(null);
+  let model: RowModel;
+  {
+    const cached = modelCacheRef.current;
+    if (cached && cached.messages === messages && cached.sessionID === sessionID && cached.width === width) {
+      model = cached.model;
+    } else {
+      model = layoutModel(
+        messages,
+        sessionID,
+        width,
+        cached && cached.sessionID === sessionID && cached.width === width
+          ? { messages: cached.messages, model: cached.model }
+          : undefined,
+      );
+      modelCacheRef.current = { messages, sessionID, width, model };
+    }
+    modelRef.current = model;
+  }
 
-  const requestWin = useCallback((updater: (prev: ScrollWin) => ScrollWin, opts?: { urgent?: boolean }) => {
+  const requestWin = useCallback((updater: (prev: ScrollWin) => ScrollWin) => {
     const prev = winTargetRef.current;
     const next = updater(prev);
     if (next.start === prev.start && next.end === prev.end) return;
     winTargetRef.current = next;
-    const apply = () =>
+    flushSync(() => {
       setWin((q) => (q.start === next.start && q.end === next.end ? q : next));
-    if (opts?.urgent) apply();
-    else React.startTransition(apply);
+    });
   }, []);
 
   const getViewport = useCallback((): HTMLElement | null => {
@@ -624,69 +661,102 @@ function TranscriptScroller({
     for (let i = 0; i < list.length; i++) idToIndex.set(list[i]!.id, i);
     const liveById = new Map<string, LiveAssistant>();
     for (const a of liveRef.current) liveById.set(a.id, a);
-    const vpTop = vp.getBoundingClientRect().top;
-    let cacheChanged = false;
-    for (let pass = 0; pass < 4; pass++) {
-      const targets: Element[] = Array.from(
-        content.querySelectorAll<HTMLElement>(":scope > [data-message-id]"),
-      );
-      if (targets.length === 0) break;
-      if (targets.length > 1) {
-        targets.sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
-      }
+    const vpRect = vp.getBoundingClientRect();
+    const vpTop = vpRect.top;
+    const vpBottom = vpRect.bottom;
+    const measured: Array<{ idx: number; h: number }> = [];
+    {
+      const rows = content.querySelectorAll<HTMLElement>(":scope > [data-message-id]");
       let runningDelta = 0;
       let deltaAbove = 0;
-      for (const target of targets) {
-        const el = target as HTMLElement;
+      for (const el of rows) {
         const id = el.getAttribute("data-message-id");
         if (!id) continue;
-        // Reading the rect first forces style/layout so content-visibility
-        // state is current before checking whether the row actually paints.
         const r = el.getBoundingClientRect();
-        const rendered =
-          typeof el.checkVisibility === "function"
-            ? el.checkVisibility({
-                contentVisibilityAuto: true,
-                opacityProperty: false,
-                visibilityProperty: false,
-              } as CheckVisibilityOptions)
-            : true;
-        if (!rendered) continue;
         const h = r.height;
         const idx = idToIndex.get(id);
-        let prevH: number | undefined;
+        const cached = getRowHeight(session, wBucket, id);
+        let prevH: number | undefined = cached;
         if (idx !== undefined) {
-          prevH = getRowHeight(session, wBucket, id) ?? estimateMessageHeight(list[idx] as HeightMessage, wBucket);
-        } else {
-          prevH = getRowHeight(session, wBucket, id);
-          if (prevH === undefined) {
-            const live = liveById.get(id);
-            if (live) prevH = estimateMessageHeight(liveAssistantMessage(live) as HeightMessage, wBucket);
-          }
+          prevH = cached ?? modelRef.current?.heights[idx] ?? estimateMessageHeight(list[idx] as HeightMessage, wBucket);
+        } else if (prevH === undefined) {
+          const live = liveById.get(id);
+          if (live) prevH = estimateMessageHeight(liveAssistantMessage(live) as HeightMessage, wBucket);
         }
-        const first = prevH === undefined;
-        const delta = first ? 0 : h - prevH!;
-        if (first || Math.abs(delta) > 0.25) {
-          if (!first && Math.abs(delta) > 0.25) {
-            const oldTop = r.top - runningDelta;
-            if (oldTop < vpTop + 0.5) deltaAbove += delta;
-            runningDelta += delta;
-          }
+        if (prevH === undefined) continue;
+        const delta = h - prevH;
+        if (Math.abs(delta) > 0.25) {
+          // A row whose old layout was above the viewport moved everything
+          // below it by `delta`; compensate the scroll position before paint.
+          // A row measured for the first time may straddle the top edge; its
+          // old layout was still entirely above the visible content, so keep
+          // everything below it fixed (the row grew into the top of the view).
+          const oldTop = r.top - runningDelta;
+          const oldBottom = oldTop + prevH;
+          const comp = cached === undefined ? oldTop < vpBottom - 0.5 : oldBottom <= vpTop + 0.5;
+          if (comp) deltaAbove += delta;
+          runningDelta += delta;
           setRowHeight(session, wBucket, id, h);
-          cacheChanged = true;
+          if (idx !== undefined) measured.push({ idx, h });
         }
-        const want = `auto ${h}px`;
-        if (el.style.containIntrinsicSize !== want) el.style.containIntrinsicSize = want;
       }
-      if (Math.abs(deltaAbove) <= 0.5) break;
-      vp.scrollTop += deltaAbove;
+      if (Math.abs(deltaAbove) > 0.5) vp.scrollTop += deltaAbove;
     }
-    if (cacheChanged) {
-      modelRef.current = layoutModel(list, session, wBucket);
+    if (measured.length > 0) {
+      const m = modelRef.current;
+      if (m && m.total === list.length) {
+        let minIdx = list.length;
+        for (const { idx, h } of measured) {
+          m.heights[idx] = h;
+          if (idx < minIdx) minIdx = idx;
+        }
+        let p = m.prefix[minIdx]!;
+        let wp = m.weightPrefix[minIdx]!;
+        for (let i = minIdx; i < list.length; i++) {
+          p += m.heights[i]! + GAP;
+          wp += m.weights[i]!;
+          m.prefix[i + 1] = p;
+          m.weightPrefix[i + 1] = wp;
+        }
+      }
     }
   }, []);
   const syncHeightsRef = useRef(syncHeights);
   syncHeightsRef.current = syncHeights;
+
+  // Scroll anchor: the unscrolled topmost row + at-end flag, updated from the
+  // scroll position/model (no visibility-store subscription: its React updates
+  // on every row crossing made scrolling render far too often).
+  const recordAnchorFromViewport = useCallback(() => {
+    const vp = getViewport();
+    const list = messagesRef.current;
+    if (!vp || list.length === 0) return;
+    const n = list.length;
+    let m = modelRef.current;
+    if (!m || m.total !== n) {
+      m = layoutModel(list, sessionRef.current, widthRef.current);
+      modelRef.current = m;
+    }
+    const yTop = vp.scrollTop - padTopRef.current;
+    const persistedBottom = m.prefix[n]! - GAP;
+    let topId: string | null;
+    if (yTop >= persistedBottom) {
+      topId = list[n - 1]!.id;
+    } else {
+      let lo = 0;
+      let hi = n - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (m.prefix[mid + 1]! - GAP > yTop) hi = mid;
+        else lo = mid + 1;
+      }
+      topId = list[lo]!.id;
+    }
+    const atEnd = vp.scrollHeight - vp.scrollTop - vp.clientHeight <= 8 && winTargetRef.current.end >= n;
+    anchorMemory.set(sessionRef.current, { topId, atEnd });
+    railUpdateRef.current?.(topId);
+  }, [getViewport]);
+
 
   // Track viewport width (rotate/resize changes wrap widths and therefore heights).
   useEffect(() => {
@@ -714,6 +784,8 @@ function TranscriptScroller({
     if (!vp || !content) return;
     const w = Math.round(vp.clientWidth);
     if (w > 0 && Math.abs(w - widthRef.current) > 1) setLayoutWidth(w);
+    const ch = Math.round(vp.clientHeight);
+    if (ch > 0) viewportHRef.current = ch;
     padTopRef.current = parseFloat(getComputedStyle(content).paddingTop) || 0;
     if (!rowRORef.current && typeof ResizeObserver !== "undefined") {
       rowRORef.current = new ResizeObserver(() => {
@@ -742,6 +814,10 @@ function TranscriptScroller({
     if (added.length > 0) syncHeightsRef.current();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layoutDeps, total, live.length, width]);
+
+  useEffect(() => {
+    recordAnchorFromViewport();
+  }, [recordAnchorFromViewport, layoutDeps, total, width]);
 
   useEffect(
     () => () => {
@@ -782,6 +858,8 @@ function TranscriptScroller({
       let e = Math.min(win.end, total);
       if (win.end >= prevTotal) e = total;
       if (e < s) e = s;
+      // Keep a following-tail window bounded as messages stream in.
+      if (win.end >= prevTotal && e - s > WINDOW_MAX_ROWS) s = e - WINDOW_MAX_ROWS;
       effectiveWin = { start: s, end: e };
     }
   }
@@ -811,6 +889,7 @@ function TranscriptScroller({
     }
     if (m.weightPrefix[n]! <= FULL_MOUNT_WEIGHT) {
       requestWin(() => ({ start: 0, end: n }));
+      recordAnchorFromViewport();
       return;
     }
     const clientH = vp.clientHeight;
@@ -841,37 +920,14 @@ function TranscriptScroller({
       }
       visEnd = Math.max(visStart, lo);
     }
-    const buffer = Math.max(900, clientH * WINDOW_BUFFER_FACTOR);
-    const visibleWeight = m.weightPrefix[visEnd + 1]! - m.weightPrefix[visStart]!;
-    const budget = Math.max(WINDOW_WEIGHT_BUDGET, visibleWeight);
-    let s = visStart;
-    let e = visEnd + 1;
-    let topPx = 0;
-    let botPx = 0;
-    let accW = visibleWeight;
-    while (s > 0 && topPx < buffer && e - s < WINDOW_MAX_ROWS && accW + m.weights[s - 1]! <= budget) {
-      s--;
-      topPx += m.heights[s]! + GAP;
-      accW += m.weights[s]!;
-    }
-    while (e < n && botPx < buffer && e - s < WINDOW_MAX_ROWS && accW + m.weights[e]! <= budget) {
-      botPx += m.heights[e]! + GAP;
-      accW += m.weights[e]!;
-      e++;
-    }
-    const target: ScrollWin = { start: s, end: e };
-    const guardPx = Math.max(150, clientH * 0.5);
     requestWin((prev) => {
-      const topEdge = Math.min(prev.start, visStart);
-      const botEdge = Math.max(prev.end, visEnd + 1);
-      const topGuard = m.prefix[visStart]! - m.prefix[topEdge]!;
-      const botGuard = m.prefix[botEdge]! - m.prefix[visEnd + 1]!;
-      const needTop = visStart < prev.start || topGuard < guardPx;
-      const needBottom = visEnd + 1 > prev.end || botGuard < guardPx;
-      if (!needTop && !needBottom) return prev;
-      return target;
+      const topBuf = visStart - prev.start;
+      const botBuf = prev.end - (visEnd + 1);
+      if (topBuf >= 1 && botBuf >= 1) return prev;
+      return windowAround(m, visStart, visEnd, n);
     });
-  }, [requestWin]);
+    recordAnchorFromViewport();
+  }, [requestWin, recordAnchorFromViewport]);
 
   const onScroll = useCallback(
     (vp: HTMLElement) => {
@@ -892,26 +948,32 @@ function TranscriptScroller({
       const m = layoutModel(list, sessionRef.current, widthRef.current);
       modelRef.current = m;
       const vp = getViewport();
-      const clientH = vp?.clientHeight || estimateViewportHeight();
-      const buffer = Math.max(600, clientH * WINDOW_BUFFER_FACTOR);
-      const budget = Math.max(WINDOW_WEIGHT_BUDGET, m.weights[idx]!);
+      const clientH = vp?.clientHeight || viewportHRef.current;
+      // Include the target, enough rows below to fill the viewport when the
+      // target is aligned to the top, and a small buffer on both sides.
       let s = idx;
       let e = idx + 1;
-      let topPx = 0;
-      let botPx = 0;
-      let accW = m.weights[idx]!;
-      while (s > 0 && topPx < buffer && e - s < WINDOW_MAX_ROWS && accW + m.weights[s - 1]! <= budget) {
-        s--;
-        topPx += m.heights[s]! + GAP;
-        accW += m.weights[s]!;
-      }
-      const bottomTarget = buffer + clientH;
-      while (e < list.length && botPx < bottomTarget && e - s < WINDOW_MAX_ROWS && accW + m.weights[e]! <= budget) {
-        botPx += m.heights[e]! + GAP;
-        accW += m.weights[e]!;
+      let accH = m.heights[idx]! + GAP;
+      while (e < list.length && accH < clientH) {
+        accH += m.heights[e]! + GAP;
         e++;
       }
-      requestWin(() => ({ start: s, end: e }), { urgent: true });
+      const visibleW = m.weightPrefix[e]! - m.weightPrefix[s]!;
+      const budget = Math.max(WINDOW_WEIGHT_BUDGET, visibleW);
+      let accW = visibleW;
+      for (let k = 0; k < WINDOW_BUFFER_ROWS && s > 0 && e - s < WINDOW_MAX_ROWS; k++) {
+        const w = m.weights[s - 1]!;
+        if (accW + w > budget) break;
+        s--;
+        accW += w;
+      }
+      for (let k = 0; k < WINDOW_BUFFER_ROWS && e < list.length && e - s < WINDOW_MAX_ROWS; k++) {
+        const w = m.weights[e]!;
+        if (accW + w > budget) break;
+        e++;
+        accW += w;
+      }
+      requestWin(() => ({ start: s, end: e }));
     },
     [getViewport, requestWin],
   );
@@ -924,15 +986,6 @@ function TranscriptScroller({
     if (!highlightID || highlightSID !== sessionID) return;
     reveal(highlightID);
   }, [highlightID, highlightSID, sessionID, total, reveal]);
-
-  // Scroll anchor: record the topmost visible row + at-end each time it moves.
-  useEffect(() => {
-    const topId = visibleMessageIds[0] ?? null;
-    const list = messagesRef.current;
-    if (topId && !list.some((m) => m.id === topId)) return; // stale observer
-    if (!topId && list.length > 0) return; // pending first measure
-    anchorMemory.set(sessionID, { topId, atEnd: scrollable.end && effectiveWin.end >= list.length });
-  }, [sessionID, visibleMessageIds, scrollable.end, effectiveWin.end]);
 
   // Restore a saved mid-history anchor when the session changes (an at-end
   // anchor needs nothing — the scroller's defaultScrollPosition handles it).
@@ -966,9 +1019,9 @@ function TranscriptScroller({
           list,
           sessionRef.current,
           widthRef.current,
-          vp?.clientHeight ?? estimateViewportHeight(),
+          vp?.clientHeight ?? viewportHRef.current,
         );
-        requestWin(() => target, { urgent: true });
+        requestWin(() => target);
         raf = requestAnimationFrame(() => {
           if (!cancelled) scrollToEnd({ behavior: "auto" });
         });
@@ -1004,9 +1057,9 @@ function TranscriptScroller({
       messagesRef.current,
       sessionRef.current,
       widthRef.current,
-      vp?.clientHeight ?? estimateViewportHeight(),
+      vp?.clientHeight ?? viewportHRef.current,
     );
-    requestWin(() => target, { urgent: true });
+    requestWin(() => target);
     scrollToEnd({ behavior: "smooth" });
   };
 
@@ -1029,6 +1082,7 @@ function TranscriptScroller({
             live={live}
             running={running}
             win={effectiveWin}
+            model={model}
             width={width}
             revertDetail={revertDetail}
           />
@@ -1051,7 +1105,7 @@ function TranscriptScroller({
           </button>
         )}
       </MessageScroller>
-      <UserMessageRail messages={messages} onReveal={reveal} />
+      <UserMessageRail messages={messages} onReveal={reveal} activeRef={railUpdateRef} />
     </div>
   );
 }
@@ -1257,6 +1311,7 @@ interface TranscriptProps {
   running: boolean;
   /** Mounted-row window + spacer heights (R9 bounded window). */
   win: ScrollWin;
+  model: RowModel;
   /** Layout width bucket for cached row heights. */
   width: number;
   /** Staged-revert detail banner data, or null. */
@@ -1270,34 +1325,85 @@ function revertKey(detail: RevertDetail | null): string {
 }
 
 function areTranscriptsEqual(a: TranscriptProps, b: TranscriptProps): boolean {
+  if (
+    a.sessionID !== b.sessionID ||
+    a.running !== b.running ||
+    a.width !== b.width ||
+    a.win.start !== b.win.start ||
+    a.win.end !== b.win.end ||
+    revertKey(a.revertDetail) !== revertKey(b.revertDetail)
+  ) {
+    return false;
+  }
+  if (a.messages === b.messages && a.live === b.live) return true;
   return (
-    a.sessionID === b.sessionID &&
-    a.running === b.running &&
-    a.width === b.width &&
-    a.win.start === b.win.start &&
-    a.win.end === b.win.end &&
-    revertKey(a.revertDetail) === revertKey(b.revertDetail) &&
     transcriptFingerprint(a.messages, liveNotPersisted(a.messages, a.live)) ===
-      transcriptFingerprint(b.messages, liveNotPersisted(b.messages, b.live))
+    transcriptFingerprint(b.messages, liveNotPersisted(b.messages, b.live))
   );
 }
+
+/**
+ * One mounted row. Memoized on stable props (messages array + index) so a
+ * window slide only renders the newly mounted row instead of every row.
+ */
+const TranscriptRow = React.memo(function TranscriptRow({
+  messages,
+  index,
+  sessionID,
+  compact,
+  isTail,
+}: {
+  messages: MessageInfo[];
+  index: number;
+  sessionID: string;
+  compact: boolean;
+  isTail: boolean;
+}) {
+  const message = messages[index]!;
+  const collected = useMemo(() => {
+    if (!isTail) return { responseText: undefined as string | undefined, turnTokens: undefined as TurnTokenStep[] | undefined };
+    const parts: string[] = [];
+    const block: AssistantMessage[] = [];
+    for (let j = index; j >= 0; j--) {
+      const m = messages[j] as MessageInfo;
+      if (m.type !== "assistant") break;
+      block.unshift(m);
+      const textParts = (m as { content?: { type: string; text?: string }[] }).content
+        ?.filter((p) => p.type === "text" && p.text?.trim())
+        .map((p) => p.text!.trim());
+      if (textParts && textParts.length > 0) parts.unshift(textParts.join("\n\n"));
+    }
+    const combined = parts.join("\n\n");
+    const steps = turnSteps(block);
+    return {
+      responseText: combined || undefined,
+      turnTokens: steps.length > 0 ? steps : undefined,
+    };
+  }, [messages, index, isTail]);
+  return (
+    <MessageScrollerItem messageId={message.id} id={`msg-${message.id}`}>
+      <MessageItem
+        message={message}
+        compact={compact}
+        sessionID={sessionID}
+        isTail={isTail}
+        responseText={collected.responseText}
+        turnTokens={collected.turnTokens}
+      />
+    </MessageScrollerItem>
+  );
+});
 
 /**
  * Memoized on CONTENT (fingerprint), not array identity: identical-content
  * polls must not touch the DOM at all, so the scroller's MutationObserver
  * never fires and its autoscroll/stick cycle stays quiescent.
  */
-const TranscriptList = React.memo(function TranscriptList({ sessionID, messages, live, running, win, width, revertDetail }: TranscriptProps) {
+const TranscriptList = React.memo(function TranscriptList({ sessionID, messages, live, running, win, model, revertDetail }: TranscriptProps) {
   const total = messages.length;
   const start = Math.max(0, Math.min(win.start, total));
   const end = Math.max(start, Math.min(win.end, total));
   const liveAssistants = liveNotPersisted(messages, live);
-  const model = useMemo(
-    () => layoutModel(messages, sessionID, width),
-    // win deps refresh the cached heights used by the window spacers.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [messages, sessionID, width, win.start, win.end],
-  );
   const topSpacerHeight = total > 0 ? model.prefix[start]! : 0;
   const bottomSpacerHeight =
     total > 0 && end < total ? model.prefix[total]! - model.prefix[end]! - GAP : 0;
@@ -1314,37 +1420,15 @@ const TranscriptList = React.memo(function TranscriptList({ sessionID, messages,
       prevAssistant = isAssistant;
       const next = messages[i + 1] as MessageInfo | undefined;
       const isTail = isAssistant && next?.type !== "assistant";
-      let responseText: string | undefined;
-      let turnTokens: TurnTokenStep[] | undefined;
-      if (isTail) {
-        // Walk backwards to collect the whole consecutive assistant block
-        // so the copy at its tail copies the entire response, not just the
-        // final chunk; the same block is the turn for its token line (R9).
-        const parts: string[] = [];
-        const block: AssistantMessage[] = [];
-        for (let j = i; j >= 0; j--) {
-          const m = messages[j] as MessageInfo;
-          if (m.type !== "assistant") break;
-          block.unshift(m);
-          const textParts = (m as { content?: { type: string; text?: string }[] }).content
-            ?.filter((p) => p.type === "text" && p.text?.trim())
-            .map((p) => p.text!.trim());
-          if (textParts && textParts.length > 0) parts.unshift(textParts.join("\n\n"));
-        }
-        const combined = parts.join("\n\n");
-        if (combined) responseText = combined;
-        const steps = turnSteps(block);
-        if (steps.length > 0) turnTokens = steps;
-      }
       rows.push(
-        <MessageScrollerItem
+        <TranscriptRow
           key={message.id}
-          messageId={message.id}
-          id={`msg-${message.id}`}
-          style={{ containIntrinsicSize: `auto ${model.heights[i]!}px` } as React.CSSProperties}
-        >
-          <MessageItem message={message} compact={compact} sessionID={sessionID} isTail={isTail} responseText={responseText} turnTokens={turnTokens} />
-        </MessageScrollerItem>,
+          messages={messages}
+          index={i}
+          sessionID={sessionID}
+          compact={compact}
+          isTail={isTail}
+        />,
       );
     }
   }
@@ -1374,15 +1458,11 @@ const TranscriptList = React.memo(function TranscriptList({ sessionID, messages,
       prevLiveAssistant = true;
       const isTail = k === renderable.length - 1;
       const liveMessage = liveAssistantMessage(assistant);
-      const liveHeight =
-        getRowHeight(sessionID, width, assistant.id) ??
-        estimateMessageHeight(liveMessage as HeightMessage, width);
       liveNodes.push(
         <MessageScrollerItem
           key={assistant.id}
           messageId={assistant.id}
           id={`msg-${assistant.id}`}
-          style={{ containIntrinsicSize: `auto ${liveHeight}px` } as React.CSSProperties}
         >
           <MessageItem
             message={liveMessage}
@@ -1637,21 +1717,35 @@ function CopyLastResponse({ text }: { text: string }) {
  * - "Which turn am I on" comes from the scroller's own visibility store (one
  *   IntersectionObserver rooted at the viewport → O(visible)), mapped back
  *   through the model. No per-message measurement, no scroll listeners.
- * - Render cost is decoupled by `content-visibility:auto` on each item: every
- *   item exists, but off-screen ones cost ~nothing to lay out or paint, so
- *   nothing here needs the transcript to be virtualized.
+ * - Render cost is decoupled from the number of turns: the transcript mounts
+ *   a bounded window of rows, and the rail is a pure model projection.
  * - Navigation uses `scrollToMessage`, which owns the target's geometry (and
  *   the end spacer, so even the last turn can reach the top). A target that is
  *   not mounted still navigates via a proportional fallback, and the exact
  *   placement is re-asserted once the layout settles.
  */
-function UserMessageRail({ messages, onReveal }: { messages: MessageInfo[]; onReveal?: (id: string) => void }) {
+const UserMessageRail = React.memo(function UserMessageRail({
+  messages,
+  onReveal,
+  activeRef,
+}: {
+  messages: MessageInfo[];
+  onReveal?: (id: string) => void;
+  activeRef?: React.MutableRefObject<((topId: string | null) => void) | null>;
+}) {
   const userMsgs = useMemo(() => messages.filter((m) => m.type === "user"), [messages]);
   // A single turn is not navigation — one dot is noise. Two or more is where
   // the rail starts earning its space.
+  useEffect(() => {
+    if (userMsgs.length >= 2 || !activeRef) return;
+    activeRef.current = null;
+    return () => {
+      activeRef.current = null;
+    };
+  }, [userMsgs.length, activeRef]);
   if (userMsgs.length < 2) return null;
-  return <MessageRail messages={messages} userMsgs={userMsgs} onReveal={onReveal} />;
-}
+  return <MessageRail messages={messages} userMsgs={userMsgs} onReveal={onReveal} activeRef={activeRef} />;
+});
 
 interface RailDotProps {
   id: string;
@@ -1679,17 +1773,15 @@ const RailDot = React.memo(function RailDot({ id, index, total, active, text, on
       <TooltipTrigger asChild>
         <button
           type="button"
+          data-rail-id={id}
+          data-active={active ? "true" : "false"}
           onClick={() => onJump(id)}
           aria-label={`Go to your message ${index + 1} of ${total}`}
           aria-current={active ? "true" : undefined}
           className="group flex size-4 shrink-0 cursor-pointer items-center justify-center"
         >
           <span
-            className={`rounded-full ring-1 transition-all ${
-              active
-                ? "size-3 bg-[var(--surface-brand-base)] ring-[var(--surface-brand-base)] shadow-sm"
-                : "size-2 bg-[var(--text-weaker)] ring-[var(--border-weak-base)] group-hover:size-2.5 group-hover:bg-[var(--text-strong)]"
-            }`}
+            className="size-2 rounded-full bg-[var(--text-weaker)] ring-1 ring-[var(--border-weak-base)] transition-all group-hover:size-2.5 group-hover:bg-[var(--text-strong)] group-data-[active=true]:size-3! group-data-[active=true]:bg-[var(--surface-brand-base)]! group-data-[active=true]:ring-[var(--surface-brand-base)]! group-data-[active=true]:shadow-sm!"
           />
         </button>
       </TooltipTrigger>
@@ -1707,19 +1799,23 @@ const RailDot = React.memo(function RailDot({ id, index, total, active, text, on
   );
 });
 
-function MessageRail({
+const MessageRail = React.memo(function MessageRail({
   messages,
   userMsgs,
   onReveal,
+  activeRef,
 }: {
   messages: MessageInfo[];
   userMsgs: MessageInfo[];
   onReveal?: (id: string) => void;
+  activeRef?: React.MutableRefObject<((topId: string | null) => void) | null>;
 }) {
   const { scrollToMessage } = useMessageScroller();
-  const { visibleMessageIds } = useMessageScrollerVisibility();
   const railRef = useRef<HTMLDivElement>(null);
   const cancelJump = useRef<() => void>(() => {});
+  const activeIdRef = useRef<string | null>(null);
+  const lastTopIdRef = useRef<string | null | undefined>(undefined);
+  const railScrollRaf = useRef(0);
 
   // Model lookup: a message id → its index in the transcript.
   const order = useMemo(() => {
@@ -1733,45 +1829,65 @@ function MessageRail({
   const latest = useRef({ messages, order, scrollToMessage, onReveal });
   latest.current = { messages, order, scrollToMessage, onReveal };
 
-  // Active = the last user turn at or above the topmost visible message.
-  // Deriving it from viewport visibility (not `getElementById`) keeps it
-  // correct across session switches, reverts and split panes.
-  const activeId = useMemo(() => {
-    let pivot = Number.POSITIVE_INFINITY;
-    for (const id of visibleMessageIds) {
-      const idx = order.get(id);
-      if (idx != null && idx < pivot) pivot = idx;
-    }
-    if (!Number.isFinite(pivot)) return null;
-    let active: string | null = null;
-    for (const m of userMsgs) {
-      const idx = order.get(m.id);
-      if (idx == null) continue;
-      if (idx > pivot) break;
-      active = m.id;
-    }
-    return active;
-  }, [visibleMessageIds, order, userMsgs]);
-
-  const activeIndex = useMemo(
-    () => (activeId == null ? -1 : userMsgs.findIndex((m) => m.id === activeId)),
-    [userMsgs, activeId],
-  );
-
-  // Keep the active dot inside the rail's own scroll window as you read. The
-  // effect keys on the INDEX (a primitive), so a poll that recomputes `dots`
-  // with the same active turn does not re-scroll.
+  // The transcript pushes the topmost visible message id here (imperative,
+  // off the React render path). Only an actual turn change touches the DOM.
   useEffect(() => {
-    const rail = railRef.current;
-    if (!rail || activeIndex < 0) return;
-    const dot = rail.querySelector<HTMLElement>('[aria-current="true"]');
-    if (!dot) return;
-    const railBox = rail.getBoundingClientRect();
-    const dotBox = dot.getBoundingClientRect();
-    if (dotBox.top < railBox.top) rail.scrollBy({ top: dotBox.top - railBox.top, behavior: "smooth" });
-    else if (dotBox.bottom > railBox.bottom)
-      rail.scrollBy({ top: dotBox.bottom - railBox.bottom, behavior: "smooth" });
-  }, [activeIndex]);
+    if (!activeRef) return;
+    const update = (topId: string | null) => {
+      if (lastTopIdRef.current === topId) return;
+      lastTopIdRef.current = topId;
+      let pivot: number | undefined = topId ? order.get(topId) : undefined;
+      if (pivot == null) {
+        // The transcript bottom spacer / live tail can be the pivot.
+        pivot = Number.POSITIVE_INFINITY;
+      }
+      let active: string | null = null;
+      for (const m of userMsgs) {
+        const idx = order.get(m.id);
+        if (idx == null) continue;
+        if (idx > pivot) break;
+        active = m.id;
+      }
+      if (activeIdRef.current === active) return;
+      activeIdRef.current = active;
+      const rail = railRef.current;
+      if (!rail) return;
+      for (const el of rail.querySelectorAll<HTMLElement>("[data-rail-id]")) {
+        const on = el.dataset.railId === active;
+        if (on) {
+          if (el.dataset.active !== "true") {
+            el.dataset.active = "true";
+            el.setAttribute("aria-current", "true");
+          }
+        } else if (el.dataset.active === "true") {
+          el.dataset.active = "false";
+          el.removeAttribute("aria-current");
+        }
+      }
+      if (railScrollRaf.current) cancelAnimationFrame(railScrollRaf.current);
+      railScrollRaf.current = requestAnimationFrame(() => {
+        railScrollRaf.current = 0;
+        if (!active) return;
+        const dot = rail.querySelector<HTMLElement>('[data-active="true"]');
+        if (!dot) return;
+        const railBox = rail.getBoundingClientRect();
+        const dotBox = dot.getBoundingClientRect();
+        if (dotBox.top < railBox.top) rail.scrollBy({ top: dotBox.top - railBox.top, behavior: "smooth" });
+        else if (dotBox.bottom > railBox.bottom)
+          rail.scrollBy({ top: dotBox.bottom - railBox.bottom, behavior: "smooth" });
+      });
+    };
+    activeRef.current = update;
+    return () => {
+      if (activeRef.current === update) activeRef.current = null;
+      if (railScrollRaf.current) cancelAnimationFrame(railScrollRaf.current);
+    };
+  }, [activeRef, order, userMsgs]);
+  useEffect(() => {
+    lastTopIdRef.current = undefined;
+  }, [messages]);
+
+  const activeId = activeIdRef.current;
 
   useEffect(() => () => cancelJump.current(), []);
 
@@ -1801,11 +1917,11 @@ function MessageRail({
         }
       }
 
-      // Converge onto the exact position: a far target's measured offset is
-      // only a content-visibility estimate, so one jump can miss (the "click
-      // once, wait, click again" bug). Starting immediately takes over from
-      // the scroller's smooth animation and holds the target through the
-      // buffer settling.
+      // Converge onto the exact position: a far target's offset is only an
+      // estimate until its row mounts and measures, so one jump can miss (the
+      // "click once, wait, click again" bug). Starting immediately takes over
+      // from the scroller's smooth animation and holds the target through the
+      // window settling.
       if (!viewport) {
         cancelJump.current = () => cancelAnimationFrame(raf);
         return;
@@ -1848,7 +1964,7 @@ function MessageRail({
       </div>
     </div>
   );
-}
+});
 
 // ---------------------------------------------------------------------------
 // Self-registration (spec §5.3)
