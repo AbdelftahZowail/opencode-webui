@@ -201,10 +201,11 @@ A paired machine that owns a session can move the session transcript (with
 all subagent children) plus its uncommitted working files to another paired
 machine, continue it there, and move it back later under the same session id.
 The source copy stays in place as a marked source; the destination copy is
-marked as moved-from. Nothing on the destination is overwritten: existing
-repositories/checkouts are never reset or cleaned, existing session copies are
-replaced only when they were previously marked as moved away to this machine,
-and an existing target directory is given a suffixed name instead.
+marked as moved-from. Existing repositories/checkouts are not overwritten or
+cleaned, except when moving a session back to a checkout that still exactly
+matches what it sent away (see Files); existing session copies are replaced
+only when they were previously marked as moved away to this machine, and an
+existing target directory is given a suffixed name instead.
 
 ### Browser API (cookie auth)
 
@@ -227,7 +228,8 @@ and an existing target directory is given a suffixed name instead.
   `{ movedTo, at }`; destination marks carry `{ movedFrom, at }`. Marks are
   stored in `moved.json` (or `moved.sandbox-<port>.json`) in the proxy state
   directory. Move records/journals live beside it in
-  `moves.json` / `moves.sandbox-<port>.json`.
+  `moves.json` / `moves.sandbox-<port>.json` (which also holds the per-session
+  departure checkout fingerprints used for move-back reuse).
 - `POST /api/webui/machines/moved/<sessionID>/reclaim` → `{ ok, reclaimed,
   movedTo, destinationUpdated }`. Clears a moved-away mark so this machine can
   take the session back; when the destination is online it is told to mark its
@@ -276,6 +278,16 @@ When the session directory is inside a git repository:
   `<repo>-<branch>-<short id>`, with a new branch if the branch is checked out
   or diverged. Uncommitted changes are restored as uncommitted (index set to
   the staged tree, working tree patched, exact file modes restored).
+- When moving back, the source machine records a departure fingerprint of the
+  checkout the session sent (HEAD, branch, staged tree, working-tree tree,
+  every tracked/untracked file mode, and the ignored-file fingerprint). If the
+  destination checkout still matches that fingerprint, it is reused and
+  updated in place instead of creating another worktree; the match is checked
+  again at apply time before any mutation. A changed HEAD/branch/staged
+  index/content/mode/ignored file falls back to a separate worktree and leaves
+  the destination checkout untouched. Reuse backs up the checkout and original
+  index first, so a failure after apply rolls the repository and worktree back
+  byte-for-byte.
 - Submodules and Git LFS objects are detected and reported as not moved.
 - Ignored files (`.env*` and other ignored files, each up to 1 MB and 20 MB in
   total) are included only over a link marked encrypted; dependency/build/cache

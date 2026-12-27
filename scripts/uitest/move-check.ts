@@ -1070,7 +1070,7 @@ async function run(): Promise<void> {
 
     // ---- Move back updates the same session ------------------------------
     engB.appendMessage(session1, { id: "msg_b_work", time: { created: Date.now() }, type: "user", text: "work done on B" });
-    // Clear the destination B repo to exercise worktree elsewhere? Keep dirty; move back creates worktree beside A repo.
+    // A's checkout still exactly matches what this session sent when it left, so move back reuses it in place.
     const srcTreeB = hashTree(repoB1, { excludeGit: true });
     const resBack = await startMove(B.base, { sessionID: session1, to: idA, continue: true, by: "user" });
     check("move back: start accepted", resBack.status === 200 && typeof resBack.body.moveID === "string", JSON.stringify(resBack.body).slice(0, 120));
@@ -1093,7 +1093,7 @@ async function run(): Promise<void> {
       marksA2[session1]?.movedFrom === idB && marksA2[session1]?.movedTo === undefined && marksB2[session1]?.movedTo === idA && marksB2[session1]?.movedFrom === undefined,
       JSON.stringify({ a: marksA2[session1], b: marksB2[session1] }),
     );
-    check("move back: destination got files (worktree or same path) and default continue prompt", backLoc !== repoA1 && pathExistsDir(backLoc) && backPrompt === "Briefly say what was in flight, then continue.", `loc=${backLoc} prompt=${backPrompt}`);
+    check("move back: reuses A's unchanged checkout in place and runs default continue prompt", backLoc === repoA1 && pathExistsDir(backLoc) && backPrompt === "Briefly say what was in flight, then continue.", `loc=${backLoc} prompt=${backPrompt}`);
     check("move back: source B worktree untouched byte-wise", mapsEqual(hashTree(repoB1, { excludeGit: true }), srcTreeB), mapDiff(hashTree(repoB1, { excludeGit: true }), srcTreeB));
     const promptB = await jsonGet<{ error?: string; movedTo?: string }>(`${B.base}/api/session/${session1}/prompt`, {
       method: "POST",
@@ -1275,6 +1275,169 @@ async function run(): Promise<void> {
         note.includes("node_modules") &&
         note.includes("dist"),
       `step=${done?.step} err=${done?.error ?? ""} loc=${loc} note=${note.slice(0, 200)}`,
+    );
+  }
+
+  // ---- Scenario 5b: move back reuses unchanged checkout, falls back if changed
+  {
+    const sid = "ses_move_reuse";
+    const repoA = join(A.home, "work", "reuseapp");
+    const repoB = join(B.home, "work", "reuseapp");
+    initRepo(repoA);
+    writeFileSync(join(repoA, "tracked.txt"), "base\n");
+    writeFileSync(join(repoA, ".gitignore"), ".env\nignored.log\n");
+    const base = commitAll(repoA, "base");
+    cloneAtBase(repoB, repoA, base);
+    writeFileSync(join(repoA, "tracked.txt"), "dirty A\n");
+    writeFileSync(join(repoA, "new.txt"), "untracked A\n");
+    writeFileSync(join(repoA, ".env"), "ENV=A\n");
+    writeFileSync(join(repoA, "ignored.log"), "log A\n");
+    writeFileSync(join(repoA, "script.sh"), "#!/bin/sh\necho A\n");
+    chmodSync(join(repoA, "script.sh"), 0o750);
+    writeFileSync(join(repoA, "secret.txt"), "secret A\n");
+    chmodSync(join(repoA, "secret.txt"), 0o600);
+    engA.createSession(sid, repoA);
+    engB.projects.add(repoB);
+    const toB = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
+    const toBId = String(toB.body.moveID ?? "");
+    const toBDone = await waitStep(A.base, toBId, (m) => m.step === "done" || m.step === "failed", 40_000);
+    check(
+      "reuse fixture: first move A->B copies dirty repo including ignored file",
+      toBDone?.step === "done" &&
+        readFileSync(join(repoB, "tracked.txt"), "utf8") === "dirty A\n" &&
+        readFileSync(join(repoB, ".env"), "utf8") === "ENV=A\n",
+      `step=${toBDone?.step} err=${toBDone?.error ?? ""}`,
+    );
+    // Work done on B: staged + unstaged change, new file, deletion, ignored file, modes.
+    writeFileSync(join(repoB, "tracked.txt"), "staged from B\n");
+    runGit(repoB, ["add", "tracked.txt"]);
+    writeFileSync(join(repoB, "tracked.txt"), "worktree from B\n");
+    writeFileSync(join(repoB, "from-b.txt"), "new from B\n");
+    rmSync(join(repoB, "script.sh"));
+    writeFileSync(join(repoB, ".env"), "ENV=B\n");
+    writeFileSync(join(repoB, "secret.txt"), "secret B\n");
+    chmodSync(join(repoB, "secret.txt"), 0o600);
+    const bStatusBefore = runGit(repoB, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    const bTreeBefore = hashTree(repoB, { excludeGit: true });
+    const workDirsBefore = readdirSync(join(A.home, "work")).filter((n) => n.startsWith("reuseapp")).sort();
+    const back = await startMove(B.base, { sessionID: sid, to: idA, continue: false, by: "user" });
+    const backId = String(back.body.moveID ?? "");
+    const backDone = await waitStep(B.base, backId, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const loc = String((engA.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    const workDirsAfter = readdirSync(join(A.home, "work")).filter((n) => n.startsWith("reuseapp")).sort();
+    check(
+      "move back reuses A's checkout in place and updates B's staged/worktree/ignored/mode changes",
+      backDone?.step === "done" &&
+        loc === repoA &&
+        JSON.stringify(workDirsAfter) === JSON.stringify(workDirsBefore) &&
+        runGit(repoA, ["rev-parse", "HEAD"]) === base &&
+        runGit(repoA, ["show", ":tracked.txt"]) === "staged from B" &&
+        readFileSync(join(repoA, "tracked.txt"), "utf8") === "worktree from B\n" &&
+        readFileSync(join(repoA, "from-b.txt"), "utf8") === "new from B\n" &&
+        !existsSync(join(repoA, "script.sh")) &&
+        readFileSync(join(repoA, ".env"), "utf8") === "ENV=B\n" &&
+        (statSync(join(repoA, "secret.txt")).mode & 0o777) === 0o600 &&
+        runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]) === bStatusBefore &&
+        mapsEqual(hashTree(repoA, { excludeGit: true }), bTreeBefore) &&
+        mapsEqual(hashTree(repoB, { excludeGit: true }), bTreeBefore),
+      `step=${backDone?.step} err=${backDone?.error ?? ""} loc=${loc} dirs=${workDirsAfter.join(",")} statusA=${runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]).replace(/\n/g, " | ")}`,
+    );
+
+    // Fallback: A checkout not equal to departure snapshot (user changed it) -> separate worktree, changes kept.
+    const sid2 = "ses_move_reuse_fallback";
+    const repoA2 = join(A.home, "work", "reusefallback");
+    const repoB2 = join(B.home, "work", "reusefallback");
+    initRepo(repoA2);
+    writeFileSync(join(repoA2, "tracked.txt"), "base\n");
+    writeFileSync(join(repoA2, ".gitignore"), ".env\n");
+    const base2 = commitAll(repoA2, "base");
+    cloneAtBase(repoB2, repoA2, base2);
+    writeFileSync(join(repoA2, "tracked.txt"), "session dirty A\n");
+    writeFileSync(join(repoA2, "session-only.txt"), "session file\n");
+    writeFileSync(join(repoA2, ".env"), "SESSION_ENV=1\n");
+    engA.createSession(sid2, repoA2);
+    engB.projects.add(repoB2);
+    const toB2 = await startMove(A.base, { sessionID: sid2, to: idB, by: "user" });
+    const toB2Id = String(toB2.body.moveID ?? "");
+    const doneB2 = await waitStep(A.base, toB2Id, (m) => m.step === "done" || m.step === "failed", 40_000);
+    // User modifies A after departure: worktree content, index and ignored file.
+    writeFileSync(join(repoA2, "tracked.txt"), "USER CHANGED ON A\n");
+    writeFileSync(join(repoA2, "user-added.txt"), "user file\n");
+    writeFileSync(join(repoA2, ".env"), "USER_ENV=1\n");
+    runGit(repoA2, ["add", "tracked.txt"]);
+    const a2StatusBefore = runGit(repoA2, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    const a2TreeBefore = hashTree(repoA2, { excludeGit: true });
+    const a2HeadBefore = runGit(repoA2, ["rev-parse", "HEAD"]);
+    // B work differs too.
+    writeFileSync(join(repoB2, "tracked.txt"), "work from B\n");
+    writeFileSync(join(repoB2, "from-b2.txt"), "B2 file\n");
+    const b2TreeBefore = hashTree(repoB2, { excludeGit: true });
+    const back2 = await startMove(B.base, { sessionID: sid2, to: idA, continue: false, by: "user" });
+    const back2Id = String(back2.body.moveID ?? "");
+    const back2Done = await waitStep(B.base, back2Id, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const loc2 = String((engA.sessions.get(sid2)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    check(
+      "move back falls back to a separate worktree when A's checkout changed, losing nothing user changed",
+      doneB2?.step === "done" &&
+        back2Done?.step === "done" &&
+        loc2.startsWith(join(A.home, "work", "reusefallback-main-")) &&
+        loc2 !== repoA2 &&
+        runGit(repoA2, ["rev-parse", "HEAD"]) === a2HeadBefore &&
+        runGit(repoA2, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]) === a2StatusBefore &&
+        mapsEqual(hashTree(repoA2, { excludeGit: true }), a2TreeBefore) &&
+        readFileSync(join(repoA2, "tracked.txt"), "utf8") === "USER CHANGED ON A\n" &&
+        readFileSync(join(repoA2, "user-added.txt"), "utf8") === "user file\n" &&
+        readFileSync(join(repoA2, ".env"), "utf8") === "USER_ENV=1\n" &&
+        readFileSync(join(loc2, "tracked.txt"), "utf8") === "work from B\n" &&
+        readFileSync(join(loc2, "from-b2.txt"), "utf8") === "B2 file\n" &&
+        mapsEqual(hashTree(loc2, { excludeGit: true }), b2TreeBefore),
+      `step=${back2Done?.step} err=${back2Done?.error ?? ""} loc=${loc2} statusA=${runGit(repoA2, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]).replace(/\n/g, " | ")}`,
+    );
+
+
+    // Reuse rollback: if a later step (session import) fails, A's checkout is restored byte-for-byte.
+    const sid3 = "ses_move_reuse_rollback";
+    const repoA3 = join(A.home, "work", "reuserollback");
+    const repoB3 = join(B.home, "work", "reuserollback");
+    initRepo(repoA3);
+    writeFileSync(join(repoA3, "tracked.txt"), "base\n");
+    writeFileSync(join(repoA3, ".gitignore"), ".env\n");
+    const base3 = commitAll(repoA3, "base");
+    cloneAtBase(repoB3, repoA3, base3);
+    writeFileSync(join(repoA3, "tracked.txt"), "dirty A3\n");
+    runGit(repoA3, ["add", "tracked.txt"]);
+    writeFileSync(join(repoA3, "tracked.txt"), "staged+unstaged A3\n");
+    writeFileSync(join(repoA3, "untracked3.txt"), "untracked A3\n");
+    writeFileSync(join(repoA3, ".env"), "ENV=A3\n");
+    engA.createSession(sid3, repoA3);
+    engB.projects.add(repoB3);
+    const toB3 = await startMove(A.base, { sessionID: sid3, to: idB, by: "user" });
+    const toB3Id = String(toB3.body.moveID ?? "");
+    const doneB3 = await waitStep(A.base, toB3Id, (m) => m.step === "done" || m.step === "failed", 40_000);
+    writeFileSync(join(repoB3, "tracked.txt"), "B3 work\n");
+    writeFileSync(join(repoB3, "from-b3.txt"), "B3 new\n");
+    const a3HeadBefore = runGit(repoA3, ["rev-parse", "HEAD"]);
+    const a3StatusBefore = runGit(repoA3, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    const a3TreeBefore = hashTree(repoA3, { excludeGit: true });
+    const a3StagedBefore = runGit(repoA3, ["show", ":tracked.txt"]);
+    engA.failImportIds.add(sid3);
+    const back3 = await startMove(B.base, { sessionID: sid3, to: idA, continue: false, by: "user" });
+    const back3Id = String(back3.body.moveID ?? "");
+    const back3Done = await waitStep(B.base, back3Id, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const stagingRootA = join(A.env.XDG_STATE_HOME!, "opencode-webui", "move-staging");
+    const stagingLeftA = existsSync(stagingRootA) ? readdirSync(stagingRootA) : [];
+    check(
+      "move back reuse failure rolls A's checkout/refs/index back byte-for-byte and cleans staging",
+      doneB3?.step === "done" &&
+        back3Done?.step === "failed" &&
+        typeof back3Done?.error === "string" &&
+        back3Done.error.includes("injected import failure") &&
+        runGit(repoA3, ["rev-parse", "HEAD"]) === a3HeadBefore &&
+        runGit(repoA3, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]) === a3StatusBefore &&
+        runGit(repoA3, ["show", ":tracked.txt"]) === a3StagedBefore &&
+        mapsEqual(hashTree(repoA3, { excludeGit: true }), a3TreeBefore) &&
+        stagingLeftA.length === 0,
+      `step=${back3Done?.step} err=${back3Done?.error ?? ""} status=${runGit(repoA3, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]).replace(/\n/g, " | ")} staging=${stagingLeftA.join(",")}`,
     );
   }
 

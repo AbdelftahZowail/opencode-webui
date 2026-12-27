@@ -45,10 +45,36 @@ export interface MoveMark {
   at: number;
 }
 
+export interface IgnoredFingerprint {
+  path: string;
+  mode: number;
+  size: number;
+  sha256: string;
+}
+
+export interface CheckoutFingerprint {
+  head: string;
+  branch: string | null;
+  stagedTree: string;
+  workTree: string;
+  modes: Record<string, number>;
+  ignored: IgnoredFingerprint[];
+  ignoredSkipped: string[];
+}
+
+export interface DepartureRecord extends CheckoutFingerprint {
+  version: 1;
+  sessionID: string;
+  repoRoot: string;
+  sessionRelInRepo: string;
+  createdAt: number;
+}
+
 export interface MovesFile {
   version: 1;
   moves: MoveRecord[];
   incoming: Record<string, unknown>;
+  departures: Record<string, DepartureRecord>;
 }
 
 export interface MarksFile {
@@ -132,7 +158,68 @@ export function loadMovesFile(path: string): MovesFile {
       if (v && typeof v === "object") incoming[k] = v;
     }
   }
-  return { version: 1, moves, incoming };
+  const departures: Record<string, DepartureRecord> = {};
+  if (root.departures && typeof root.departures === "object" && !Array.isArray(root.departures)) {
+    for (const raw of Object.values(root.departures as Record<string, unknown>)) {
+      const d = validDeparture(raw);
+      if (d) departures[d.sessionID] = d;
+    }
+  }
+  return { version: 1, moves, incoming, departures };
+}
+
+function validDeparture(raw: unknown): DepartureRecord | null {
+  if (!raw || typeof raw !== "object") return null;
+  const d = raw as Record<string, unknown>;
+  if (
+    typeof d.sessionID !== "string" ||
+    typeof d.repoRoot !== "string" ||
+    typeof d.sessionRelInRepo !== "string" ||
+    typeof d.head !== "string" ||
+    (d.branch !== null && typeof d.branch !== "string") ||
+    typeof d.stagedTree !== "string" ||
+    typeof d.workTree !== "string"
+  ) {
+    return null;
+  }
+  const modes: Record<string, number> = {};
+  if (d.modes && typeof d.modes === "object" && !Array.isArray(d.modes)) {
+    for (const [k, v] of Object.entries(d.modes as Record<string, unknown>)) {
+      if (typeof v === "number" && Number.isInteger(v) && v >= 0) modes[k] = v;
+    }
+  }
+  const ignored: IgnoredFingerprint[] = [];
+  if (Array.isArray(d.ignored)) {
+    for (const item of d.ignored) {
+      if (!item || typeof item !== "object") continue;
+      const i = item as Record<string, unknown>;
+      if (
+        typeof i.path === "string" &&
+        typeof i.mode === "number" &&
+        typeof i.size === "number" &&
+        typeof i.sha256 === "string"
+      ) {
+        ignored.push({ path: i.path, mode: i.mode, size: i.size, sha256: i.sha256 });
+      }
+    }
+  }
+  const ignoredSkipped = Array.isArray(d.ignoredSkipped)
+    ? d.ignoredSkipped.filter((x): x is string => typeof x === "string")
+    : [];
+  return {
+    version: 1,
+    sessionID: d.sessionID,
+    repoRoot: d.repoRoot,
+    sessionRelInRepo: d.sessionRelInRepo,
+    head: d.head,
+    branch: d.branch,
+    stagedTree: d.stagedTree,
+    workTree: d.workTree,
+    modes,
+    ignored,
+    ignoredSkipped,
+    createdAt: typeof d.createdAt === "number" ? d.createdAt : Date.now(),
+  };
 }
 
 function validMoveRecord(raw: unknown): MoveRecord | null {

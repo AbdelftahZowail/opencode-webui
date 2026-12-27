@@ -5,7 +5,20 @@
  */
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statfsSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmdirSync,
+  rmSync,
+  statfsSync,
+  writeFileSync,
+} from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -36,11 +49,14 @@ import {
   buildGitSnapshot,
   chooseNewBranchName,
   chooseWorktreePath,
+  checkoutMatchesDeparture,
   collectIgnoredFiles,
   deleteTempRef,
   fetchBundleToTempRef,
+  fingerprintCheckout,
   generateUncommittedPatch,
   gitHeadExists,
+  gitIndexPath,
   gitIsAncestor,
   gitObjectExists,
   gitRepoRoot,
@@ -61,6 +77,7 @@ import {
   moveAgentFilePath,
   movesFilePath,
   writeJsonAtomic,
+  type DepartureRecord,
   type MarksFile,
   type MoveMark,
   type MoveRecord,
@@ -100,6 +117,15 @@ interface Journal {
   createdRepo?: { path: string; preexistedEmpty: boolean };
   tempRef?: { repoRoot: string; ref: string };
   ff?: { repoRoot: string; originalHead: string; originalBranch: string | null; addedPaths: string[] };
+  reuse?: {
+    repoRoot: string;
+    backupTar: string;
+    backupIndex: string | null;
+    indexExisted: boolean;
+    depHead: string;
+    depBranch: string | null;
+    branchChange?: { branch: string; existed: boolean; oldHead: string | null };
+  };
   worktreeAttempt?: {
     repoRoot: string;
     path: string;
@@ -123,7 +149,7 @@ interface Journal {
 
 interface IncomingPlan {
   fileKind: "none" | "non-git" | "git";
-  gitMode?: "ff" | "worktree" | "create";
+  gitMode?: "ff" | "worktree" | "create" | "reuse";
   repoRoot?: string;
   worktreePath?: string | null;
   branchName?: string | null;
@@ -175,6 +201,8 @@ export interface MovesManager {
 
 export function createMoves(deps: MoveDeps): MovesManager {
   const movesFile: MovesFile = loadMovesFile(movesFilePath(deps.sandbox, deps.port));
+  if (!movesFile.departures) movesFile.departures = {};
+  const departures: Record<string, DepartureRecord> = movesFile.departures;
   const marksFile: MarksFile = loadMarksFile(marksFilePath(deps.sandbox, deps.port));
   const incomingMap = movesFile.incoming as Record<string, IncomingRecord>;
   const activeMoves = new Map<string, ActiveMove>();
@@ -196,6 +224,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
   function saveMoves(): void {
     movesFile.incoming = incomingMap;
+    movesFile.departures = departures;
     writeJsonAtomic(movesFilePath(deps.sandbox, deps.port), movesFile);
   }
 
@@ -636,6 +665,27 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const snapshot = await buildGitSnapshot(gitInfo.repoRoot, tempDir, knownShas);
         checkCancel(active);
         const ignored = await collectIgnoredFiles(gitInfo.repoRoot, encrypted);
+        // Record what this checkout looked like when the session left, so a
+        // later move back can reuse the directory only if it is still identical.
+        try {
+          const fingerprint = await fingerprintCheckout(gitInfo.repoRoot, {
+            head: snapshot.sourceHead,
+            branch: snapshot.sourceBranch,
+            stagedTree: snapshot.stagedTree,
+            workTree: snapshot.workTree,
+          });
+          departures[rec.sessionID] = {
+            version: 1,
+            sessionID: rec.sessionID,
+            repoRoot: gitInfo.repoRoot,
+            sessionRelInRepo: gitInfo.sessionRelInRepo,
+            createdAt: Date.now(),
+            ...fingerprint,
+          };
+          saveMoves();
+        } catch (err) {
+          console.error("[webui] move departure fingerprint:", err instanceof Error ? err.message : String(err));
+        }
         let ignoredTarPath: string | null = null;
         if (ignored.entries.length > 0) {
           ignoredTarPath = join(tempDir, "ignored.tar");
@@ -661,6 +711,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
           },
         });
         if (!applyRes.ok) throw new Error(applyRes.error || "destination could not restore files");
+        if (typeof applyRes.body.targetSessionDir === "string" && applyRes.body.targetSessionDir.startsWith("/")) {
+          plan.targetSessionDir = applyRes.body.targetSessionDir;
+        }
         const transferred = [
           `git repository ${gitInfo.repoRelHome || "."} (${snapshot.sourceBranch ?? "detached"} at ${snapshot.sourceHead.slice(0, 12)})`,
           "uncommitted changes (staged, unstaged, untracked, deletions, binary and mode changes)",
@@ -825,10 +878,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
       });
       checkCancel(active);
       if (!planRes.ok) throw new Error(planRes.error || "destination plan failed");
-      const targetSessionDir = planRes.body.targetSessionDir;
-      if (typeof targetSessionDir !== "string" || !targetSessionDir.startsWith("/")) {
+      const plannedTarget = planRes.body.targetSessionDir;
+      if (typeof plannedTarget !== "string" || !plannedTarget.startsWith("/")) {
         throw new Error("destination returned an invalid target directory");
       }
+      let targetSessionDir = plannedTarget;
       const fileKind = gitInfo ? "git" : noFiles ? "none" : "non-git";
       const plan: IncomingPlan = {
         fileKind,
@@ -858,6 +912,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       setStep(active, "files", 20);
       const encrypted = deps.machineEncrypted(rec.to);
       await runFilesStep(active, gitInfo, sourceSessionDir, sessionRelHome, encrypted, plan, knownShas);
+      targetSessionDir = plan.targetSessionDir;
       checkCancel(active);
 
       // ---- Session step ---------------------------------------------------
@@ -1135,6 +1190,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (!inspection) return Response.json({ error: "destination repository is unreadable" }, { status: 409 });
         const expectedHead = typeof repoChoice.expectedHead === "string" ? repoChoice.expectedHead : null;
         const strategy = repoChoice.strategy === "ff" ? "ff" : "worktree";
+        const branchRef = await inspectBranchRef(repoRoot, sourceBranch);
+        const departure = departures[sessionID];
+        const canReuse =
+          strategy !== "ff" &&
+          !!departure &&
+          resolve(departure.repoRoot) === resolve(repoRoot) &&
+          (await checkoutMatchesDeparture(repoRoot, departure));
         if (strategy === "ff") {
           if (!inspection.clean || inspection.branch !== sourceBranch || (expectedHead && inspection.head !== expectedHead)) {
             return Response.json(
@@ -1159,9 +1221,26 @@ export function createMoves(deps: MoveDeps): MovesManager {
             targetSessionDir,
             targetRepoRoot: repoRoot,
           });
+        } else if (canReuse) {
+          const target = join(repoRoot, sessionRelInRepo);
+          if (!isInside(repoRoot, target)) return Response.json({ error: "invalid session path in repository" }, { status: 400 });
+          targetSessionDir = target;
+          knownShas = [inspection.head ?? "", branchRef.head ?? ""].filter(Boolean);
+          Object.assign(incomingPlan, {
+            fileKind: "git",
+            gitMode: "reuse",
+            repoRoot,
+            worktreePath: null,
+            branchName: null,
+            branchAction: "reuse-existing-checkout",
+            sourceBranch,
+            sourceHead,
+            sessionRelInRepo,
+            targetSessionDir,
+            targetRepoRoot: repoRoot,
+          });
         } else {
           const branchAction = typeof repoChoice.branchAction === "string" ? repoChoice.branchAction : "new-branch";
-          const branchRef = await inspectBranchRef(repoRoot, sourceBranch);
           if (branchAction === "existing-branch") {
             if (!branchRef.exists || branchRef.checkedOut) {
               return Response.json({ error: "destination branch state changed during planning" }, { status: 409 });
@@ -1382,6 +1461,128 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return Response.json({ ok: true, bytes: total });
   }
 
+  const GIT_SKIP_DIRS = new Set([".git", ...SKIP_DIRS]);
+
+  function clearWorktreeExceptSkipped(root: string): void {
+    const base = resolve(root);
+    const walk = (dir: string, isRoot: boolean): void => {
+      let list;
+      try {
+        list = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of list) {
+        if (isRoot && ent.name === ".git") continue;
+        const abs = join(dir, ent.name);
+        let st;
+        try {
+          st = lstatSync(abs);
+        } catch {
+          continue;
+        }
+        if (st.isDirectory()) {
+          if (GIT_SKIP_DIRS.has(ent.name)) continue;
+          walk(abs, false);
+          try {
+            rmdirSync(abs);
+          } catch {
+            /* non-empty (e.g. a skipped dir or concurrent file) */
+          }
+        } else {
+          try {
+            rmSync(abs, { force: true });
+          } catch {
+            /* best effort */
+          }
+        }
+      }
+    };
+    walk(base, true);
+  }
+
+  async function switchPlanToWorktree(incoming: IncomingRecord, sourceHead: string): Promise<void> {
+    const plan = incoming.plan;
+    const repoRoot = plan.repoRoot ?? "";
+    const branch = plan.sourceBranch ?? null;
+    const ref = await inspectBranchRef(repoRoot, branch);
+    let branchAction: string;
+    if (!branch) branchAction = "detached";
+    else if (ref.exists) {
+      if (ref.checkedOut) branchAction = "new-branch";
+      else if (
+        ref.head &&
+        (ref.head === sourceHead ||
+          ((await gitHeadExists(repoRoot, ref.head)) && (await gitIsAncestor(repoRoot, ref.head, sourceHead))))
+      ) {
+        branchAction = "existing-branch";
+      } else branchAction = "new-branch";
+    } else branchAction = "create-branch";
+    const worktreePath = await chooseWorktreePath(repoRoot, branch, incoming.moveID);
+    let branchName: string | null = null;
+    if (branchAction === "detached" || !branch) branchName = null;
+    else if (branchAction === "existing-branch" || branchAction === "create-branch") branchName = branch;
+    else branchName = await chooseNewBranchName(repoRoot, branch, incoming.moveID);
+    const target = join(worktreePath, plan.sessionRelInRepo ?? "");
+    if (!isInside(worktreePath, target)) throw new Error("invalid session path in worktree");
+    plan.gitMode = "worktree";
+    plan.worktreePath = worktreePath;
+    plan.branchName = branchName;
+    plan.branchAction = branchName === null ? "detached" : branchAction;
+    plan.targetRepoRoot = worktreePath;
+    plan.targetSessionDir = target;
+    incoming.targetSessionDir = target;
+    saveMoves();
+  }
+
+  async function rollbackReuse(j: Journal): Promise<void> {
+    const r = j.reuse;
+    if (!r) return;
+    try {
+      const root = r.repoRoot;
+      clearWorktreeExceptSkipped(root);
+      if (r.branchChange) {
+        if (r.branchChange.existed && r.branchChange.oldHead) {
+          await gitRun(["update-ref", `refs/heads/${r.branchChange.branch}`, r.branchChange.oldHead], {
+            cwd: root,
+            allowFail: true,
+          }).catch(() => undefined);
+        } else if (!r.branchChange.existed) {
+          await gitRun(["update-ref", "-d", `refs/heads/${r.branchChange.branch}`], {
+            cwd: root,
+            allowFail: true,
+          }).catch(() => undefined);
+        }
+      }
+      if (r.depBranch) {
+        await gitRun(["symbolic-ref", "HEAD", `refs/heads/${r.depBranch}`], {
+          cwd: root,
+          allowFail: true,
+        }).catch(() => undefined);
+        await gitRun(["update-ref", `refs/heads/${r.depBranch}`, r.depHead], {
+          cwd: root,
+          allowFail: true,
+        }).catch(() => undefined);
+      } else {
+        await gitRun(["update-ref", "--no-deref", "HEAD", r.depHead], {
+          cwd: root,
+          allowFail: true,
+        }).catch(() => undefined);
+      }
+      const idxPath = await gitIndexPath(root);
+      if (r.indexExisted && r.backupIndex && existsSync(r.backupIndex)) copyFileSync(r.backupIndex, idxPath);
+      else rmSync(idxPath, { force: true });
+      if (existsSync(r.backupTar)) await extractTarSafely(r.backupTar, root);
+      // The backup restore already recreated everything from the matched
+      // checkout; clear createdPaths so cleanup does not delete restored files.
+      j.createdPaths = [];
+    } catch (err) {
+      console.error("[webui] reuse rollback failed:", err instanceof Error ? err.message : String(err));
+    }
+    j.reuse = undefined;
+    saveMoves();
+  }
+
   async function applyGitFiles(incoming: IncomingRecord, git: Record<string, unknown>): Promise<void> {
     const plan = incoming.plan;
     const stageDir = incoming.journal.stageDir;
@@ -1395,10 +1596,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
       throw new Error("invalid git commit metadata");
     }
     const j = incoming.journal;
-    const mode = plan.gitMode;
-    const repoRoot = plan.repoRoot ?? "";
+    let mode = plan.gitMode;
+    let repoRoot = plan.repoRoot ?? "";
     let targetWorkingDir = "";
     let targetGitRoot = "";
+
+    if (mode === "reuse") {
+      const dep = departures[incoming.sessionID];
+      let reusable = !!dep && (await checkoutMatchesDeparture(repoRoot, dep));
+      if (reusable && plan.sourceBranch && dep && plan.sourceBranch !== dep.branch) {
+        const ref = await inspectBranchRef(repoRoot, plan.sourceBranch);
+        if (ref.checkedOut) reusable = false;
+      }
+      if (!reusable) {
+        await switchPlanToWorktree(incoming, sourceHead);
+        mode = plan.gitMode;
+        repoRoot = plan.repoRoot ?? "";
+      }
+    }
 
     if (mode === "ff") {
       const inspection = await inspectDestinationRepo(repoRoot);
@@ -1498,6 +1713,64 @@ export function createMoves(deps: MoveDeps): MovesManager {
       j.worktree = { repoRoot, path: worktreePath };
       saveMoves();
       targetWorkingDir = worktreePath;
+      targetGitRoot = repoRoot;
+    } else if (mode === "reuse") {
+      const dep = departures[incoming.sessionID];
+      if (!dep) throw new Error("departure snapshot is missing");
+      const sourceBranch = plan.sourceBranch ?? null;
+      let branchChange: { branch: string; existed: boolean; oldHead: string | null } | undefined;
+      if (sourceBranch && sourceBranch !== dep.branch) {
+        const ref = await inspectBranchRef(repoRoot, sourceBranch);
+        if (ref.checkedOut) {
+          await switchPlanToWorktree(incoming, sourceHead);
+          return await applyGitFiles(incoming, git);
+        }
+        branchChange = { branch: sourceBranch, existed: ref.exists, oldHead: ref.head };
+      }
+      const tempRef = await fetchBundleToTempRef(repoRoot, bundlePath, incoming.moveID);
+      j.tempRef = { repoRoot, ref: tempRef };
+      saveMoves();
+      if (
+        !(await gitObjectExists(repoRoot, sourceHead)) ||
+        !(await gitObjectExists(repoRoot, workCommit)) ||
+        !(await gitObjectExists(repoRoot, stagedTree))
+      ) {
+        throw new Error("bundle did not contain the expected source snapshot");
+      }
+      const backupTar = join(stageDir, "reuse-backup.tar");
+      const walkedBackup = walkDirectoryForArchive({ root: repoRoot, includeEnv: true, skipDirs: GIT_SKIP_DIRS });
+      const backupEntries = walkedBackup.entries.filter((e) => {
+        try {
+          return !lstatSync(e.abs).isDirectory();
+        } catch {
+          return false;
+        }
+      });
+      await writeTarFile(backupTar, backupEntries);
+      const idxPath = await gitIndexPath(repoRoot);
+      const indexExisted = existsSync(idxPath);
+      let backupIndex: string | null = null;
+      if (indexExisted) {
+        backupIndex = join(stageDir, "reuse-index.bak");
+        copyFileSync(idxPath, backupIndex);
+      }
+      j.reuse = {
+        repoRoot,
+        backupTar,
+        backupIndex,
+        indexExisted,
+        depHead: dep.head,
+        depBranch: dep.branch,
+        ...(branchChange ? { branchChange } : {}),
+      };
+      saveMoves();
+      clearWorktreeExceptSkipped(repoRoot);
+      if (sourceBranch) {
+        await gitRun(["checkout", "-q", "-f", "-B", sourceBranch, sourceHead], { cwd: repoRoot, timeoutMs: 120_000 });
+      } else {
+        await gitRun(["checkout", "-q", "-f", "--detach", sourceHead], { cwd: repoRoot, timeoutMs: 120_000 });
+      }
+      targetWorkingDir = repoRoot;
       targetGitRoot = repoRoot;
     } else if (mode === "create") {
       const target = repoRoot;
@@ -1829,6 +2102,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (incoming.journal.stageDir) {
         rmSync(incoming.journal.stageDir, { recursive: true, force: true });
       }
+      if (departures[incoming.sessionID]) {
+        delete departures[incoming.sessionID];
+        saveMoves();
+      }
       delete incomingMap[moveID];
       saveMoves();
     }
@@ -1869,6 +2146,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     }
     if (incoming.plan.fileKind === "git") {
+      if (j.reuse) await rollbackReuse(j);
       if (j.tempRef) {
         await deleteTempRef(j.tempRef.repoRoot, j.tempRef.ref).catch(() => undefined);
         j.tempRef = undefined;

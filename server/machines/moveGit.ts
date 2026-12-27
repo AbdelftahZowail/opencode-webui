@@ -4,8 +4,10 @@
  * destination restore primitives (fast-forward or worktree).
  */
 
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, copyFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, copyFileSync, rmSync, statSync } from "node:fs";
 import { open, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   MAX_IGNORED_FILE_BYTES,
@@ -17,6 +19,7 @@ import {
   type ArchiveEntry,
   type SkippedItem,
 } from "./moveFiles";
+import type { CheckoutFingerprint, DepartureRecord, IgnoredFingerprint } from "./moveState";
 
 export interface GitRunOptions {
   cwd?: string;
@@ -582,6 +585,117 @@ export async function collectIgnoredFiles(
     considerFile(abs, rel);
   }
   return { entries, sentPaths, skipped, totalBytes };
+}
+
+/**
+ * Fingerprint the checkout a session leaves behind: HEAD, branch, index tree,
+ * working-tree tree, exact filesystem modes for tracked/untracked files, and
+ * ignored files. Uses a temporary object store/index so the repository's own
+ * index, refs and objects are not touched.
+ */
+export async function fingerprintCheckout(
+  repoRoot: string,
+  known?: { head: string; branch: string | null; stagedTree: string; workTree: string },
+): Promise<CheckoutFingerprint> {
+  const root = resolve(repoRoot);
+  const head = known?.head ?? (await gitHead(root));
+  if (!head) throw new Error("repository has no HEAD");
+  const branch = known ? known.branch : await gitBranch(root);
+  let stagedTree = known?.stagedTree;
+  let workTree = known?.workTree;
+  if (stagedTree === undefined || workTree === undefined) {
+    const tempDir = mkdtempSync(join(tmpdir(), "webui-move-fp-"));
+    try {
+      const tempObjects = join(tempDir, "objects");
+      mkdirSync(tempObjects, { recursive: true, mode: 0o700 });
+      const sourceObjects = await gitObjectsPath(root);
+      const baseEnv = moveEnv(tempObjects, sourceObjects);
+      if (stagedTree === undefined) {
+        const stagedIndex = join(tempDir, "staged.index");
+        const srcIndex = await gitIndexPath(root);
+        if (existsSync(srcIndex)) copyFileSync(srcIndex, stagedIndex);
+        else await gitRun(["read-tree", "HEAD"], { cwd: root, env: { ...baseEnv, GIT_INDEX_FILE: stagedIndex } });
+        stagedTree = trimText(await gitRun(["write-tree"], { cwd: root, env: { ...baseEnv, GIT_INDEX_FILE: stagedIndex } }));
+      }
+      if (workTree === undefined) {
+        const workIndex = join(tempDir, "work.index");
+        const workEnv = { ...baseEnv, GIT_INDEX_FILE: workIndex };
+        await gitRun(["read-tree", "HEAD"], { cwd: root, env: workEnv });
+        await gitRun(["add", "-A"], { cwd: root, env: workEnv, timeoutMs: 120_000 });
+        workTree = trimText(await gitRun(["write-tree"], { cwd: root, env: workEnv }));
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+  const modes: Record<string, number> = {};
+  const listed = await gitRun(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root });
+  for (const rel of text(listed).split("\0")) {
+    if (!rel) continue;
+    const abs = resolve(root, rel);
+    if (!isInside(root, abs)) continue;
+    try {
+      const st = lstatSync(abs);
+      if (st.isFile() || st.isSymbolicLink()) modes[rel] = st.mode & 0o7777;
+    } catch {
+      /* deleted or unreadable */
+    }
+  }
+  const ignored = await collectIgnoredFiles(root, true);
+  const ignoredFingerprint: IgnoredFingerprint[] = [];
+  for (const entry of ignored.entries) {
+    try {
+      const st = lstatSync(entry.abs);
+      if (!st.isFile()) continue;
+      ignoredFingerprint.push({
+        path: entry.name.replace(/\\/g, "/"),
+        mode: st.mode & 0o7777,
+        size: st.size,
+        sha256: createHash("sha256").update(readFileSync(entry.abs)).digest("hex"),
+      });
+    } catch {
+      /* vanished */
+    }
+  }
+  ignoredFingerprint.sort((a, b) => a.path.localeCompare(b.path));
+  const ignoredSkipped = ignored.skipped.map((s) => `${s.path}:${s.reason}`).sort();
+  return { head, branch, stagedTree: stagedTree!, workTree: workTree!, modes, ignored: ignoredFingerprint, ignoredSkipped };
+}
+
+export function checkoutFingerprintsEqual(a: CheckoutFingerprint, b: CheckoutFingerprint): boolean {
+  if (a.head !== b.head || a.branch !== b.branch || a.stagedTree !== b.stagedTree || a.workTree !== b.workTree) {
+    return false;
+  }
+  const am = Object.keys(a.modes).sort();
+  const bm = Object.keys(b.modes).sort();
+  if (am.length !== bm.length) return false;
+  for (let i = 0; i < am.length; i++) {
+    if (am[i] !== bm[i] || a.modes[am[i]!] !== b.modes[bm[i]!]) return false;
+  }
+  if (a.ignored.length !== b.ignored.length) return false;
+  for (let i = 0; i < a.ignored.length; i++) {
+    const x = a.ignored[i]!;
+    const y = b.ignored[i]!;
+    if (x.path !== y.path || x.mode !== y.mode || x.size !== y.size || x.sha256 !== y.sha256) return false;
+  }
+  if (a.ignoredSkipped.length !== b.ignoredSkipped.length) return false;
+  for (let i = 0; i < a.ignoredSkipped.length; i++) {
+    if (a.ignoredSkipped[i] !== b.ignoredSkipped[i]) return false;
+  }
+  return true;
+}
+
+export async function checkoutMatchesDeparture(
+  repoRoot: string,
+  departure: DepartureRecord,
+): Promise<boolean> {
+  if (resolve(departure.repoRoot) !== resolve(repoRoot)) return false;
+  try {
+    const fp = await fingerprintCheckout(repoRoot);
+    return checkoutFingerprintsEqual(fp, departure);
+  } catch {
+    return false;
+  }
 }
 
 export interface RepoInspection {
