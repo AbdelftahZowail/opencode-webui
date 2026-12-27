@@ -78,8 +78,14 @@ lifecycle and keeps an ordered live projection:
   replay a fresh `/api/event` subscription — a browser that attaches,
   reloads or reconnects mid-run pulls the gap from
   `GET /api/webui/replay?sessionID=X` (`fetchReplay`, on session adopt +
-  SSE reconnect) and feeds it through the normal event path, with id-based
-  dedupe and overlap-safe delta appends. `bun run check:swap` tracks
+  SSE reconnect) and feeds it through the normal event path, with exact
+  id-based dedupe and per-part delta provenance (applied event ids plus the
+  seeded-prefix position from a restored snapshot) — never text-overlap
+  guessing, which corrupted repeated characters like "hel"+"lo" or "1"+"1".
+  Per-part provenance is persisted with the reload snapshot and survives
+  `seenEventIDs` clears on session switch/commit, so live text stays an exact
+  prefix and equals the final text across random splits, replay overlap,
+  reload, session switch and reconnect. `bun run check:swap` tracks
   whether the engine's durable per-session log can replace the recorder.
   Browsers never open their own engine `/api/event` passthrough: every tab
   attaches to the recorder's single engine subscription (N tabs → 1 engine

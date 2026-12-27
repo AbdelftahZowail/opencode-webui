@@ -275,6 +275,20 @@ export type LiveContentPart =
   | { type: "reasoning"; ordinal: number; text: string }
   | { type: "tool"; tool: LiveTool };
 
+/**
+ * Per-part stream provenance for exact delta replay de-duplication.
+ * `seen` holds recent delta event ids applied (or skipped as part of a seed);
+ * `pos` is cumulative delta characters processed from the stream start;
+ * `seed` is the prefix length already present in a restored snapshot before
+ * any events were known; `ended` marks an authoritative `.ended` payload.
+ */
+export interface LiveStreamLane {
+  seen: string[];
+  pos: number;
+  seed: number;
+  ended?: boolean;
+}
+
 export interface LiveAssistant {
   /** Which session's pane owns this entry — every helper scopes by it. */
   sessionID: string;
@@ -285,6 +299,8 @@ export interface LiveAssistant {
   text: string;
   reasoning: string;
   tools: Map<string, LiveTool>;
+  /** Per content-part delta provenance (keyed by livePartKey). */
+  streams?: Record<string, LiveStreamLane>;
   finish?: string;
   cost?: number;
   error?: StructuredError;
@@ -1537,13 +1553,45 @@ function pruneLiveForPanes(panes: SplitPane[]): LiveAssistant[] {
 // execution.succeeded), so a hard refresh mid-stream loses the first half.
 // SSE is volatile with no replay. The only fix is client-side persistence:
 // every live mutation snapshots the session's projection to localStorage, and
-// a reload restores it before history seeding. Subsequent deltas append via
-// appendStreamDelta's overlap handling.
+// a reload restores it (with per-part delta provenance) before history
+// seeding. Subsequent deltas append exactly — duplicate event ids are
+// skipped, never guessed from text overlap.
 
 const LIVE_STORAGE_PREFIX = "webui.live.";
+/** Recent delta event ids retained per lane (covers the proxy recorder ring). */
+const STREAM_SEEN_MAX = 600;
 
 function liveStorageKey(sessionID: string): string {
   return `${LIVE_STORAGE_PREFIX}${sessionID}`;
+}
+
+function cloneLane(lane: LiveStreamLane): LiveStreamLane {
+  return { ...lane, seen: [...lane.seen] };
+}
+
+/** A part seeded from a stored snapshot (history/localStorage/old format). */
+function laneFromSnapshot(text: string, ended = false): LiveStreamLane {
+  return { seen: [], pos: 0, seed: text.length, ...(ended ? { ended: true } : {}) };
+}
+
+/**
+ * Apply one delta's provenance to a lane and return how many leading chars of
+ * `delta` are already represented by the seeded snapshot (to drop).
+ * Exact duplicate event ids are dropped whole; positional overlap only applies
+ * while replaying into a snapshot's un-attributed prefix.
+ */
+function advanceLane(lane: LiveStreamLane, deltaLength: number, eventId: string | undefined): number {
+  if (lane.ended) return deltaLength;
+  const id = eventId ?? "";
+  if (id && lane.seen.includes(id)) return deltaLength;
+  if (id) {
+    lane.seen.push(id);
+    if (lane.seen.length > STREAM_SEEN_MAX) lane.seen.splice(0, lane.seen.length - STREAM_SEEN_MAX);
+  }
+  const start = lane.pos;
+  lane.pos = start + deltaLength;
+  if (lane.seed > start) return Math.min(deltaLength, lane.seed - start);
+  return 0;
 }
 
 function persistLiveForSession(sessionID: string) {
@@ -1590,6 +1638,11 @@ function persistLiveForSession(sessionID: string) {
               },
             }
           : { type: p.type as "text" | "reasoning", ordinal: p.ordinal, text: p.text },
+      ),
+      streams: Object.fromEntries(
+        Object.entries(a.streams ?? {})
+          .filter(([key]) => a.content.some((p) => livePartKey(p) === key))
+          .map(([key, lane]) => [key, cloneLane(lane)]),
       ),
     }));
     localStorage.setItem(liveStorageKey(sessionID), JSON.stringify(serialized));
@@ -1686,6 +1739,37 @@ function tryRestoreLiveFromStorage(sessionID: string): boolean {
           content.push({ type: p.type as "text" | "reasoning", ordinal: p.ordinal as number, text: p.text as string });
         }
       }
+      const streams: Record<string, LiveStreamLane> = {};
+      const rawStreams =
+        entry.streams && typeof entry.streams === "object"
+          ? (entry.streams as Record<string, unknown>)
+          : null;
+      if (rawStreams) {
+        for (const [key, value] of Object.entries(rawStreams)) {
+          if (!value || typeof value !== "object") continue;
+          const v = value as Record<string, unknown>;
+          const seen = Array.isArray(v.seen)
+            ? (v.seen as unknown[]).filter((x): x is string => typeof x === "string")
+            : [];
+          streams[key] = {
+            seen: seen.slice(-STREAM_SEEN_MAX),
+            pos: typeof v.pos === "number" && Number.isFinite(v.pos) && v.pos >= 0 ? v.pos : 0,
+            seed: typeof v.seed === "number" && Number.isFinite(v.seed) && v.seed >= 0 ? v.seed : 0,
+            ...(v.ended === true ? { ended: true } : {}),
+          };
+        }
+      }
+      // Old snapshots without tracking metadata: treat their text as a seeded
+      // prefix and let replay deltas skip the already-present characters.
+      for (const part of content) {
+        const key = livePartKey(part);
+        if (streams[key]) continue;
+        if (part.type === "tool") {
+          streams[key] = laneFromSnapshot(part.tool.inputText, part.tool.status !== "streaming");
+        } else {
+          streams[key] = laneFromSnapshot(part.text);
+        }
+      }
       const base: LiveAssistant = {
         sessionID: entry.sessionID as string,
         id: entry.id as string,
@@ -1695,6 +1779,7 @@ function tryRestoreLiveFromStorage(sessionID: string): boolean {
         text: "",
         reasoning: "",
         tools,
+        streams,
         finish: entry.finish as string | undefined,
         cost: entry.cost as number | undefined,
         error: entry.error as StructuredError | undefined,
@@ -1756,10 +1841,17 @@ function persistedToolToLive(tool: ToolPart): LiveTool {
 
 function liveAssistantFromPersisted(sessionID: string, message: AssistantMessage): LiveAssistant {
   const ordinal = { text: 0, reasoning: 0 };
+  const streams: Record<string, LiveStreamLane> = {};
   const content = message.content.map((part): LiveContentPart => {
-    if (part.type === "tool") return { type: "tool", tool: persistedToolToLive(part) };
+    if (part.type === "tool") {
+      const tool = persistedToolToLive(part);
+      streams[`tool:${tool.id}`] = laneFromSnapshot(tool.inputText, tool.status !== "streaming");
+      return { type: "tool", tool };
+    }
     const currentOrdinal = ordinal[part.type]++;
-    return { type: part.type, ordinal: currentOrdinal, text: part.text };
+    const livePart: LiveContentPart = { type: part.type, ordinal: currentOrdinal, text: part.text };
+    streams[livePartKey(livePart)] = laneFromSnapshot(part.text);
+    return livePart;
   });
   const assistant: LiveAssistant = {
     sessionID,
@@ -1770,6 +1862,7 @@ function liveAssistantFromPersisted(sessionID: string, message: AssistantMessage
     text: "",
     reasoning: "",
     tools: new Map(),
+    streams,
     finish: message.finish,
     cost: message.cost,
     error: message.error,
@@ -1779,82 +1872,128 @@ function liveAssistantFromPersisted(sessionID: string, message: AssistantMessage
   return withLiveContent(assistant, content);
 }
 
-function mergeStreamText(base: string, current: string): string {
-  if (!base) return current;
-  if (!current) return base;
-  if (current.startsWith(base) || base.endsWith(current)) return current.length >= base.length ? current : base;
-  if (base.startsWith(current)) return base;
-  return `${base}${current}`;
+function livePartKey(part: LiveContentPart): string {
+  return part.type === "tool" ? `tool:${part.tool.id}` : `${part.type}:${part.ordinal}`;
 }
 
 /**
- * Append one streaming delta onto a buffered part, tolerating REPLAYED
- * deltas. Measured on engine 1.18.23 a FRESH /api/event subscription
- * receives only future events, so a page load's seeded parts normally meet
- * zero duplicates; this guard covers engines/modes that resend a tail on
- * (re)connect, where seenEventIDs cannot help across a reload. A chunk
- * already contained in the buffer's tail contributes nothing; a chunk
- * straddling the tail appends only its non-overlapping remainder.
- * Pathological overlaps self-heal at the next part boundary —
- * text/reasoning/input `.ended` events REPLACE the buffer authoritatively,
- * and the 2s poll re-merges the persisted snapshot over the live parts.
+ * Merge a persisted snapshot part with its live twin WITHOUT text guessing.
+ * Both are prefixes of the same stream: keep the longer one when it strictly
+ * extends the other; keep live provenance when the texts agree. A persisted
+ * longer prefix becomes a positional seed for replay deltas.
  */
-function appendStreamDelta(base: string, chunk: string): string {
-  if (!chunk) return base;
-  if (!base) return chunk;
-  if (base.endsWith(chunk)) return base;
-  const maxOverlap = Math.min(base.length, chunk.length - 1);
-  for (let k = maxOverlap; k > 0; k--) {
-    if (base.endsWith(chunk.slice(0, k))) return base + chunk.slice(k);
+function mergePersistedText(
+  persistedText: string,
+  currentText: string,
+  currentLane: LiveStreamLane,
+  ended: boolean,
+): { text: string; lane: LiveStreamLane } {
+  const finishLane = (lane: LiveStreamLane): LiveStreamLane =>
+    ended && !lane.ended ? { ...lane, ended: true } : lane;
+  if (currentText === persistedText || currentText.startsWith(persistedText)) {
+    return { text: currentText, lane: finishLane(cloneLane(currentLane)) };
   }
-  return base + chunk;
-}
-
-function livePartKey(part: LiveContentPart): string {
-  return part.type === "tool" ? `tool:${part.tool.id}` : `${part.type}:${part.ordinal}`;
+  if (persistedText.startsWith(currentText)) {
+    // Keep the live event cursor/ids: the longer persisted prefix only raises
+    // the seed length, so overlapping replay/next deltas skip what it already
+    // contains without resetting stream position or provenance.
+    const lane: LiveStreamLane = {
+      ...cloneLane(currentLane),
+      seed: Math.max(currentLane.seed, persistedText.length),
+      ...(ended && !currentLane.ended ? { ended: true } : currentLane.ended ? { ended: true } : {}),
+    };
+    return { text: persistedText, lane };
+  }
+  // Conflicting snapshots: keep the longer exact snapshot (never concatenate).
+  if (currentText.length >= persistedText.length) {
+    return { text: currentText, lane: finishLane(cloneLane(currentLane)) };
+  }
+  const lane: LiveStreamLane = {
+    ...cloneLane(currentLane),
+    seed: Math.max(currentLane.seed, persistedText.length),
+    ...(ended && !currentLane.ended ? { ended: true } : currentLane.ended ? { ended: true } : {}),
+  };
+  return { text: persistedText, lane };
 }
 
 function mergePersistedIntoLive(live: LiveAssistant, message: AssistantMessage): LiveAssistant {
   const persisted = liveAssistantFromPersisted(live.sessionID, message);
   if (live.content.length === 0) {
-    return { ...persisted, id: live.id, started: live.started, sessionID: live.sessionID };
+    return {
+      ...persisted,
+      id: live.id,
+      started: live.started,
+      sessionID: live.sessionID,
+      streams: { ...(live.streams ?? {}), ...(persisted.streams ?? {}) },
+    };
   }
 
+  const liveStreams = live.streams ?? {};
+  const persistedStreams = persisted.streams ?? {};
+  const streams: Record<string, LiveStreamLane> = {};
   const currentByKey = new Map(live.content.map((part) => [livePartKey(part), part]));
   const content = persisted.content.map((part) => {
-    const current = currentByKey.get(livePartKey(part));
-    if (!current) return part;
+    const key = livePartKey(part);
+    const current = currentByKey.get(key);
+    if (!current) {
+      const lane = persistedStreams[key];
+      if (lane) streams[key] = cloneLane(lane);
+      return part;
+    }
     if (part.type === "tool" && current.type === "tool") {
       const persistedTool = part.tool;
       const currentTool = current.tool;
+      const mergedStatus =
+        currentTool.status === "streaming" && persistedTool.status !== "streaming"
+          ? persistedTool.status
+          : currentTool.status;
+      const merged = mergePersistedText(
+        persistedTool.inputText,
+        currentTool.inputText,
+        liveStreams[key] ?? laneFromSnapshot(currentTool.inputText),
+        mergedStatus !== "streaming",
+      );
+      streams[key] = merged.lane;
       return {
         type: "tool" as const,
         tool: {
           ...persistedTool,
           ...currentTool,
-          inputText: mergeStreamText(persistedTool.inputText, currentTool.inputText),
+          inputText: merged.text,
           input: currentTool.input ?? persistedTool.input,
-          status:
-            currentTool.status === "streaming" && persistedTool.status !== "streaming"
-              ? persistedTool.status
-              : currentTool.status,
+          status: mergedStatus,
           content: currentTool.content ?? persistedTool.content,
           metadata: currentTool.metadata ?? persistedTool.metadata,
           error: currentTool.error ?? persistedTool.error,
           executed: currentTool.executed ?? persistedTool.executed,
           created: persistedTool.created ?? currentTool.created,
-          ran: currentTool.ran ?? persistedTool.ran,
-          completed: currentTool.completed ?? persistedTool.completed,
+          ran: persistedTool.ran ?? currentTool.ran,
+          completed: persistedTool.completed ?? currentTool.completed,
         },
       };
     }
     if (part.type !== "tool" && current.type !== "tool") {
-      return { ...part, text: mergeStreamText(part.text, current.text) };
+      const merged = mergePersistedText(
+        part.text,
+        current.text,
+        liveStreams[key] ?? laneFromSnapshot(current.text),
+        false,
+      );
+      streams[key] = merged.lane;
+      return { ...part, text: merged.text };
     }
+    const lane = liveStreams[key] ?? persistedStreams[key];
+    if (lane) streams[key] = cloneLane(lane);
     return part;
   });
   const persistedKeys = new Set(content.map(livePartKey));
-  content.push(...live.content.filter((part) => !persistedKeys.has(livePartKey(part))));
+  for (const part of live.content) {
+    const key = livePartKey(part);
+    if (persistedKeys.has(key)) continue;
+    content.push(part);
+    const lane = liveStreams[key];
+    if (lane) streams[key] = cloneLane(lane);
+  }
   return withLiveContent(
     {
       ...live,
@@ -1864,6 +2003,7 @@ function mergePersistedIntoLive(live: LiveAssistant, message: AssistantMessage):
       cost: live.cost ?? persisted.cost,
       error: live.error ?? persisted.error,
       completed: live.completed ?? persisted.completed,
+      streams,
     },
     content,
   );
@@ -2152,6 +2292,7 @@ function ensureLiveAssistant(sessionID: string, id: string, started = Date.now()
         text: "",
         reasoning: "",
         tools: new Map<string, LiveTool>(),
+        streams: {},
         started,
       };
   setState({
@@ -2204,26 +2345,73 @@ function ensureLiveContentPart(
   const existing = assistant.content.find((part) => part.type === type && part.ordinal === ordinal);
   if (existing) return existing;
   const part: LiveContentPart = { type, ordinal, text: "" };
-  patchLiveAssistant(assistantID, { content: [...assistant.content, part] });
+  const key = `${type}:${ordinal}`;
+  const streams = assistant.streams?.[key]
+    ? assistant.streams
+    : { ...(assistant.streams ?? {}), [key]: laneFromSnapshot("") };
+  patchLiveAssistant(assistantID, { content: [...assistant.content, part], streams });
   return part;
 }
 
-function patchLiveContentPart(
+/** Append one text/reasoning delta using exact event-id + seed-position dedupe. */
+function appendLiveContentDelta(
+  assistantID: string,
+  type: "text" | "reasoning",
+  ordinal: number,
+  delta: string,
+  eventId: string | undefined,
+) {
+  const assistant = state.live.find((m) => m.id === assistantID);
+  if (!assistant) return;
+  if (!delta) return;
+  const key = `${type}:${ordinal}`;
+  let currentText = "";
+  let found = false;
+  const currentContent = assistant.content.map((part) => {
+    if (part.type !== type || part.ordinal !== ordinal) return part;
+    found = true;
+    currentText = part.text;
+    return part;
+  });
+  const baseLane = assistant.streams?.[key] ?? laneFromSnapshot(currentText);
+  const lane = cloneLane(baseLane);
+  const skip = advanceLane(lane, delta.length, eventId);
+  const add = skip >= delta.length ? "" : delta.slice(skip);
+  const content: LiveContentPart[] = found
+    ? currentContent.map((part) =>
+        part.type === type && part.ordinal === ordinal ? { ...part, text: currentText + add } : part,
+      )
+    : [...assistant.content, { type, ordinal, text: add }];
+  patchLiveAssistant(assistantID, {
+    content,
+    streams: { ...(assistant.streams ?? {}), [key]: lane },
+  });
+}
+
+/** Authoritative `.ended` payload replaces the text and freezes further deltas. */
+function endLiveContentPart(
   assistantID: string,
   type: "text" | "reasoning",
   ordinal: number,
   text: string,
-  mode: "append" | "replace",
 ) {
   const assistant = state.live.find((m) => m.id === assistantID);
   if (!assistant) return;
-  const content = assistant.content.map((part) => {
-    if (part.type !== type || part.ordinal !== ordinal) return part;
-    // Append goes through the replay-safe merge: seeded parts (mid-run page
-    // load) and post-reconnect duplicate deltas must not double-append.
-    return { ...part, text: mode === "append" ? appendStreamDelta(part.text, text) : text };
+  const key = `${type}:${ordinal}`;
+  const base = assistant.streams?.[key];
+  const lane: LiveStreamLane = {
+    seen: base ? [...base.seen] : [],
+    pos: text.length,
+    seed: text.length,
+    ended: true,
+  };
+  const content = assistant.content.map((part) =>
+    part.type === type && part.ordinal === ordinal ? { ...part, text } : part,
+  );
+  patchLiveAssistant(assistantID, {
+    content,
+    streams: { ...(assistant.streams ?? {}), [key]: lane },
   });
-  patchLiveAssistant(assistantID, { content });
 }
 
 function ensureLiveTool(sessionID: string, assistantID: string, toolID: string, name?: string): LiveTool {
@@ -2237,13 +2425,23 @@ function ensureLiveTool(sessionID: string, assistantID: string, toolID: string, 
     status: "streaming",
     created: Date.now(),
   };
+  const key = `tool:${toolID}`;
+  const streams = assistant.streams?.[key]
+    ? assistant.streams
+    : { ...(assistant.streams ?? {}), [key]: laneFromSnapshot("") };
   patchLiveAssistant(assistantID, {
     content: [...assistant.content, { type: "tool", tool }],
+    streams,
   });
   return tool;
 }
 
-function patchLiveTool(assistantID: string, toolID: string, patch: Partial<LiveTool>) {
+function patchLiveTool(
+  assistantID: string,
+  toolID: string,
+  patch: Partial<LiveTool>,
+  extra: Partial<LiveAssistant> = {},
+) {
   const assistant = state.live.find((m) => m.id === assistantID);
   if (!assistant) return;
   const tool = assistant.tools.get(toolID);
@@ -2256,10 +2454,81 @@ function patchLiveTool(assistantID: string, toolID: string, patch: Partial<LiveT
   ) as Partial<LiveTool>;
   const updated = { ...tool, ...applied };
   patchLiveAssistant(assistantID, {
+    ...extra,
     content: assistant.content.map((part) =>
       part.type === "tool" && part.tool.id === toolID ? { type: "tool", tool: updated } : part,
     ),
   });
+}
+
+/** Append one tool-input delta with the same exact lane tracking as text. */
+function appendLiveToolDelta(
+  assistantID: string,
+  toolID: string,
+  delta: string,
+  eventId: string | undefined,
+) {
+  const assistant = state.live.find((m) => m.id === assistantID);
+  if (!assistant || !delta) return;
+  const tool = assistant.tools.get(toolID);
+  if (!tool) return;
+  const key = `tool:${toolID}`;
+  const baseLane = assistant.streams?.[key] ?? laneFromSnapshot(tool.inputText);
+  const lane = cloneLane(baseLane);
+  const skip = advanceLane(lane, delta.length, eventId);
+  const add = skip >= delta.length ? "" : delta.slice(skip);
+  patchLiveTool(
+    assistantID,
+    toolID,
+    { inputText: tool.inputText + add },
+    { streams: { ...(assistant.streams ?? {}), [key]: lane } },
+  );
+}
+
+/** Authoritative `tool.input.ended`: replace input text, parse, freeze lane. */
+function endLiveToolInput(assistantID: string, toolID: string, text: string, parsed: unknown) {
+  const assistant = state.live.find((m) => m.id === assistantID);
+  if (!assistant) return;
+  const tool = assistant.tools.get(toolID);
+  if (!tool) return;
+  const key = `tool:${toolID}`;
+  const base = assistant.streams?.[key];
+  const lane: LiveStreamLane = {
+    seen: base ? [...base.seen] : [],
+    pos: text.length,
+    seed: text.length,
+    ended: true,
+  };
+  patchLiveTool(
+    assistantID,
+    toolID,
+    {
+      input: parsed,
+      inputText: text,
+      status: tool.status === "streaming" ? "running" : tool.status,
+    },
+    { streams: { ...(assistant.streams ?? {}), [key]: lane } },
+  );
+}
+
+/** `tool.called` carrying the complete parsed input: authoritative, freeze lane. */
+function setLiveToolCalledInput(assistantID: string, toolID: string, input: unknown, inputText: string, extraPatch: Partial<LiveTool> = {}) {
+  const assistant = state.live.find((m) => m.id === assistantID);
+  if (!assistant) return;
+  const key = `tool:${toolID}`;
+  const base = assistant.streams?.[key];
+  const lane: LiveStreamLane = {
+    seen: base ? [...base.seen] : [],
+    pos: inputText.length,
+    seed: inputText.length,
+    ended: true,
+  };
+  patchLiveTool(
+    assistantID,
+    toolID,
+    { input, inputText, ...extraPatch },
+    { streams: { ...(assistant.streams ?? {}), [key]: lane } },
+  );
 }
 
 /**
@@ -2645,7 +2914,15 @@ export function handleEvent(event: V2Event) {
   // already-live) — two sessions interleave on one SSE stream, so a reconnect
   // replay must not double-append either pane's text deltas.
   const shouldTrackForReplay = eventSessionID ? shouldTrackLive(eventSessionID) || isPaneSession(eventSessionID) : false;
-  if (event.id && eventSessionID && shouldTrackForReplay && seenEventIDs.has(event.id)) return;
+  // Stream deltas are deduped by their per-part lane (exact event ids +
+  // seeded-position), not dropped globally: a lane re-seeded from a stored
+  // snapshot still needs every delta to keep its character position aligned
+  // even when the event id was globally seen before the seed.
+  const isStreamDelta =
+    type === "session.text.delta" ||
+    type === "session.reasoning.delta" ||
+    type === "session.tool.input.delta";
+  if (event.id && eventSessionID && shouldTrackForReplay && seenEventIDs.has(event.id) && !isStreamDelta) return;
   if (event.id && eventSessionID && shouldTrackForReplay) {
     // Bounded: replay protection only matters for RECENT events; a long-lived
     // tab must not grow this set without limit. Cleared wholesale (reconnect
@@ -2960,13 +3237,13 @@ export function handleEvent(event: V2Event) {
     case "session.text.delta":
       if (forLive(data.sessionID) && data.assistantMessageID) {
         ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0);
-        patchLiveContentPart(data.assistantMessageID, "text", data.ordinal ?? 0, data.delta ?? "", "append");
+        appendLiveContentDelta(data.assistantMessageID, "text", data.ordinal ?? 0, data.delta ?? "", event.id);
       }
       break;
     case "session.text.ended":
       if (forLive(data.sessionID) && data.assistantMessageID) {
         ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0);
-        patchLiveContentPart(data.assistantMessageID, "text", data.ordinal ?? 0, data.text ?? "", "replace");
+        endLiveContentPart(data.assistantMessageID, "text", data.ordinal ?? 0, data.text ?? "");
       }
       break;
 
@@ -2979,13 +3256,13 @@ export function handleEvent(event: V2Event) {
     case "session.reasoning.delta":
       if (forLive(data.sessionID) && data.assistantMessageID) {
         ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0);
-        patchLiveContentPart(data.assistantMessageID, "reasoning", data.ordinal ?? 0, data.delta ?? "", "append");
+        appendLiveContentDelta(data.assistantMessageID, "reasoning", data.ordinal ?? 0, data.delta ?? "", event.id);
       }
       break;
     case "session.reasoning.ended":
       if (forLive(data.sessionID) && data.assistantMessageID) {
         ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0);
-        patchLiveContentPart(data.assistantMessageID, "reasoning", data.ordinal ?? 0, data.text ?? "", "replace");
+        endLiveContentPart(data.assistantMessageID, "reasoning", data.ordinal ?? 0, data.text ?? "");
       }
       break;
 
@@ -2998,28 +3275,19 @@ export function handleEvent(event: V2Event) {
     case "session.tool.input.delta":
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
         ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
-        const tool = state.live.find((m) => m.id === data.assistantMessageID)?.tools.get(data.id);
-        patchLiveTool(data.assistantMessageID, data.id, {
-          // Replay-safe append (see appendStreamDelta): seeded tools from a
-          // mid-run page load must not double-accumulate replayed JSON.
-          inputText: appendStreamDelta(tool?.inputText ?? "", data.delta ?? ""),
-        });
+        appendLiveToolDelta(data.assistantMessageID, data.id, data.delta ?? "", event.id);
       }
       break;
     case "session.tool.input.ended":
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
-        const tool = ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
+        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
         let parsed: unknown;
         try {
           parsed = JSON.parse(data.text ?? "");
         } catch {
           parsed = data.text;
         }
-        patchLiveTool(data.assistantMessageID, data.id, {
-          input: parsed,
-          inputText: data.text ?? "",
-          status: tool.status === "streaming" ? "running" : tool.status,
-        });
+        endLiveToolInput(data.assistantMessageID, data.id, data.text ?? "", parsed);
       }
       break;
     case "session.tool.called":
@@ -3036,13 +3304,25 @@ export function handleEvent(event: V2Event) {
       });
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
         const tool = ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
-        patchLiveTool(data.assistantMessageID, data.id, {
-          input: data.input,
-          inputText: data.input === undefined ? tool.inputText : JSON.stringify(data.input),
+        const extraPatch: Partial<LiveTool> = {
           status: tool.status === "streaming" ? "running" : tool.status,
           executed: data.executed,
           ran: event.created,
-        });
+        };
+        if (data.input !== undefined) {
+          setLiveToolCalledInput(
+            data.assistantMessageID,
+            data.id,
+            data.input,
+            JSON.stringify(data.input),
+            extraPatch,
+          );
+        } else {
+          patchLiveTool(data.assistantMessageID, data.id, {
+            ...extraPatch,
+            inputText: tool.inputText,
+          });
+        }
       }
       break;
     case "session.tool.progress":
@@ -3212,10 +3492,10 @@ export function handleEvent(event: V2Event) {
 // or reconnected mid-run missed everything before that moment (the "stream
 // starts seconds late" bug). The proxy records session events for us; pull
 // the ones we have not seen and feed them through the normal event path:
-// seenEventIDs drops anything already processed, appendStreamDelta makes the
-// appends overlap-safe, and out-of-order delivery cannot garble text because
-// replayed events are always OLDER than everything processed after the
-// reconnect point (SSE + replay are both in-order per session).
+// seenEventIDs drops already-processed non-delta events; delta events go
+// through exact per-part lane tracking (event ids + seeded-prefix position),
+// so replaying an overlap is a no-op and repeated characters cannot be
+// mistaken for duplicates.
 
 const lastReplayID = new Map<string, string>();
 const replayReads = new Map<string, CoalescedRead>();
