@@ -73,6 +73,7 @@ const MAX_INTERVAL_MIN = 1440;
 const BACKOFF_MS = 15 * 60_000;
 const RESULT_SCHEMA_TIMEOUT_MS = 5_000;
 const MAX_PROBE_FILE_BYTES = 1024 * 1024;
+const MAX_COMMAND_OUTPUT_BYTES = 64 * 1024;
 
 type ParsedProbe = { kind: "file"; path: string } | { kind: "cmd"; command: string };
 
@@ -304,22 +305,65 @@ async function runCommand(command: string, cwd: string): Promise<string> {
     cwd: existsSync(cwd) ? cwd : undefined,
     stdin: "ignore",
     stdout: "pipe",
-    stderr: "pipe",
+    stderr: "ignore",
+    // A new process group lets timeout/output-cap kill the shell AND its children.
+    detached: true,
   });
-  const timer = setTimeout(() => {
+  const pid = proc.pid;
+  let stopped = false;
+  const stopGroup = (): void => {
+    if (stopped) return;
+    stopped = true;
     try {
-      proc.kill();
+      process.kill(-pid, "SIGKILL");
     } catch {
-      /* already gone */
+      /* group already gone */
     }
-  }, RESULT_SCHEMA_TIMEOUT_MS);
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      /* exited meanwhile */
+    }
+  };
+  const timer = setTimeout(stopGroup, RESULT_SCHEMA_TIMEOUT_MS);
+  const chunks: Buffer[] = [];
+  let bytes = 0;
   try {
-    const out = await new Response(proc.stdout).text().catch(() => "");
-    await proc.exited.catch(() => undefined);
-    return out;
-  } finally {
-    clearTimeout(timer);
+    const reader = proc.stdout.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = MAX_COMMAND_OUTPUT_BYTES - bytes;
+      if (value.byteLength > remaining) {
+        if (remaining > 0) {
+          chunks.push(Buffer.from(value.subarray(0, remaining)));
+          bytes += remaining;
+        }
+        stopGroup();
+        try {
+          await reader.cancel();
+        } catch {
+          /* stream closed by kill */
+        }
+        break;
+      }
+      chunks.push(Buffer.from(value));
+      bytes += value.byteLength;
+    }
+  } catch {
+    /* killed/closed stream */
   }
+  if (stopped) {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      /* group already gone */
+    }
+  }
+  await proc.exited.catch(() => undefined);
+  clearTimeout(timer);
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 function readProbeFile(resolved: string): number | undefined {

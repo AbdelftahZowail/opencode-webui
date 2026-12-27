@@ -10,7 +10,7 @@
  */
 
 import { createRequire } from "node:module";
-import { existsSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Reporter, expect, start, type TestkitHandle } from "../testkit/harness";
 
@@ -120,6 +120,24 @@ async function setConfig(enabled: boolean, intervalMinutes: number): Promise<voi
     body: JSON.stringify({ enabled, intervalMinutes }),
   });
   expect(res.status).toBe(200);
+}
+
+async function approveCommand(sessionID: string, command: string, allow = true): Promise<void> {
+  const res = await proxyJSON("/api/webui/ext/status/approval", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ sessionID, command, allow }),
+  });
+  expect(res.status, `approval route HTTP ${res.status}: ${res.text}`).toBe(200);
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 try {
@@ -336,6 +354,46 @@ try {
     await sleep(2_800);
     expect(existsSync(marker), "bare probe never executed").toBe(false);
     expect((await getStatus(sid))?.longTask?.probePercent === undefined, "bare non-file probe has no percent").toBe(true);
+  });
+
+  await rep.check("command probe timeout kills its process group and caps output at 64 KB", async () => {
+    const sidProc = await createSession("Status process supervision");
+    await setConfig(true, 0.02);
+    const pidFile = join(h!.paths.cwd, `probe-child-${Date.now()}.pid`);
+    const sleepCmd = `sleep 30 & echo $! > ${JSON.stringify(pidFile)}; wait`;
+    await statusUpdate(
+      {
+        milestones: [{ title: "Supervise", percent: 20, state: "in_progress" }],
+        long_task: { label: "Timeout command", probe: `cmd:${sleepCmd}` },
+      },
+      sidProc,
+    );
+    await approveCommand(sidProc, sleepCmd, true);
+    await h!.waitFor(() => existsSync(pidFile), { timeoutMs: 10_000, label: "probe child launched" });
+    const childPid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(Number.isInteger(childPid) && childPid > 0, `child pid read (${childPid})`).toBe(true);
+    await h!.waitFor(async () => {
+      const st = await getStatus(sidProc);
+      return st?.longTask && (st.longTask.lastCheckKind === "probe" || st.longTask.unchangedChecks > 0) ? st : false;
+    }, { timeoutMs: 15_000, label: "timed out probe completed" });
+    await sleep(400);
+    expect(pidAlive(childPid), `timed-out child ${childPid} was killed with its process group`).toBe(false);
+
+    // A percentage after the 64 KB cap must not be parsed.
+    const hugeCmd = "yes x | head -c 70000; printf 91%";
+    await statusUpdate(
+      {
+        milestones: [{ title: "Cap output", percent: 30, state: "in_progress" }],
+        long_task: { label: "Huge output command", probe: `cmd:${hugeCmd}` },
+      },
+      sidProc,
+    );
+    await approveCommand(sidProc, hugeCmd, true);
+    await h!.waitFor(async () => {
+      const st = await getStatus(sidProc);
+      return st?.longTask && st.longTask.lastCheckKind === "probe" && st.longTask.unchangedChecks > 0 ? st : false;
+    }, { timeoutMs: 15_000, label: "huge-output probe completed" });
+    expect((await getStatus(sidProc))?.longTask?.probePercent === undefined, "percent past 64 KB cap is ignored").toBe(true);
   });
 
   await rep.check("enabled=false pauses checks; re-enable resumes", async () => {
