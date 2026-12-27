@@ -31,10 +31,12 @@ it. `skills/webui/SKILL.md` and `skills/testkit/SKILL.md` are generated from
 | `principles.md` | What we do / don't: port the TUI, features-not-endpoints, purpose, record every skip, non-goals. |
 | `plans/parity.md` | **The hand-off plan.** Goal, ground truth, what landed (P0–P7), what remains (R0–R14), the wave/ownership execution model, definition of done, open decisions. |
 | `plans/extensions.md` | The extension-system seams: landed (items 1–9), next (E1–E7), and the as-demand bucket. Subordinate to `reference/extension-system-spec.md`. |
+| `plans/borrow.md` | Borrow notes comparing T3 Code, Codex and Claude Code with this webui — proposals only, ranked with effort and source links. |
 | `runbooks/engine-update.md` | **When the engine/API changes.** Diagnose → regenerate → resync → re-verify → rewrite coverage. |
 | `runbooks/add-extension.md` | **When you touch the extension system.** Contract ids, version bump, docs/skill/battery sweep in one commit. |
 | `runbooks/add-ui-surface.md` | **When you add a core component.** Self-register, `<Target>` call site, anchors, slots, tokens, store-only-state. |
 | `runbooks/agent-testing.md` | **When you test a plugin/extension end-to-end.** Boot an isolated instance, drive the real webui + TUI, assert rendered evidence. |
+| `runbooks/parity-check.md` | **When verifying webui/TUI parity.** Repeatable checklist for compaction, indicators, timestamps, commands, search and multi-client sync, plus the automated testkit check and known gaps. |
 | `reference/coverage.md` | The route map: have / client-only (with reason) / genuine gap / experimental. |
 | `reference/extension-system-spec.md` | The extension-system contract (strata, kinds, precedence, deletions, acceptance). |
 | `reference/engine-payload-convention.md` | The `engine/` stratum convention + the verified minimal fixture + the agent-testing runbook. |

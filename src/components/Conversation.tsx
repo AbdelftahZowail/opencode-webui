@@ -894,11 +894,21 @@ function liveNotPersisted(messages: MessageInfo[], live: LiveAssistant[]): LiveA
   return live.filter((a) => !persisted.has(a.id));
 }
 
+const liveFingerprintCache = new WeakMap<LiveAssistant, string>();
+
+function liveAssistantFingerprint(assistant: LiveAssistant): string {
+  const cached = liveFingerprintCache.get(assistant);
+  if (cached !== undefined) return cached;
+  const fp = `live:${messageFingerprint(liveAssistantMessage(assistant))}`;
+  liveFingerprintCache.set(assistant, fp);
+  return fp;
+}
+
 /** Cheap content identity for a transcript: ids + per-part lengths. */
 function transcriptFingerprint(messages: MessageInfo[], live: LiveAssistant[]): string {
   const parts: string[] = [];
   for (const m of messages) parts.push(messageFingerprint(m));
-  for (const a of live) parts.push(`live:${messageFingerprint(liveAssistantMessage(a))}`);
+  for (const a of live) parts.push(liveAssistantFingerprint(a));
   return parts.join("|");
 }
 
