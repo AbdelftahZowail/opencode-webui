@@ -662,46 +662,58 @@ function TranscriptScroller({
     const liveById = new Map<string, LiveAssistant>();
     for (const a of liveRef.current) liveById.set(a.id, a);
     const vpRect = vp.getBoundingClientRect();
-    const vpTop = vpRect.top;
-    const vpBottom = vpRect.bottom;
-    const measured: Array<{ idx: number; h: number }> = [];
-    {
-      const rows = content.querySelectorAll<HTMLElement>(":scope > [data-message-id]");
-      let runningDelta = 0;
-      let deltaAbove = 0;
-      for (const el of rows) {
-        const id = el.getAttribute("data-message-id");
-        if (!id) continue;
-        const r = el.getBoundingClientRect();
-        const h = r.height;
-        const idx = idToIndex.get(id);
-        const cached = getRowHeight(session, wBucket, id);
-        let prevH: number | undefined = cached;
-        if (idx !== undefined) {
-          prevH = cached ?? modelRef.current?.heights[idx] ?? estimateMessageHeight(list[idx] as HeightMessage, wBucket);
-        } else if (prevH === undefined) {
-          const live = liveById.get(id);
-          if (live) prevH = estimateMessageHeight(liveAssistantMessage(live) as HeightMessage, wBucket);
-        }
-        if (prevH === undefined) continue;
-        const delta = h - prevH;
-        if (Math.abs(delta) > 0.25) {
-          // A row whose old layout was above the viewport moved everything
-          // below it by `delta`; compensate the scroll position before paint.
-          // A row measured for the first time may straddle the top edge; its
-          // old layout was still entirely above the visible content, so keep
-          // everything below it fixed (the row grew into the top of the view).
-          const oldTop = r.top - runningDelta;
-          const oldBottom = oldTop + prevH;
-          const comp = cached === undefined ? oldTop < vpBottom - 0.5 : oldBottom <= vpTop + 0.5;
-          if (comp) deltaAbove += delta;
-          runningDelta += delta;
-          setRowHeight(session, wBucket, id, h);
-          if (idx !== undefined) measured.push({ idx, h });
-        }
-      }
-      if (Math.abs(deltaAbove) > 0.5) vp.scrollTop += deltaAbove;
+    const centerY = vpRect.top + vpRect.height / 2;
+    const rows = content.querySelectorAll<HTMLElement>(":scope > [data-message-id]");
+    interface Measured {
+      id: string;
+      idx: number | undefined;
+      h: number;
+      prevH: number;
+      delta: number;
+      newTop: number;
     }
+    const items: Measured[] = [];
+    for (const el of rows) {
+      const id = el.getAttribute("data-message-id");
+      if (!id) continue;
+      const r = el.getBoundingClientRect();
+      const h = r.height;
+      const idx = idToIndex.get(id);
+      const cached = getRowHeight(session, wBucket, id);
+      let prevH: number | undefined = cached;
+      if (idx !== undefined) {
+        prevH = cached ?? modelRef.current?.heights[idx] ?? estimateMessageHeight(list[idx] as HeightMessage, wBucket);
+      } else if (prevH === undefined) {
+        const live = liveById.get(id);
+        if (live) prevH = estimateMessageHeight(liveAssistantMessage(live) as HeightMessage, wBucket);
+      }
+      if (prevH === undefined) continue;
+      items.push({ id, idx, h, prevH, delta: h - prevH, newTop: r.top });
+    }
+    if (items.length === 0) return;
+    // Anchor to the row under the viewport centre (the reading position):
+    // height changes in rows above it must not move the visible content, while
+    // the anchor row's own growth changes only its bottom edge.
+    let anchorIndex = items.length;
+    let runningDelta = 0;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i]!;
+      const oldTop = it.newTop - runningDelta;
+      const oldBottom = oldTop + it.prevH;
+      if (anchorIndex === items.length && oldBottom > centerY) anchorIndex = i;
+      runningDelta += Math.abs(it.delta) > 0.25 ? it.delta : 0;
+    }
+    let deltaAbove = 0;
+    const measured: Array<{ idx: number; h: number }> = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i]!;
+      if (Math.abs(it.delta) > 0.25) {
+        if (i < anchorIndex) deltaAbove += it.delta;
+        setRowHeight(session, wBucket, it.id, it.h);
+        if (it.idx !== undefined) measured.push({ idx: it.idx, h: it.h });
+      }
+    }
+    if (Math.abs(deltaAbove) > 0.5) vp.scrollTop += deltaAbove;
     if (measured.length > 0) {
       const m = modelRef.current;
       if (m && m.total === list.length) {
