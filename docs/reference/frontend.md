@@ -46,7 +46,9 @@ about the shipped frontend and its streaming model.
   2.5s), second press aborts. Esc yields to the focused composer and to
   open overlays.
 - **Composer drafts** (`src/lib/drafts.ts`): unsent input is silently saved
-  per session (localStorage) and restored when the session returns.
+  per session (localStorage) and restored when the session returns. The
+  skill catalog (`/api/skill`) loads lazily once, on first slash-menu or
+  skills-picker need, not at composer mount.
 - **Split view** (`panes` in the store): the routed main surface plus up to
   3 pinned sessions, each a fully interactive Conversation+Composer.
   Exactly ONE pane is focused and owns the global single-session machinery;
