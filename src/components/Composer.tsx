@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Archive, ClipboardPaste, ListTree, Paperclip, Pencil, Send, Square, Terminal, X } from "lucide-react";
 import { api } from "../api/client";
 import type { PromptFile, PtyInfo, ShellInfo } from "../api/client";
@@ -427,13 +427,24 @@ export function Composer({
   const runsPanelOpen = useStore((s) => s.runsPanelOpen);
   const [skillsMenu, setSkillsMenu] = useState(false);
   const skillsMenuRef = useDismiss(skillsMenu, () => setSkillsMenu(false));
+  const skillsRequestedRef = useRef(false);
+  /** The skill catalog is ~638 KB: only fetch it on first need (slash menu or skills picker). */
+  const ensureSkills = useCallback(() => {
+    if (skillsRequestedRef.current) return;
+    skillsRequestedRef.current = true;
+    void api
+      .skills()
+      .then(setSkills)
+      .catch(() => {
+        skillsRequestedRef.current = false;
+      });
+  }, []);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
   const pendingEdit = useStore((s) => s.pendingEdit);
   const isEditingThisSession = pendingEdit?.sessionID === sessionID;
 
   useEffect(() => {
     void api.commands().then(setCommands);
-    void api.skills().then(setSkills);
     void loadModels().then(setModels);
     void loadAgents().then(setAgents);
   }, []);
@@ -545,6 +556,12 @@ export function Composer({
     !/^\S+\s+\S/.test(slashRegion) &&
     dismissedAt !== slashRegion;
   const slashQuery = slashRegion.slice(1);
+
+  // Skills enter both the slash menu and the skills picker; load the catalog
+  // lazily on first open instead of at composer mount.
+  useEffect(() => {
+    if (isSlash || skillsMenu) ensureSkills();
+  }, [isSlash, skillsMenu, ensureSkills]);
 
   /**
    * R8 `session.cd`: resolve a typed directory (`~`, `~/`, `../`, absolute are

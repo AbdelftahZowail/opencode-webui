@@ -523,6 +523,33 @@ try {
   check("fresh open shows current messages after load", freshLoaded && !freshSnap.loading && freshSnap.rows > 0, JSON.stringify(freshSnap));
   check("fresh open never shows the stale local snapshot as current", staleGone);
   check("fresh open draft survives load", (await ev(`document.querySelector("[data-oc-composer-input]").value`)) === "draft survives fresh load");
+  {
+    const skillCount = async () =>
+      (await evJson<{ count: number }>(
+        `JSON.stringify({ count: window.__rc.fetchLog.filter((f) => f.url.includes("/api/skill")).length })`,
+      )).count;
+    check("boot does not fetch the skill catalog", (await skillCount()) === 0, `count=${await skillCount()}`);
+    await ev(`(() => {
+      const ta = document.querySelector("[data-oc-composer-input]");
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(ta, "/");
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+      return true;
+    })()`);
+    const skillsLoaded = await waitExpr(
+      `window.__rc.fetchLog.filter((f) => f.url.includes("/api/skill")).length === 1`,
+      6000,
+    );
+    check("skills load on first slash-menu need", skillsLoaded, `count=${await skillCount()}`);
+    await ev(`(() => {
+      const ta = document.querySelector("[data-oc-composer-input]");
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(ta, "draft survives fresh load");
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+      return true;
+    })()`);
+    await sleep(100);
+  }
 
   // ---- 2. loading failure -> error + retry (not old content) ------------
   cfg = await addConfigScript("rc.failMessages = true;");
