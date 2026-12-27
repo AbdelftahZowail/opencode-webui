@@ -202,9 +202,10 @@ export async function gitHasLfs(repo: string): Promise<boolean> {
   } catch {
     /* ignore */
   }
-  const r = await gitRun(["ls-files", "--", ".gitattributes", "**/.gitattributes"], { cwd: repo, allowFail: true });
+  const r = await gitRun(["ls-files", "-z", "--", ".gitattributes", "**/.gitattributes"], { cwd: repo, allowFail: true });
   if (r.code === 0) {
-    for (const rel of trimText(r).split("\n").filter(Boolean)) {
+    for (const rel of text(r).split("\0")) {
+      if (!rel) continue;
       try {
         if (/filter\s*=\s*lfs/i.test(readFileSync(join(repo, rel), "utf8"))) return true;
       } catch {
@@ -411,12 +412,11 @@ export async function buildGitSnapshot(
     if (/^[0-9a-f]{40,64}$/i.test(sha) && (await gitHeadExists(repoRoot, sha))) prereqs.push(sha);
   }
   const modesResult = await gitRun(
-    ["diff-tree", "-r", "--no-renames", "--name-only", sourceHead, workCommit],
+    ["diff-tree", "-r", "--no-renames", "--name-only", "-z", sourceHead, workCommit],
     { cwd: repoRoot, env: baseEnv },
   );
   const workModes: Record<string, number> = {};
-  for (const rel of trimText(modesResult).split("\n")) {
-    const clean = rel.trim();
+  for (const clean of text(modesResult).split("\0")) {
     if (!clean) continue;
     const abs = resolve(repoRoot, clean);
     if (!isInside(repoRoot, abs)) continue;

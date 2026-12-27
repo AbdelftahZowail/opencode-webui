@@ -1538,6 +1538,51 @@ async function run(): Promise<void> {
     else process.env.XDG_STATE_HOME = prevState;
   }
 
+  // ---- Scenario 9b: quoted/spaced/non-ASCII names keep working modes ----
+  {
+    const sid = "ses_move_weirdnames";
+    const repoA = join(A.home, "work", "weirdnames");
+    const repoB = join(B.home, "work", "weirdnames");
+    initRepo(repoA);
+    writeFileSync(join(repoA, "base.txt"), "base\n");
+    const base = commitAll(repoA, "base");
+    const spacedName = "  spaced exec  ";
+    const weirdName = 'سري\n"quote" 😀.secret';
+    writeFileSync(join(repoA, spacedName), "#!/bin/sh\necho exec\n");
+    chmodSync(join(repoA, spacedName), 0o750);
+    writeFileSync(join(repoA, weirdName), "secret\n");
+    chmodSync(join(repoA, weirdName), 0o600);
+    cloneAtBase(repoB, repoA, base);
+    engA.createSession(sid, repoA);
+    engB.projects.add(repoB);
+    const res = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
+    const moveID = String(res.body.moveID ?? "");
+    const done = await waitStep(A.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const loc = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    let spacedMode = 0;
+    let weirdMode = 0;
+    let spacedContent = "";
+    let weirdContent = "";
+    try {
+      spacedMode = statSync(join(repoB, spacedName)).mode & 0o777;
+      weirdMode = statSync(join(repoB, weirdName)).mode & 0o777;
+      spacedContent = readFileSync(join(repoB, spacedName), "utf8");
+      weirdContent = readFileSync(join(repoB, weirdName), "utf8");
+    } catch {
+      /* caught by check */
+    }
+    check(
+      "weird git names: spaces/newline/quote/unicode files arrive with 0750 and 0600 modes and content",
+      done?.step === "done" &&
+        loc === repoB &&
+        spacedMode === 0o750 &&
+        weirdMode === 0o600 &&
+        spacedContent === "#!/bin/sh\necho exec\n" &&
+        weirdContent === "secret\n",
+      `step=${done?.step} err=${done?.error ?? ""} loc=${loc} modes=${spacedMode.toString(8)},${weirdMode.toString(8)}`,
+    );
+  }
+
   // ---- Scenario 10: unencrypted link refuses .env + machine_get_files -----
   {
     // Re-classify A's peer B as unencrypted by editing A's state file and restarting A.

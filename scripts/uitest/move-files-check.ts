@@ -6,6 +6,7 @@
  */
 
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -16,9 +17,11 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extractTarSafely, walkDirectoryForArchive, writeTarFile } from "../../server/machines/moveFiles";
+import { buildGitSnapshot, gitHasLfs } from "../../server/machines/moveGit";
 
 const SCRATCH = mkdtempSync(join(tmpdir(), "webui-move-files-check-"));
 let passed = 0;
@@ -227,9 +230,56 @@ async function point2(): Promise<void> {
   );
 }
 
+function gitSync(cwd: string, args: string[]): string {
+  const r = spawnSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args], {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+  });
+  if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed (${r.status}): ${r.stderr}`);
+  return r.stdout;
+}
+
+async function point3(): Promise<void> {
+  if (!shouldRun("3")) return;
+  const root = join(SCRATCH, "p3");
+  const repo = join(root, "repo");
+  mkdirSync(repo, { recursive: true });
+  gitSync(repo, ["init", "-q"]);
+  const attrsDir = join(repo, 'dir "quoted"\nline 😀');
+  mkdirSync(attrsDir, { recursive: true });
+  writeFileSync(join(attrsDir, ".gitattributes"), "*.bin filter=lfs\n");
+  writeFileSync(join(repo, "base.txt"), "base\n");
+  gitSync(repo, ["add", "-A"]);
+  gitSync(repo, ["commit", "-q", "-m", "base"]);
+  const spaced = "  spaced exec  ";
+  const weird = 'سري\n"quote" 😀.secret';
+  writeFileSync(join(repo, spaced), "#!/bin/sh\necho exec\n");
+  chmodSync(join(repo, spaced), 0o750);
+  writeFileSync(join(repo, weird), "secret\n");
+  chmodSync(join(repo, weird), 0o600);
+  const hasLfs = await gitHasLfs(repo);
+  const tempDir = join(root, "snapshot");
+  mkdirSync(tempDir, { recursive: true });
+  const snap = await buildGitSnapshot(repo, tempDir, []);
+  const spacedMode = snap.workModes[spaced];
+  const weirdMode = snap.workModes[weird];
+  check(
+    "3a. gitHasLfs finds .gitattributes via NUL ls-files even with quoted/non-ASCII directory",
+    hasLfs,
+    `hasLfs=${hasLfs} ls=${gitSync(repo, ["ls-files", "--", ".gitattributes", "**/.gitattributes"]).replace(/\n/g, " | ")}`,
+  );
+  check(
+    "3b. buildGitSnapshot workModes records outer-space, newline/quote/unicode names with exact modes",
+    spacedMode === 0o750 && weirdMode === 0o600,
+    `keys=${Object.keys(snap.workModes).length} spaced=${spacedMode?.toString(8)} weird=${weirdMode?.toString(8)}`,
+  );
+}
+
 try {
   await point1();
   await point2();
+  await point3();
 } catch (err) {
   failed++;
   console.log(`FAIL setup/fatal — ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);

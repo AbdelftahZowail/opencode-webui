@@ -1416,15 +1416,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       const originalHead = inspection.head ?? sourceHead;
       const addedRes = await gitRun(
-        ["diff", "--name-only", "--diff-filter=A", "--no-renames", sourceHead, workCommit],
+        ["diff", "--name-only", "--diff-filter=A", "--no-renames", "-z", sourceHead, workCommit],
         { cwd: repoRoot, allowFail: true },
       );
       const addedPaths =
         addedRes.code === 0
           ? new TextDecoder()
               .decode(addedRes.stdout)
-              .split("\n")
-              .map((l) => l.trim())
+              .split("\0")
               .filter(Boolean)
           : [];
       j.ff = { repoRoot, originalHead, originalBranch: inspection.branch, addedPaths };
