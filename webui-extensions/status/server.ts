@@ -89,7 +89,7 @@ function parseProbe(probe: string | undefined): ParsedProbe | null {
     const file = raw.slice(5).trim();
     return file ? { kind: "file", path: file } : null;
   }
-  return null;
+  return { kind: "file", path: raw };
 }
 
 function probeApprovalFor(rec: StatusRecord | undefined, probe: string | undefined): ProbeApproval | undefined {

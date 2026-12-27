@@ -83,7 +83,12 @@ async function runStatus(args, context) {
       body: JSON.stringify({ sessionID, milestones, long_task: longTask }),
     });
     const cleared = res && res.cleared ? " Long task cleared." : "";
-    return output("Status updated: " + milestones.length + " milestone(s)" + (longTask ? ", long task declared." : ".") + cleared);
+    const rawProbe = longTask && typeof longTask.probe === "string" ? longTask.probe.trim() : "";
+    const bareFileNote =
+      rawProbe && !rawProbe.startsWith("file:") && !rawProbe.startsWith("cmd:")
+        ? " Probe without a prefix was treated as a file path (never executed); use file: or cmd:."
+        : "";
+    return output("Status updated: " + milestones.length + " milestone(s)" + (longTask ? ", long task declared." : ".") + bareFileNote + cleared);
   } catch (err) {
     return output("status_update: proxy half unavailable: " + (err && err.message ? err.message : String(err)));
   }
@@ -107,7 +112,7 @@ async function setup(api) {
       name: TOOL_NAME,
       description:
         "Report task progress: milestones with title, percent (0-100), current step and state, plus an optional long_task {label, probe} for long-running work. " +
-        "probe may be a regular file path prefixed with file: (up to 1 MB), or a shell command prefixed with cmd:, whose output contains a percentage. " +
+        "probe may be a regular file path prefixed with file: (up to 1 MB), a bare path (always treated as a file, never executed), or a shell command prefixed with cmd:, whose output contains a percentage. " +
         "A cmd: probe runs only after the user approves that exact command in the status strip; until then periodic check-ins are used. Without a probe the app asks you to check in periodically. " +
         "Omit long_task (or mark every milestone done) when the long work ends.",
       input: {

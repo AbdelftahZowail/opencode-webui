@@ -307,6 +307,37 @@ try {
     await h!.ui.waitForSelector('[data-status-approval][data-status-approval-state="denied"]', { timeoutMs: 10_000 });
   });
 
+  await rep.check("unprefixed probe is treated as a file path and never executed", async () => {
+    await setConfig(true, 0.02);
+    writeFileSync(join(h!.paths.cwd, "bare-progress.txt"), "84%");
+    const fileOut = await statusUpdate(
+      {
+        milestones: [{ title: "Bare file", percent: 30, state: "in_progress" }],
+        long_task: { label: "Bare file task", probe: "bare-progress.txt" },
+      },
+      sid,
+    );
+    expect(fileOut, "tool explains bare probe handling").toContain("treated as a file path");
+    await h!.waitFor(async () => {
+      const st = await getStatus(sid);
+      return st?.longTask?.probePercent === 84 ? st : false;
+    }, { timeoutMs: 15_000, label: "bare path read as file probe" });
+
+    const marker = join(h!.paths.cwd, "bare-probe-ran.txt");
+    const bareCmd = "echo 77% > bare-probe-ran.txt; echo 77%";
+    const cmdOut = await statusUpdate(
+      {
+        milestones: [{ title: "Bare command", percent: 40, state: "in_progress" }],
+        long_task: { label: "Bare command task", probe: bareCmd },
+      },
+      sid,
+    );
+    expect(cmdOut, "tool explains bare command-like probe").toContain("treated as a file path");
+    await sleep(2_800);
+    expect(existsSync(marker), "bare probe never executed").toBe(false);
+    expect((await getStatus(sid))?.longTask?.probePercent === undefined, "bare non-file probe has no percent").toBe(true);
+  });
+
   await rep.check("enabled=false pauses checks; re-enable resumes", async () => {
     await setConfig(false, 0.02);
     writeFileSync(progressFile, "11%");
