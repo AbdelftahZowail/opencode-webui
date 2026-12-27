@@ -308,8 +308,9 @@ process.on("unhandledRejection", (reason) => {
 // recent session-scoped events. Browsers fetch
 //   GET /api/webui/replay?sessionID=X[&since=<eventID>]
 // on session join and on (re)connect and feed the events through the exact
-// same reducer path — id-based dedupe (seenEventIDs) and overlap-safe delta
-// appends (appendStreamDelta) make replaying already-seen events harmless.
+// same reducer path — id-based dedupe plus per-part delta provenance (exact
+// event ids and seeded-prefix position) make replaying already-seen events
+// harmless without any text-overlap guessing.
 // ---------------------------------------------------------------------------
 
 const RECORDER_MAX_EVENTS = 400; // per session

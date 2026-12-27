@@ -82,18 +82,57 @@ export function sseStale(): boolean {
   return sseByteAgeMs() > SSE_STALE_MS;
 }
 
+let nudgeCurrent: (() => void) | null = null;
+let wakeSleep: (() => void) | null = null;
+/** When the current fetch attempt started (or the current open stream). */
+let attemptStartedAt = 0;
+const STREAM_STABLE_MS = 5_000;
+const ABORT_ATTEMPT_MIN_AGE_MS = 15_000;
+
+/**
+ * Wake the stream loop: end a backoff wait immediately, and abort an
+ * in-progress attempt only when it has been stuck at least 15s (a slow proxy
+ * may legitimately need ~8s to answer /api/event — automatic nudges must not
+ * keep killing it before it can connect). `force` is for the explicit Retry
+ * button / user action.
+ */
+export function reconnectEventsNow(opts: { force?: boolean } = {}): void {
+  if (nudgeCurrent && (opts.force || Date.now() - attemptStartedAt >= ABORT_ATTEMPT_MIN_AGE_MS)) {
+    nudgeCurrent();
+  }
+  wakeSleep?.();
+}
+
 export async function connectEvents(
   onEvent: (env: EventEnvelope) => void,
-  opts: { signal?: AbortSignal; onOpen?: () => void } = {},
+  opts: { signal?: AbortSignal; onOpen?: () => void; onClose?: () => void } = {},
 ): Promise<void> {
+  let consecutiveFailures = 0;
   while (!opts.signal?.aborted) {
     let stalled = false;
+    let opened = false;
+    let openedAt = 0;
+    let suppressClose = false;
     let rxBytes = 0; // total bytes this connection received (wedge diagnostics)
+    attemptStartedAt = Date.now();
+    const attempt = new AbortController();
+    const abortAttempt = () => {
+      suppressClose = true;
+      attempt.abort();
+    };
+    nudgeCurrent = abortAttempt;
+    const onOuterAbort = () => attempt.abort();
+    if (opts.signal) {
+      if (opts.signal.aborted) attempt.abort();
+      else opts.signal.addEventListener("abort", onOuterAbort, { once: true });
+    }
     try {
-      const res = await fetch("/api/event", { signal: opts.signal });
+      const res = await fetch("/api/event", { signal: attempt.signal });
       if (!res.ok || !res.body) throw new Error(`event stream: ${res.status}`);
       log("sse", "connected", res.status);
       lastByteAt = Date.now();
+      opened = true;
+      openedAt = Date.now();
       opts.onOpen?.();
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -173,8 +212,35 @@ export async function connectEvents(
       if (opts.signal?.aborted) return;
       log("sse", "reconnect", String(err));
       console.warn("[events] stream ended, reconnecting:", err);
+    } finally {
+      opts.signal?.removeEventListener("abort", onOuterAbort);
+      if (nudgeCurrent === abortAttempt) nudgeCurrent = null;
+      if (!opts.signal?.aborted && !suppressClose) opts.onClose?.();
     }
-    if (stalled) await new Promise((resolve) => setTimeout(resolve, 500));
-    else await new Promise((resolve) => setTimeout(resolve, 1500));
+    if (opts.signal?.aborted) return;
+    // Reconnect immediately only after a connection that actually lived at
+    // least 5s. A stream that opens and closes at once (or a failed attempt)
+    // backs off 1s, 2s, 4s, capped at 5s — never a hot reconnect loop.
+    const lived = opened ? Date.now() - openedAt : 0;
+    if (opened && lived >= STREAM_STABLE_MS) {
+      consecutiveFailures = 1;
+    } else {
+      consecutiveFailures = consecutiveFailures === 0 ? 2 : consecutiveFailures + 1;
+    }
+    const delay = consecutiveFailures <= 1 ? 0 : Math.min(1000 * 2 ** (consecutiveFailures - 2), 5_000);
+    if (delay > 0) {
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (wakeSleep === finish) wakeSleep = null;
+          resolve();
+        };
+        const timer = setTimeout(finish, delay);
+        wakeSleep = finish;
+      });
+    }
   }
 }

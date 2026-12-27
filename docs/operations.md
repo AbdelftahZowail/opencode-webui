@@ -113,12 +113,13 @@ and Settings › Security edit the same file; `resolveConfig()` returns per-key
 in the background when OpenCode activates its plugins (detached, fire-and-forget),
 and `opencode-webui restart` also starts a background copy.
 
-Verified on Linux: a plain `Bun.spawn(...).unref()` background child (what
-`server/setup.ts`'s `spawnDetached` uses for `restart`/`update`) survives the
-parent exiting but **not a terminal hangup/logout** when launched from an
-interactive session; the lifecycle plugin's Node `detached: true` spawn does
-survive (it starts a new session). For a command you run yourself and want to
-survive logout, start it in a new session (or with `nohup`):
+`server/setup.ts`'s `spawnDetached` (used by `restart`/`update`) and the
+lifecycle plugin's Node spawn both pass `detached: true` — on POSIX that starts
+a new session (`setsid()`), so they survive the parent exiting and a terminal
+hangup/logout from an interactive session. (A plain `Bun.spawn(...).unref()`
+without `detached` survives the parent exiting but **not** a terminal
+hangup/logout.) For a command you run yourself and want to survive logout,
+start it in a new session (or with `nohup`):
 
 ```sh
 setsid opencode-webui >"$HOME/.local/state/opencode-webui/webui.log" 2>&1 < /dev/null &

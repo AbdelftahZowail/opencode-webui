@@ -22,6 +22,7 @@ mkdirSync(EVIDENCE, { recursive: true });
 
 const HISTORY_TURNS = 20; // 20 user + 20 assistant messages = 40 history rows
 const REASONING_TEXT = "Inspecting the transcript stability while streaming.";
+
 const PRE_TEXT = [
   "Intro paragraph before the blocks.",
   "",
@@ -43,14 +44,10 @@ const PRE_TEXT = [
   "~~~",
   "",
 ].join("\n");
-const TRAILING_TEXT =
-  "TRAILING_START " +
-  "trailing tokens continue after every closed fence so the preview must keep its frame. ".repeat(9) +
-  "TRAILING_END";
-const BOTTOM_TEXT =
-  "BOTTOM_START " +
-  "a reader pinned at the end keeps following the answer while it streams. ".repeat(14) +
-  "BOTTOM_END";
+// Repeated characters and tandem repeats on purpose: the old suffix/prefix
+// overlap guess corrupted these ("hel"+"lo" -> "helo", "1"+"1" -> "1").
+const TRAILING_TEXT = `TRAILING_START ${"hel lo hello 1111 aaaa abab ".repeat(22)}TRAILING_END`;
+const BOTTOM_TEXT = `BELOW_START ${"0000 1111 hello hello aaaa abab ".repeat(24)}BELOW_END`;
 
 const script: MockModelScript = {
   turns: [
@@ -59,7 +56,9 @@ const script: MockModelScript = {
     ]),
     [
       { reasoning: REASONING_TEXT, delay: 60, chunkSize: 3, chunkDelayMs: 18 },
-      { text: PRE_TEXT, delay: 90, chunkSize: 6, chunkDelayMs: 25 },
+      // Fences/tables/repeated chars stream in small arbitrary chunks (no
+      // single-delta fence workaround).
+      { text: PRE_TEXT, delay: 90, chunkSize: 5, chunkDelayMs: 8 },
       { text: TRAILING_TEXT, delay: 900, chunkSize: 4, chunkDelayMs: 35 },
     ],
     [{ text: BOTTOM_TEXT, delay: 80, chunkSize: 4, chunkDelayMs: 40 }],
@@ -80,6 +79,36 @@ async function waitTurnEnd(h: TestkitHandle, sid: string, previousSucceeded: num
   });
 }
 
+async function waitTranscriptSettled(h: TestkitHandle, sid: string, label: string): Promise<void> {
+  await waitFor(
+    async () => {
+      const st = await h.ui.evaluate<{
+        len: number;
+        done: number;
+        pending: number;
+        live: number;
+        running: boolean;
+        dom: number;
+      }>(`(async () => {
+        const m = await import("/src/store.ts");
+        const s = m.getState();
+        const list = s.messages[${JSON.stringify(sid)}] ?? [];
+        const as = list.filter((x) => x.type === "assistant");
+        return {
+          len: list.length,
+          done: as.filter((x) => x.time.completed !== undefined).length,
+          pending: as.filter((x) => x.time.completed === undefined).length,
+          live: s.live.filter((a) => a.sessionID === ${JSON.stringify(sid)}).length,
+          running: !!s.running[${JSON.stringify(sid)}],
+          dom: document.querySelectorAll("[data-oc-transcript] [data-oc-message]").length,
+        };
+      })()`);
+      return !st.running && st.live === 0 && st.pending === 0 && st.dom === st.len && st.done > 0;
+    },
+    { timeoutMs: 15_000, intervalMs: 100, label },
+  );
+}
+
 const rep = new Reporter();
 let h: TestkitHandle | null = null;
 
@@ -92,11 +121,29 @@ try {
   if (!h.browser.available || !h.mockModel) {
     rep.skip("stream stability", `${h.browser.reason ?? "no mock model"}`);
   } else {
+    // Reasoning starts collapsed so the user's open click is a real override.
+    // Attach the real page BEFORE seeding history: opening a fresh page after
+    // turns already completed makes the proxy replay those finished turns,
+    // reviving transient live projections that are not persisted rows.
+    await h.ui.goto("/");
+    await h.ui.evaluate(
+      `(() => { const raw = localStorage.getItem("webui.prefs"); const p = raw ? JSON.parse(raw) : {}; p.showReasoning = false; localStorage.setItem("webui.prefs", JSON.stringify(p)); return true; })()`,
+    );
     const session = await h.client.createSession({});
     const sid = String((session as { id?: string }).id ?? "");
     if (!sid) throw new Error("created session has no id");
+    await h.ui.goto(`/session/${encodeURIComponent(sid)}`);
+    await h.ui.waitFor(`!!document.querySelector('[data-oc-composer-input]')`, { timeoutMs: 30_000 });
+    await waitFor(
+      async () =>
+        await h!.ui.evaluate<boolean>(
+          `(async () => { const m = await import("/src/store.ts"); return m.getState().connected === true; })()`,
+        ),
+      { timeoutMs: 20_000, intervalMs: 100, label: "browser SSE connected before seeding" },
+    );
 
-    // Seed 40 persisted history rows through the engine (fast, chunkless turns).
+    // Seed 40+ persisted history rows through the engine while the real page
+    // is attached (the same path a live user would produce).
     for (let i = 0; i < HISTORY_TURNS; i++) {
       const before = sessionEvents(h, sid, "session.execution.succeeded");
       await h.client.prompt(sid, `history prompt ${i + 1}`);
@@ -104,44 +151,39 @@ try {
     }
     await waitFor(
       async () => {
-        const list = await h!.client.messages(sid, { limit: 100 });
-        const active = await h!.client.activeSessions();
-        const assistants = list.filter((m) => m.type === "assistant");
+        const st = await h!.ui.evaluate<{
+          len: number;
+          done: number;
+          pending: number;
+          live: number;
+          running: boolean;
+          dom: number;
+        }>(`(async () => {
+          const m = await import("/src/store.ts");
+          const s = m.getState();
+          const list = s.messages[${JSON.stringify(sid)}] ?? [];
+          const as = list.filter((x) => x.type === "assistant");
+          return {
+            len: list.length,
+            done: as.filter((x) => x.time.completed !== undefined).length,
+            pending: as.filter((x) => x.time.completed === undefined).length,
+            live: s.live.filter((a) => a.sessionID === ${JSON.stringify(sid)}).length,
+            running: !!s.running[${JSON.stringify(sid)}],
+            dom: document.querySelectorAll('[data-oc-transcript] [data-oc-message]').length,
+          };
+        })()`);
         return (
-          !active[sid] &&
-          assistants.length >= HISTORY_TURNS &&
-          assistants.every(
-            (m) => (m as { time?: { completed?: number } }).time?.completed !== undefined,
-          )
+          !st.running &&
+          st.live === 0 &&
+          st.pending === 0 &&
+          st.done >= HISTORY_TURNS &&
+          st.len >= HISTORY_TURNS * 3 &&
+          st.dom === st.len
         );
       },
-      { timeoutMs: 20_000, intervalMs: 100, label: "settled 40 persisted history messages" },
+      { timeoutMs: 30_000, intervalMs: 150, label: "seeded history settled into persisted rows" },
     );
     await sleep(500);
-
-    // Reasoning starts collapsed so the user's open click is a real override.
-    await h.ui.goto("/");
-    await h.ui.evaluate(
-      `(() => { const raw = localStorage.getItem("webui.prefs"); const p = raw ? JSON.parse(raw) : {}; p.showReasoning = false; localStorage.setItem("webui.prefs", JSON.stringify(p)); return true; })()`,
-    );
-    await h.ui.goto(`/session/${encodeURIComponent(sid)}`);
-    await h.ui.waitFor(`document.querySelectorAll('[data-oc-transcript] [data-oc-message]').length >= 40`, {
-      timeoutMs: 30_000,
-      intervalMs: 100,
-    });
-    await h.ui.waitFor(`!!document.querySelector('[data-slot="message-scroller-viewport"]')`, {
-      timeoutMs: 15_000,
-    });
-    // Let the initial transcript load/paint settle before snapshotting rows.
-    let stableRows = -1;
-    for (let i = 0; i < 40; i++) {
-      const n = await h.ui.evaluate<number>(
-        `document.querySelectorAll('[data-oc-transcript] [data-oc-message]').length`,
-      );
-      if (n >= 40 && n === stableRows) break;
-      stableRows = n;
-      await sleep(200);
-    }
 
     await rep.check("history loads at least 40 persisted messages before streaming", async () => {
       const count = await h!.ui.evaluate<number>(
@@ -221,6 +263,27 @@ try {
           if (key === 'preview' && !document.body.innerText.includes('TRAILING_START')) continue;
           const el = document.querySelector(sel);
           if (!el) continue;
+          // Tag code/preview only once the streamed block content is settled:
+          // a highlighted pre legitimately re-highlights while its own code is
+          // still arriving, and a preview frame's debounced srcdoc must reflect
+          // the closed fence before we assert it stops changing.
+          if (key === 'pre') {
+            // The plain first-paint pre is replaced once Shiki resolves, and
+            // a stale highlight can still show a previous unclosed-fence draft.
+            // Tag the highlighted pre only when it shows the exact final code
+            // and the trailing text has started, so later deltas are tested.
+            if ((el.textContent ?? '').trim() !== 'const stableTranscript = 42;') continue;
+            if (!document.querySelector('[data-oc-preview="svg"]')) continue;
+            if (!document.body.innerText.includes('TRAILING_START')) continue;
+          }
+          if (key === 'preview') {
+            // Wait until the debounced srcdoc carries the closed SVG fence:
+            // the final fixture document has no fence tildes at all, so a
+            // partially streamed closing fence (or still-open fence source)
+            // is not mistaken for the settled preview frame.
+            const doc = el.getAttribute('srcdoc') ?? '';
+            if (!doc.includes('</svg>') || doc.includes('~')) continue;
+          }
           el.__uitestTag = key;
           state.tags[key] = el;
           state.tagOrder.push(key);
@@ -318,6 +381,11 @@ try {
       }
       return out;
     })()`);
+    const liveMidText = await h.ui.evaluate<string>(`(async () => {
+      const m = await import("/src/store.ts");
+      const a = m.getState().live.find((x) => x.sessionID === ${JSON.stringify(sid)} && x.id !== "pending");
+      return a ? a.text : "";
+    })()`);
 
     await waitTurnEnd(h, sid, beforeSucceeded);
     await waitFor(
@@ -333,8 +401,32 @@ try {
       },
       { timeoutMs: 15_000, intervalMs: 100, label: "persisted final assistant text" },
     );
-    await sleep(900); // let the store poll settle the live row into persisted history
+    await waitTranscriptSettled(h, sid, "first turn settled into persisted rows");
     await h.ui.screenshot(join(EVIDENCE, "3-finished.png"));
+
+    const lastAssistantText = async (sessionID: string) =>
+      await h!.ui.evaluate<string>(`(async () => {
+        const m = await import("/src/store.ts");
+        const list = m.getState().messages[${JSON.stringify(sessionID)}] ?? [];
+        const a = [...list].reverse().find((x) => x.type === "assistant" && x.time.completed !== undefined);
+        if (!a) return "";
+        return a.content.filter((p) => p.type === "text").map((p) => p.text).join("");
+      })()`);
+
+    await rep.check("live text mid-stream is an exact prefix of the final text", async () => {
+      const expectedFull = PRE_TEXT + TRAILING_TEXT;
+      console.log(`[stream-stability] live mid text len=${liveMidText.length} expected=${expectedFull.length}`);
+      expect(liveMidText.length, "mid-stream live text captured").toBeGreaterThan(PRE_TEXT.length - 8);
+      expect(liveMidText.includes("TRAILING_START"), "mid-stream text is into trailing prose").toBe(true);
+      expect(expectedFull.startsWith(liveMidText), "live text never corrupts/drops repeated chars or fences").toBe(true);
+    });
+
+    await rep.check("streamed live text equals the exact final text (repeated chars, fences, tables)", async () => {
+      const expectedFull = PRE_TEXT + TRAILING_TEXT;
+      const finalText = await lastAssistantText(sid);
+      console.log(`[stream-stability] final text len=${finalText.length} expected=${expectedFull.length}`);
+      expect(finalText, "persisted final assistant text equals streamed source exactly").toBe(expectedFull);
+    });
 
     await rep.check("nodes tagged mid-stream stay the same and connected through later deltas and finish", async () => {
       const result = await h!.ui.evaluate<{
@@ -429,7 +521,7 @@ try {
     const bottomSucceeded = sessionEvents(h, sid, "session.execution.succeeded");
     await h.ui.fill("[data-oc-composer-input]", bottomPrompt);
     await h.ui.press("[data-oc-composer-input]", "Enter");
-    await h.ui.waitFor(`document.body.innerText.includes('BOTTOM_START')`, {
+    await h.ui.waitFor(`document.body.innerText.includes('BELOW_START')`, {
       timeoutMs: 20_000,
       intervalMs: 40,
     });
@@ -452,12 +544,19 @@ try {
       return out;
     })()`);
     await waitTurnEnd(h, sid, bottomSucceeded);
-    await sleep(900);
+    await waitTranscriptSettled(h, sid, "bottom turn settled into persisted rows");
+    const bottomFinalText = await lastAssistantText(sid);
+    await h!.ui.evaluate(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`);
     const bottomAfter = await h!.ui.evaluate<{ scrollTop: number; distance: number }>(`(() => {
       const vp = document.querySelector('[data-slot="message-scroller-viewport"]');
       return { scrollTop: vp.scrollTop, distance: vp.scrollHeight - vp.scrollTop - vp.clientHeight };
     })()`);
     await h.ui.screenshot(join(EVIDENCE, "4-bottom.png"));
+
+    await rep.check("second turn (repeated chars) streamed text equals exact final text", async () => {
+      console.log(`[stream-stability] bottom final text len=${bottomFinalText.length} expected=${BOTTOM_TEXT.length}`);
+      expect(bottomFinalText, "persisted second-turn text equals streamed source exactly").toBe(BOTTOM_TEXT);
+    });
 
     await rep.check("reader at the bottom stays at the bottom through streaming and finish", async () => {
       console.log(`[stream-stability] bottom early distances=${JSON.stringify(bottomEarly)} turn2 samples=${JSON.stringify(bottomSamples)} after=${bottomAfter.distance}`);

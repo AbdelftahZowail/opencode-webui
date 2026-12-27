@@ -727,7 +727,18 @@ export interface WebuiNotices {
 }
 
 const apiRaw = {
-  health: () => request<{ ok: boolean; service?: string; error?: string }>("/api/webui/status"),
+  health: async () => {
+    const status = await request<{ ok: boolean; service?: string; error?: string }>("/api/webui/status");
+    if (!status.ok) return status;
+    // /api/webui/status only proves the proxy resolved an engine endpoint;
+    // verify the engine actually answers through it before calling it healthy.
+    try {
+      await request<{ data: Record<string, unknown> }>("/api/session/active");
+      return status;
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  },
 
   // serve/security settings — GET, save (with a danger-confirm path), restart
   webuiSettings: () => request<WebuiSettings>("/api/webui/settings"),
