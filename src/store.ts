@@ -58,6 +58,7 @@ import {
   type TabSlice,
 } from "./lib/sessionTabs";
 import { publishEvent } from "./lib/eventBus";
+import { promptWithSkills, type PromptSkillAttachment } from "./lib/promptSkills";
 import type { SessionStatsInfo } from "./lib/stats";
 import { registerPoller, startScheduler } from "./lib/scheduler";
 import { getPrefs } from "./prefs";
@@ -5772,6 +5773,8 @@ export interface SendPromptOptions {
    * URIs). Rides both the idle send and the busy steer/queue admission.
    */
   files?: PromptFile[];
+  /** Skill attachments delivered with the prompt (`/skill args`). */
+  skills?: PromptSkillAttachment[];
 }
 
 /**
@@ -5800,6 +5803,7 @@ export async function sendPromptTo(
     text,
     ...(opts?.delivery ? { delivery: opts.delivery } : {}),
     ...(opts?.files?.length ? { files: opts.files } : {}),
+    ...(opts?.skills?.length ? { skills: opts.skills } : {}),
   };
   await fireHooks("session.prompt", promptCtx);
   text = typeof promptCtx.text === "string" ? promptCtx.text : text;
@@ -5808,10 +5812,13 @@ export async function sendPromptTo(
       ? promptCtx.delivery
       : opts?.delivery;
   const files = Array.isArray(promptCtx.files) ? (promptCtx.files as PromptFile[]) : opts?.files;
+  const skills = Array.isArray(promptCtx.skills)
+    ? (promptCtx.skills as PromptSkillAttachment[])
+    : opts?.skills;
   await ensureSessionModel(sessionID);
   if (!isDraftSession(sessionID) && sessionBusy(sessionID)) {
     commitRevertOptimistically(sessionID);
-    await admitWhileBusy(sessionID, text, delivery, files);
+    await admitWhileBusy(sessionID, text, delivery, files, skills);
     return;
   }
   commitRevertOptimistically(sessionID);
@@ -5820,7 +5827,9 @@ export async function sendPromptTo(
   const optimisticID = appendOptimisticUserMessage(sessionID, text, files);
   markPending(sessionID);
   try {
-    if (files && files.length > 0) await api.promptWithFiles(sessionID, text, files, delivery);
+    if (skills && skills.length > 0) {
+      await promptWithSkills(sessionID, text, { files, skills, delivery });
+    } else if (files && files.length > 0) await api.promptWithFiles(sessionID, text, files, delivery);
     else await api.prompt(sessionID, text, delivery);
     // Arm the engine-native idle wait even though events normally drive the
     // run lifecycle: if the SSE channel is dead at send time, wait-204 is
@@ -5914,6 +5923,7 @@ async function admitWhileBusy(
   text: string,
   delivery?: PromptDelivery,
   files?: PromptFile[],
+  skills?: PromptSkillAttachment[],
 ) {
   const key = `pend_${Date.now().toString(36)}_${++pendingSendSeq}`;
   const beforeIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
@@ -5932,9 +5942,11 @@ async function admitWhileBusy(
     // `.data`. (Reading `info.id` off the envelope left every row "sending"
     // forever: no id to drop it by once the engine delivered the item.)
     const res =
-      files && files.length > 0
-        ? await api.promptWithFiles(sessionID, text, files, delivery)
-        : await api.prompt(sessionID, text, delivery);
+      skills && skills.length > 0
+        ? await promptWithSkills(sessionID, text, { files, skills, delivery })
+        : files && files.length > 0
+          ? await api.promptWithFiles(sessionID, text, files, delivery)
+          : await api.prompt(sessionID, text, delivery);
     // The engine loop is running (or about to be): the wait loop may not be
     // armed if this busy state arose outside this tab — arm it; idempotent.
     // Shown sessions only (see shouldTrackLive): an unshown target is settled

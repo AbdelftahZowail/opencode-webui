@@ -13,7 +13,6 @@ import {
   type PendingAttachment,
 } from "../lib/attachments";
 import {
-  activateSkill,
   backgroundSubagents,
   childSessionsOf,
   closeStashPanel,
@@ -165,6 +164,8 @@ interface SlashEntry {
   /** Primary name first, then aliases — matched without the leading "/". */
   names: string[];
   description?: string;
+  /** Accepts trailing text after the command token. */
+  takesText?: boolean;
   onSelect: () => void;
 }
 
@@ -219,7 +220,9 @@ interface SlashAction {
   name: string;
   aliases?: string[];
   description?: string;
-  /** Executes immediately when selected or submitted as "/name args". */
+  /** Selecting inserts "/name " and waits for a second Enter with arguments. */
+  takesText?: boolean;
+  /** Executes when selected (no args) or submitted as "/name args". */
   run: (args: string) => void;
 }
 
@@ -637,12 +640,14 @@ export function Composer({
         name: "cd",
         aliases: ["chdir"],
         description: "Change this session's directory",
+        takesText: true,
         run: (args) => runDirectory(args),
       },
       {
         name: "move",
         aliases: ["workspace"],
         description: "Move session to another workspace",
+        takesText: true,
         run: (args) => runDirectory(args),
       },
       {
@@ -676,6 +681,7 @@ export function Composer({
       {
         name: "rename",
         description: "Rename session",
+        takesText: true,
         run: (args) => {
           const title = args.trim();
           if (title) void renameSession(sessionID, title);
@@ -762,19 +768,14 @@ export function Composer({
     [sessionID, home, sessionLocation, prefs.showReasoning, prefs.showTimestamps, prefs.streamMode],
   );
 
-  // Skills the engine also exposes as commands accept upstream's
-  // insert-with-args select action; others use the dedicated skill endpoint.
   const commandNames = useMemo(() => new Set(commands.map((c) => c.name)), [commands]);
 
+  /** TUI parity: every skill fills its slash token and runs on the next Enter. */
   function pickSkill(skill: SkillInfo) {
-    if (commandNames.has(skill.name)) {
-      setText(`/${skill.name} `);
-      setDismissedAt(`/${skill.name} `);
-      refocusComposer();
-    } else {
-      setText("");
-      void activateSkill(skill.id);
-    }
+    const token = `/${skill.name} `;
+    setText(token);
+    setDismissedAt(token);
+    refocusComposer();
   }
 
   // TUI parity: /variants only exists while the current model has variants.
@@ -797,7 +798,15 @@ export function Composer({
         display: `/${action.name}`,
         names: [action.name, ...(action.aliases ?? [])],
         description: action.description,
+        takesText: action.takesText,
         onSelect: () => {
+          if (action.takesText) {
+            const token = `/${action.name} `;
+            setText(token);
+            setDismissedAt(token);
+            refocusComposer();
+            return;
+          }
           // Client-side slash commands are UI operations. The token that
           // invoked one is consumed, so clear it: a real draft can't both
           // start with "/" and be a message, and leaving "/connect" behind
@@ -827,6 +836,7 @@ export function Composer({
         display: `/${command.name}`,
         names: [command.name],
         description: command.description,
+        takesText: true,
         onSelect: () => {
           setText(`/${command.name} `);
           setDismissedAt(`/${command.name} `);
@@ -840,6 +850,7 @@ export function Composer({
         display: `/${skill.name}`,
         names: [skill.name],
         description: skill.description,
+        takesText: true,
         onSelect: () => pickSkill(skill),
       });
     }
@@ -1050,8 +1061,17 @@ export function Composer({
       const slashParts = value.startsWith("/") ? value.slice(1).split(" ") : null;
       const slashName = slashParts?.[0] ?? "";
       const slashArgs = slashParts ? slashParts.slice(1).join(" ") : "";
+      const matchedSkill =
+        slashParts !== null && !shellMode
+          ? skills.find(
+              (s) =>
+                s.name.toLowerCase() === slashName.toLowerCase() ||
+                s.id.toLowerCase() === slashName.toLowerCase(),
+            )
+          : undefined;
+      const isSkillCommand = !!matchedSkill && !commandNames.has(slashName);
       const isEngineCommand =
-        slashParts !== null && (commandNames.size === 0 || commandNames.has(slashName));
+        slashParts !== null && !isSkillCommand && (commandNames.size === 0 || commandNames.has(slashName));
       // Built-in slash actions are pure UI operations — they must run WITHOUT
       // materializing the draft ("/new" on a draft would otherwise create an
       // orphan session before opening the next one).
@@ -1112,6 +1132,11 @@ export function Composer({
         await sendShell(outgoing.slice(1), sid);
       } else if (isEngineCommand) {
         await sendCommand(slashName, slashArgs || undefined, sid);
+      } else if (matchedSkill) {
+        await sendPromptTo(sid, slashArgs, {
+          ...opts,
+          skills: [{ id: matchedSkill.id }],
+        });
       } else if (pickedFiles.length > 0 || attachments.length > 0) {
         // A draft has no server-side location yet — its workspace only lives
         // in the store, so fall back to it for @file URI resolution.
@@ -1229,6 +1254,7 @@ export function Composer({
           {skillsMenu && (
             <div
               ref={skillsMenuRef}
+              data-oc-composer-skills
               className="absolute bottom-full left-0 z-40 mb-2 max-h-80 w-[min(26rem,calc(100vw-2rem))] overflow-y-auto rounded-lg border border-[color:var(--border-weak-base)] bg-[color:var(--surface-float-base)] p-1 shadow-xl"
             >
               {skills.length === 0 && (
@@ -1238,6 +1264,7 @@ export function Composer({
                 <button
                   key={skill.id}
                   type="button"
+                  data-oc-composer-skill={skill.id}
                   onClick={() => {
                     setSkillsMenu(false);
                     pickSkill(skill);
@@ -1810,6 +1837,14 @@ export function Composer({
                 {filteredSlash.map((entry) => (
                   <CommandItem key={entry.key} value={entry.key} onSelect={entry.onSelect}>
                     <span className="font-mono text-[color:var(--text-base)]">{entry.display}</span>
+                    {entry.takesText && (
+                      <span
+                        data-oc-slash-text
+                        className="ml-2 shrink-0 font-mono text-[10px] text-[color:var(--text-weaker)]"
+                      >
+                        [text]
+                      </span>
+                    )}
                     {entry.description && (
                       <span className="ml-auto max-w-[55%] truncate pl-3 text-xs text-[color:var(--text-weaker)]">
                         {entry.description}
