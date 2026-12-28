@@ -443,8 +443,13 @@ function ScrollToEndOnUserSend({
 
 /** Matches MessageScrollerContent's `gap-6` (1.5rem). */
 const GAP = 24;
-/** Below this total estimated row weight the transcript mounts every row. */
-const FULL_MOUNT_WEIGHT = 350;
+/** Small transcripts mount every row; long or heavy ones stay windowed. */
+const FULL_MOUNT_ROWS = 80;
+const FULL_MOUNT_WEIGHT = 5000;
+
+function mountAllRows(model: RowModel): boolean {
+  return model.total <= FULL_MOUNT_ROWS && model.weightPrefix[model.total]! <= FULL_MOUNT_WEIGHT;
+}
 /** Rows kept mounted beyond the visible range on each side. */
 const WINDOW_BUFFER_ROWS = 1;
 /** Estimated mounted-element budget for the window (one message can hold many tool cards). */
@@ -541,7 +546,7 @@ function tailWindowFor(
   const total = messages.length;
   if (total === 0) return { start: 0, end: 0 };
   const model = layoutModel(messages, sessionID, width);
-  if (model.weightPrefix[total]! <= FULL_MOUNT_WEIGHT) return { start: 0, end: total };
+  if (mountAllRows(model)) return { start: 0, end: total };
   // Rows needed to fill the viewport at the tail, plus the buffer above.
   let s = total;
   let accH = 0;
@@ -863,7 +868,9 @@ function TranscriptScroller({
     effectiveWin = initialWindow(sessionID, messages, width, estimateViewportHeight());
   } else if (totalChangedThisRender) {
     const prevTotal = prevTotalRef.current;
-    if (prevTotal === 0 && win.start === 0 && win.end === 0) {
+    if (mountAllRows(model)) {
+      effectiveWin = { start: 0, end: total };
+    } else if (prevTotal === 0 && win.start === 0 && win.end === 0) {
       effectiveWin = initialWindow(sessionID, messages, width, estimateViewportHeight());
     } else {
       let s = Math.min(win.start, total);
@@ -899,7 +906,7 @@ function TranscriptScroller({
       m = layoutModel(list, sessionRef.current, widthRef.current);
       modelRef.current = m;
     }
-    if (m.weightPrefix[n]! <= FULL_MOUNT_WEIGHT) {
+    if (mountAllRows(m)) {
       requestWin(() => ({ start: 0, end: n }));
       recordAnchorFromViewport();
       return;
