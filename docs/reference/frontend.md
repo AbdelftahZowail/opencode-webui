@@ -46,9 +46,13 @@ about the shipped frontend and its streaming model.
   2.5s), second press aborts. Esc yields to the focused composer and to
   open overlays.
 - **Composer drafts** (`src/lib/drafts.ts`): unsent input is silently saved
-  per session (localStorage) and restored when the session returns. The
-  skill catalog (`/api/skill`) loads lazily once, on first slash-menu or
-  skills-picker need, not at composer mount.
+  per session (localStorage) and restored when the session returns. Shared
+  catalogs (`src/lib/catalog.ts`: commands, skills, agents, models, MCP
+  resources, references) are stale-while-revalidate: cached rows render at
+  once, and a stale entry refetches when its menu opens (at most every 5 s), on
+  window focus, or on the engine's catalog/config change events. The large
+  skill catalog stays lazy until the slash menu or skills picker first needs
+  it.
 - **Split view** (`panes` in the store): the routed main surface plus up to
   3 pinned sessions, each a fully interactive Conversation+Composer.
   Exactly ONE pane is focused and owns the global single-session machinery;

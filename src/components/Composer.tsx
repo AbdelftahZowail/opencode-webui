@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Archive, ClipboardPaste, ListTree, Paperclip, Pencil, Send, Square, Terminal, X } from "lucide-react";
 import { api } from "../api/client";
 import type { PromptFile, PtyInfo, ShellInfo } from "../api/client";
@@ -99,18 +99,18 @@ import {
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { Textarea } from "@/components/ui/textarea";
 import { useKeyboardOpen } from "../hooks/useKeyboardOpen";
+import { useCatalog } from "../lib/catalog";
+import {
+  agentsCatalog,
+  commandsCatalog,
+  modelsCatalog,
+  skillsCatalog,
+} from "../lib/catalogs";
 
-let modelsCache: Promise<ModelInfo[]> | null = null;
-function loadModels(): Promise<ModelInfo[]> {
-  modelsCache ??= api.models().catch(() => []);
-  return modelsCache;
-}
-
-let agentsCache: Promise<AgentInfo[]> | null = null;
-function loadAgents(): Promise<AgentInfo[]> {
-  agentsCache ??= api.agents().catch(() => []);
-  return agentsCache;
-}
+const EMPTY_COMMANDS: CommandInfo[] = [];
+const EMPTY_SKILLS: SkillInfo[] = [];
+const EMPTY_MODELS: ModelInfo[] = [];
+const EMPTY_AGENTS: AgentInfo[] = [];
 
 /** TUI /copy — transcript markdown to the clipboard. */
 async function copyTranscript(sessionID: string) {
@@ -316,8 +316,7 @@ export function Composer({
   // line collapse on <sm. Shared hook so strips/activity/chip gate on the
   // same value. Desktop keeps everything visible.
   const inputFocused = useKeyboardOpen();
-  const [commands, setCommands] = useState<CommandInfo[]>([]);
-  const [skills, setSkills] = useState<SkillInfo[]>([]);
+  const commands = useCatalog(commandsCatalog, EMPTY_COMMANDS, { eager: true });
   const prefs = usePrefs();
   // The active-region string present when the menu was last dismissed; the
   // menu stays closed for exactly that region (upstream closes on select and
@@ -353,8 +352,8 @@ export function Composer({
   attachmentsRef.current = attachments;
   const pasteBlocksRef = useRef(pasteBlocks);
   pasteBlocksRef.current = pasteBlocks;
-  const [models, setModels] = useState<ModelInfo[]>([]);
-  const [agents, setAgents] = useState<AgentInfo[]>([]);
+  const models = useCatalog(modelsCatalog, EMPTY_MODELS, { eager: true });
+  const agents = useCatalog(agentsCatalog, EMPTY_AGENTS, { eager: true });
   const running = useStore((s) => s.running[sessionID] ?? false);
   const queued = useStore((s) => !!s.queued[sessionID]);
   const interruptArmed = useStore((s) => s.interruptArmed);
@@ -457,27 +456,9 @@ export function Composer({
   const runsPanelOpen = useStore((s) => s.runsPanelOpen);
   const [skillsMenu, setSkillsMenu] = useState(false);
   const skillsMenuRef = useDismiss(skillsMenu, () => setSkillsMenu(false));
-  const skillsRequestedRef = useRef(false);
-  /** The skill catalog is ~638 KB: only fetch it on first need (slash menu or skills picker). */
-  const ensureSkills = useCallback(() => {
-    if (skillsRequestedRef.current) return;
-    skillsRequestedRef.current = true;
-    void api
-      .skills()
-      .then(setSkills)
-      .catch(() => {
-        skillsRequestedRef.current = false;
-      });
-  }, []);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
   const pendingEdit = useStore((s) => s.pendingEdit);
   const isEditingThisSession = pendingEdit?.sessionID === sessionID;
-
-  useEffect(() => {
-    void api.commands().then(setCommands);
-    void loadModels().then(setModels);
-    void loadAgents().then(setAgents);
-  }, []);
 
   /** Programmatic refocus: focus plus caret at the buffer's end. */
   function refocusComposer() {
@@ -586,12 +567,9 @@ export function Composer({
     !/^\S+\s+\S/.test(slashRegion) &&
     dismissedAt !== slashRegion;
   const slashQuery = slashRegion.slice(1);
-
-  // Skills enter both the slash menu and the skills picker; load the catalog
-  // lazily on first open instead of at composer mount.
-  useEffect(() => {
-    if (isSlash || skillsMenu) ensureSkills();
-  }, [isSlash, skillsMenu, ensureSkills]);
+  // The skill catalog is ~638 KB: refreshed lazily when either menu opens,
+  // with cached rows shown immediately on subsequent opens.
+  const skills = useCatalog(skillsCatalog, EMPTY_SKILLS, { active: isSlash || skillsMenu });
 
   /**
    * R8 `session.cd`: resolve a typed directory (`~`, `~/`, `../`, absolute are

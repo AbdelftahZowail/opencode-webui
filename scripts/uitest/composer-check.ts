@@ -19,13 +19,19 @@ let h: TestkitHandle | null = null;
 let browser: any = null;
 
 const GATE_INIT = `(() => {
-  window.__gate = { posts: [] };
+  window.__gate = { posts: [], gets: [], delayCommandGet: 0 };
   const orig = window.fetch;
   window.fetch = async function(input, init) {
     const url = typeof input === "string" ? input : (input && input.url) || String(input);
     const method = ((init && init.method) || (input && input.method) || "GET").toUpperCase();
     if (method === "POST" || method === "DELETE") {
       window.__gate.posts.push({ method, url, body: String((init && init.body) || "") });
+    }
+    if (method === "GET" && /\\/api\\/(command|agent|model|skill|reference|mcp)/.test(url)) {
+      window.__gate.gets.push(url);
+      if (window.__gate.delayCommandGet > 0 && /\\/api\\/command/.test(url)) {
+        await new Promise((r) => setTimeout(r, window.__gate.delayCommandGet));
+      }
     }
     if (method === "POST" && /\\/api\\/session\\/[^/]+\\/prompt$/.test(url)) {
       let parsed = {};
@@ -116,6 +122,66 @@ try {
       expect(sentBody.skills?.[0]?.id, "skill attachment delivered").toBe(report.id);
       expect(cdRow?.marker, `cd row shows [text] marker (${JSON.stringify(cdRow)})`).toBe(true);
       expect(newRow?.marker, `new row has no [text] marker (${JSON.stringify(newRow)})`).toBe(false);
+    });
+    await ctx.close();
+  }
+
+  // ---- Task 2: shared stale-while-revalidate catalog cache ----
+  if (want("task2")) {
+    const sid = await newSession("task2");
+    const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+    await ctx.addInitScript(GATE_INIT);
+    const page = await openPage(ctx, `/session/${sid}`);
+    const getCount = async (re: string) =>
+      (await page.evaluate(`window.__gate.gets.filter((u) => new RegExp(${JSON.stringify(re)}).test(u)).length`)) as number;
+    await waitFor(async () => (await getCount("/api/command")) >= 1 && (await getCount("/api/model")) >= 1 && (await getCount("/api/agent")) >= 1, {
+      timeoutMs: 10000, intervalMs: 50, label: "eager catalogs loaded",
+    });
+    await sleep(300);
+    const skillLoadedAtStart = await getCount("/api/skill");
+    const commandBase = await getCount("/api/command");
+    await page.fill("[data-oc-composer-input]", "/");
+    await page.waitForSelector('[data-slot="command-item"]', { timeout: 8000 });
+    await sleep(300);
+    const commandAfterQuickOpen = await getCount("/api/command");
+    await sleep(5100);
+    await page.fill("[data-oc-composer-input]", "");
+    await sleep(120);
+    await page.fill("[data-oc-composer-input]", "/");
+    await waitFor(async () => (await getCount("/api/command")) > commandAfterQuickOpen, {
+      timeoutMs: 5000, intervalMs: 50, label: "command catalog refetched on reopen after 5s",
+    });
+    const commandAfterReopen = await getCount("/api/command");
+    await page.fill("[data-oc-composer-input]", "");
+    await sleep(100);
+    await page.evaluate(`(() => { window.__gate.delayCommandGet = 900; window.dispatchEvent(new Event("focus")); return true; })()`);
+    await page.fill("[data-oc-composer-input]", "/");
+    await page.waitForSelector('[data-slot="command-item"]', { timeout: 3000 });
+    const cachedVisible = await page.evaluate(`Array.from(document.querySelectorAll('[data-slot="command-item"]')).some((el) => (el.textContent || "").includes("/agents"))`);
+    await waitFor(async () => (await getCount("/api/command")) > commandAfterReopen, {
+      timeoutMs: 5000, intervalMs: 50, label: "focus refetch started",
+    });
+    await sleep(1000);
+    const commandAfterFocus = await getCount("/api/command");
+    await page.evaluate(`(() => { window.__gate.delayCommandGet = 0; return true; })()`);
+    await page.evaluate(`(async () => {
+      const m = await import("/src/store.ts");
+      m.handleEvent({ id: "evt_catalog_check_" + Date.now(), created: Date.now(), type: "command.updated", data: {} });
+      return true;
+    })()`);
+    await waitFor(async () => (await getCount("/api/command")) > commandAfterFocus, {
+      timeoutMs: 5000, intervalMs: 50, label: "command.updated event refetched catalog",
+    });
+    const commandAfterEvent = await getCount("/api/command");
+    await page.fill("[data-oc-composer-input]", "");
+    await page.screenshot({ path: join(EVIDENCE, "task2-catalog.png") }).catch(() => {});
+    await rep.check("task2: catalogs are cached, throttled 5s on menu open, refetched on focus and engine event", async () => {
+      expect(skillLoadedAtStart, "large skill catalog stays lazy until needed").toBe(0);
+      expect(commandAfterQuickOpen, "menu open inside 5s uses cache").toBe(commandBase);
+      expect(commandAfterReopen, "menu open after 5s refetches").toBeGreaterThan(commandAfterQuickOpen);
+      expect(cachedVisible, "cached rows show immediately while refresh is in flight").toBe(true);
+      expect(commandAfterFocus, "window focus refetches").toBeGreaterThan(commandAfterReopen);
+      expect(commandAfterEvent, "catalog event refetches").toBeGreaterThan(commandAfterFocus);
     });
     await ctx.close();
   }

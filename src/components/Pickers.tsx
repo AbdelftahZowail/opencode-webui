@@ -21,13 +21,8 @@ import {
 } from "../store";
 import { AlertTriangle, RotateCcw, Search, Star, X } from "lucide-react";
 import { formatModelRef } from "../lib/modelLabel";
-import {
-  type CatalogStatus,
-  ensureModels,
-  getCatalogStatus,
-  getModels,
-  subscribeCatalog,
-} from "../lib/modelCatalog";
+import { useCatalog, useCatalogState } from "../lib/catalog";
+import { agentsCatalog, modelsCatalog } from "../lib/catalogs";
 import {
   clearNotice,
   getAvailableRecents,
@@ -291,18 +286,8 @@ function useModelMemoryVersion(): number {
   return version;
 }
 
-/** Shared prefetched model catalog, kept in sync with the module cache. */
-function useModelCatalog(): { models: ModelInfo[]; status: CatalogStatus } {
-  const [snap, setSnap] = useState(() => ({ models: getModels(), status: getCatalogStatus() }));
-  useEffect(() => {
-    const sync = () => setSnap({ models: getModels(), status: getCatalogStatus() });
-    sync();
-    const unsub = subscribeCatalog(sync);
-    void ensureModels();
-    return unsub;
-  }, []);
-  return snap;
-}
+const EMPTY_MODELS: ModelInfo[] = [];
+const EMPTY_AGENTS: AgentInfo[] = [];
 
 const ITEM_CLASSES =
   "flex w-full cursor-pointer items-center justify-between px-3 py-2 text-left transition-colors hover:bg-[color:var(--surface-base-hover)] data-[hl=true]:bg-[color:var(--surface-raised-base-active)]";
@@ -323,8 +308,8 @@ export function ModelPicker({
   const { session, detail } = useSessionDetail(sessionID);
   const pendingModel = useStore((s) => s.pendingModels[sessionID] ?? null);
   const memVersion = useModelMemoryVersion();
-  const { models, status } = useModelCatalog();
   const [open, setOpen] = useState(false);
+  const { value: models, status } = useCatalogState(modelsCatalog, EMPTY_MODELS, { active: open });
   const [fallback, setFallback] = useState<ModelRef | null>(null);
   const { anchorRef, menuRef, style: menuStyle } = useAnchoredMenu({
     open,
@@ -645,7 +630,7 @@ export function ModelPicker({
                   <button
                     type="button"
                     className="font-medium text-[color:var(--surface-brand-base)] underline underline-offset-2"
-                    onClick={() => void ensureModels()}
+                    onClick={() => void modelsCatalog.refresh(true)}
                   >
                     Retry
                   </button>
@@ -710,7 +695,7 @@ export function VariantPicker({
   const { session, detail } = useSessionDetail(sessionID);
   const pendingModel = useStore((s) => s.pendingModels[sessionID] ?? null);
   const [open, setOpen] = useState(false);
-  const { models } = useModelCatalog();
+  const models = useCatalog(modelsCatalog, EMPTY_MODELS, { eager: true });
   const { anchorRef, menuRef, style: menuStyle } = useAnchoredMenu({
     open,
     onClose: () => setOpen(false),
@@ -836,7 +821,7 @@ export function AgentPicker({
   const { session, detail } = useSessionDetail(sessionID);
   const pendingAgent = useStore((s) => s.pendingAgent);
   const [open, setOpen] = useState(false);
-  const [agents, setAgents] = useState<AgentInfo[]>([]);
+  const agents = useCatalog(agentsCatalog, EMPTY_AGENTS, { active: open });
   const [fallback, setFallback] = useState<string | null>(null);
   const { anchorRef, menuRef, style: menuStyle } = useAnchoredMenu({
     open,
@@ -861,10 +846,6 @@ export function AgentPicker({
   const listId = "menu-agents";
 
   const current: string | undefined = pendingAgent ?? detail?.agent ?? session?.agent ?? fallback ?? undefined;
-
-  useEffect(() => {
-    if (open && agents.length === 0) void api.agents().then(setAgents);
-  }, [open, agents.length]);
 
   useEffect(() => {
     if (!session?.agent && fallback === null) {
