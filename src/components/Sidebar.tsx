@@ -290,6 +290,8 @@ export function Sidebar() {
         const ar = rank(a);
         const br = rank(b);
         if (ar !== br) return ar - br;
+        // Live rows sort by creation time so streaming updates never shuffle them.
+        if (ar === 0) return b.time.created - a.time.created || a.id.localeCompare(b.id);
         return b.time.updated - a.time.updated;
       }),
     }));

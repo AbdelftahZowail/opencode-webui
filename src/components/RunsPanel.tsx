@@ -93,6 +93,14 @@ export function RunsPanel({ sessionID, paneKey = "main" }: { sessionID: string; 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
+  // If the selected subagent disappears, move to the first remaining row. A
+  // live list change never moves the selection otherwise.
+  useEffect(() => {
+    if (!open || section !== "subagents" || selectedSubID === null) return;
+    if (subagents.some((c) => c.id === selectedSubID)) return;
+    setSelectedSubID(subagents[0]?.id ?? null);
+  }, [open, section, selectedSubID, subagents]);
+
   // Write the cursor through on every change so reopening the panel (it
   // unmounts when closed) lands where the user left it. Declared after the
   // init effect, so the initialized values are persisted first.
