@@ -259,6 +259,38 @@ lifecycle and keeps an ordered live projection:
   fingerprint plus its other props, so finished rows do not re-render while a
   live row streams. The mounted row window includes a newly persisted row in
   the same commit that retires its live entry.
+- **Transcript scroll window**: `MessageScrollerItem` has no
+  `content-visibility`; `Conversation` mounts a bounded window around the
+  visible rows (one lead row each side, at most 32 rows and weight 1200, with a
+  bounded 16-row tail lead) positioned by fixed-height spacers backed by a
+  per-session/per-width height cache (`src/lib/rowHeights.ts`). Small
+  transcripts (up to 80 rows and weight 5000) mount whole. Realized rows update
+  the cache and compensate above-centre height changes; the window slides one
+  row at a time, persists and live rows share one keyed `TranscriptRow` so a
+  live answer reconciles into history in place, and programmatic scroll jumps /
+  far rail or search reveals shift the window in the same turn. Older-page
+  backfill shifts window indexes and preserves the reader anchor. Opened
+  reasoning/tool disclosure stays open across row unmount/remount.
+- **Scroll smoothness** (`scripts/uitest/scroll-smoothness.ts`,
+  `scripts/uitest/stream-stability.ts`; 390x844, 4x CPU throttle, production
+  build, uncapped, a=100 tool-heavy / b=400 mixed / c=400 short):
+  | Fixture | 90 Hz figure before → after | p99 ms before → after | >33 ms frames before → after | jumps >2 px before → after | mounted rows / transcript elements before → after |
+  | --- | --- | --- | --- | --- | --- |
+  | a | 80.5 → 81.1 | 22.5 → 17.8 | 22 → 57 | 37 → 1* | 100 / 10538 → 16 / 1348 |
+  | b | 62.6 → 82.4 | 39.4 → 17.9 | 263 → 21 | 246 → 0 | 40 / 1426 → 16 / 603 |
+  | c | 59.1 → 81.1 | 40.3 → 18.7 | 240 → 15 | 283 → 0 | 40 / 921 → 16 / 370 |
+
+  `*` one probe-sampled 202 px shift from asynchronous diagram sizing,
+  compensated in `ResizeObserver` before paint. Light-probe runs (frame
+  timestamps only) give 81.2 / 82.8 / 82.0 on the 90 Hz figure and p99
+  17.7 / 17.8 / 18.1 ms, so probes are not the remaining cost. The headless
+  rAF loop falls back to 60 Hz while idle between gestures (`rafprobe`: blank
+  page p50 17.4 ms), capping the 90 Hz figure at 86.5 / 86.7 / 86.5 and making
+  p99 <= 11.1 ms unreachable in this harness even with all moving-frame misses
+  removed. The residual moving-frame cost is the synchronous mount of one row
+  inside the fixed scroller commit (~8.7 ms at 4x, mostly `MessageItem` /
+  markdown chrome), plus the first `MermaidBlock` render in a (~300 ms burst,
+  outside the scroll code).
 - **Ghost live GC**: a live assistant that never persisted and whose
   session is idle is retired after ~30s.
 - Consecutive assistant messages render compact (header only on the first
