@@ -796,7 +796,9 @@ const apiRaw = {
    * events (see server/index.ts). `since` trims to after the given event id.
    */
   webuiReplay: (sessionID: string, since?: string) =>
-    request<{ data: Array<{ id: string; created: number; type: string; data: unknown }> }>(
+    request<{
+      data: Array<{ id: string; created: number; type: string; data: unknown; streamOffset?: number }>;
+    }>(
       `/api/webui/replay?sessionID=${encodeURIComponent(sessionID)}${since ? `&since=${encodeURIComponent(since)}` : ""}`,
     ),
 

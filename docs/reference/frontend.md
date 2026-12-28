@@ -72,26 +72,65 @@ The service emits one assistant message per step and often no
 `session.execution.*` events, so the store treats step events as the run
 lifecycle and keeps an ordered live projection:
 
-- **Proxy-side event recorder** (`server/index.ts`): the proxy keeps one
-  always-on service-side subscription and a bounded per-session ring
-  buffer. The engine serves no mid-stream text over REST and does not
-  replay a fresh `/api/event` subscription — a browser that attaches,
-  reloads or reconnects mid-run pulls the gap from
-  `GET /api/webui/replay?sessionID=X` (`fetchReplay`, on session adopt +
-  SSE reconnect) and feeds it through the normal event path, with exact
-  id-based dedupe and per-part delta provenance (applied event ids plus the
-  seeded-prefix position from a restored snapshot) — never text-overlap
-  guessing, which corrupted repeated characters like "hel"+"lo" or "1"+"1".
-  Per-part provenance is persisted with the reload snapshot and survives
-  `seenEventIDs` clears on session switch/commit, so live text stays an exact
-  prefix and equals the final text across random splits, replay overlap,
-  reload, session switch and reconnect. `bun run check:swap` tracks
-  whether the engine's durable per-session log can replace the recorder.
-  Browsers never open their own engine `/api/event` passthrough: every tab
-  attaches to the recorder's single engine subscription (N tabs → 1 engine
-  subscriber), served with 15s comment heartbeats; when the recorder
-  reconnects, attached clients are released so each reconnects and pulls
-  replay (id-deduped) for the gap.
+- **Proxy-side event recorder + stream combination rule** (`server/index.ts`,
+  `src/store.ts`):
+  - **What each source provides.** The proxy keeps one always-on engine
+    subscription and a bounded per-session ring (last 400 events / 512 KB).
+    The engine does not replay a fresh `/api/event` subscription, but its
+    stored assistant message (`GET /api/session/{id}/message`) contains each
+    streaming part's persisted content as an authoritative text prefix that
+    grows during the run (a stored snapshot may be ahead of or behind the
+    live/replayed event stream). Event `id`s are unique and delivered in
+    stream order (replay may overlap live or start in the middle); event
+    `created` timestamps are engine-clock diagnostics, never used to decide
+    containment — the snapshot's position is its character prefix length from
+    offset 0.
+  - **Exact offsets.** The recorder tracks each part's cumulative character
+    length from its `*.started` event (text/reasoning keyed by assistant id +
+    ordinal, tool input by assistant id + tool id) and annotates every delta
+    with `streamOffset`: the delta's character offset in that part's full
+    text stream, on both the live SSE fan-out and
+    `GET /api/webui/replay?sessionID=X` (`fetchReplay`, on session adopt +
+    SSE reconnect). Offsets stay exact after older ring entries are dropped,
+    so a truncated replay still carries true positions. Only a recorder that
+    attached mid-part (no `started` seen) omits the offset; the client then
+    uses the conservative legacy fallback below.
+  - **Per-part lane rules** (never text-overlap guessing, which corrupted
+    repeated characters like "hel"+"lo" or "1"+"1"):
+    1. Skip a delta only when its event id was already applied, or when its
+       offset interval `[streamOffset, streamOffset+len)` is fully inside the
+       current known prefix and the bytes at that interval match — it is
+       then known contained.
+    2. A delta straddling the known prefix appends only the suffix after the
+       prefix (exact bytes, no double). A contiguous delta at the prefix end
+       appends immediately.
+    3. A delta starting beyond the prefix end is a recognised **gap**: queue
+       it as pending (never append across a hole, never treat it as duplicate
+       text) and immediately request a stored snapshot. The next snapshot
+       merges by prefix relation: a longer snapshot fills/extending prefix
+       (replace/extend), a shorter one is ignored, conflicting prefixes keep
+       a completed snapshot else the longer prefix (never concatenate).
+       Pending deltas are then drained by the same offset rules — contained
+       skipped, straddling suffix appended, still-beyond left pending and
+       refetched (throttled/bounded). This fills a truncated-ring or
+       reconnect gap without freezing new contiguous text.
+    4. Authoritative `*.ended` payloads replace the part text and freeze its
+       lane; stray deltas cannot alter it.
+    5. The legacy/no-offset path (old recorder or synthetic events) skips a
+       delta only when its bytes match the current prefix at the legacy
+       cursor; any mismatch/new text appends rather than being dropped by a
+       raised snapshot seed.
+  - Per-part provenance (applied ids + prefix/cursor + pending gaps) is
+    persisted with the reload snapshot and survives `seenEventIDs` clears on
+    session switch/commit, so live text stays an exact prefix and equals the
+    final text across random splits, replay overlap, reload, session switch,
+    two panes, reasoning/tool lanes and reconnect. `bun run check:swap`
+    tracks whether the engine's durable per-session log can replace the
+    recorder. Browsers never open their own engine `/api/event` passthrough:
+    every tab attaches to the recorder's single engine subscription (N tabs →
+    1 engine subscriber), served with 15s comment heartbeats; when the
+    recorder reconnects, attached clients are released so each reconnects
+    and pulls replay (id-deduped) for the gap.
 - **`store.queued`**: set optimistically on send and
   `session.inbox.enqueued`; cleared on the first live event. Covers the
   provider cold-start gap and messages queued behind an active run.
