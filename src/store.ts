@@ -1779,7 +1779,8 @@ function requestLiveSnapshot(sessionID: string, need: LiveSnapshotNeed = "gap"):
   // `need` only hints which base interval applies when no state exists yet.
   const existing = liveSnapshotStates.get(sessionID);
   if (existing) {
-    if (need === "gap" && existing.delayMs > LIVE_SNAPSHOT_GAP_MS) existing.delayMs = LIVE_SNAPSHOT_GAP_MS;
+    // New deltas only mark that a refresh is still needed; they never reset
+    // the in-flight guard, the next-due time or the backoff growth.
     pumpLiveSnapshot(sessionID);
     return;
   }
