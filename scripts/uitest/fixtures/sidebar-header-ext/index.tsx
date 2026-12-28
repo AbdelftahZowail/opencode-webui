@@ -35,6 +35,16 @@ if (api && typeof api.register === "function") {
   });
   api.register({
     kind: "contribute",
+    id: "sidebar-header-ext",
+    collection: "settings",
+    item: {
+      title: "Fixture settings",
+      description: "A settings section contributed by the header extension fixture.",
+      render: () => createElement("div", { "data-oc-fixture-settings": "true" }, "Fixture settings body"),
+    },
+  });
+  api.register({
+    kind: "contribute",
     id: "sidebar-header-ext.page",
     collection: "pages",
     item: {

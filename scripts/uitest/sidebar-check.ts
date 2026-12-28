@@ -8,7 +8,7 @@
  * drives the real app in Chromium; every assertion reads the rendered DOM.
  */
 
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Reporter, expect, start, type TestkitHandle } from "../testkit/harness";
 
@@ -620,6 +620,105 @@ try {
       } finally {
         await browser.close();
       }
+    });
+
+    // --- task 7: extensions index and per-extension page --------------------
+    await rep.check("extensions settings index and pages work with 15 extensions", async () => {
+      const extRoot = h!.env.WEBUI_EXTENSION_DIR ?? "";
+      if (!extRoot) throw new Error("isolated extension dir unavailable");
+      const ids = Array.from({ length: 15 }, (_, i) => `t7-ext-${String(i).padStart(2, "0")}`);
+      const settingsID = "t7-ext-00";
+      const pausedID = "t7-ext-01";
+      const plainID = "t7-ext-02";
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i]!;
+        const dir = join(extRoot, id);
+        mkdirSync(dir, { recursive: true });
+        const manifest: Record<string, unknown> = {
+          id,
+          name: `Task Seven ${String(i).padStart(2, "0")}`,
+          version: "1.0.0",
+          description: `Fixture extension number ${i}`,
+          requires: { api: 3 },
+        };
+        if (i === 1) manifest.disabled = true;
+        writeFileSync(join(dir, "manifest.json"), JSON.stringify(manifest, null, 2));
+        if (i !== 1) writeFileSync(join(dir, "index.tsx"), `export const id = ${JSON.stringify(id)};\n`);
+      }
+      {
+        const deadline = Date.now() + 20_000;
+        let ready = false;
+        while (Date.now() < deadline && !ready) {
+          const res = await fetch(`${h!.proxy.url}/api/webui/extensions`);
+          const json = (await res.json()) as { data?: { id?: string }[] };
+          ready = ids.every((id) => (json.data ?? []).some((e) => e.id === id));
+          if (!ready) await new Promise((r) => setTimeout(r, 200));
+        }
+        expect(ready, "15 fixture extensions listed").toBe(true);
+      }
+      await h!.ui.goto("/");
+      await h!.ui.evaluate(
+        `(() => { const b = Array.from(document.querySelectorAll('[data-oc-sidebar] button')).find((x) => x.textContent.trim() === 'Settings'); if (!b) throw new Error('no Settings button'); b.click(); })()`,
+      );
+      await h!.ui.waitForSelector("[data-oc-ext-index]", { timeoutMs: 15_000 });
+      const rows = await h!.ui.evaluate<number>(`document.querySelectorAll('[data-oc-ext-index-row]').length`);
+      expect(rows >= 15, "index lists 15 extensions").toBe(true);
+      const rowShape = await h!.ui.evaluate<{ id: string; name: string; desc: string; origin: string; chevron: boolean; sw: boolean; paused: boolean }[]>(
+        `Array.from(document.querySelectorAll('[data-oc-ext-index-row]')).map((row) => ({
+          id: row.getAttribute('data-oc-ext-id'),
+          name: !!row.querySelector('[data-oc-ext-name]'),
+          desc: !!row.querySelector('[data-oc-ext-desc]'),
+          origin: !!row.querySelector('[data-oc-ext-origin]'),
+          chevron: !!row.querySelector('[data-oc-ext-chevron]'),
+          sw: !!row.querySelector('[role="switch"]'),
+          paused: !!row.querySelector('[data-oc-ext-paused]'),
+        }))`,
+      );
+      const badShape = rowShape.filter((r) => !r.name || !r.desc || !r.origin || !r.chevron || !r.sw);
+      expect(JSON.stringify(badShape), "every index row has name/desc/origin/switch/chevron").toBe("[]");
+      expect(rowShape.find((r) => r.id === pausedID)?.paused, "paused extension marked in index").toBe(true);
+      expect(await h!.ui.count("[data-oc-ext-page]"), "index is not a detail page").toBe(0);
+      expect(await h!.ui.count("[data-oc-ext-no-settings]"), "settings only on page").toBe(0);
+
+      // Extension with settings: details, contract and its settings section.
+      await h!.ui.click(`[data-oc-ext-index-row][data-oc-ext-id="sidebar-header-ext"] [data-oc-ext-open]`);
+      await h!.ui.waitForSelector('[data-oc-ext-page][data-oc-ext-id="sidebar-header-ext"]', { timeoutMs: 10_000 });
+      expect(await h!.ui.count("[data-oc-ext-details]"), "page details").toBe(1);
+      expect(await h!.ui.count("[data-oc-ext-contract]"), "page contract").toBe(1);
+      expect(await h!.ui.count("[data-oc-fixture-settings]"), "contributed settings section").toBe(1);
+      expect(await h!.ui.count("[data-oc-ext-no-settings]"), "settings shown, not empty message").toBe(0);
+      // Esc goes back to the index, leaving the dialog open.
+      await h!.ui.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await h!.ui.waitForSelector("[data-oc-ext-index]", { timeoutMs: 10_000 });
+      expect(await h!.ui.count('[role="dialog"]'), "Esc on page keeps dialog open").toBe(1);
+
+      // Paused and settings-less extensions still have a page.
+      await h!.ui.click(`[data-oc-ext-index-row][data-oc-ext-id="${pausedID}"] [data-oc-ext-open]`);
+      await h!.ui.waitForSelector(`[data-oc-ext-page][data-oc-ext-id="${pausedID}"]`, { timeoutMs: 10_000 });
+      expect(await h!.ui.count('[data-oc-ext-page] [data-oc-ext-paused]'), "paused detail page").toBe(1);
+      expect(await h!.ui.count("[data-oc-ext-no-settings]"), "paused extension settings-less message").toBe(1);
+      await h!.ui.click("[data-oc-ext-back]");
+      await h!.ui.waitForSelector("[data-oc-ext-index]", { timeoutMs: 10_000 });
+
+      await h!.ui.click(`[data-oc-ext-index-row][data-oc-ext-id="${plainID}"] [data-oc-ext-open]`);
+      await h!.ui.waitForSelector(`[data-oc-ext-page][data-oc-ext-id="${plainID}"]`, { timeoutMs: 10_000 });
+      expect(await h!.ui.count("[data-oc-ext-details]"), "settings-less detail page").toBe(1);
+      expect(await h!.ui.count("[data-oc-ext-no-settings]"), "settings-less message").toBe(1);
+      await h!.ui.click("[data-oc-ext-back]");
+      await h!.ui.waitForSelector("[data-oc-ext-index]", { timeoutMs: 10_000 });
+
+      // Deep link from openSettings("extensions", id) opens that extension's page.
+      await h!.ui.evaluate(
+        `import('/src/components/settings/SettingsDialog.tsx').then((m) => m.openSettings('extensions', ${JSON.stringify(settingsID)}))`,
+      );
+      await h!.ui.waitForSelector(`[data-oc-ext-page][data-oc-ext-id="${settingsID}"]`, { timeoutMs: 10_000 });
+      await h!.ui.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await h!.ui.waitForSelector("[data-oc-ext-index]", { timeoutMs: 10_000 });
+      // close dialog via its close button
+      await h!.ui.evaluate(
+        `(() => { const btn = Array.from(document.querySelectorAll('[role="dialog"] button')).find((b) => b.textContent.includes('Close')); if (btn) btn.click(); })()`,
+      );
+      await h!.ui.waitFor(`!document.querySelector('[role="dialog"]')`, { timeoutMs: 10_000 });
     });
   }
 } finally {

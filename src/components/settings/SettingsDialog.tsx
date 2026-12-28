@@ -1,6 +1,6 @@
 import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
-import { Blocks, Bell, ChevronLeft, ChevronRight, Info, Palette, Puzzle, ShieldCheck, Smartphone, Terminal, XIcon } from "lucide-react";
+import { ArrowLeft, Blocks, Bell, ChevronLeft, ChevronRight, Info, Palette, Puzzle, ShieldCheck, Smartphone, Terminal, XIcon } from "lucide-react";
 import { api } from "../../api/client";
 import { Button } from "../ui/button";
 import { Dialog, DialogClose, DialogHeader, DialogOverlay, DialogPortal, DialogTitle } from "../ui/dialog";
@@ -38,10 +38,16 @@ import "../../theme/AppearanceSection";
 import { Empty, SectionHeader, inputCls } from "./shared";
 import { checkPlugins, loadPlugins, updatePlugins, useStore } from "../../store";
 
-let openRequest: ((section?: string) => void) | null = null;
+let openRequest: ((section?: string, target?: string) => void) | null = null;
 
-export function openSettings(section?: string) {
-  openRequest?.(section);
+export function openSettings(section?: string, target?: string) {
+  let nextSection = section;
+  let nextTarget = target;
+  if (nextSection?.startsWith("extensions:") || nextSection?.startsWith("extensions/")) {
+    nextTarget = nextSection.slice("extensions".length + 1) || undefined;
+    nextSection = "extensions";
+  }
+  openRequest?.(nextSection, nextTarget);
 }
 
 const contentCls =
@@ -106,6 +112,7 @@ function TabRail({ children }: { children: ReactNode }) {
 export function SettingsDialog() {
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<string>("extensions");
+  const [extensionTarget, setExtensionTarget] = useState<string | null>(null);
   // “app only shows on phone”: the App tab is phone-only — install/tile
   // controls are meaningless on a desktop browser.
   const phone = useIsPhone();
@@ -125,8 +132,9 @@ export function SettingsDialog() {
   const valid = useMemo(() => new Set(tabs.map((t) => t.id)), [tabs]);
 
   useEffect(() => {
-    openRequest = (section) => {
+    openRequest = (section, target) => {
       setTab(section && valid.has(section) ? section : "extensions");
+      setExtensionTarget(target ?? null);
       setOpen(true);
     };
     return () => {
@@ -145,7 +153,10 @@ export function SettingsDialog() {
       open={open}
       onOpenChange={(o) => {
         setOpen(o);
-        if (!o) setTab("extensions");
+        if (!o) {
+          setTab("extensions");
+          setExtensionTarget(null);
+        }
       }}
     >
       <DialogPortal>
@@ -169,7 +180,7 @@ export function SettingsDialog() {
             </TabRail>
             <ScrollArea className="min-h-0 flex-1 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-base)] p-3">
               <TabsContent value="extensions">
-                <ExtensionsSection />
+                <ExtensionsSection openExtensionID={extensionTarget} />
               </TabsContent>
               <TabsContent value="plugins">
                 <PluginsTab />
@@ -363,7 +374,9 @@ function ExtensionContract({ info }: { info: RuntimeExtensionInfo }) {
   if (requires?.targets?.length) bits.push(`targets: ${requires.targets.join(", ")}`);
   if (requires?.slots?.length) bits.push(`slots: ${requires.slots.join(", ")}`);
   if (requires?.services?.length) bits.push(`services: ${requires.services.join(", ")}`);
-  if (bits.length === 0 && diagnostics.length === 0) return null;
+  if (bits.length === 0 && diagnostics.length === 0) {
+    return <p className="text-[11px] text-[var(--text-weaker)]">No declared requirements.</p>;
+  }
   return (
     <div className="space-y-1">
       {bits.length > 0 && (
@@ -403,19 +416,21 @@ function PluginsTab() {
 }
 
 /**
- * Settings › Extensions: every installed extension as one card — display
- * name/description, origin, an on/off switch, and any settings that extension
- * contributes rendered IN its own section. Gating is owned by the folder:
- * the switch edits its manifest `disabled` flag (a user-level shadow for
- * shipped ids) through the proxy.
+ * Settings › Extensions: a quiet index (name, one-line description, origin,
+ * on/off switch, chevron) with a separate detail page per extension — details,
+ * contract info and its settings. Paused and settings-less extensions still get
+ * a page. Deep-linkable through openSettings("extensions", id).
  */
-function ExtensionsSection() {
+function ExtensionsSection({ openExtensionID }: { openExtensionID?: string | null }) {
   const registryVersion = useRegistryVersion();
-  // null = first load in flight; failures degrade to [] (endpoint may not
-  // exist yet) rather than an error box — a missing list must not nag.
   const [runtime, setRuntime] = useState<RuntimeExtensionInfo[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [selectedID, setSelectedID] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (openExtensionID) setSelectedID(openExtensionID);
+  }, [openExtensionID]);
 
   useEffect(() => {
     let cancelled = false;
@@ -431,9 +446,6 @@ function ExtensionsSection() {
       }
     };
     void load();
-    // Cadence owned by the scheduler (runs only while this section is
-    // mounted); the scheduler's visibilitychange kick covers the "catch up
-    // on tab return" duty the old local listener handled.
     return registerPoller({
       name: "extensions-runtime-list",
       minInterval: 10_000,
@@ -441,11 +453,8 @@ function ExtensionsSection() {
     });
   }, []);
 
-  // Extension-contributed settings sections; re-read when registrations change.
   const extSettings = useMemo(() => getContributions<SettingsContribution>("settings"), [registryVersion]);
 
-  // Union: served folders/plugins PLUS any settings contributor that isn't in
-  // the runtime manifest (a just-registered dev bundle before the next sync).
   const items = useMemo<RuntimeExtensionInfo[]>(() => {
     const list = runtime ?? [];
     const known = new Set(list.map((i) => i.id));
@@ -468,9 +477,6 @@ function ExtensionsSection() {
         const json = (await res.json()) as { data?: RuntimeExtensionInfo[] };
         setRuntime(json.data ?? []);
       }
-      // Shipped browser bundles are owned by the in-repo Vite glob, which
-      // cannot re-run after being unregistered — the server tells us when a
-      // reload is required to re-register them.
       if (result.reload) setTimeout(() => window.location.reload(), 250);
     } catch (e: unknown) {
       setActionError(e instanceof Error ? e.message : String(e));
@@ -479,103 +485,280 @@ function ExtensionsSection() {
     }
   };
 
+  const selectedItem = selectedID ? items.find((i) => i.id === selectedID) : undefined;
+
   return (
-    <div className="space-y-4">
-      <SectionHeader
-        title="Extensions"
-        note="one folder per extension — switch to pause, delete to uninstall"
-      />
+    <div className="space-y-4" data-oc-extensions>
       {actionError && (
         <p className="rounded-md border border-[var(--surface-critical-base)] bg-[var(--surface-critical-weak)] px-2.5 py-1.5 text-xs text-[var(--surface-critical-strong)]">
           {actionError}
         </p>
       )}
-      {runtime === null ? (
-        <p className="py-3 text-center text-xs text-[var(--text-weaker)]">Loading…</p>
-      ) : items.length === 0 ? (
-        <Empty>No extensions installed.</Empty>
-      ) : (
-        <div className="space-y-2">
-          {items.map((item) => {
-            const sections = extSettings.filter((s) => s.id === item.id);
-            // Only FOLDER extensions can be paused: the switch edits a
-            // manifest.json. Engine plugin UI halves (source = their entry
-            // file) and settings-only registrations are display-only here.
-            const canToggle = !!item.source?.startsWith("webui-extensions:");
-            return (
-              <div
-                key={item.id}
-                className="rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] p-2.5"
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-                      <span className="truncate text-[13px] font-medium text-[var(--text-strong)]">
-                        {item.name ?? item.id}
-                      </span>
-                      {item.name && (
-                        <span className="truncate font-mono text-[10px] text-[var(--text-weaker)]">
-                          {item.id}
-                        </span>
-                      )}
-                      {item.origin && (
-                        <span className="rounded-sm border border-[var(--border-weak-base)] px-1 py-px font-mono text-[9px] uppercase tracking-wide text-[var(--text-weaker)]">
-                          {item.origin}
-                        </span>
-                      )}
-                      {item.disabled && (
-                        <span className="rounded-sm bg-[var(--surface-warning-weak)] px-1 py-px font-mono text-[9px] uppercase tracking-wide text-[var(--surface-warning-strong)]">
-                          paused
-                        </span>
-                      )}
-                    </div>
-                    {item.description && (
-                      <p className="mt-0.5 text-[11px] text-[var(--text-weaker)]">{item.description}</p>
-                    )}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    {busy === item.id && <Spinner className="size-3.5" />}
-                    <Switch
-                      checked={!item.disabled}
-                      disabled={busy !== null || !canToggle}
-                      title={canToggle ? (item.disabled ? "Enable" : "Pause") : "Not a folder extension"}
-                      onCheckedChange={(checked) => void toggle(item, checked)}
-                    />
-                  </div>
-                </div>
 
-                {(sections.length > 0 ||
-                  (Array.isArray(item.settings) && item.settings.length > 0) ||
-                  item.requires !== undefined) && (
-                  // Each extension's own settings live INSIDE its card — the
-                  // switch and its options read as one unit.
-                  <div className="mt-2.5 space-y-2 border-t border-[var(--border-weak-base)] pt-2.5">
-                    <DeclaredSettingsFields id={item.id} rawSchema={item.settings} />
-                    <ExtensionContract info={item} />
-                    {sections.map((section) => (
-                      // Key includes the registry version: a hot-swapped
-                      // registration remounts with a FRESH error boundary
-                      // instead of staying stuck on the crashed fallback.
-                      <SettingsSectionBoundary key={`${registryVersion}:${section.id}`} id={section.id}>
-                        <div>
-                          <h4 className="text-[12px] font-medium text-[var(--text-strong)]">
-                            {section.item.title}
-                          </h4>
-                          {section.item.description && (
-                            <p className="mt-0.5 text-[11px] text-[var(--text-weaker)]">
-                              {section.item.description}
-                            </p>
+      {selectedID ? (
+        <ExtensionDetail
+          id={selectedID}
+          item={selectedItem}
+          loading={runtime === null}
+          registryVersion={registryVersion}
+          sections={extSettings.filter((s) => s.id === selectedID)}
+          busy={busy === selectedID}
+          onToggle={selectedItem ? (enabled) => void toggle(selectedItem, enabled) : undefined}
+          canToggle={!!selectedItem?.source?.startsWith("webui-extensions:")}
+          onBack={() => setSelectedID(null)}
+        />
+      ) : (
+        <>
+          <SectionHeader
+            title="Extensions"
+            note="one folder per extension — switch to pause, delete to uninstall"
+          />
+          {runtime === null ? (
+            <p className="py-3 text-center text-xs text-[var(--text-weaker)]">Loading…</p>
+          ) : items.length === 0 ? (
+            <Empty>No extensions installed.</Empty>
+          ) : (
+            <div data-oc-ext-index className="space-y-1.5">
+              {items.map((item) => {
+                const canToggle = !!item.source?.startsWith("webui-extensions:");
+                return (
+                  <div
+                    key={item.id}
+                    data-oc-ext-index-row
+                    data-oc-ext-id={item.id}
+                    className="flex items-center gap-2 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-2"
+                  >
+                    <button
+                      type="button"
+                      data-oc-ext-open
+                      onClick={() => setSelectedID(item.id)}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            data-oc-ext-name
+                            className="truncate text-[13px] font-medium text-[var(--text-strong)]"
+                          >
+                            {item.name ?? item.id}
+                          </span>
+                          {(item.origin || item.source) && (
+                            <span
+                              data-oc-ext-origin
+                              className="shrink-0 font-mono text-[10px] text-[var(--text-weaker)]"
+                            >
+                              {item.origin ?? item.source}
+                            </span>
                           )}
-                          <div className="mt-2">{section.item.render()}</div>
-                        </div>
-                      </SettingsSectionBoundary>
-                    ))}
+                          {item.disabled && (
+                            <span
+                              data-oc-ext-paused
+                              className="shrink-0 rounded-sm bg-[var(--surface-warning-weak)] px-1 py-px text-[10px] text-[var(--surface-warning-strong)]"
+                            >
+                              paused
+                            </span>
+                          )}
+                        </span>
+                        <span
+                          data-oc-ext-desc
+                          className="mt-0.5 block truncate text-[11px] text-[var(--text-weaker)]"
+                        >
+                          {item.description ?? item.id}
+                        </span>
+                      </span>
+                      <ChevronRight
+                        data-oc-ext-chevron
+                        className="size-4 shrink-0 text-[var(--text-weaker)]"
+                      />
+                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {busy === item.id && <Spinner className="size-3.5" />}
+                      <Switch
+                        checked={!item.disabled}
+                        disabled={busy !== null || !canToggle}
+                        title={canToggle ? (item.disabled ? "Enable" : "Pause") : "Not a folder extension"}
+                        onCheckedChange={(checked) => void toggle(item, checked)}
+                      />
+                    </div>
                   </div>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function ExtensionDetail({
+  id,
+  item,
+  loading,
+  registryVersion,
+  sections,
+  busy,
+  onToggle,
+  canToggle,
+  onBack,
+}: {
+  id: string;
+  item?: RuntimeExtensionInfo;
+  loading: boolean;
+  registryVersion: number;
+  sections: { id: string; item: SettingsContribution }[];
+  busy: boolean;
+  onToggle?: (enabled: boolean) => void;
+  canToggle: boolean;
+  onBack: () => void;
+}) {
+  // Esc on a detail page goes back to the index before closing the dialog.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      e.stopPropagation();
+      onBack();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onBack]);
+
+  const parsed = useMemo(
+    () => parseManifestContract(item?.settings, item?.requires),
+    [item?.settings, item?.requires],
+  );
+  const declaredFields = parsed.settings ?? [];
+  const hasSettings = declaredFields.length > 0 || sections.length > 0;
+
+  return (
+    <div data-oc-ext-page data-oc-ext-id={id} className="space-y-4">
+      <button
+        type="button"
+        data-oc-ext-back
+        onClick={onBack}
+        className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1 py-0.5 text-xs text-[var(--text-weak)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+      >
+        <ArrowLeft className="size-3.5" />
+        Extensions
+      </button>
+
+      {loading && !item ? (
+        <p className="py-6 text-center text-xs text-[var(--text-weaker)]">Loading…</p>
+      ) : !item ? (
+        <div className="space-y-2">
+          <p className="text-xs text-[var(--text-weak)]">Extension “{id}” is not installed.</p>
+          <button
+            type="button"
+            data-oc-ext-back
+            onClick={onBack}
+            className="cursor-pointer rounded-md border border-[var(--border-weak-base)] px-2 py-1 text-xs text-[var(--text-weak)] hover:text-[var(--text-strong)]"
+          >
+            Back to extensions
+          </button>
+        </div>
+      ) : (
+        <>
+          <div data-oc-ext-details className="rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] p-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <span data-oc-ext-name className="truncate text-[14px] font-medium text-[var(--text-strong)]">
+                    {item.name ?? item.id}
+                  </span>
+                  <span className="truncate font-mono text-[10px] text-[var(--text-weaker)]">{item.id}</span>
+                  {(item.origin || item.source) && (
+                    <span data-oc-ext-origin className="font-mono text-[10px] text-[var(--text-weaker)]">
+                      {item.origin ?? item.source}
+                    </span>
+                  )}
+                  {item.disabled && (
+                    <span
+                      data-oc-ext-paused
+                      className="rounded-sm bg-[var(--surface-warning-weak)] px-1 py-px text-[10px] text-[var(--surface-warning-strong)]"
+                    >
+                      paused
+                    </span>
+                  )}
+                </div>
+                {item.description && (
+                  <p data-oc-ext-desc className="mt-1 text-[12px] text-[var(--text-weak)]">
+                    {item.description}
+                  </p>
                 )}
               </div>
-            );
-          })}
-        </div>
+              {onToggle && (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {busy && <Spinner className="size-3.5" />}
+                  <Switch
+                    checked={!item.disabled}
+                    disabled={busy || !canToggle}
+                    title={canToggle ? (item.disabled ? "Enable" : "Pause") : "Not a folder extension"}
+                    onCheckedChange={onToggle}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+
+          <section data-oc-ext-contract className="space-y-1.5 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] p-3">
+            <h4 className="text-[12px] font-medium text-[var(--text-strong)]">Contract</h4>
+            <ExtensionContract info={item} />
+            {parsed.problems.length > 0 && (
+              <div className="space-y-1">
+                {parsed.problems.map((problem, i) => (
+                  <p key={i} className="text-[11px] text-[var(--surface-warning-strong)]">
+                    ⚠ {problem}
+                  </p>
+                ))}
+              </div>
+            )}
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              <span className="rounded-sm border border-[var(--border-weak-base)] px-1.5 py-px font-mono text-[10px] text-[var(--text-weaker)]">
+                {item.url ? "browser bundle" : "no browser bundle"}
+              </span>
+              {item.domUrl && (
+                <span className="rounded-sm border border-[var(--border-weak-base)] px-1.5 py-px font-mono text-[10px] text-[var(--text-weaker)]">
+                  DOM layer
+                </span>
+              )}
+              {Array.isArray(item.capabilities) && item.capabilities.length > 0 && (
+                <span className="rounded-sm border border-[var(--border-weak-base)] px-1.5 py-px font-mono text-[10px] text-[var(--text-weaker)]">
+                  {item.capabilities.filter((c): c is string => typeof c === "string").join(" · ")}
+                </span>
+              )}
+            </div>
+          </section>
+
+          <section data-oc-ext-settings className="space-y-2.5 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] p-3">
+            <h4 className="text-[12px] font-medium text-[var(--text-strong)]">Settings</h4>
+            {hasSettings ? (
+              <>
+                <DeclaredSettingsFields id={item.id} rawSchema={item.settings} />
+                {sections.map((section) => (
+                  <SettingsSectionBoundary key={`${registryVersion}:${section.id}`} id={section.id}>
+                    <div>
+                      <h5 className="text-[12px] font-medium text-[var(--text-strong)]">
+                        {section.item.title}
+                      </h5>
+                      {section.item.description && (
+                        <p className="mt-0.5 text-[11px] text-[var(--text-weaker)]">
+                          {section.item.description}
+                        </p>
+                      )}
+                      <div className="mt-2">{section.item.render()}</div>
+                    </div>
+                  </SettingsSectionBoundary>
+                ))}
+              </>
+            ) : (
+              <p data-oc-ext-no-settings className="text-[11px] text-[var(--text-weaker)]">
+                No settings for this extension.
+              </p>
+            )}
+          </section>
+        </>
       )}
     </div>
   );
