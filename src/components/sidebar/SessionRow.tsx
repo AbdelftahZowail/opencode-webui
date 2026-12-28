@@ -122,7 +122,7 @@ export function SessionRow({
             }}
             onMouseEnter={() => prefetchSession(id)}
             onFocus={() => prefetchSession(id)}
-            className={`block w-full min-w-0 max-w-full overflow-hidden rounded-md px-2.5 py-2 pr-[5.75rem] transition-colors ${
+            className={`block w-full min-w-0 max-w-full overflow-hidden rounded-md px-2.5 py-2 pr-[5.75rem] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50 ${
               selected ? "bg-[var(--surface-raised-base)]" : "hover:bg-[var(--surface-base-hover)]"
             }`}
           >
@@ -130,7 +130,7 @@ export function SessionRow({
               {quickSlot !== undefined && (
                 <span
                   data-oc-session-slot
-                  className="w-4 shrink-0 text-center font-mono text-[10px] text-[var(--text-weaker)]"
+                  className="w-4 shrink-0 text-center font-mono text-[10px] text-[var(--text-base)]"
                   title={`Quick slot ${quickSlot}`}
                 >
                   {quickSlot}
@@ -148,14 +148,14 @@ export function SessionRow({
                 </Badge>
               )}
             </div>
-            <div className="mt-0.5 flex min-w-0 max-w-full items-center gap-2 text-xs text-[var(--text-weak)]">
+            <div className="mt-0.5 flex min-w-0 max-w-full items-center gap-2 text-xs text-[var(--text-base)]">
               <span
                 data-oc-session-folder
-                className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--text-weaker)]"
+                className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--text-base)]"
               >
                 {folder === undefined ? id.slice(0, 12) : folder}
               </span>
-              <span data-oc-session-time className="shrink-0 text-[11px] text-[var(--text-weaker)]">
+              <span data-oc-session-time className="shrink-0 text-[11px] text-[var(--text-base)]">
                 {timeAgo(updated)}
               </span>
             </div>
@@ -169,7 +169,7 @@ export function SessionRow({
                 title={settled ? "Un-settle session" : "Settle session"}
                 aria-label={settled ? `Un-settle ${title}` : `Settle ${title}`}
                 onClick={() => onToggleSettle()}
-                className="cursor-pointer text-[var(--text-weaker)] hover:text-[var(--text-strong)]"
+                className="cursor-pointer rounded-sm text-[var(--text-weak)] outline-none hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:ring-2 focus-visible:ring-ring/50"
               >
                 {settled ? <ArchiveRestore className="size-3.5" /> : <Archive className="size-3.5" />}
               </button>
@@ -182,9 +182,9 @@ export function SessionRow({
                 aria-pressed={pinned}
                 data-oc-session-pin-toggle
                 onClick={() => onTogglePin()}
-                className={`cursor-pointer ${
-                  pinned ? "text-[var(--text-interactive-base)]" : "text-[var(--text-weaker)]"
-                } hover:text-[var(--text-strong)]`}
+                className={`cursor-pointer rounded-sm outline-none hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                  pinned ? "text-[var(--text-interactive-base)]" : "text-[var(--text-weak)]"
+                }`}
               >
                 {pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
               </button>
@@ -193,7 +193,7 @@ export function SessionRow({
               <>
                 <button
                   type="button"
-                  className="cursor-pointer text-[var(--text-on-critical-strong)] hover:text-[var(--text-on-critical-base)]"
+                  className="cursor-pointer rounded-sm text-[var(--text-on-critical-strong)] outline-none hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-on-critical-base)] focus-visible:ring-2 focus-visible:ring-ring/50"
                   onClick={() => {
                     void deleteSession(id);
                   }}
@@ -202,7 +202,7 @@ export function SessionRow({
                 </button>
                 <button
                   type="button"
-                  className="cursor-pointer text-[var(--text-weak)] hover:text-foreground"
+                  className="cursor-pointer rounded-sm text-[var(--text-weak)] outline-none hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
                   onClick={() => setConfirmDelete(false)}
                 >
                   no
@@ -213,7 +213,7 @@ export function SessionRow({
                 type="button"
                 title="Delete session"
                 aria-label={`Delete ${title}`}
-                className="cursor-pointer text-[var(--text-weaker)] hover:text-[var(--text-on-critical-base)]"
+                className="cursor-pointer rounded-sm text-[var(--text-weak)] outline-none hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-on-critical-base)] focus-visible:ring-2 focus-visible:ring-ring/50"
                 onClick={() => setConfirmDelete(true)}
               >
                 <X className="size-3.5" />

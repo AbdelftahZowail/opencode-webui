@@ -32,10 +32,10 @@ function RailSessionLink({
       }}
       onMouseEnter={() => prefetchSession(session.id)}
       onFocus={() => prefetchSession(session.id)}
-      className={`relative inline-flex size-8 items-center justify-center rounded-md text-xs font-medium transition-colors ${
+      className={`relative inline-flex size-8 items-center justify-center rounded-md text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10 ${
         selected
           ? "bg-[var(--surface-raised-base)] text-foreground"
-          : "text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-foreground"
+          : "text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-foreground"
       }`}
     >
       {(title.trim()[0] ?? "S").toUpperCase()}

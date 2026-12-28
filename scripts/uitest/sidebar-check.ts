@@ -1175,6 +1175,273 @@ try {
         await browser.close();
       }
     });
+
+    // --- review item 4: screenshot review fixes ------------------------------
+    await rep.check("phone sidebar targets are at least 40px and narrow footer fits without overlap", async () => {
+      const { chromium } = await import("playwright-core");
+      const base = h!.ui.appUrl;
+      if (!base) throw new Error("app URL unavailable");
+      const browser = await chromium.launch({
+        headless: true,
+        args: ["--no-sandbox", "--disable-dev-shm-usage"],
+        ...(h!.browser.executablePath ? { executablePath: h!.browser.executablePath } : {}),
+      });
+      try {
+        // Phone drawer at 390: every visible interactive control in the sidebar
+        // must offer a >= 40x40 touch target.
+        {
+          const context = await browser.newContext({ viewport: { width: 390, height: 800 } });
+          const page = await context.newPage();
+          await page.goto(base);
+          await page.waitForSelector('button[title="Open sessions"]', { timeout: 20_000 });
+          await page.locator('button[title="Open sessions"]').first().click();
+          await page.waitForFunction(
+            () => {
+              const el = document.querySelector("[data-oc-sidebar]");
+              return !!el && el.getBoundingClientRect().left >= 0;
+            },
+            undefined,
+            { timeout: 5_000 },
+          );
+          await page.waitForSelector("[data-oc-session-row]", { timeout: 15_000 });
+          const small = await page.evaluate(() => {
+            const els = Array.from(
+              document.querySelectorAll(
+                '[data-oc-sidebar] button, [data-oc-sidebar] a[href], [data-oc-sidebar] [role="button"]',
+              ),
+            ) as HTMLElement[];
+            const bad: { label: string; w: number; h: number }[] = [];
+            for (const el of els) {
+              const cs = getComputedStyle(el);
+              if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) continue;
+              const r = el.getBoundingClientRect();
+              if (r.width === 0 || r.height === 0) continue;
+              if (r.width < 39.5 || r.height < 39.5) {
+                bad.push({
+                  label: el.getAttribute("aria-label") || el.getAttribute("title") || (el.textContent || "").trim().slice(0, 30),
+                  w: Math.round(r.width * 10) / 10,
+                  h: Math.round(r.height * 10) / 10,
+                });
+              }
+            }
+            return bad;
+          });
+          expect(JSON.stringify(small), "phone touch targets >= 40px").toBe("[]");
+          await context.close();
+        }
+        // Narrow 240px sidebar: footer actions compact without clipping/overlap.
+        {
+          const context = await browser.newContext({ viewport: { width: 1000, height: 800 } });
+          const page = await context.newPage();
+          await page.goto(base);
+          await page.waitForSelector("[data-oc-footer]", { timeout: 20_000 });
+          const sep = await page.locator('[role="separator"][aria-label="Resize sidebar"]').boundingBox();
+          if (!sep) throw new Error("resize handle missing");
+          await page.mouse.move(sep.x + sep.width / 2, sep.y + 120);
+          await page.mouse.down();
+          await page.mouse.move(240, sep.y + 120, { steps: 5 });
+          await page.mouse.up();
+          await page.waitForFunction(
+            () => {
+              const el = document.querySelector("[data-oc-sidebar]");
+              return !!el && Math.abs(el.getBoundingClientRect().width - 240) < 1.5;
+            },
+            undefined,
+            { timeout: 5_000 },
+          );
+          await page.waitForTimeout(100);
+          const footer = await page.evaluate(() => {
+            const el = document.querySelector("[data-oc-footer]") as HTMLElement;
+            const fr = el.getBoundingClientRect();
+            const items = Array.from(
+              el.querySelectorAll("[data-oc-footer-action], [data-oc-footer-more]"),
+            ) as HTMLElement[];
+            const rects = items.map((item) => {
+              const r = item.getBoundingClientRect();
+              return {
+                id: item.getAttribute("data-oc-footer-action") || "more",
+                left: r.left,
+                right: r.right,
+                top: r.top,
+                bottom: r.bottom,
+                label: item.getAttribute("aria-label") || "",
+                title: item.getAttribute("title") || "",
+              };
+            });
+            const outside = rects.filter(
+              (r) =>
+                r.left < fr.left - 0.5 ||
+                r.right > fr.right + 0.5 ||
+                r.top < fr.top - 0.5 ||
+                r.bottom > fr.bottom + 0.5,
+            );
+            const overlaps: string[] = [];
+            for (let i = 0; i < rects.length; i++) {
+              for (let j = i + 1; j < rects.length; j++) {
+                const a = rects[i]!;
+                const b = rects[j]!;
+                if (a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5) {
+                  overlaps.push(`${a.id}/${b.id}`);
+                }
+              }
+            }
+            const unlabeled = rects.filter((r) => !r.label || !r.title).map((r) => r.id);
+            return {
+              overflow: el.scrollWidth - el.clientWidth,
+              outside,
+              overlaps,
+              unlabeled,
+              count: rects.length,
+            };
+          });
+          expect(footer.count, "footer items found").toBe(4);
+          expect(footer.overflow <= 1, `footer horizontal overflow ${footer.overflow}px`).toBe(true);
+          expect(JSON.stringify(footer.outside), "footer items inside footer").toBe("[]");
+          expect(JSON.stringify(footer.overlaps), "footer items do not overlap").toBe("[]");
+          expect(JSON.stringify(footer.unlabeled), "compact footer items labelled").toBe("[]");
+            await context.close();
+        }
+      } finally {
+        await browser.close();
+      }
+    });
+
+    await rep.check("light-mode secondary text meets contrast and Pinned label is sentence case", async () => {
+      const { chromium } = await import("playwright-core");
+      const base = h!.ui.appUrl;
+      if (!base) throw new Error("app URL unavailable");
+      const browser = await chromium.launch({
+        headless: true,
+        args: ["--no-sandbox", "--disable-dev-shm-usage"],
+        ...(h!.browser.executablePath ? { executablePath: h!.browser.executablePath } : {}),
+      });
+      try {
+        const sessionListRes = await fetch(`${h!.proxy.url}/api/session`);
+        const sessionListJson = (await sessionListRes.json()) as { data?: { id?: string }[] };
+        const pinnedID = sessionListJson.data?.find((s) => typeof s.id === "string")?.id ?? "";
+        if (!pinnedID) throw new Error("no session available to pin");
+        const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+        await context.addInitScript(
+          ([pinID]) => {
+            try {
+              localStorage.setItem("webui.theme.mode", "light");
+              localStorage.setItem("webui.theme", "opencode");
+              localStorage.setItem(
+                "webui.tabs",
+                JSON.stringify({ open: [], closed: [], pins: [pinID], enabled: true }),
+              );
+            } catch {
+              /* ignore */
+            }
+          },
+          [pinnedID] as const,
+        );
+        const page = await context.newPage();
+        await page.goto(base);
+        await page.waitForSelector("[data-oc-session-row]", { timeout: 20_000 });
+        await page.waitForSelector("[data-oc-footer]", { timeout: 10_000 });
+        const contrast = async () =>
+          page.evaluate(() => {
+            const parse = (value: string) => {
+              const m = value.match(/rgba?\(([^)]+)\)/);
+              if (!m) return null;
+              const parts = m[1]!.split(",").map((x) => Number(x.trim()));
+              return { r: parts[0]!, g: parts[1]!, b: parts[2]!, a: parts[3] ?? 1 };
+            };
+            const lin = (c: number) => {
+              const s = c / 255;
+              return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+            };
+            const lum = (c: { r: number; g: number; b: number }) => 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+            const ratio = (fg: { r: number; g: number; b: number; a: number }, bg: { r: number; g: number; b: number }) => {
+              const composed = {
+                r: fg.r * fg.a + bg.r * (1 - fg.a),
+                g: fg.g * fg.a + bg.g * (1 - fg.a),
+                b: fg.b * fg.a + bg.b * (1 - fg.a),
+              };
+              const l1 = lum(composed);
+              const l2 = lum(bg);
+              return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+            };
+            const bg = parse(getComputedStyle(document.body).backgroundColor) ?? { r: 255, g: 255, b: 255, a: 1 };
+            const samples = [
+              ["folder", document.querySelector("[data-oc-session-folder]")],
+              ["time", document.querySelector("[data-oc-session-time]")],
+              ["footer", document.querySelector('[data-oc-footer-action="settings"]')],
+              ["active label", document.querySelector("[data-oc-section-active] > div")],
+            ] as const;
+            const out: Record<string, number> = {};
+            for (const [name, el] of samples) {
+              if (!el) continue;
+              const fg = parse(getComputedStyle(el).color);
+              if (!fg) continue;
+              out[name] = Math.round(ratio(fg, bg) * 100) / 100;
+            }
+            const pinnedLabel = document.querySelector("[data-oc-session-pins] span");
+            return {
+              out,
+              bodyBg: getComputedStyle(document.body).backgroundColor,
+              pinnedText: pinnedLabel?.textContent?.trim() ?? "",
+              pinnedTransform: pinnedLabel ? getComputedStyle(pinnedLabel).textTransform : "",
+            };
+          });
+        const sidebar = await contrast();
+        expect(sidebar.bodyBg, "light theme applied").toBe("rgb(255, 255, 255)");
+        for (const name of ["folder", "time", "footer", "active label"]) {
+          expect((sidebar.out[name] ?? 0) >= 4.5, `${name} contrast ${sidebar.out[name]} >= 4.5`).toBe(true);
+        }
+        expect(sidebar.pinnedText, "Pinned label present").toBe("Pinned");
+        expect(sidebar.pinnedTransform, "Pinned label not uppercase").toBe("none");
+
+        // Extension index/page secondary text in light mode.
+        await page.evaluate(() => {
+          const b = Array.from(document.querySelectorAll("[data-oc-sidebar] button")).find(
+            (x) => x.textContent?.trim() === "Settings",
+          ) as HTMLButtonElement | undefined;
+          b?.click();
+        });
+        await page.waitForSelector("[data-oc-ext-index]", { timeout: 15_000 });
+        const extContrast = await page.evaluate(() => {
+          const parse = (value: string) => {
+            const m = value.match(/rgba?\(([^)]+)\)/);
+            if (!m) return null;
+            const parts = m[1]!.split(",").map((x) => Number(x.trim()));
+            return { r: parts[0]!, g: parts[1]!, b: parts[2]!, a: parts[3] ?? 1 };
+          };
+          const lin = (c: number) => {
+            const s = c / 255;
+            return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+          };
+          const lum = (c: { r: number; g: number; b: number }) => 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+          const cardBg = { r: 245, g: 245, b: 245 };
+          const out: Record<string, number> = {};
+          for (const [name, sel] of [
+            ["ext desc", "[data-oc-ext-desc]"],
+            ["ext origin", "[data-oc-ext-origin]"],
+          ] as const) {
+            const el = document.querySelector(sel);
+            if (!el) continue;
+            const fg = parse(getComputedStyle(el).color);
+            if (!fg) continue;
+            const composed = {
+              r: fg.r * fg.a + cardBg.r * (1 - fg.a),
+              g: fg.g * fg.a + cardBg.g * (1 - fg.a),
+              b: fg.b * fg.a + cardBg.b * (1 - fg.a),
+            };
+            const l1 = lum(composed);
+            const l2 = lum(cardBg);
+            out[name] = Math.round(((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)) * 100) / 100;
+          }
+          return out;
+        });
+        for (const name of ["ext desc", "ext origin"]) {
+          expect((extContrast[name] ?? 0) >= 4.5, `${name} contrast ${extContrast[name]} >= 4.5`).toBe(true);
+        }
+        await context.close();
+      } finally {
+        await browser.close();
+      }
+    });
   }
 } finally {
   await h?.stop();

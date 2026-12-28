@@ -81,8 +81,8 @@ export function SessionPins({
       className="flex min-w-0 flex-col gap-0.5 border-b border-[var(--border-weak-base)] px-2 py-1.5"
     >
       <div className="mb-0.5 flex items-center gap-1">
-        <Pin className="size-3 shrink-0 text-[var(--text-weaker)]" />
-        <span className="min-w-0 flex-1 truncate text-[10px] font-medium uppercase tracking-wide text-[var(--text-weaker)]">
+        <Pin className="size-3 shrink-0 text-[var(--text-base)]" />
+        <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-[var(--text-base)]">
           {tabsEnabled ? "Pinned" : "Pinned · quick switch"}
         </span>
         {onPinCurrent && (
@@ -92,7 +92,7 @@ export function SessionPins({
             title="Pin the current session (Ctrl+F)"
             aria-label="Pin the current session"
             onClick={onPinCurrent}
-            className="shrink-0 cursor-pointer rounded-sm p-0.5 text-[var(--text-weaker)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+            className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-sm p-0.5 text-[var(--text-base)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10 max-md:p-0"
           >
             <Pin className="size-3" />
           </button>
@@ -103,7 +103,7 @@ export function SessionPins({
           title={tabsEnabled ? "Use pins instead of tabs" : "Use session tabs"}
           aria-label={tabsEnabled ? "Use pins instead of tabs" : "Use session tabs"}
           onClick={onToggleTabs}
-          className="shrink-0 cursor-pointer rounded-sm border border-[var(--border-weak-base)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--text-weaker)] transition-colors hover:text-[var(--text-strong)]"
+          className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-sm border border-[var(--border-weak-base)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--text-base)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10 max-md:min-w-10 max-md:px-2"
         >
           {tabsEnabled ? "pins" : "tabs"}
         </button>
@@ -119,17 +119,17 @@ export function SessionPins({
           data-oc-pin-status={pin.status}
           title={`${pin.slot}. ${pin.title}`}
           onClick={() => onSelectSlot(pin.slot)}
-          className={`group flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-xs transition-colors ${
+          className={`group flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10 ${
             isCurrent(pin.sessionID)
               ? "bg-[var(--surface-raised-base)] text-[var(--text-strong)]"
-              : "text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+              : "text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
           } ${
             pin.indicators.attention
               ? "ring-1 ring-[color-mix(in_oklch,var(--surface-warning-strong)_45%,transparent)]"
               : ""
           }`}
         >
-          <span className="w-3 shrink-0 text-center font-mono text-[10px] text-[var(--text-weaker)]" data-oc-pin-number>
+          <span className="w-3 shrink-0 text-center font-mono text-[10px] text-[var(--text-base)]" data-oc-pin-number>
             {pin.slot}
           </span>
           <span className="min-w-0 flex-1 truncate">{pin.title}</span>
@@ -142,7 +142,7 @@ export function SessionPins({
               e.stopPropagation();
               onUnpin(pin.sessionID);
             }}
-            className="invisible shrink-0 cursor-pointer rounded-sm p-0.5 text-[var(--text-weaker)] transition-colors hover:text-[var(--text-strong)] group-hover:visible"
+            className="invisible shrink-0 cursor-pointer rounded-sm p-0.5 text-[var(--text-base)] transition-colors hover:text-[var(--text-strong)] group-hover:visible"
           >
             <PinOff className="size-3" />
           </span>

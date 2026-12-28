@@ -15,7 +15,6 @@ mkdirSync(EVIDENCE, { recursive: true });
 
 const h = await start({
   artifactsDir: join(EVIDENCE, "screens-artifacts"),
-  extensions: [join(import.meta.dir, "fixtures/sidebar-header-ext")],
 });
 
 try {
@@ -203,6 +202,12 @@ try {
       shots.push(path);
       await context.close();
     }
+  }
+
+  // The extension fixture supplies the index/page detail target; install it
+  // only after the sidebar captures so its test buttons don't appear there.
+  await h.install(join(import.meta.dir, "fixtures/sidebar-header-ext"));
+  for (const mode of ["dark", "light"] as const) {
     // Extensions index + page
     {
       const context = await newContext(1200, 800, mode);

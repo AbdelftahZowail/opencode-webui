@@ -212,13 +212,31 @@ export function Sidebar() {
                 </span>
               </div>
               <NewSessionMenu collapsed workspace={newSessionWorkspace} />
-              <Button variant="ghost" size="icon" onClick={openSearch} title="Search sessions (Ctrl/Cmd+F)">
+              <Button
+                variant="ghost"
+                size="icon"
+                className="max-md:size-10"
+                onClick={openSearch}
+                title="Search sessions (Ctrl/Cmd+F)"
+              >
                 <Search />
               </Button>
-              <Button variant="ghost" size="icon" onClick={openSessionList} title="Session list">
+              <Button
+                variant="ghost"
+                size="icon"
+                className="max-md:size-10"
+                onClick={openSessionList}
+                title="Session list"
+              >
                 <List />
               </Button>
-              <Button variant="ghost" size="icon" onClick={toggleSidebar} title="Expand sidebar">
+              <Button
+                variant="ghost"
+                size="icon"
+                className="max-md:size-10"
+                onClick={toggleSidebar}
+                title="Expand sidebar"
+              >
                 <PanelLeftOpen />
               </Button>
               <Slot id="sidebar.header.actions" sessionID={current} />
@@ -235,18 +253,31 @@ export function Sidebar() {
                   <span className="truncate text-sm font-semibold text-foreground">OpenCode</span>
                 </div>
                 <div className="flex shrink-0 items-center gap-0.5">
-                  <Button variant="ghost" size="icon" onClick={openSearch} title="Search sessions (Ctrl/Cmd+F)">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="max-md:size-10"
+                    onClick={openSearch}
+                    title="Search sessions (Ctrl/Cmd+F)"
+                  >
                     <Search />
                   </Button>
                   <Button
                     variant="ghost"
                     size="icon"
+                    className="max-md:size-10"
                     onClick={openSessionList}
                     title="Session list — search, pin and switch"
                   >
                     <List />
                   </Button>
-                  <Button variant="ghost" size="icon" onClick={toggleSidebar} title="Collapse sidebar">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="max-md:size-10"
+                    onClick={toggleSidebar}
+                    title="Collapse sidebar"
+                  >
                     <PanelLeftClose />
                   </Button>
                 </div>
@@ -286,7 +317,7 @@ export function Sidebar() {
                     <button
                       type="button"
                       onClick={() => void loadMoreSessions()}
-                      className="w-full cursor-pointer rounded-md px-2.5 py-2 text-center text-xs text-[var(--text-weaker)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-weak)]"
+                      className="w-full cursor-pointer rounded-md px-2.5 py-2 text-center text-xs text-[var(--text-base)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10"
                     >
                       Load more sessions
                     </button>
@@ -294,7 +325,7 @@ export function Sidebar() {
                 )}
               </div>
             </ScrollArea>
-            <SidebarFooter onFiles={() => setFilesOpen(true)} />
+            <SidebarFooter compact={sidebarWidth < 270} onFiles={() => setFilesOpen(true)} />
           </>
         )}
 
@@ -303,24 +334,27 @@ export function Sidebar() {
             <button
               type="button"
               onClick={() => setFilesOpen(true)}
-              className="inline-flex cursor-pointer rounded-md p-1.5 text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-foreground"
+              className="inline-flex cursor-pointer items-center justify-center rounded-md p-1.5 text-[var(--text-base)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10 max-md:p-0"
               title="Files"
+              aria-label="Files"
             >
               <FolderTree className="size-4" />
             </button>
             <a
               href="/shelf"
               onClick={handleShelfNavClick}
-              className="inline-flex cursor-pointer rounded-md p-1.5 text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-foreground"
+              className="inline-flex cursor-pointer items-center justify-center rounded-md p-1.5 text-[var(--text-base)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10 max-md:p-0"
               title="File shelf"
+              aria-label="File shelf"
             >
               <Library className="size-4" />
             </a>
             <button
               type="button"
               onClick={() => openSettings()}
-              className="inline-flex cursor-pointer rounded-md p-1.5 text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-foreground"
+              className="inline-flex cursor-pointer items-center justify-center rounded-md p-1.5 text-[var(--text-base)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10 max-md:p-0"
               title="Settings"
+              aria-label="Settings"
             >
               <SettingsIcon className="size-4" />
             </button>
@@ -357,43 +391,51 @@ export function Sidebar() {
   );
 }
 
-function SidebarFooter({ onFiles }: { onFiles: () => void }) {
+function SidebarFooter({ compact, onFiles }: { compact: boolean; onFiles: () => void }) {
+  const itemCls = compact
+    ? "inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10"
+    : "inline-flex min-w-0 shrink-0 cursor-pointer items-center gap-1 rounded-md px-1 py-1 text-[11px] text-[var(--text-base)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10 max-md:min-w-10 max-md:justify-center max-md:px-1";
   return (
     <div
       data-oc-footer
-      className="flex min-w-0 items-center justify-between gap-2 border-t border-border px-3 py-2 text-xs text-[var(--text-weak)]"
+      className="flex min-w-0 items-center justify-between gap-1.5 border-t border-border px-2.5 py-2 text-xs text-[var(--text-base)]"
     >
-      <div className="flex min-w-0 items-center gap-3">
+      <div className="flex min-w-0 items-center gap-1">
         <button
           type="button"
           onClick={() => openSettings()}
           data-oc-footer-action="settings"
-          className="inline-flex cursor-pointer items-center gap-1.5 hover:text-foreground"
+          title="Settings"
+          aria-label="Settings"
+          className={itemCls}
         >
-          <SettingsIcon className="size-3" />
-          Settings
+          <SettingsIcon className="size-3.5 shrink-0" />
+          {!compact && <span>Settings</span>}
         </button>
         <button
           type="button"
           onClick={onFiles}
           data-oc-footer-action="files"
-          className="inline-flex cursor-pointer items-center gap-1.5 hover:text-foreground"
+          title="Files"
+          aria-label="Files"
+          className={itemCls}
         >
-          <FolderTree className="size-3" />
-          Files
+          <FolderTree className="size-3.5 shrink-0" />
+          {!compact && <span>Files</span>}
         </button>
         <a
           href="/shelf"
           onClick={handleShelfNavClick}
           data-oc-footer-action="shelf"
           title="File shelf — browse shared files"
-          className="inline-flex cursor-pointer items-center gap-1.5 hover:text-foreground"
+          aria-label="Shelf"
+          className={itemCls}
         >
-          <Library className="size-3" />
-          Shelf
+          <Library className="size-3.5 shrink-0" />
+          {!compact && <span>Shelf</span>}
         </a>
       </div>
-      <SidebarMoreMenu />
+      <SidebarMoreMenu compact={compact} />
     </div>
   );
 }

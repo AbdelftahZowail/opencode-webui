@@ -164,7 +164,7 @@ export function SettingsDialog() {
         <DialogPrimitive.Content data-slot="dialog-content" className={contentCls}>
           <DialogHeader className="pr-8">
             <DialogTitle>Settings</DialogTitle>
-            <p className="text-xs text-[var(--text-weaker)]">
+            <p className="text-xs text-[var(--text-base)]">
               Extensions · plugins · notifications · security · about · appearance · shell{phone ? " · app" : ""}
             </p>
           </DialogHeader>
@@ -344,7 +344,7 @@ function DeclaredSettingsFields({ id, rawSchema }: { id: string; rawSchema: unkn
           <div className="min-w-0">
             <div className="text-[12px] text-[var(--text-strong)]">{field.title}</div>
             {field.description && (
-              <p className="mt-0.5 text-[11px] text-[var(--text-weaker)]">{field.description}</p>
+              <p className="mt-0.5 text-[11px] text-[var(--text-base)]">{field.description}</p>
             )}
           </div>
           <div className="shrink-0">
@@ -375,12 +375,12 @@ function ExtensionContract({ info }: { info: RuntimeExtensionInfo }) {
   if (requires?.slots?.length) bits.push(`slots: ${requires.slots.join(", ")}`);
   if (requires?.services?.length) bits.push(`services: ${requires.services.join(", ")}`);
   if (bits.length === 0 && diagnostics.length === 0) {
-    return <p className="text-[11px] text-[var(--text-weaker)]">No declared requirements.</p>;
+    return <p className="text-[11px] text-[var(--text-base)]">No declared requirements.</p>;
   }
   return (
     <div className="space-y-1">
       {bits.length > 0 && (
-        <p className="font-mono text-[10px] text-[var(--text-weaker)]">requires {bits.join(" · ")}</p>
+        <p className="font-mono text-[10px] text-[var(--text-base)]">requires {bits.join(" · ")}</p>
       )}
       {diagnostics.map((d, i) => (
         <p key={i} className="text-[11px] text-[var(--surface-warning-strong)]">
@@ -514,7 +514,7 @@ function ExtensionsSection({ openExtensionID }: { openExtensionID?: string | nul
             note="one folder per extension — switch to pause, delete to uninstall"
           />
           {runtime === null ? (
-            <p className="py-3 text-center text-xs text-[var(--text-weaker)]">Loading…</p>
+            <p className="py-3 text-center text-xs text-[var(--text-base)]">Loading…</p>
           ) : items.length === 0 ? (
             <Empty>No extensions installed.</Empty>
           ) : (
@@ -545,7 +545,7 @@ function ExtensionsSection({ openExtensionID }: { openExtensionID?: string | nul
                           {(item.origin || item.source) && (
                             <span
                               data-oc-ext-origin
-                              className="shrink-0 font-mono text-[10px] text-[var(--text-weaker)]"
+                              className="shrink-0 font-mono text-[10px] text-[var(--text-base)]"
                             >
                               {item.origin ?? item.source}
                             </span>
@@ -561,14 +561,14 @@ function ExtensionsSection({ openExtensionID }: { openExtensionID?: string | nul
                         </span>
                         <span
                           data-oc-ext-desc
-                          className="mt-0.5 block truncate text-[11px] text-[var(--text-weaker)]"
+                          className="mt-0.5 block truncate text-[11px] text-[var(--text-base)]"
                         >
                           {item.description ?? item.id}
                         </span>
                       </span>
                       <ChevronRight
                         data-oc-ext-chevron
-                        className="size-4 shrink-0 text-[var(--text-weaker)]"
+                        className="size-4 shrink-0 text-[var(--text-base)]"
                       />
                     </button>
                     <div className="flex shrink-0 items-center gap-1.5">
@@ -645,7 +645,7 @@ function ExtensionDetail({
       </button>
 
       {loading && !item ? (
-        <p className="py-6 text-center text-xs text-[var(--text-weaker)]">Loading…</p>
+        <p className="py-6 text-center text-xs text-[var(--text-base)]">Loading…</p>
       ) : !item ? (
         <div className="space-y-2">
           <p className="text-xs text-[var(--text-weak)]">Extension “{id}” is not installed.</p>
@@ -667,9 +667,9 @@ function ExtensionDetail({
                   <span data-oc-ext-name className="truncate text-[14px] font-medium text-[var(--text-strong)]">
                     {item.name ?? item.id}
                   </span>
-                  <span className="truncate font-mono text-[10px] text-[var(--text-weaker)]">{item.id}</span>
+                  <span className="truncate font-mono text-[10px] text-[var(--text-base)]">{item.id}</span>
                   {(item.origin || item.source) && (
-                    <span data-oc-ext-origin className="font-mono text-[10px] text-[var(--text-weaker)]">
+                    <span data-oc-ext-origin className="font-mono text-[10px] text-[var(--text-base)]">
                       {item.origin ?? item.source}
                     </span>
                   )}
@@ -683,7 +683,7 @@ function ExtensionDetail({
                   )}
                 </div>
                 {item.description && (
-                  <p data-oc-ext-desc className="mt-1 text-[12px] text-[var(--text-weak)]">
+                  <p data-oc-ext-desc className="mt-1 text-[12px] text-[var(--text-base)]">
                     {item.description}
                   </p>
                 )}
@@ -715,16 +715,16 @@ function ExtensionDetail({
               </div>
             )}
             <div className="flex flex-wrap gap-1.5 pt-1">
-              <span className="rounded-sm border border-[var(--border-weak-base)] px-1.5 py-px font-mono text-[10px] text-[var(--text-weaker)]">
+              <span className="rounded-sm border border-[var(--border-weak-base)] px-1.5 py-px font-mono text-[10px] text-[var(--text-base)]">
                 {item.url ? "browser bundle" : "no browser bundle"}
               </span>
               {item.domUrl && (
-                <span className="rounded-sm border border-[var(--border-weak-base)] px-1.5 py-px font-mono text-[10px] text-[var(--text-weaker)]">
+                <span className="rounded-sm border border-[var(--border-weak-base)] px-1.5 py-px font-mono text-[10px] text-[var(--text-base)]">
                   DOM layer
                 </span>
               )}
               {Array.isArray(item.capabilities) && item.capabilities.length > 0 && (
-                <span className="rounded-sm border border-[var(--border-weak-base)] px-1.5 py-px font-mono text-[10px] text-[var(--text-weaker)]">
+                <span className="rounded-sm border border-[var(--border-weak-base)] px-1.5 py-px font-mono text-[10px] text-[var(--text-base)]">
                   {item.capabilities.filter((c): c is string => typeof c === "string").join(" · ")}
                 </span>
               )}
@@ -743,7 +743,7 @@ function ExtensionDetail({
                         {section.item.title}
                       </h5>
                       {section.item.description && (
-                        <p className="mt-0.5 text-[11px] text-[var(--text-weaker)]">
+                        <p className="mt-0.5 text-[11px] text-[var(--text-base)]">
                           {section.item.description}
                         </p>
                       )}
@@ -753,7 +753,7 @@ function ExtensionDetail({
                 ))}
               </>
             ) : (
-              <p data-oc-ext-no-settings className="text-[11px] text-[var(--text-weaker)]">
+              <p data-oc-ext-no-settings className="text-[11px] text-[var(--text-base)]">
                 No settings for this extension.
               </p>
             )}

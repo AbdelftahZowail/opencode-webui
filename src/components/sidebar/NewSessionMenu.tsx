@@ -44,7 +44,7 @@ export function NewSessionMenu({
 
   if (collapsed) {
     return (
-      <Button asChild variant="default" size="icon">
+      <Button asChild variant="default" size="icon" className="max-md:size-10">
         <a
           href={newSessionHref(workspace)}
           aria-label="New session"
@@ -64,7 +64,7 @@ export function NewSessionMenu({
 
   return (
     <div className="flex shrink-0 items-center gap-0.5" data-oc-new-session-menu>
-      <Button asChild variant="default" size="sm">
+      <Button asChild variant="default" size="sm" className="max-md:h-10 max-md:px-3">
         <a
           href={newSessionHref(workspace)}
           aria-label="New session"
@@ -84,11 +84,12 @@ export function NewSessionMenu({
           <Button
             variant="outline"
             size="icon-sm"
+            className="max-md:size-10"
             data-oc-new-session-workspace-trigger
             aria-label="Choose workspace for new session"
             title={currentDirectory ? `New session in ${currentDirectory}` : "Choose workspace for new session"}
           >
-            <ChevronDown className="size-3.5" />
+            <ChevronDown className="size-3.5 max-md:size-4" />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent side="bottom" align="start" className="w-64">

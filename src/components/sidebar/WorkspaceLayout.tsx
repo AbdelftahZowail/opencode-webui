@@ -137,11 +137,11 @@ export function WorkspaceSessions() {
               onClick={() => (isPending ? toggleWorkspace(group.name) : selectPendingWorkspace(directory ?? undefined))}
               aria-pressed={isPending}
               title={isPending ? "Collapse / expand workspace" : "New session here"}
-              className={`mb-1 flex min-w-0 cursor-pointer select-none items-center gap-2 border-b px-2 py-1.5 text-[11px] font-medium uppercase tracking-wide transition-colors ${
+              className={`mb-1 flex min-w-0 cursor-pointer select-none items-center gap-2 border-b px-2 py-1.5 text-[11px] font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50 ${
                 isPending ? "ring-1 ring-inset ring-[var(--border-selected)] bg-[var(--surface-raised-base)]" : ""
               } ${isPending ? "" : "border-[var(--border-weak-base)]"}`}
             >
-              <span className={`min-w-0 truncate ${isPending ? "text-[var(--text-weak)]" : "text-[var(--text-weaker)]"}`}>
+              <span className="min-w-0 truncate text-[var(--text-base)]">
                 {group.name}
               </span>
               <button
@@ -153,17 +153,17 @@ export function WorkspaceSessions() {
                   toggleWorkspace(group.name);
                 }}
                 title={isCollapsed ? "Expand workspace" : "Collapse workspace"}
-                className="ml-auto inline-flex shrink-0 cursor-pointer items-center justify-center rounded-sm p-0.5 hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-weak)]"
+                className="ml-auto inline-flex shrink-0 cursor-pointer items-center justify-center rounded-sm p-0.5 outline-none hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10 max-md:p-0"
               >
                 <ChevronDown
-                  className={`size-3 shrink-0 text-[var(--text-weaker)] transition-transform ${
+                  className={`size-3 shrink-0 text-[var(--text-base)] transition-transform ${
                     isCollapsed ? "-rotate-90" : ""
                   }`}
                 />
               </button>
               {isPending && (
                 <span
-                  className="shrink-0 cursor-pointer text-[var(--text-weaker)] hover:text-foreground"
+                  className="shrink-0 cursor-pointer text-[var(--text-base)] hover:text-foreground"
                   title="New session here"
                   onClick={(event) => {
                     event.stopPropagation();
@@ -173,7 +173,7 @@ export function WorkspaceSessions() {
                   <Plus className="size-3.5" />
                 </span>
               )}
-              <span className="shrink-0 font-mono text-[10px] text-[var(--text-weaker)]">{group.list.length}</span>
+              <span className="shrink-0 font-mono text-[10px] text-[var(--text-base)]">{group.list.length}</span>
             </div>
             {prefixRows.map(renderRow)}
             {keptRows.map(renderRow)}
@@ -186,7 +186,7 @@ export function WorkspaceSessions() {
                     [group.name]: (prev[group.name] ?? 0) + SECTION_STEP,
                   }))
                 }
-                className="mt-1 w-full cursor-pointer rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--text-weaker)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-weak)]"
+                className="mt-1 w-full cursor-pointer rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--text-base)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10"
               >
                 Show {Math.min(SECTION_STEP, moreCount)} more…
               </button>
@@ -195,7 +195,7 @@ export function WorkspaceSessions() {
               <button
                 type="button"
                 onClick={() => setExtraShown((prev) => ({ ...prev, [group.name]: 0 }))}
-                className="mt-1 w-full cursor-pointer rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--text-weaker)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-weak)]"
+                className="mt-1 w-full cursor-pointer rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--text-base)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10"
               >
                 Show less
               </button>
@@ -237,10 +237,10 @@ function CollapsedSessionLink({
       }}
       onMouseEnter={() => prefetchSession(id)}
       onFocus={() => prefetchSession(id)}
-      className={`relative inline-flex size-8 items-center justify-center rounded-md text-xs font-medium transition-colors ${
+      className={`relative inline-flex size-8 items-center justify-center rounded-md text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10 ${
         selected
           ? "bg-[var(--surface-raised-base)] text-foreground"
-          : "text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-foreground"
+          : "text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-foreground"
       }`}
     >
       {(title.trim()[0] ?? "S").toUpperCase()}
@@ -270,7 +270,7 @@ export function CollapsedWorkspaceRail({ onExpand }: { onExpand: () => void }) {
             type="button"
             onClick={onExpand}
             title={`${group.name} (${group.list.length} sessions)`}
-            className="inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-foreground"
+            className="inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] outline-none hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10"
           >
             <FolderTree className="size-4" />
           </button>
@@ -290,7 +290,7 @@ export function CollapsedWorkspaceRail({ onExpand }: { onExpand: () => void }) {
               type="button"
               onClick={onExpand}
               title={`Open workspace to see ${group.list.length - SECTION_LIMIT} more sessions`}
-              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-[10px] text-[var(--text-weaker)] hover:bg-[var(--surface-base-hover)] hover:text-foreground"
+              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-[10px] text-[var(--text-base)] outline-none hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10"
             >
               +{group.list.length - SECTION_LIMIT}
             </button>

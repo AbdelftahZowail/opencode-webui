@@ -17,7 +17,7 @@ if (api && typeof api.register === "function") {
         "data-oc-ext-header": label,
         title: `Extension action ${label}`,
         className:
-          "inline-flex size-8 shrink-0 items-center justify-center rounded-md text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-foreground",
+          "inline-flex size-8 shrink-0 items-center justify-center rounded-md text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10",
       },
       label,
     );

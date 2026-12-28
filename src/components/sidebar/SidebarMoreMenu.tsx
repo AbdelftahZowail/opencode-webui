@@ -63,13 +63,13 @@ function WebUIVersion() {
     .filter(Boolean)
     .join(" · ");
   return (
-    <span className="font-mono text-[10px] text-[var(--text-weaker)]" title={title}>
+    <span className="font-mono text-[10px] text-[var(--text-weak)]" title={title}>
       {label}
     </span>
   );
 }
 
-export function SidebarMoreMenu({ collapsed = false }: { collapsed?: boolean }) {
+export function SidebarMoreMenu({ collapsed = false, compact = false }: { collapsed?: boolean; compact?: boolean }) {
   const [, setRegistryVersion] = useState(0);
   const updateAvailable = useStore(
     (s) => s.updateCheck?.updateAvailable === true || s.updateNotice?.state === "available",
@@ -82,6 +82,11 @@ export function SidebarMoreMenu({ collapsed = false }: { collapsed?: boolean }) 
     window.dispatchEvent(new Event(EXT_NAVIGATE_EVENT));
   };
 
+  const iconOnly = collapsed || compact;
+  const triggerCls = iconOnly
+    ? "relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10"
+    : "relative inline-flex min-w-0 shrink-0 cursor-pointer items-center gap-1 rounded-md px-1 py-1 text-[11px] text-[var(--text-base)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10 max-md:min-w-10 max-md:justify-center max-md:px-1";
+
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -90,14 +95,10 @@ export function SidebarMoreMenu({ collapsed = false }: { collapsed?: boolean }) 
           data-oc-footer-more
           aria-label="More sidebar actions"
           title="More"
-          className={
-            collapsed
-              ? "relative inline-flex size-8 cursor-pointer items-center justify-center rounded-md text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-foreground"
-              : "relative inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-xs text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-foreground"
-          }
+          className={triggerCls}
         >
-          <MoreHorizontal className="size-4" />
-          {!collapsed && <span>More</span>}
+          <MoreHorizontal className="size-4 shrink-0" />
+          {!iconOnly && <span>More</span>}
           {updateAvailable && (
             <span
               data-oc-footer-update-dot
