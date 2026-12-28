@@ -23,9 +23,7 @@ import {
   createContext,
   memo,
   useContext,
-  useEffect,
   useMemo,
-  useState,
   type ComponentPropsWithoutRef,
   type ReactNode,
 } from "react";
@@ -44,9 +42,9 @@ import "./LatexBlock";
 import { BlockBoundary } from "./BlockBoundary";
 import { getLiveFence, getFencedBlock, getCodeBlockInfo } from "./fence";
 import { resolveCodeBlockRenderer } from "../../lib/markdown/codeBlockRenderers";
-import { subscribeRegistry } from "../../extensions/registry";
 import { FenceClosedContext } from "../../lib/markdown/fenceStream";
 import { useMarkdownRendering } from "./controls";
+import { extMemo, useExtensionVersion } from "./extVersion";
 
 /**
  * Allow image data URIs through react-markdown's sanitizer (the engine and
@@ -134,7 +132,7 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
   // A code-block renderer can register/swap at runtime (extension hot-load),
   // so the render context carries the registry version; PreOrPreview re-reads
   // it without changing component identity (stable types keep DOM mounted).
-  const registryVersion = useRegistryVersion();
+  const registryVersion = useExtensionVersion();
   const renderContext = useMemo(
     () => ({ text, renderingEnabled: enabled, registryVersion }),
     [text, enabled, registryVersion],
@@ -174,17 +172,6 @@ const MarkdownRenderContext = createContext<MarkdownRenderValue>({
 
 type Components = NonNullable<React.ComponentProps<typeof ReactMarkdown>["components"]>;
 
-/**
- * Freshness for late/hot-swapped extension registrations — the repo idiom
- * (a local counter bumped by the registry's subscribe; the registry has no
- * exported version snapshot to read via useSyncExternalStore).
- */
-function useRegistryVersion(): number {
-  const [version, setVersion] = useState(0);
-  useEffect(() => subscribeRegistry(() => setVersion((v) => v + 1)), []);
-  return version;
-}
-
 const COMPONENTS: Components = {
   table: Table,
   th: Th,
@@ -205,25 +192,47 @@ const COMPONENTS: Components = {
  * unclaimed falls back to the syntax-highlighted `<CodeBlock>`. The plain
  * styled `<pre>` remains the fallback for anything that is not a fence.
  */
+interface PreAnalysis {
+  live: ReturnType<typeof getLiveFence>;
+  block: ReturnType<typeof getCodeBlockInfo>;
+  fenced: ReturnType<typeof getFencedBlock>;
+}
+
+// Fence analysis is pure per parsed `pre` node; cached trees reuse the same
+// node object across mounts, so one WeakMap lookup replaces re-scanning the
+// raw source for every fence on every row mount.
+const preAnalysisCache = new WeakMap<object, PreAnalysis>();
+
+function analyzePre(node: unknown, text: string, offset: number | undefined): PreAnalysis {
+  if (node && typeof node === "object") {
+    const hit = preAnalysisCache.get(node);
+    if (hit) return hit;
+    const value: PreAnalysis = {
+      live: getLiveFence(text, offset),
+      block: getCodeBlockInfo(node),
+      fenced: getFencedBlock(text, offset),
+    };
+    preAnalysisCache.set(node, value);
+    return value;
+  }
+  return {
+    live: getLiveFence(text, offset),
+    block: getCodeBlockInfo(node),
+    fenced: getFencedBlock(text, offset),
+  };
+}
+
 function PreOrPreview({
   node,
   children,
   ...rest
 }: ComponentPropsWithoutRef<"pre"> & { node?: unknown }) {
-  const { text, renderingEnabled, registryVersion } = useContext(MarkdownRenderContext);
+  const { text, renderingEnabled } = useContext(MarkdownRenderContext);
   const offset = (node as { position?: { start?: { offset?: number } } } | undefined)?.position?.start?.offset;
-  const { live, block, fenced } = useMemo(
-    () => ({
-      live: getLiveFence(text, offset),
-      block: getCodeBlockInfo(node),
-      fenced: getFencedBlock(text, offset),
-    }),
-    [text, offset, node],
-  );
-  const renderer = useMemo(
-    () => (block ? resolveCodeBlockRenderer(block.lang) : null),
-    [block, registryVersion],
-  );
+  const { live, block, fenced } = analyzePre(node, text, offset);
+  const renderer = block
+    ? extMemo(`codeBlock:${block.lang}`, () => resolveCodeBlockRenderer(block.lang))
+    : null;
   if (live) {
     // A live tilde fence: the browser handles the tilde convention. When the
     // user has paused previews, show the source with a clear "paused" frame
