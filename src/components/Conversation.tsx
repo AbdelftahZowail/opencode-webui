@@ -1160,7 +1160,7 @@ function TranscriptScroller({
         descriptor()!.set!.call(this, value);
         const after = descriptor()!.get!.call(this) as number;
         if (!suppressScrollSyncRef.current && Math.abs(after - before) > 1) {
-          this.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: false }));
+          this.dispatchEvent(new Event("touchmove", { bubbles: true, cancelable: false }));
           adjustWindowRef.current();
         }
       },
@@ -1181,6 +1181,9 @@ function TranscriptScroller({
       const m = layoutModel(list, sessionRef.current, widthRef.current);
       modelRef.current = m;
       const vp = getViewport();
+      // Revealing a far row mutates the content; detach follow-bottom first so
+      // the scroller cannot yank the viewport back to the end before the jump.
+      vp?.dispatchEvent(new Event("touchmove", { bubbles: true, cancelable: false }));
       const clientH = vp?.clientHeight || viewportHRef.current;
       // Include the target, enough rows below to fill the viewport when the
       // target is aligned to the top, and a small buffer on both sides.
@@ -1205,6 +1208,20 @@ function TranscriptScroller({
         if (accW + w > budget) break;
         e++;
         accW += w;
+      }
+      // Move to the target's estimated offset in the same turn so a scroll
+      // event at the old position cannot pull the window back before the
+      // caller's next-frame exact alignment runs.
+      if (vp) {
+        const top = Math.max(0, Math.round(padTopRef.current + m.prefix[idx]!));
+        if (Math.abs(vp.scrollTop - top) > 1) {
+          suppressScrollSyncRef.current = true;
+          try {
+            vp.scrollTop = top;
+          } finally {
+            suppressScrollSyncRef.current = false;
+          }
+        }
       }
       requestWin(() => ({ start: s, end: e }));
     },
