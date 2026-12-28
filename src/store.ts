@@ -3057,6 +3057,20 @@ export function handleEvent(event: V2Event) {
           delivery: ev.delivery,
         });
       }
+      // A new user message is new activity: bump the session's updated time
+      // locally so the list (and Active ordering) lifts it to the top right
+      // away, instead of waiting for the 10s sweep or the run-end refresh.
+      if (ev.sessionID && !isDraftSession(ev.sessionID)) {
+        const at = typeof event.created === "number" ? event.created : Date.now();
+        const idx = state.sessions.findIndex((s) => s.id === ev.sessionID && s.time.updated < at);
+        if (idx !== -1) {
+          const sessions = state.sessions.map((s, i) =>
+            i === idx ? { ...s, time: { ...s.time, updated: at } } : s,
+          );
+          sessions.sort((a, b) => b.time.updated - a.time.updated);
+          setState({ sessions });
+        }
+      }
       if (forPane(data.sessionID)) {
         log("run", `queued ${data.sessionID}`);
         setState({ queued: { ...state.queued, [data.sessionID]: true } });

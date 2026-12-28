@@ -16,7 +16,39 @@ const EVIDENCE = "/tmp/opencode/evidence/sidebar";
 mkdirSync(EVIDENCE, { recursive: true });
 
 const rep = new Reporter();
+async function launchChromium(
+  executablePath: string | undefined,
+  timeout = 20_000,
+): Promise<import("playwright-core").Browser> {
+  const { chromium } = await import("playwright-core");
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      return await chromium.launch({
+        headless: true,
+        timeout,
+        args: ["--no-sandbox", "--disable-dev-shm-usage"],
+        ...(executablePath ? { executablePath } : {}),
+      });
+    } catch (err) {
+      lastError = err;
+      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+    }
+  }
+  throw lastError;
+}
+
 let h: TestkitHandle | null = null;
+let sharedBrowser: import("playwright-core").Browser | null = null;
+async function getSharedBrowser(): Promise<import("playwright-core").Browser> {
+  if (!sharedBrowser) sharedBrowser = await launchChromium(h?.browser.executablePath, 20_000);
+  return sharedBrowser;
+}
+async function closeSharedBrowser(): Promise<void> {
+  const browser = sharedBrowser;
+  sharedBrowser = null;
+  if (browser) await browser.close().catch(() => undefined);
+}
 
 try {
   const streamText = "streaming output line ".repeat(120);
@@ -500,14 +532,9 @@ try {
 
     // --- task 6: header buttons stay visible at narrow widths ----------------
     await rep.check("narrow sidebar headers fit every button with and without extension actions", async () => {
-      const { chromium } = await import("playwright-core");
       const base = h!.ui.appUrl;
       if (!base) throw new Error("app URL unavailable");
-      const browser = await chromium.launch({
-        headless: true,
-        args: ["--no-sandbox", "--disable-dev-shm-usage"],
-        ...(h!.browser.executablePath ? { executablePath: h!.browser.executablePath } : {}),
-      });
+      const browser = await getSharedBrowser();
       const measure = async (page: import("playwright-core").Page) =>
         page.evaluate(() => {
           const aside = document.querySelector("[data-oc-sidebar]") as HTMLElement;
@@ -562,7 +589,7 @@ try {
           expect(JSON.stringify(withoutExt.bad), `${label} without extension actions`).toBe("[]");
         }
       };
-      try {
+      {
         for (const target of [240, 260, 288]) {
           const context = await browser.newContext({ viewport: { width: 1000, height: 900 } });
           const page = await context.newPage();
@@ -617,8 +644,6 @@ try {
           await checkHeader(page, `phone drawer ${vw}px`);
           await context.close();
         }
-      } finally {
-        await browser.close();
       }
     });
 
@@ -1094,7 +1119,6 @@ try {
 
     // --- review item 3: update dot + machine badge target --------------------
     await rep.check("More update dot appears for an available update; machine badge renders only when registered", async () => {
-      const { chromium } = await import("playwright-core");
       const base = h!.ui.appUrl;
       if (!base) throw new Error("app URL unavailable");
       const machineSession = await h!.client.createSession({
@@ -1102,12 +1126,8 @@ try {
         location: { directory: dir },
       });
       const machineID = machineSession.id as string;
-      const browser = await chromium.launch({
-        headless: true,
-        args: ["--no-sandbox", "--disable-dev-shm-usage"],
-        ...(h!.browser.executablePath ? { executablePath: h!.browser.executablePath } : {}),
-      });
-      try {
+      const browser = await getSharedBrowser();
+      {
         const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
         let updateCheckCalled = false;
         await context.route(/\/api\/webui\/update\/check$/, async (route) => {
@@ -1171,22 +1191,15 @@ try {
         await quietPage.waitForSelector('[role="menu"]', { timeout: 10_000 });
         expect(await quietPage.locator("[data-oc-more-update]").count(), "no update menu item when current").toBe(0);
         await quietContext.close();
-      } finally {
-        await browser.close();
       }
     });
 
     // --- review item 4: screenshot review fixes ------------------------------
     await rep.check("phone sidebar targets are at least 40px and narrow footer fits without overlap", async () => {
-      const { chromium } = await import("playwright-core");
       const base = h!.ui.appUrl;
       if (!base) throw new Error("app URL unavailable");
-      const browser = await chromium.launch({
-        headless: true,
-        args: ["--no-sandbox", "--disable-dev-shm-usage"],
-        ...(h!.browser.executablePath ? { executablePath: h!.browser.executablePath } : {}),
-      });
-      try {
+      const browser = await getSharedBrowser();
+      {
         // Phone drawer at 390: every visible interactive control in the sidebar
         // must offer a >= 40x40 touch target.
         {
@@ -1301,21 +1314,14 @@ try {
           expect(JSON.stringify(footer.unlabeled), "compact footer items labelled").toBe("[]");
             await context.close();
         }
-      } finally {
-        await browser.close();
       }
     });
 
     await rep.check("light-mode secondary text meets contrast and Pinned label is sentence case", async () => {
-      const { chromium } = await import("playwright-core");
       const base = h!.ui.appUrl;
       if (!base) throw new Error("app URL unavailable");
-      const browser = await chromium.launch({
-        headless: true,
-        args: ["--no-sandbox", "--disable-dev-shm-usage"],
-        ...(h!.browser.executablePath ? { executablePath: h!.browser.executablePath } : {}),
-      });
-      try {
+      const browser = await getSharedBrowser();
+      {
         const sessionListRes = await fetch(`${h!.proxy.url}/api/session`);
         const sessionListJson = (await sessionListRes.json()) as { data?: { id?: string }[] };
         const pinnedID = sessionListJson.data?.find((s) => typeof s.id === "string")?.id ?? "";
@@ -1438,12 +1444,113 @@ try {
           expect((extContrast[name] ?? 0) >= 4.5, `${name} contrast ${extContrast[name]} >= 4.5`).toBe(true);
         }
         await context.close();
+      }
+    });
+
+    // --- review item 5: real-run Active order --------------------------------
+    await rep.check("Active order stays stable while agents stream and survives reload + second browser", async () => {
+      const base = h!.ui.appUrl;
+      if (!base) throw new Error("app URL unavailable");
+      const browser = await getSharedBrowser();
+      const runDir = join(h!.paths.root, `run-order-${Date.now().toString(36)}`);
+      mkdirSync(runDir, { recursive: true });
+      const a = await h!.client.createSession({ title: "Run order A", location: { directory: runDir } });
+      const aID = a.id as string;
+      await new Promise((r) => setTimeout(r, 30));
+      const b = await h!.client.createSession({ title: "Run order B", location: { directory: runDir } });
+      const bID = b.id as string;
+      const sidebarIds = (page: import("playwright-core").Page) =>
+        page.evaluate<string[]>(
+          `Array.from(document.querySelectorAll('[data-oc-session-row][data-oc-session-depth="0"]')).map((el) => el.getAttribute('data-oc-session-id') || '')`,
+        );
+      const same = (got: string[], want: string[]) => JSON.stringify(got) === JSON.stringify(want);
+      try {
+        const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+        const page = await context.newPage();
+        await page.goto(base);
+        await page.waitForSelector(`[data-oc-session-row][data-oc-session-id="${bID}"]`, { timeout: 20_000 });
+        await page.waitForSelector(`[data-oc-session-row][data-oc-session-id="${aID}"]`, { timeout: 10_000 });
+        const fresh = await sidebarIds(page);
+        expect(fresh.indexOf(bID) >= 0 && fresh.indexOf(bID) < fresh.indexOf(aID), "newer session B above A").toBe(true);
+
+        // A new user message brings A to the top while its agent streams.
+        await h!.client.prompt(aID, "real run on A");
+        await page.waitForSelector(
+          `[data-oc-session-row][data-oc-session-id="${aID}"] [data-oc-session-run-state="running"]`,
+          { timeout: 20_000 },
+        );
+        await page.waitForFunction(
+          (id) =>
+            (document.querySelector('[data-oc-session-row][data-oc-session-depth="0"]'))?.getAttribute("data-oc-session-id") === id,
+          aID,
+          { timeout: 10_000 },
+        );
+        const aTop = await sidebarIds(page);
+        expect(aTop[0], "A at top after new user message").toBe(aID);
+        const aSamples: string[][] = [];
+        for (let i = 0; i < 6; i++) {
+          await page.waitForTimeout(300);
+          aSamples.push(await sidebarIds(page));
+        }
+        expect(aSamples.every((sample) => same(sample, aTop)), "full Active order stable while A streams").toBe(true);
+        expect(
+          await page.locator(`[data-oc-session-row][data-oc-session-id="${aID}"] [data-oc-session-run-state="running"]`).count(),
+          "A still streaming",
+        ).toBe(1);
+
+        // A new user message on B lifts B above A while A still streams.
+        await h!.client.prompt(bID, "real run on B");
+        await page.waitForSelector(
+          `[data-oc-session-row][data-oc-session-id="${bID}"] [data-oc-session-run-state="running"]`,
+          { timeout: 20_000 },
+        );
+        await page.waitForFunction(
+          (id) =>
+            (document.querySelector('[data-oc-session-row][data-oc-session-depth="0"]'))?.getAttribute("data-oc-session-id") === id,
+          bID,
+          { timeout: 10_000 },
+        );
+        const bothTop = await sidebarIds(page);
+        expect(bothTop[0], "B at top after new user message").toBe(bID);
+        expect(bothTop.indexOf(bID) < bothTop.indexOf(aID), "B above A").toBe(true);
+        const bothSamples: string[][] = [];
+        for (let i = 0; i < 5; i++) {
+          await page.waitForTimeout(300);
+          bothSamples.push(await sidebarIds(page));
+        }
+        expect(bothSamples.every((sample) => same(sample, bothTop)), "full Active order stable while both stream").toBe(true);
+        expect(
+          await page.locator(`[data-oc-session-row][data-oc-session-id="${bID}"] [data-oc-session-run-state="running"]`).count(),
+          "B still streaming",
+        ).toBe(1);
+
+        // Reload: the same order comes back from the server list.
+        await page.reload();
+        await page.waitForSelector(`[data-oc-session-row][data-oc-session-id="${bID}"]`, { timeout: 20_000 });
+        await page.waitForSelector(`[data-oc-session-row][data-oc-session-id="${aID}"]`, { timeout: 10_000 });
+        await page.waitForTimeout(300);
+        const reloaded = await sidebarIds(page);
+        expect(JSON.stringify(reloaded), "same Active order after reload").toBe(JSON.stringify(bothTop));
+
+        // A second browser sees the same order.
+        const context2 = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+        const page2 = await context2.newPage();
+        await page2.goto(base);
+        await page2.waitForSelector(`[data-oc-session-row][data-oc-session-id="${bID}"]`, { timeout: 20_000 });
+        await page2.waitForSelector(`[data-oc-session-row][data-oc-session-id="${aID}"]`, { timeout: 10_000 });
+        await page2.waitForTimeout(300);
+        const secondBrowser = await sidebarIds(page2);
+        expect(JSON.stringify(secondBrowser), "same Active order in second browser").toBe(JSON.stringify(bothTop));
+        await context2.close();
+        await context.close();
       } finally {
-        await browser.close();
+        await h!.client.interrupt(aID).catch(() => undefined);
+        await h!.client.interrupt(bID).catch(() => undefined);
       }
     });
   }
 } finally {
+  await closeSharedBrowser().catch(() => undefined);
   await h?.stop();
 }
 
