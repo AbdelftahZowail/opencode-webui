@@ -4,14 +4,14 @@ import { api } from "../api/client";
 import type { SessionInfo } from "../api/types";
 import { searchContent, type ContentHits, type MessageHit } from "../lib/searchIndex";
 import { findHome, workspaceName } from "../lib/workspaces";
-import { setHighlightMessage, selectSession, useStore } from "../store";
+import { isDraftSession, setHighlightMessage, selectSession, useStore } from "../store";
 import { Target } from "../extensions/registry";
 
 /** Content/server search kicks in from this query length. */
 const SEARCH_DEBOUNCE_MIN_LENGTH = 2;
-/** Cap on sessions listed purely because a message matched. */
-const CONTENT_GROUP_LIMIT = 20;
-const HITS_PER_SESSION = 5;
+/** Hits shown per session before the "Show more" button (+20 steps). */
+const HITS_PER_SESSION = 20;
+const HITS_STEP = 20;
 
 export interface SearchPanelProps {
   open: boolean;
@@ -36,11 +36,24 @@ export function SearchPanel({ open, onClose }: SearchPanelProps) {
   const [contentHits, setContentHits] = useState<ContentHits>(new Map());
   const [contentSearching, setContentSearching] = useState(false);
   const [collapsedHits, setCollapsedHits] = useState<Set<string>>(new Set());
+  const [hitLimits, setHitLimits] = useState<Record<string, number>>({});
+  const [thisSessionOnly, setThisSessionOnly] = useState(false);
+  const [contentTruncated, setContentTruncated] = useState<Set<string>>(new Set());
   const panelRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const trimmedQuery = query.trim();
   const normalizedQuery = trimmedQuery.toLowerCase();
+  const canScopeSession = !!current && !isDraftSession(current);
+  const scopeID = thisSessionOnly && canScopeSession ? current : null;
+
+  useEffect(() => {
+    if (!canScopeSession && thisSessionOnly) setThisSessionOnly(false);
+  }, [canScopeSession, thisSessionOnly]);
+
+  useEffect(() => {
+    setHitLimits({});
+  }, [trimmedQuery]);
 
   // Fresh session on every open: drop stale results and focus the field.
   useEffect(() => {
@@ -50,6 +63,9 @@ export function SearchPanel({ open, onClose }: SearchPanelProps) {
     setContentHits(new Map());
     setContentSearching(false);
     setCollapsedHits(new Set());
+    setHitLimits({});
+    setThisSessionOnly(false);
+    setContentTruncated(new Set());
     const el = inputRef.current;
     if (el) {
       el.focus();
@@ -90,7 +106,7 @@ export function SearchPanel({ open, onClose }: SearchPanelProps) {
   // >= 2 chars — catches sessions beyond the currently loaded pages.
   useEffect(() => {
     if (!open) return;
-    if (trimmedQuery.length < SEARCH_DEBOUNCE_MIN_LENGTH) {
+    if (trimmedQuery.length < SEARCH_DEBOUNCE_MIN_LENGTH || scopeID) {
       setServerHits([]);
       return;
     }
@@ -109,26 +125,40 @@ export function SearchPanel({ open, onClose }: SearchPanelProps) {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [open, trimmedQuery]);
+  }, [open, trimmedQuery, scopeID]);
 
   // Layer C: message content search over the known sessions, debounced 250ms.
   useEffect(() => {
     if (!open) return;
     if (trimmedQuery.length < SEARCH_DEBOUNCE_MIN_LENGTH) {
       setContentHits(new Map());
+      setContentTruncated(new Set());
       setContentSearching(false);
       return;
     }
     let cancelled = false;
     setContentSearching(true);
     const timer = setTimeout(() => {
-      searchContent(trimmedQuery, sessions, (partial) => {
-        if (!cancelled) setContentHits(new Map(partial));
-      })
-        .catch(() => new Map<string, MessageHit[]>())
+      searchContent(
+        trimmedQuery,
+        sessions,
+        (partial) => {
+          if (!cancelled) {
+            setContentHits(partial);
+            setContentTruncated(new Set(partial.truncated ?? []));
+          }
+        },
+        scopeID ? { sessionID: scopeID } : undefined,
+      )
+        .catch(() => {
+          const empty = new Map<string, MessageHit[]>() as ContentHits;
+          empty.truncated = new Set();
+          return empty;
+        })
         .then((matches) => {
           if (!cancelled) {
-            setContentHits(new Map(matches));
+            setContentHits(matches);
+            setContentTruncated(new Set(matches.truncated ?? []));
             setContentSearching(false);
           }
         });
@@ -137,14 +167,15 @@ export function SearchPanel({ open, onClose }: SearchPanelProps) {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [open, trimmedQuery, sessions]);
+  }, [open, trimmedQuery, sessions, scopeID]);
 
   const groups = useMemo(() => {
     const buckets = new Map<string, SessionInfo[]>();
     const seen = new Set<string>();
     for (const s of sessions) {
-      // Subagent (child) sessions are managed inside their parent session.
-      if (s.parentID) continue;
+      // Subagent (child) sessions are managed inside their parent session,
+      // unless the search is scoped to one session.
+      if (scopeID ? s.id !== scopeID : s.parentID) continue;
       if (
         normalizedQuery &&
         !(s.title ?? "Untitled session").toLowerCase().includes(normalizedQuery) &&
@@ -184,7 +215,7 @@ export function SearchPanel({ open, onClose }: SearchPanelProps) {
         if (ar !== br) return Number(br) - Number(ar);
         return 0;
       });
-  }, [sessions, serverHits, normalizedQuery, home, running, activeIDs]);
+  }, [sessions, serverHits, normalizedQuery, home, running, activeIDs, scopeID]);
 
   // Sessions matched only by message content, not by title/workspace/server.
   const contentOnly = useMemo(() => {
@@ -197,7 +228,7 @@ export function SearchPanel({ open, onClose }: SearchPanelProps) {
       const s = byID.get(id);
       if (s) out.push(s);
     }
-    return out.sort((a, b) => b.time.updated - a.time.updated).slice(0, CONTENT_GROUP_LIMIT);
+    return out.sort((a, b) => b.time.updated - a.time.updated);
   }, [sessions, groups, contentHits, normalizedQuery]);
 
   const matchedCount = groups.reduce((n, g) => n + g.list.length, 0) + contentOnly.length;
@@ -224,8 +255,10 @@ export function SearchPanel({ open, onClose }: SearchPanelProps) {
   const renderSession = (s: SessionInfo) => {
     const hits = contentHits.get(s.id) ?? [];
     const collapsed = collapsedHits.has(s.id);
+    const limit = hitLimits[s.id] ?? HITS_PER_SESSION;
+    const shownHits = hits.slice(0, limit);
     return (
-      <div key={s.id} className="mb-0.5">
+      <div key={s.id} data-oc-search-session={s.id} className="mb-0.5">
         <Target
           id="sidebar.sessionRow"
           sessionID={s.id}
@@ -249,10 +282,11 @@ export function SearchPanel({ open, onClose }: SearchPanelProps) {
             </button>
             {!collapsed && (
               <div className="flex flex-col gap-1 pb-1">
-                {hits.slice(0, HITS_PER_SESSION).map((h: MessageHit) => (
+                {shownHits.map((h: MessageHit) => (
                   <button
                     key={h.messageID}
                     type="button"
+                    data-oc-search-hit
                     onClick={() => openHit(s.id, h.messageID)}
                     className="cursor-pointer rounded-md bg-[var(--surface-inset-base)] px-2 py-1 text-left text-xs leading-relaxed text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
                     title="Open session and scroll to message"
@@ -266,10 +300,28 @@ export function SearchPanel({ open, onClose }: SearchPanelProps) {
                     </span>
                   </button>
                 ))}
-                {hits.length > HITS_PER_SESSION && (
-                  <span className="px-2 text-[10px] text-[var(--text-weaker)]">
-                    +{hits.length - HITS_PER_SESSION} more in this session
-                  </span>
+                {hits.length > limit && (
+                  <button
+                    type="button"
+                    data-oc-search-more
+                    onClick={() =>
+                      setHitLimits((prev) => ({
+                        ...prev,
+                        [s.id]: (prev[s.id] ?? HITS_PER_SESSION) + HITS_STEP,
+                      }))
+                    }
+                    className="w-fit cursor-pointer rounded-md px-2 py-1 text-[11px] text-[var(--text-weaker)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+                  >
+                    Show more (+{Math.min(HITS_STEP, hits.length - limit)})
+                  </button>
+                )}
+                {contentTruncated.has(s.id) && (
+                  <p
+                    data-oc-search-truncated
+                    className="px-2 text-[10px] text-[var(--surface-warning-strong)]"
+                  >
+                    Older messages in this session were not indexed.
+                  </p>
                 )}
               </div>
             )}
@@ -303,6 +355,25 @@ export function SearchPanel({ open, onClose }: SearchPanelProps) {
           />
           <button
             type="button"
+            data-oc-search-this-session
+            aria-pressed={thisSessionOnly}
+            disabled={!canScopeSession}
+            onClick={() => setThisSessionOnly((v) => !v)}
+            title={
+              canScopeSession
+                ? "Search only the current session (whole transcript)"
+                : "Open a session to search only it"
+            }
+            className={`shrink-0 cursor-pointer rounded-md border px-2 py-1 text-[11px] transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+              thisSessionOnly
+                ? "border-[var(--border-selected)] bg-[var(--surface-raised-base)] text-[var(--text-strong)]"
+                : "border-[var(--border-weak-base)] text-[var(--text-weak)] hover:text-[var(--text-strong)]"
+            }`}
+          >
+            This session
+          </button>
+          <button
+            type="button"
             onClick={() => {
               setQuery("");
               onClose();
@@ -327,7 +398,18 @@ export function SearchPanel({ open, onClose }: SearchPanelProps) {
               <p className="px-2 pb-2 text-[10px] text-[var(--text-weaker)]" aria-live="polite">
                 {matchedCount} matched
                 {contentSearching ? " · searching messages…" : ""}
+                {contentTruncated.size > 0
+                  ? ` · older messages in ${contentTruncated.size} session${contentTruncated.size === 1 ? "" : "s"} were not indexed`
+                  : ""}
               </p>
+              {contentTruncated.size > 0 && (
+                <p
+                  data-oc-search-truncated-global
+                  className="px-2 pb-2 text-[10px] text-[var(--surface-warning-strong)]"
+                >
+                  Older messages in {contentTruncated.size} session{contentTruncated.size === 1 ? "" : "s"} were not indexed (only the newest pages were searched).
+                </p>
+              )}
               {groups.length === 0 && contentOnly.length === 0 && (
                 <p className="px-2 py-6 text-center text-xs text-[var(--text-weak)]">No matches.</p>
               )}

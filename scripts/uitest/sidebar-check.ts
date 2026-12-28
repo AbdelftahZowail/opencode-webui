@@ -720,6 +720,209 @@ try {
       );
       await h!.ui.waitFor(`!document.querySelector('[role="dialog"]')`, { timeoutMs: 10_000 });
     });
+
+    // --- task 8: search results, scope toggle, truncation and cache ----------
+    await rep.check("search shows 20 hits per session, all matching sessions, this-session scope and truncation", async () => {
+      const base = Date.now() + 20_000;
+      let counter = 0;
+      const importSession = async (
+        id: string,
+        title: string,
+        texts: string[],
+        updated: number,
+      ): Promise<void> => {
+        const messages = texts.map((text, i) => ({
+          id: `msg_t8_${String(counter).padStart(4, "0")}_${String(i).padStart(5, "0")}`,
+          time: { created: base + i },
+          type: "user",
+          text,
+        }));
+        const res = await fetch(`${h!.proxy.url}/api/experimental/session/import`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            info: {
+              id,
+              projectID: "proj_sidebar_check",
+              title,
+              cost: 0,
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+              model: { id: "echo", providerID: "stub" },
+              time: { created: base, updated },
+              location: { directory: dir },
+            },
+            messages,
+            location: { directory: dir },
+          }),
+        });
+        expect(res.ok, `import ${title}`).toBe(true);
+        counter++;
+      };
+
+      const hitsID = `ses_t8hits${Date.now().toString(36)}0001`;
+      const otherID = `ses_t8other${Date.now().toString(36)}0002`;
+      const deepID = `ses_t8deep${Date.now().toString(36)}0003`;
+      await importSession(
+        hitsID,
+        "T8 many hits",
+        Array.from({ length: 45 }, (_, i) => `hitsneedle row ${i}`),
+        base + 50_000,
+      );
+      await importSession(otherID, "T8 other session", ["hitsneedle other"], base + 40_000);
+      const deepTexts = Array.from({ length: 1050 }, (_, i) => (i === 0 ? "needledeep oldest target" : `filler row ${i}`));
+      await importSession(deepID, "T8 deep session", deepTexts, base + 60_000);
+      for (let i = 0; i < 25; i++) {
+        await importSession(
+          `ses_t8fan${Date.now().toString(36)}${String(i).padStart(4, "0")}`,
+          `T8 fanout ${i}`,
+          [`fanoutneedle session ${i}`],
+          base + 70_000 + i,
+        );
+      }
+
+      await h!.ui.goto("/");
+      await h!.ui.waitForSelector("[data-oc-sidebar]", { timeoutMs: 20_000 });
+      // Wait for session list refresh to include the seeded sessions.
+      await h!.ui.waitFor(`document.querySelector('[data-oc-sidebar]')?.innerText.includes('T8 many hits')`, {
+        timeoutMs: 20_000,
+      });
+      await h!.ui.click('[data-oc-sidebar] button[title^="Search sessions"]');
+      await h!.ui.waitForSelector("#session-search", { timeoutMs: 10_000 });
+      await h!.ui.fill("#session-search", "hitsneedle");
+      await h!.ui.waitForSelector(`[data-oc-search-session="${hitsID}"]`, { timeoutMs: 20_000 });
+      expect(await h!.ui.count(`[data-oc-search-session="${otherID}"]`), "other matching session shown").toBe(1);
+      await h!.ui.waitFor(
+        `document.querySelectorAll('[data-oc-search-session="${hitsID}"] [data-oc-search-hit]').length === 20`,
+        { timeoutMs: 15_000 },
+      );
+      await h!.ui.click(`[data-oc-search-session="${hitsID}"] [data-oc-search-more]`);
+      await h!.ui.waitFor(
+        `document.querySelectorAll('[data-oc-search-session="${hitsID}"] [data-oc-search-hit]').length === 40`,
+        { timeoutMs: 10_000 },
+      );
+      await h!.ui.click(`[data-oc-search-session="${hitsID}"] [data-oc-search-more]`);
+      await h!.ui.waitFor(
+        `document.querySelectorAll('[data-oc-search-session="${hitsID}"] [data-oc-search-hit]').length === 45`,
+        { timeoutMs: 10_000 },
+      );
+      expect(
+        await h!.ui.count(`[data-oc-search-session="${hitsID}"] [data-oc-search-more]`),
+        "no more button at end",
+      ).toBe(0);
+
+      // "This session" restricts to the current session and stays on while open.
+      await h!.ui.goto(`/session/${hitsID}`);
+      await h!.ui.waitFor(`location.pathname === '/session/${hitsID}'`, { timeoutMs: 15_000 });
+      await h!.ui.click('[data-oc-sidebar] button[title^="Search sessions"]');
+      await h!.ui.waitForSelector("#session-search", { timeoutMs: 10_000 });
+      await h!.ui.fill("#session-search", "hitsneedle");
+      await h!.ui.waitForSelector(`[data-oc-search-session="${hitsID}"]`, { timeoutMs: 20_000 });
+      await h!.ui.click("[data-oc-search-this-session]");
+      await h!.ui.waitFor(
+        `!document.querySelector('[data-oc-search-session="${otherID}"]') && !!document.querySelector('[data-oc-search-session="${hitsID}"]')`,
+        { timeoutMs: 15_000 },
+      );
+      await h!.ui.fill("#session-search", "hitsneedle row 4");
+      await h!.ui.waitFor(`!!document.querySelector('[data-oc-search-session="${hitsID}"]')`, { timeoutMs: 15_000 });
+      expect(
+        await h!.ui.evaluate(`document.querySelector('[data-oc-search-this-session]').getAttribute('aria-pressed')`),
+        "This session remembered while open",
+      ).toBe("true");
+      await h!.ui.click('button[title="Close search"]');
+
+      // Deep transcript: normal search reports truncation; This session reads all pages.
+      await h!.ui.goto(`/session/${deepID}`);
+      await h!.ui.waitFor(`location.pathname === '/session/${deepID}'`, { timeoutMs: 15_000 });
+      await h!.ui.click('[data-oc-sidebar] button[title^="Search sessions"]');
+      await h!.ui.waitForSelector("#session-search", { timeoutMs: 10_000 });
+      await h!.ui.fill("#session-search", "needledeep");
+      await h!.ui.waitForSelector("[data-oc-search-truncated-global]", { timeoutMs: 25_000 });
+      expect(
+        await h!.ui.count(`[data-oc-search-session="${deepID}"]`),
+        "oldest hit not in normal preview",
+      ).toBe(0);
+      await h!.ui.click("[data-oc-search-this-session]");
+      await h!.ui.waitForSelector(`[data-oc-search-session="${deepID}"] [data-oc-search-hit]`, {
+        timeoutMs: 25_000,
+      });
+      expect(
+        await h!.ui.count("[data-oc-search-truncated-global]"),
+        "whole transcript search is not truncated",
+      ).toBe(0);
+      await h!.ui.click('button[title="Close search"]');
+
+      // Every session with a match is listed (more than the old 20 cap).
+      await h!.ui.goto("/");
+      await h!.ui.waitForSelector("[data-oc-sidebar]", { timeoutMs: 20_000 });
+      await h!.ui.click('[data-oc-sidebar] button[title^="Search sessions"]');
+      await h!.ui.waitForSelector("#session-search", { timeoutMs: 10_000 });
+      await h!.ui.fill("#session-search", "fanoutneedle");
+      await h!.ui.waitFor(
+        `document.querySelectorAll('[role="dialog"] [data-oc-search-session]').length >= 25`,
+        { timeoutMs: 30_000 },
+      );
+      expect(
+        await h!.ui.evaluate<number>(`document.querySelectorAll('[role="dialog"] [data-oc-search-session]').length`),
+        "no cap on matching sessions",
+      ).toBeGreaterThan(24);
+      await h!.ui.screenshot(join(EVIDENCE, "task8-search.png"));
+      await h!.ui.click('button[title="Close search"]');
+    });
+
+    await rep.check("search index invalidates a transcript when session updated changes", async () => {
+      const sid = `ses_t8cache${Date.now().toString(36)}0004`;
+      const res = await fetch(`${h!.proxy.url}/api/experimental/session/import`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          info: {
+            id: sid,
+            projectID: "proj_sidebar_check",
+            title: "T8 cache",
+            cost: 0,
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            model: { id: "echo", providerID: "stub" },
+            time: { created: Date.now(), updated: Date.now() },
+            location: { directory: dir },
+          },
+          messages: [
+            { id: "msg_t8cache_user0001", time: { created: Date.now() }, type: "user", text: "cacheneedle alpha" },
+          ],
+          location: { directory: dir },
+        }),
+      });
+      expect(res.ok, "seed cache session").toBe(true);
+      const originalFetch = globalThis.fetch;
+      let messageFetches = 0;
+      globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        const raw = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (raw.includes(`/api/session/${sid}/message`)) messageFetches++;
+        const url = typeof input === "string" && input.startsWith("/") ? `${h!.proxy.url}${input}` : input;
+        return originalFetch(url, init);
+      }) as typeof fetch;
+      try {
+        const mod = await import("../../src/lib/searchIndex");
+        const first = (await h!.client.getSession(sid)) as unknown as import("../../src/api/types").SessionInfo;
+        const firstHits = await mod.searchContent("cacheneedle", [first]);
+        expect(firstHits.get(sid)?.length ?? 0, "first search hit").toBe(1);
+        expect(messageFetches > 0, "first search fetched transcript").toBe(true);
+        messageFetches = 0;
+        await mod.searchContent("cacheneedle", [first]);
+        expect(messageFetches, "unchanged session served from cache").toBe(0);
+        const patch = await fetch(`${h!.proxy.url}/api/session/${sid}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ title: "T8 cache renamed" }),
+        });
+        expect(patch.status, "rename status").toBe(204);
+        const updated = (await h!.client.getSession(sid)) as unknown as import("../../src/api/types").SessionInfo;
+        expect(updated.time.updated > first.time.updated, "updated timestamp moved").toBe(true);
+        await mod.searchContent("cacheneedle", [updated]);
+        expect(messageFetches > 0, "updated session re-indexed").toBe(true);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
   }
 } finally {
   await h?.stop();

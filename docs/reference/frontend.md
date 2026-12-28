@@ -61,10 +61,38 @@ about the shipped frontend and its streaming model.
   stay native). The New session route creates a session and replaces
   itself with the new session's canonical URL; new sessions inherit the
   open session's workspace (`startDraftSession`).
-- **Sidebar**: workspaces grouped by directory, three newest sessions
-  shown, collapsible per header; sidebar collapses to a 56px rail and
-  resizes 240–480px. Subagent sessions (parentID set) are managed inside
-  their parent conversation (SubagentStrip).
+- **Sidebar**: the default layout is Sessions — Pinned (existing pins),
+  Active (newest user activity first, stable while a run streams) and
+  Settled (collapsed by default, 20 rows then Show more). Rows show title,
+  folder, relative time, unread badge and run state; running subagents sit
+  indented under their parent and finished ones expand from a count. Settle
+  is available on hover, the context menu and the command palette, with a
+  5s Undo toast. Explicit settle/keep flags are shared through
+  `GET/POST /api/webui/session-flags` (pushed as `webui.sessionFlags`);
+  settlement is derived client-side (`settledAt >= session.time.updated`,
+  or idle for the auto-settle window unless kept), never while running,
+  queued or waiting on a permission/question. Settings › Appearance switches
+  back to the Workspaces layout and picks the 7/14/30-day or Never
+  auto-settle window. New session keeps the current folder and has a menu
+  for known folders or the directory picker. The footer shows Settings,
+  Files and Shelf plus a More menu (Stats, Debug, Pair, version, extension
+  pages, update dot). Header actions wrap so every button stays visible on
+  narrow, collapsed and phone widths. Collapsed rail shows Active sessions.
+  Subagent sessions (parentID set) are also managed inside their parent
+  conversation (SubagentStrip).
+
+- **Search**: `SearchPanel` shows every matching session progressively and
+  20 message hits per session with Show more (+20). A while-open "This
+  session" toggle searches only the focused session and reads its whole
+  transcript. `lib/searchIndex.ts` invalidates a cached transcript when the
+  session's `time.updated` changes and reports when older messages were not
+  indexed past `MAX_MESSAGE_PAGES`.
+- **Settings › Extensions**: a compact index (name, one-line description,
+  origin, switch, chevron) opens a separate page per extension with back
+  button, details, contract info and settings; paused and settings-less
+  extensions keep a page. Esc on a page returns to the index first;
+  `openSettings("extensions", id)` (or `extensions:<id>`) deep-links to a
+  page.
 
 ## Live streaming (robustness model)
 
