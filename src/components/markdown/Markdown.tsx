@@ -68,6 +68,62 @@ const INLINE_CODE_CLS =
   "rounded bg-[var(--surface-base)] px-1 py-0.5 font-mono text-[0.85em] break-all text-[var(--text-base)]";
 
 /**
+ * Parsed markdown trees, keyed by the exact source string (never stale: a
+ * changed text misses the cache and reparses). The returned React element tree
+ * is immutable; mounting it still builds DOM but skips unified/remark/rehype
+ * parsing and HAST conversion, which is the per-remount markdown cost.
+ */
+const REMARK_PLUGINS = [remarkGfm];
+const markdownTreeCache = new Map<string, ReactNode>();
+let markdownTreeChars = 0;
+const MAX_TREE_ENTRIES = 200;
+const MAX_TREE_CHARS = 2_000_000;
+
+function cacheMarkdownTree(text: string, tree: ReactNode): void {
+  if (markdownTreeCache.has(text)) {
+    markdownTreeCache.delete(text);
+  } else {
+    markdownTreeChars += text.length;
+  }
+  markdownTreeCache.set(text, tree);
+  for (const [key, value] of markdownTreeCache) {
+    if (markdownTreeCache.size <= MAX_TREE_ENTRIES && markdownTreeChars <= MAX_TREE_CHARS) break;
+    markdownTreeCache.delete(key);
+    markdownTreeChars -= key.length;
+    void value;
+  }
+}
+
+function buildMarkdownTree(text: string): ReactNode {
+  // react-markdown's default export is the pure synchronous Markdown function
+  // (no hooks); calling it lets callers memoize the parsed tree.
+  return ReactMarkdown({
+    children: text,
+    remarkPlugins: REMARK_PLUGINS,
+    urlTransform: markdownUrlTransform,
+    components: COMPONENTS,
+  });
+}
+
+function getMarkdownTree(text: string): ReactNode {
+  if (markdownTreeCache.has(text)) {
+    const tree = markdownTreeCache.get(text);
+    markdownTreeCache.delete(text);
+    markdownTreeCache.set(text, tree);
+    return tree;
+  }
+  const tree = buildMarkdownTree(text);
+  cacheMarkdownTree(text, tree);
+  return tree;
+}
+
+/** Parse a future row's markdown into the bounded cache (idle prefetch). */
+export function prewarmMarkdown(text: string): void {
+  if (!text || markdownTreeCache.has(text)) return;
+  cacheMarkdownTree(text, buildMarkdownTree(text));
+}
+
+/**
  * The markdown body. `text` is the raw markdown source; the raw string is also
  * what live fences need for their offset check, so it is threaded through a
  * per-render context-free prop instead of a module variable (streaming may
@@ -83,6 +139,7 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
     () => ({ text, renderingEnabled: enabled, registryVersion }),
     [text, enabled, registryVersion],
   );
+  const tree = useMemo(() => getMarkdownTree(text), [text]);
   return (
     <MarkdownRenderContext.Provider value={renderContext}>
       <div
@@ -97,9 +154,7 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
         }}
         className={`min-w-0 text-sm leading-relaxed break-words text-[var(--text-base)] [&_h1]:text-[var(--text-strong)] [&_h2]:text-[var(--text-strong)] [&_h3]:text-[var(--text-strong)] [&_strong]:text-[var(--text-strong)] [&_a:not([data-oc-shelf-chip])]:text-[var(--text-interactive-base)] [&_a:not([data-oc-shelf-chip])]:underline [&_a:not([data-oc-shelf-chip])]:underline-offset-2 [&_a]:break-all [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--border-weak-base)] [&_blockquote]:pl-3 [&_blockquote]:text-[var(--text-weak)] [&_img]:max-h-96 [&_img]:max-w-full [&_img]:rounded-md [&_img]:border [&_img]:border-[color:var(--border-weak-base)]`}
       >
-        <ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={markdownUrlTransform} components={COMPONENTS}>
-          {text}
-        </ReactMarkdown>
+        {tree}
       </div>
     </MarkdownRenderContext.Provider>
   );
