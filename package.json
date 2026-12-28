@@ -28,7 +28,8 @@
     "skills",
     "scripts/testkit",
     "webui-extensions/README.md",
-    "webui-extensions/ask-user"
+    "webui-extensions/ask-user",
+    "webui-extensions/status"
   ],
   "scripts": {
     "dev": "bun run scripts/dev.ts",

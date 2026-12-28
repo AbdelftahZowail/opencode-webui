@@ -192,6 +192,42 @@ try {
     expect(keys).toBe("enabled,intervalMinutes");
   });
 
+  await rep.check("package ships the proxy/engine folder and browser hides without proxy health", async () => {
+    const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { files?: string[] };
+    expect(pkg.files?.includes("webui-extensions/status"), "package.json files ships status").toBe(true);
+    const health = await proxyJSON<{ ok?: boolean; id?: string }>("/api/webui/ext/status/health");
+    expect(health.status, `health HTTP ${health.status}`).toBe(200);
+    expect(health.json.ok).toBe(true);
+    expect(health.json.id).toBe("status");
+
+    const mod = (await import(`${join(EXT_DIR, "index.tsx")}?health-gate=${Date.now()}`)) as {
+      activate: (ctx: unknown) => Promise<void>;
+    };
+    const registered: unknown[] = [];
+    const polled: unknown[] = [];
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ error: "not found" }), {
+          status: 404,
+          headers: { "content-type": "application/json" },
+        })) as unknown as typeof fetch;
+      await mod.activate({
+        register: (entry: unknown) => registered.push(entry),
+        poll: (opts: unknown) => {
+          polled.push(opts);
+          return () => undefined;
+        },
+        settings: { get: () => ({}), subscribe: () => () => undefined },
+        onDispose: () => undefined,
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    expect(registered.length, "browser registers nothing when proxy health is missing").toBe(0);
+    expect(polled.length, "browser starts no polling when proxy health is missing").toBe(0);
+  });
+
   await rep.check("milestone strip above composer, click expands all milestones (rendered evidence)", async () => {
     await h!.ui.goto(`/session/${encodeURIComponent(sid)}`);
     await h!.ui.waitForSelector("[data-oc-composer-input]", { timeoutMs: 30_000 });

@@ -302,7 +302,18 @@ function StatusStrip({ sessionID }: { sessionID?: string | null }) {
   );
 }
 
-export function activate(ctx: {
+async function proxyHealth(id: string): Promise<boolean> {
+  try {
+    const res = await fetch(`/api/webui/ext/${id}/health`);
+    if (!res.ok) return false;
+    const body = (await res.json().catch(() => null)) as { ok?: unknown; id?: unknown } | null;
+    return body?.ok === true && body?.id === id;
+  } catch {
+    return false;
+  }
+}
+
+export async function activate(ctx: {
   register: (entry: Record<string, unknown>) => void;
   poll: (opts: { name: string; minInterval: number; intervals?: Record<string, number>; whenHidden?: boolean; run: () => unknown }) => () => void;
   settings: {
@@ -310,7 +321,12 @@ export function activate(ctx: {
     subscribe: (fn: () => void) => () => void;
   };
   onDispose: (fn: () => void) => void;
-}): void {
+}): Promise<void> {
+  // The browser bundle is static in dist, but the proxy half can be absent
+  // (e.g. an incomplete package or compiled binary). Hide instead of offering
+  // a dead strip/settings sync when the proxy health route does not answer.
+  if (!(await proxyHealth("status"))) return;
+
   ctx.register({
     kind: "contribute",
     id: "status.strip",
