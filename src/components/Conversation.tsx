@@ -491,6 +491,8 @@ const WINDOW_BUFFER_ROWS = 1;
 const WINDOW_WEIGHT_BUDGET = 1200;
 /** Hard cap on mounted persisted rows, independent of estimates. */
 const WINDOW_MAX_ROWS = 32;
+/** Rows mounted at the tail (bounded) so the awaiting page reads as a page. */
+const TAIL_MIN_ROWS = 16;
 
 interface ScrollWin {
   start: number;
@@ -589,7 +591,19 @@ function tailWindowFor(
     s--;
     accH += model.heights[s]! + GAP;
   }
-  return windowAround(model, s, total - 1, total);
+  const win = windowAround(model, s, total - 1, total);
+  let start = win.start;
+  let accW = model.weightPrefix[win.end]! - model.weightPrefix[start]!;
+  while (
+    start > 0 &&
+    win.end - start < TAIL_MIN_ROWS &&
+    win.end - start < WINDOW_MAX_ROWS &&
+    accW + model.weights[start - 1]! <= WINDOW_WEIGHT_BUDGET
+  ) {
+    start--;
+    accW += model.weights[start]!;
+  }
+  return { start, end: win.end };
 }
 
 function initialWindow(
@@ -655,6 +669,8 @@ function TranscriptScroller({
   const prependRafRef = useRef(0);
   const backfillPendingRef = useRef(backfillPending);
   backfillPendingRef.current = backfillPending;
+  const suppressScrollSyncRef = useRef(false);
+  const adjustWindowRef = useRef<() => void>(() => {});
   const captureAnchor = useCallback((vp: HTMLElement) => {
     const host = wrapperRef.current;
     if (!host) return;
@@ -784,7 +800,14 @@ function TranscriptScroller({
         if (it.idx !== undefined) measured.push({ idx: it.idx, h: it.h });
       }
     }
-    if (Math.abs(deltaAbove) > 0.5) vp.scrollTop += deltaAbove;
+    if (Math.abs(deltaAbove) > 0.5) {
+      suppressScrollSyncRef.current = true;
+      try {
+        vp.scrollTop += deltaAbove;
+      } finally {
+        suppressScrollSyncRef.current = false;
+      }
+    }
     if (measured.length > 0) {
       const m = modelRef.current;
       if (m && m.total === list.length) {
@@ -1096,10 +1119,15 @@ function TranscriptScroller({
       const topBuf = visStart - prev.start;
       const botBuf = prev.end - (visEnd + 1);
       if (topBuf >= 1 && botBuf >= 1) return prev;
+      // Keep the bounded tail lead intact while reading the end of the
+      // transcript; it collapses naturally once the reader scrolls past it.
+      if (visEnd === n - 1 && prev.end === n && topBuf >= 1) return prev;
       return windowAround(m, visStart, visEnd, n);
     });
     recordAnchorFromViewport();
   }, [requestWin, recordAnchorFromViewport]);
+
+  adjustWindowRef.current = adjustWindow;
 
   const onScroll = useCallback(
     (vp: HTMLElement) => {
@@ -1110,6 +1138,37 @@ function TranscriptScroller({
     },
     [adjustWindow, captureAnchor],
   );
+
+  // A programmatic scrollTop jump (saved position, jump, direct caller) moves
+  // the mounted window in the same turn instead of waiting for the async
+  // scroll event, and marks the scroller as no longer following the bottom so
+  // the content change cannot yank it back. Compensating writes inside
+  // syncHeights are suppressed.
+  useLayoutEffect(() => {
+    const vp = wrapperRef.current?.querySelector<HTMLElement>(
+      '[data-slot="message-scroller-viewport"]',
+    );
+    if (!vp) return;
+    const descriptor = () => Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop");
+    Object.defineProperty(vp, "scrollTop", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return descriptor()!.get!.call(this) as number;
+      },
+      set(this: HTMLElement, value: number) {
+        const before = descriptor()!.get!.call(this) as number;
+        descriptor()!.set!.call(this, value);
+        const after = descriptor()!.get!.call(this) as number;
+        if (!suppressScrollSyncRef.current && Math.abs(after - before) > 1) {
+          this.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: false }));
+          adjustWindowRef.current();
+        }
+      },
+    });
+    return () => {
+      delete (vp as unknown as { scrollTop?: number }).scrollTop;
+    };
+  }, [sessionID]);
 
   // Expand the mounted window to include one message (rail jumps, search hits).
   const reveal = useCallback(
