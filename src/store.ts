@@ -7249,9 +7249,9 @@ function abandonPreparedDraft(sid: string, opts: { notBefore?: number } = {}): v
  * switch if the user is still on that exact draft with unchanged text; never
  * clear text that changed meanwhile.
  */
-export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}): void {
+export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}): boolean {
   const d = preparedDrafts.get(sid);
-  if (!d) return;
+  if (!d) return false;
   const stillOnDraft =
     state.currentSessionID === DRAFT_SESSION_ID &&
     state.draftWorkspace === d.workspace &&
@@ -7271,7 +7271,7 @@ export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}):
     if (!otherDraftActive) clearDraftIfUnchanged(d);
     if (!opts.late) void loadSessionDetail(sid);
     void refreshSessions();
-    return;
+    return false;
   }
   // If the user edited the draft while this send was in flight, carry that
   // buffer onto the target session so the composer's session-change restore
@@ -7319,6 +7319,7 @@ export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}):
   void loadSessionDetail(sid);
   void fetchReplay(sid);
   ensureSessionWait(sid);
+  return true;
 }
 
 /** Composer catch for a failed first send: safe cleanup unless unconfirmed check owns it. */
