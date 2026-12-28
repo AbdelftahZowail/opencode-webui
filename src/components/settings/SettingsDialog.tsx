@@ -24,6 +24,7 @@ import {
 } from "../../lib/extensionDiagnostics";
 import { AccessSection } from "./AccessSection";
 import { AppSection } from "./AppSection";
+import { AppearanceSidebarSection } from "./AppearanceSidebarSection";
 import { NotificationsSection } from "./NotificationsSection";
 import { PermissionSection } from "./PermissionSection";
 // Side-effect imports: these sections self-register `settings.plugins`,
@@ -186,7 +187,10 @@ export function SettingsDialog() {
                 <Target id="settings.about" />
               </TabsContent>
               <TabsContent value="appearance">
-                <Target id="settings.appearance" />
+                <div className="space-y-4">
+                  <Target id="settings.appearance" />
+                  <AppearanceSidebarSection />
+                </div>
               </TabsContent>
               <TabsContent value="shell">
                 <Target id="settings.shell" />

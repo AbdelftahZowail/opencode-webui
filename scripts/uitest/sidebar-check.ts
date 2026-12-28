@@ -197,6 +197,253 @@ try {
         });
       }
     });
+
+    const postFlags = async (id: string, patch: Record<string, number | null>) => {
+      const res = await fetch(`${h!.proxy.url}/api/webui/session-flags`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ flags: { [id]: patch } }),
+      });
+      expect(res.ok, "post session flags status").toBe(true);
+      return (await res.json()) as { flags?: Record<string, { settledAt?: number; keptAt?: number }> };
+    };
+
+    // --- task 4: sidebar sessions layout ------------------------------------
+    await rep.check("settled derivation: explicit, idle auto-settle, keep and blocked", async () => {
+      const mod = await import("../../src/components/sidebar/sessionFlags");
+      const { isSessionSettled, DAY_MS } = mod;
+      const now = 100 * DAY_MS;
+      const updated = now - 8 * DAY_MS;
+      const session = { id: "ses_synthetic", time: { created: updated, updated } } as unknown as import("../../src/api/types").SessionInfo;
+      expect(isSessionSettled(session, undefined, { autoSettleDays: 7, blocked: false, now }), "8 days idle settles at 7").toBe(true);
+      expect(isSessionSettled(session, undefined, { autoSettleDays: 14, blocked: false, now }), "not at 14").toBe(false);
+      expect(isSessionSettled(session, undefined, { autoSettleDays: null, blocked: false, now }), "never").toBe(false);
+      expect(isSessionSettled(session, undefined, { autoSettleDays: 7, blocked: true, now }), "blocked").toBe(false);
+      expect(
+        isSessionSettled(session, { keptAt: updated + 8 * DAY_MS }, { autoSettleDays: 7, blocked: false, now }),
+        "kept past auto-settle",
+      ).toBe(false);
+      expect(
+        isSessionSettled(session, { settledAt: updated + 1 }, { autoSettleDays: null, blocked: false, now }),
+        "explicit settle",
+      ).toBe(true);
+      expect(
+        isSessionSettled(
+          { ...session, time: { created: updated, updated: updated + 10 } },
+          { settledAt: updated + 1 },
+          { autoSettleDays: null, blocked: false, now },
+        ),
+        "new message reactivates",
+      ).toBe(false);
+    });
+
+    await rep.check("sessions layout: sections, settle/undo, palette, pin, settings, menu", async () => {
+      const rowSel = (id: string) => `[data-oc-session-row][data-oc-session-id="${id}"]`;
+      const p = await create({ title: "Task 4 settle target" });
+      await h!.ui.goto("/");
+      await h!.ui.waitForSelector(rowSel(p.id as string), { timeoutMs: 25_000 });
+
+      // No workspace headers; row carries muted folder name + relative time.
+      expect(await h!.ui.count("[data-oc-workspace]"), "no workspace headers").toBe(0);
+      const folderText = await h!.ui.text(`${rowSel(p.id as string)} [data-oc-session-folder]`);
+      expect(folderText, "folder label").toBe(dir.split("/").filter(Boolean).pop()!);
+      const timeText = await h!.ui.text(`${rowSel(p.id as string)} [data-oc-session-time]`);
+      expect(!!timeText && timeText.length > 0, "relative time rendered").toBe(true);
+
+      // Settle from the hover button -> moves to collapsed Settled with Undo toast.
+      await h!.ui.evaluate(
+        `document.querySelector('${rowSel(p.id as string)} [data-oc-session-settle]').click()`,
+      );
+      await h!.ui.waitFor(
+        `!!document.querySelector('[data-oc-settled-count]') && document.querySelector('[data-oc-settled-count]').textContent === '1' && !document.querySelector('[data-oc-section-active] ${rowSel(p.id as string)}')`,
+        { timeoutMs: 15_000 },
+      );
+      expect(await h!.ui.count("[data-oc-settled-list]"), "settled starts collapsed").toBe(0);
+      const stored = await fetch(`${h!.proxy.url}/api/webui/session-flags`).then((r) => r.json()) as {
+        flags?: Record<string, { settledAt?: number }>;
+      };
+      expect((stored.flags?.[p.id as string]?.settledAt ?? 0) > 0, "server stored settledAt").toBe(true);
+      const toastText = await h!.ui.text('[role="status"]');
+      expect(toastText ?? "", "settle toast").toContain("Settled");
+      // Expand and assert Un-settle affordance.
+      await h!.ui.click("[data-oc-settled-toggle]");
+      await h!.ui.waitForSelector(`[data-oc-settled-list] ${rowSel(p.id as string)}`, { timeoutMs: 10_000 });
+      expect(
+        await h!.ui.evaluate(`document.querySelector('[data-oc-settled-list] ${rowSel(p.id as string)}').getAttribute('data-oc-settled')`),
+        "settled row marked",
+      ).toBe("true");
+      // Undo brings it back to Active.
+      await h!.ui.evaluate(
+        `(() => { const b = Array.from(document.querySelectorAll('[role="status"] button')).find((x) => x.textContent.trim() === 'Undo'); if (!b) throw new Error('no Undo'); b.click(); })()`,
+      );
+      await h!.ui.waitFor(
+        `!!document.querySelector('[data-oc-section-active] ${rowSel(p.id as string)}') && !document.querySelector('[data-oc-settled-count]')`,
+        { timeoutMs: 15_000 },
+      );
+
+      // Context menu offers Settle; palette command settles the focused session.
+      await h!.ui.evaluate(
+        `document.querySelector('${rowSel(p.id as string)}').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 120, clientY: 120 }))`,
+      );
+      await h!.ui.waitFor(`!!document.querySelector('[data-oc-context-settle]')`, { timeoutMs: 10_000 });
+      await h!.ui.evaluate(`document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      // Select the session, then run the palette command.
+      await h!.ui.evaluate(`document.querySelector('${rowSel(p.id as string)} a').click()`);
+      await h!.ui.waitFor(`location.pathname === '/session/${p.id}'`, { timeoutMs: 15_000 });
+      await h!.ui.evaluate(
+        `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', ctrlKey: true, bubbles: true }))`,
+      );
+      await h!.ui.waitFor(
+        `document.body.innerText.includes('Settle / un-settle current session')`,
+        { timeoutMs: 15_000 },
+      );
+      await h!.ui.clickText("Settle / un-settle current session");
+      await h!.ui.waitFor(
+        `document.querySelector('[data-oc-settled-count]')?.textContent === '1'`,
+        { timeoutMs: 15_000 },
+      );
+      // Clean up: unsettle directly so later checks start from a clean slate.
+      await postFlags(p.id as string, { settledAt: null, keptAt: null });
+      await h!.ui.waitFor(
+        `!!document.querySelector('[data-oc-section-active] ${rowSel(p.id as string)}') && !document.querySelector('[data-oc-settled-count]')`,
+        { timeoutMs: 15_000 },
+      );
+
+      // Pinned uses the existing session pins model.
+      const pinned = await create({ title: "Task 4 pinned target" });
+      await h!.ui.waitForSelector(rowSel(pinned.id as string), { timeoutMs: 15_000 });
+      await h!.ui.evaluate(
+        `document.querySelector('${rowSel(pinned.id as string)} [data-oc-session-pin-toggle]').click()`,
+      );
+      await h!.ui.waitForSelector(`[data-oc-session-pins] [data-oc-pin-id="${pinned.id}"]`, {
+        timeoutMs: 15_000,
+      });
+      expect(
+        await h!.ui.count(`[data-oc-section-active] ${rowSel(pinned.id as string)}`),
+        "pinned row leaves Active",
+      ).toBe(0);
+      await h!.ui.evaluate(
+        `document.querySelector('[data-oc-session-pins] [data-oc-pin-id="${pinned.id}"] [role="button"]').click()`,
+      );
+      await h!.ui.waitFor(`!document.querySelector('[data-oc-session-pins] [data-oc-pin-id="${pinned.id}"]')`, {
+        timeoutMs: 15_000,
+      });
+      expect(
+        await h!.ui.count(`[data-oc-section-active] ${rowSel(pinned.id as string)}`),
+        "unpinned row returns to Active",
+      ).toBe(1);
+
+      // New-session menu lists known folders and opens DirectoryPicker for Browse.
+      await h!.ui.click("[data-oc-new-session-workspace-trigger]");
+      await h!.ui.waitForSelector(`[data-oc-new-session-folder="${dir}"]`, { timeoutMs: 10_000 });
+      await h!.ui.click("[data-oc-new-session-browse]");
+      await h!.ui.waitForSelector("[data-oc-directory-picker]", { timeoutMs: 10_000 });
+      await h!.ui.evaluate(`document.querySelector('[data-oc-directory-picker] button[title^="Close"]').click()`);
+
+      // Appearance settings: layout switch + auto-settle option.
+      await h!.ui.evaluate(
+        `(() => { const b = Array.from(document.querySelectorAll('[data-oc-sidebar] button')).find((x) => x.textContent.trim() === 'Settings'); if (!b) throw new Error('no Settings button'); b.click(); })()`,
+      );
+      await h!.ui.waitForSelector('[role="dialog"]', { timeoutMs: 10_000 });
+      await h!.ui.click('[role="tab"]:has-text("Appearance")');
+      await h!.ui.waitForSelector("[data-oc-appearance-sidebar]", { timeoutMs: 10_000 });
+      expect(
+        await h!.ui.evaluate(
+          `document.querySelector('[data-oc-sidebar-layout-option="sessions"]').getAttribute('aria-checked')`,
+        ),
+        "sessions layout default",
+      ).toBe("true");
+      await h!.ui.click('[data-oc-sidebar-layout-option="workspaces"]');
+      await h!.ui.waitFor(`document.querySelectorAll('[data-oc-workspace]').length > 0`, { timeoutMs: 10_000 });
+      await h!.ui.click('[data-oc-sidebar-layout-option="sessions"]');
+      await h!.ui.waitFor(`document.querySelectorAll('[data-oc-workspace]').length === 0`, { timeoutMs: 10_000 });
+      await h!.ui.click('[data-oc-auto-settle-option="14"]');
+      expect(
+        await h!.ui.evaluate(
+          `document.querySelector('[data-oc-auto-settle-option="14"]').getAttribute('aria-checked')`,
+        ),
+        "auto-settle 14 selected",
+      ).toBe("true");
+      await h!.ui.click('[data-oc-auto-settle-option="7"]');
+      await h!.ui.evaluate(`document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await h!.ui.waitFor(`!document.querySelector('[role="dialog"]')`, { timeoutMs: 10_000 });
+    });
+
+    await rep.check("sessions layout: subagents, settled paging, running block, collapsed rail", async () => {
+      const rowSel = (id: string) => `[data-oc-session-row][data-oc-session-id="${id}"]`;
+      const parent = await create({ title: "Task 4 subagent parent" });
+      const finished = await create({ parentID: parent.id, title: "Task 4 finished child" });
+      const running = await create({ parentID: parent.id, title: "Task 4 running child" });
+      await h!.client.prompt(running.id as string, "run child");
+      await h!.ui.waitForSelector(`[data-oc-subagent-running="${running.id}"]`, { timeoutMs: 25_000 });
+      expect(await h!.ui.count(rowSel(finished.id as string)), "finished child hidden").toBe(0);
+      await h!.ui.evaluate(
+        `document.querySelector('[data-oc-session-group="${parent.id}"] [data-oc-subagents-finished]').click()`,
+      );
+      await h!.ui.waitForSelector(rowSel(finished.id as string), { timeoutMs: 10_000 });
+      // running child appears indented under the parent row.
+      const order = await h!.ui.evaluate<string[]>(
+        `Array.from(document.querySelectorAll('[data-oc-session-group="${parent.id}"] [data-oc-session-row]')).map((el) => el.getAttribute('data-oc-session-id'))`,
+      );
+      expect(JSON.stringify(order.slice(0, 3)), "parent then running then finished child").toBe(
+        JSON.stringify([parent.id, running.id, finished.id]),
+      );
+      const depth = await h!.ui.evaluate(
+        `document.querySelector('[data-oc-subagent-running="${running.id}"] [data-oc-session-row]').getAttribute('data-oc-session-depth')`,
+      );
+      expect(depth, "subagent indented depth").toBe("1");
+
+      // A running session is never settled even when flagged.
+      const runningBlocked = await create({ title: "Task 4 blocked running" });
+      await h!.client.prompt(runningBlocked.id as string, "run blocked");
+      await h!.ui.waitForSelector(`${rowSel(runningBlocked.id as string)} [data-oc-session-run-state="running"]`, {
+        timeoutMs: 25_000,
+      });
+      await postFlags(runningBlocked.id as string, { settledAt: Date.now() + 60_000 });
+      await new Promise((r) => setTimeout(r, 500));
+      expect(
+        await h!.ui.count(`[data-oc-section-active] ${rowSel(runningBlocked.id as string)}`),
+        "running session stays Active",
+      ).toBe(1);
+
+      // 22 settled sessions: collapsed count + 20 rows + Show more (+20).
+      const bulk: string[] = [];
+      for (let i = 0; i < 22; i++) {
+        const s = await create({ title: `Task 4 bulk ${String(i).padStart(2, "0")}` });
+        bulk.push(s.id as string);
+      }
+      const stamp = Date.now() + 60_000;
+      for (const id of bulk) await postFlags(id, { settledAt: stamp });
+      await h!.ui.waitFor(`document.querySelector('[data-oc-settled-count]')?.textContent === '22'`, {
+        timeoutMs: 20_000,
+      });
+      expect(await h!.ui.count("[data-oc-settled-list]"), "settled list still collapsed").toBe(0);
+      await h!.ui.click("[data-oc-settled-toggle]");
+      await h!.ui.waitForSelector("[data-oc-settled-list]", { timeoutMs: 10_000 });
+      const firstPage = await h!.ui.count("[data-oc-settled-list] [data-oc-session-row]");
+      expect(firstPage, "first page capped at 20").toBe(20);
+      await h!.ui.click("[data-oc-settled-more]");
+      await h!.ui.waitFor(
+        `document.querySelectorAll('[data-oc-settled-list] [data-oc-session-row]').length === 22`,
+        { timeoutMs: 10_000 },
+      );
+
+      // Collapsed rail shows Active sessions (settled ones stay out).
+      await h!.ui.click('[data-oc-sidebar] button[title="Collapse sidebar"]');
+      await h!.ui.waitForSelector("[data-oc-collapsed-rail]", { timeoutMs: 10_000 });
+      expect(
+        await h!.ui.count(`[data-oc-collapsed-rail] [data-oc-collapsed-session="${parent.id}"]`),
+        "collapsed rail lists active session",
+      ).toBe(1);
+      expect(
+        await h!.ui.count(`[data-oc-collapsed-rail] [data-oc-collapsed-session="${bulk[0]}"]`),
+        "settled session not in collapsed rail",
+      ).toBe(0);
+      await h!.ui.click('[data-oc-sidebar] button[title="Expand sidebar"]');
+
+      for (const id of bulk) await postFlags(id, { settledAt: null, keptAt: null });
+      await h!.ui.waitFor(`!document.querySelector('[data-oc-settled-count]')`, { timeoutMs: 15_000 });
+    });
   }
 } finally {
   await h?.stop();

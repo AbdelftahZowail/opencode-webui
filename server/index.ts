@@ -104,6 +104,7 @@ import { resolveEngineOverride } from "./ext/engine";
 import { createMachines, isDeniedOverLink, type MachinesManager } from "./machines/index";
 import { machineStatePath } from "./machines/state";
 import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager } from "./readState";
+import { createSessionFlags, parseFlagsBody, sessionFlagsPath, type SessionFlagsManager } from "./sessionFlags";
 import { readBodyLimited } from "./machines/transport";
 
 // `sandbox` argv — one command, every runtime: `bun run sandbox` (repo, the
@@ -349,6 +350,7 @@ type EventClient = { enqueue: (chunk: string) => void; close: () => void; localO
 const eventClients = new Set<EventClient>();
 let machines: MachinesManager | null = null;
 let readState: ReadStateManager | null = null;
+let sessionFlags: SessionFlagsManager | null = null;
 
 /** Push one engine `data:` payload to every attached browser. */
 function broadcastEngineLine(payload: string) {
@@ -1443,6 +1445,35 @@ async function handleRequest(
       return Response.json({ markers: current });
     }
 
+    // Shared session flags ({ settledAt, keptAt } per session). Same cookie
+    // gate as every other /api route; changed POSTs push to attached browsers.
+    if (method === "GET" && path === "/api/webui/session-flags") {
+      return Response.json({ flags: sessionFlags?.getFlags() ?? {} });
+    }
+    if (method === "POST" && path === "/api/webui/session-flags") {
+      const body = await readBodyLimited(req, 256 * 1024);
+      if (!body.ok) {
+        return Response.json(
+          { error: body.tooLarge ? "request body too large" : "invalid request body" },
+          { status: body.tooLarge ? 413 : 400 },
+        );
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(body.text);
+      } catch {
+        return Response.json({ error: "invalid JSON body" }, { status: 400 });
+      }
+      const validated = parseFlagsBody(parsed);
+      if (!validated.ok) return Response.json({ error: validated.error }, { status: 400 });
+      if (!sessionFlags) return Response.json({ flags: {} });
+      const { changed, current } = sessionFlags.applyFlags(validated.flags);
+      if (Object.keys(changed).length > 0) {
+        broadcastBrowserLine(JSON.stringify({ type: "webui.sessionFlags", data: { flags: changed } }));
+      }
+      return Response.json({ flags: current });
+    }
+
     // Serve/security settings — one file, edited by this UI and the CLI.
     // A dangerous change (unauthenticated + reachable) needs explicit confirm.
     if (method === "GET" && path === "/api/webui/settings") {
@@ -1886,6 +1917,7 @@ machines = createMachines({
   hasBrowserClients: hasBrowserEventClients,
 });
 readState = createReadState({ stateFile: readStatePath(SANDBOX(), PROXY_PORT) });
+sessionFlags = createSessionFlags({ stateFile: sessionFlagsPath(SANDBOX(), PROXY_PORT) });
 
 const server: Server<Record<string, unknown>> = Bun.serve({
   port: PROXY_PORT,
