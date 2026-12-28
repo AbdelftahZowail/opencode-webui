@@ -1664,16 +1664,23 @@ interface SnapshotFocus {
 
 interface LiveSnapshotState {
   inFlight: boolean;
+  controller: AbortController | null;
   timer: ReturnType<typeof setTimeout> | null;
   delayMs: number;
   noImprove: number;
   nextDueAt: number;
+  stopped: boolean;
 }
 
 const liveSnapshotStates = new Map<string, LiveSnapshotState>();
 const LIVE_SNAPSHOT_GAP_MS = 500;
 const LIVE_SNAPSHOT_SAFE_MS = 1000;
 const LIVE_SNAPSHOT_MAX_MS = 5000;
+const LIVE_SNAPSHOT_TIMEOUT_MS = 10_000;
+
+function sessionSnapshotRunning(sessionID: string): boolean {
+  return !!state.running[sessionID] || !!state.queued[sessionID] || state.activeIDs.includes(sessionID);
+}
 
 function laneTextFor(assistant: LiveAssistant, key: string): string {
   if (key.startsWith("tool:")) return assistant.tools.get(key.slice("tool:".length))?.inputText ?? "";
@@ -1737,17 +1744,26 @@ function clearLiveSnapshotState(sessionID: string, expected?: LiveSnapshotState)
   if (!st || (expected && st !== expected)) return;
   if (st.timer) clearTimeout(st.timer);
   st.timer = null;
+  if (st.controller) {
+    try {
+      st.controller.abort();
+    } catch {
+      /* ignore */
+    }
+    st.controller = null;
+  }
   liveSnapshotStates.delete(sessionID);
 }
 
-async function fetchNewestStoredSnapshot(sessionID: string): Promise<void> {
+async function fetchNewestStoredSnapshot(sessionID: string, signal?: AbortSignal): Promise<void> {
   try {
     // Newest page only: the live assistant message is the newest row.
-    const res = await api.messages(sessionID, 200);
+    const res = await api.messages(sessionID, 200, undefined, signal);
     const page = [...(res.data as MessageInfo[])].reverse();
     applyFetchedMessages(sessionID, page);
   } catch (err) {
-    console.warn("live snapshot refresh failed:", err);
+    const name = err && typeof err === "object" && "name" in err ? String((err as { name?: unknown }).name) : "";
+    if (name !== "AbortError") console.warn("live snapshot refresh failed:", err);
   }
 }
 
@@ -1759,8 +1775,20 @@ function pumpLiveSnapshot(sessionID: string): void {
   }
   let st = liveSnapshotStates.get(sessionID);
   if (!st) {
-    st = { inFlight: false, timer: null, delayMs: 0, noImprove: 0, nextDueAt: 0 };
+    st = {
+      inFlight: false,
+      controller: null,
+      timer: null,
+      delayMs: 0,
+      noImprove: 0,
+      nextDueAt: 0,
+      stopped: false,
+    };
     liveSnapshotStates.set(sessionID, st);
+  }
+  if (st.stopped) {
+    if (!sessionSnapshotRunning(sessionID)) return;
+    st.stopped = false;
   }
   const baseMs = needs.gap ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS;
   if (st.delayMs <= 0) st.delayMs = baseMs;
@@ -1778,27 +1806,56 @@ function pumpLiveSnapshot(sessionID: string): void {
   }
   const state = st;
   state.inFlight = true;
+  const controller = new AbortController();
+  state.controller = controller;
   const focus = snapshotFocus(sessionID);
-  void fetchNewestStoredSnapshot(sessionID).finally(() => {
-    state.inFlight = false;
-    const after = sessionSnapshotNeeds(sessionID);
-    const remaining = after.gap || after.safe;
-    const baseAfter = after.gap ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS;
-    const improved = remaining ? snapshotImproved(focus) : false;
-    if (improved) {
-      state.noImprove = 0;
-      state.delayMs = baseAfter;
-    } else if (remaining) {
-      state.noImprove += 1;
-      state.delayMs =
-        state.noImprove <= 1
-          ? baseAfter
-          : Math.min(baseAfter * 2 ** Math.min(state.noImprove - 1, 6), LIVE_SNAPSHOT_MAX_MS);
-    }
-    state.nextDueAt = Date.now() + state.delayMs;
-    if (remaining) pumpLiveSnapshot(sessionID);
-    else clearLiveSnapshotState(sessionID, state);
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(() => {
+      controller.abort();
+      reject(new Error("live snapshot timeout"));
+    }, LIVE_SNAPSHOT_TIMEOUT_MS);
   });
+  void Promise.race([fetchNewestStoredSnapshot(sessionID, controller.signal), timeout])
+    .catch(() => undefined)
+    .finally(() => {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (state.controller === controller) state.controller = null;
+      state.inFlight = false;
+      // Session was cleared/aborted (ended, deleted, retired) while in flight.
+      if (liveSnapshotStates.get(sessionID) !== state) return;
+      const after = sessionSnapshotNeeds(sessionID);
+      const remaining = after.gap || after.safe;
+      const baseAfter = after.gap ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS;
+      const improved = remaining ? snapshotImproved(focus) : false;
+      if (improved) {
+        state.noImprove = 0;
+        state.delayMs = baseAfter;
+      } else if (remaining) {
+        state.noImprove += 1;
+        state.delayMs =
+          state.noImprove <= 1
+            ? baseAfter
+            : Math.min(baseAfter * 2 ** Math.min(state.noImprove - 1, 6), LIVE_SNAPSHOT_MAX_MS);
+      }
+      // Safe mode without .ended: once the run is over and two snapshots
+      // brought nothing new, stop refreshing this stalled lane.
+      const stalledSafe =
+        remaining &&
+        !after.gap &&
+        after.safe &&
+        !sessionSnapshotRunning(sessionID) &&
+        state.noImprove >= 2;
+      if (stalledSafe) {
+        state.stopped = true;
+        state.nextDueAt = 0;
+        state.timer = null;
+        return;
+      }
+      state.nextDueAt = Date.now() + state.delayMs;
+      if (remaining) pumpLiveSnapshot(sessionID);
+      else clearLiveSnapshotState(sessionID, state);
+    });
 }
 
 /** Ask for a stored-snapshot refresh (single flight, throttled, backoff). */
@@ -1815,10 +1872,12 @@ function requestLiveSnapshot(sessionID: string, need: LiveSnapshotNeed = "gap"):
   }
   liveSnapshotStates.set(sessionID, {
     inFlight: false,
+    controller: null,
     timer: null,
     delayMs: need === "gap" ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS,
     noImprove: 0,
     nextDueAt: 0,
+    stopped: false,
   });
   pumpLiveSnapshot(sessionID);
 }
@@ -2833,6 +2892,7 @@ function endLiveContentPart(
     content,
     streams: { ...(assistant.streams ?? {}), [key]: lane },
   });
+  pumpLiveSnapshot(assistant.sessionID);
 }
 
 function ensureLiveTool(
@@ -4536,6 +4596,7 @@ function retireVanishedSession(sessionID: string, reason: string) {
   });
   clearPersistedLive(sessionID);
   pollFailures.delete(sessionID);
+  clearLiveSnapshotState(sessionID);
 }
 
 // ---- actions ------------------------------------------------------------
@@ -4760,6 +4821,7 @@ export function clearSessionSearch() {
 export async function deleteSession(sessionID: string) {
   try {
     await api.deleteSession(sessionID);
+    clearLiveSnapshotState(sessionID);
     removeSessionTab(sessionID);
     if (state.currentSessionID === sessionID) void selectSession(null);
     await refreshSessions();
