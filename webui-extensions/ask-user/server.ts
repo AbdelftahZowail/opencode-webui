@@ -84,6 +84,8 @@ interface State {
   requests: RequestRecord[];
   progress: ProgressRecord[];
   webhook: { url?: string; last?: WebhookResult | null };
+  /** Last time the engine-half plugin reached this proxy bridge. */
+  engineCallAt?: number;
 }
 
 const SECRET_TTL_MS = 24 * 60 * 60 * 1000;
@@ -149,7 +151,11 @@ function loadState(): State {
     const requests = Array.isArray(parsed.requests) ? (parsed.requests as RequestRecord[]) : [];
     const progress = Array.isArray(parsed.progress) ? (parsed.progress as ProgressRecord[]) : [];
     const webhook = parsed.webhook && typeof parsed.webhook === "object" ? parsed.webhook : {};
-    return { requests, progress, webhook };
+    const engineCallAt =
+      typeof parsed.engineCallAt === "number" && Number.isFinite(parsed.engineCallAt)
+        ? parsed.engineCallAt
+        : undefined;
+    return { requests, progress, webhook, ...(engineCallAt !== undefined ? { engineCallAt } : {}) };
   } catch {
     return { requests: [], progress: [], webhook: {} };
   }
@@ -157,6 +163,15 @@ function loadState(): State {
 
 function saveState(state: State): void {
   writeAtomic(stateFile(), JSON.stringify(state));
+}
+
+/** Record that the engine half reached the bridge (throttled to limit writes). */
+function markEngineCall(): void {
+  const state = loadState();
+  const now = Date.now();
+  if (state.engineCallAt !== undefined && now - state.engineCallAt < 60_000) return;
+  state.engineCallAt = now;
+  saveState(state);
 }
 
 const waiters = new Map<string, Set<() => void>>();
@@ -587,6 +602,7 @@ function tokenMatches(req: Request): boolean {
 
 async function handleBridge(req: Request, url: URL): Promise<Response> {
   if (!tokenMatches(req)) return Response.json({ error: "forbidden" }, { status: 403 });
+  markEngineCall();
   const path = url.pathname.replace(/\/+$/, "") || "/";
 
   if (req.method === "POST" && path === "/request") {
@@ -786,6 +802,10 @@ async function handleBrowser(req: Request, url: URL): Promise<Response> {
         secrets,
         progress: state.progress,
         now: Date.now(),
+        engine: {
+          connected: state.engineCallAt !== undefined,
+          lastCallAt: state.engineCallAt ?? null,
+        },
       },
     });
   }
@@ -871,6 +891,10 @@ async function handleBrowser(req: Request, url: URL): Promise<Response> {
         valid: normalized.ok,
         error: normalized.ok ? undefined : normalized.error,
         last: state.webhook?.last ?? null,
+        engine: {
+          connected: state.engineCallAt !== undefined,
+          lastCallAt: state.engineCallAt ?? null,
+        },
       },
     });
   }

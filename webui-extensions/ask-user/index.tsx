@@ -54,10 +54,16 @@ interface ProgressMeta {
   updatedAt: number;
 }
 
+interface EngineInfo {
+  connected: boolean;
+  lastCallAt: number | null;
+}
+
 interface Snapshot {
   requests: RequestMeta[];
   secrets: SecretMeta[];
   progress: ProgressMeta[];
+  engine: EngineInfo;
 }
 
 interface ExtensionApiLike {
@@ -84,7 +90,12 @@ function bridge(): ExtensionApiLike {
   return w.__opencodeUI;
 }
 
-const INITIAL: Snapshot = { requests: [], secrets: [], progress: [] };
+const INITIAL: Snapshot = {
+  requests: [],
+  secrets: [],
+  progress: [],
+  engine: { connected: false, lastCallAt: null },
+};
 let snapshot: Snapshot = INITIAL;
 let lastRaw = "";
 const listeners = new Set<() => void>();
@@ -137,13 +148,22 @@ async function refreshNow(): Promise<void> {
     const res = await fetch("/api/webui/ext/ask-user/requests");
     if (!res.ok) return;
     const body = (await res.json()) as {
-      data?: { requests?: RequestMeta[]; secrets?: SecretMeta[]; progress?: ProgressMeta[] };
+      data?: {
+        requests?: RequestMeta[];
+        secrets?: SecretMeta[];
+        progress?: ProgressMeta[];
+        engine?: { connected?: boolean; lastCallAt?: number | null };
+      };
     };
     const data = body.data ?? {};
     const next: Snapshot = {
       requests: Array.isArray(data.requests) ? data.requests : [],
       secrets: Array.isArray(data.secrets) ? data.secrets : [],
       progress: Array.isArray(data.progress) ? data.progress : [],
+      engine: {
+        connected: data.engine?.connected === true,
+        lastCallAt: typeof data.engine?.lastCallAt === "number" ? data.engine.lastCallAt : null,
+      },
     };
     loadSeen();
     const openIDs = new Set(next.requests.map((r) => r.id));
@@ -544,6 +564,8 @@ interface WebhookConfigView {
 }
 
 function WebhookSettings() {
+  const snap = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const engine = snap.engine;
   const [cfg, setCfg] = useState<WebhookConfigView | null>(null);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; error?: string } | null>(null);
@@ -575,7 +597,26 @@ function WebhookSettings() {
 
   const last = cfg?.last;
   return (
-    <div data-ask-user-webhook className="space-y-2 text-xs">
+    <div className="space-y-3 text-xs">
+      <div
+        data-ask-user-engine
+        data-ask-user-engine-connected={engine.connected ? "true" : "false"}
+        className="space-y-1 rounded-md border border-border bg-secondary/40 px-2.5 py-2"
+      >
+        <div className="font-medium text-[var(--text-strong)]">
+          {engine.connected ? "Agent tool connected" : "Agent tool not connected"}
+        </div>
+        <div className="text-muted-foreground">
+          {engine.connected
+            ? "The engine half has called this extension's bridge."
+            : "The engine half has not called this extension's bridge yet."}
+        </div>
+        <div className="text-muted-foreground">
+          To add it, put this extension's <code>engine</code> folder in the <code>plugin</code> list of your OpenCode
+          config (<code>opencode.jsonc</code>) and restart OpenCode. The webui does not install or restart it for you.
+        </div>
+      </div>
+      <div data-ask-user-webhook className="space-y-2 text-xs">
       <div className="text-muted-foreground">
         Configure the URL above in this extension's declared settings. Payloads contain only title, kind, session
         title, and link — no details or values. https or loopback only.
@@ -611,6 +652,7 @@ function WebhookSettings() {
           {last.error ? ` — ${last.error}` : ""}
         </div>
       )}
+      </div>
     </div>
   );
 }
@@ -663,8 +705,8 @@ export async function activate(ctx: {
     id: "ask-user",
     collection: "settings",
     item: {
-      title: "Ask user webhook",
-      description: "Test the webhook and see the last delivery result",
+      title: "Ask user webhook & agent tool",
+      description: "Show agent tool connection, test the webhook and see the last delivery result",
       render: () => <WebhookSettings />,
     },
   });
