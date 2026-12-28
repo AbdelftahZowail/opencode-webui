@@ -45,7 +45,7 @@ const SUMMARY = `## Objective
 ## Relevant Files
 - (none)`;
 
-const SLOW_TEXT = "STREAM_START " + "0123456789".repeat(5) + " SLOW_REPLY_DONE";
+const SLOW_TEXT = "STREAM_START " + "0123456789".repeat(40) + " SLOW_REPLY_DONE";
 
 const script: MockModelScript = {
   title: "MOCK_TITLE",
@@ -179,11 +179,16 @@ try {
       await h!.ui.waitFor(`document.body.innerText.includes("Agent is working") || document.body.innerText.includes("Working…")`, {
         timeoutMs: 10_000,
       });
-      await tui!.waitForScreen((s) => s.includes("esc interrupt"), { timeoutMs: 10_000, label: "TUI running indicator" });
+      const midTui = await tui!.waitForScreen((s) => s.includes("esc interrupt"), {
+        timeoutMs: 10_000,
+        label: "TUI running indicator",
+      });
       const midWeb = await h!.ui.bodyText();
       expect(midWeb, "webui working label").toContain("working");
       expect(midWeb, "webui working hint").toContain("Working…");
-      expect(await tui!.screen(), "TUI running hint").toContain("esc interrupt");
+      expect(midWeb.includes("SLOW_REPLY_DONE"), "webui observed mid-stream").toBe(false);
+      expect(midTui, "TUI running hint").toContain("esc interrupt");
+      expect(midTui.includes("SLOW_REPLY_DONE"), "TUI observed mid-stream").toBe(false);
       await h!.ui.screenshot(join(EVIDENCE, "02-streaming-webui.png"));
       await tui!.saveScreen("02-streaming-tui.txt");
 
