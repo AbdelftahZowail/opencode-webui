@@ -1,0 +1,20 @@
+{
+  "id": "ask-user",
+  "name": "Ask user",
+  "version": "1.0.0",
+  "description": "Ask the user for information, a secret, or an action while a session runs; secrets go to a 0600 file, never the transcript.",
+  "settings": [
+    {
+      "key": "webhookUrl",
+      "type": "string",
+      "title": "Webhook URL",
+      "description": "Optional HTTPS (or loopback HTTP) URL to notify when a request is opened. Payload: title, kind, session title, link.",
+      "placeholder": "https://example.invalid/hook"
+    }
+  ],
+  "requires": {
+    "api": 3,
+    "slots": ["composer.above"]
+  },
+  "capabilities": ["notify", "engine-tool"]
+}
