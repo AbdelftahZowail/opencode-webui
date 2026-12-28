@@ -24,6 +24,8 @@ about the shipped frontend and its streaming model.
   leave an agent blocked. Mid-task questions arrive as `form.created`
   events with `metadata.kind === "question"`; reply/reject route through
   the form endpoints (multi-select answers as arrays, singles as strings).
+  Question options render their description as visible muted text under the
+  label; when any option has one, options become stacked full-width rows.
 - Forms arrive via the global listing (`/api/form` on the current engine;
   `/api/form/request` is the legacy path, tried on 404) and are answered with
   `POST /api/session/{id}/form/{formID}/reply`.

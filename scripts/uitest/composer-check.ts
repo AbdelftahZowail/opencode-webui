@@ -776,6 +776,81 @@ try {
     await ctx.close();
   }
 
+  // ---- Task 10: question option descriptions visible under labels ----
+  if (want("task10")) {
+    const sid = await newSession("task10");
+    const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+    await ctx.addInitScript(GATE_INIT);
+    const page = await openPage(ctx, `/session/${sid}`);
+    const created = await h.client.json<{ data: { id: string } }>(`/api/session/${sid}/form`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Question",
+        metadata: { kind: "question", tool: { id: "question" } },
+        fields: [
+          {
+            key: "choice",
+            type: "string",
+            title: "Pick one",
+            description: "Which option do you want?",
+            required: true,
+            options: [
+              { value: "a", label: "Alpha", description: "First option detailed explanation" },
+              { value: "b", label: "Beta", description: "Second option detailed explanation" },
+            ],
+          },
+        ],
+      }),
+    });
+    if (!created?.data?.id) throw new Error(`task10 form create failed: ${JSON.stringify(created)}`);
+    await page.waitForSelector("[data-oc-question-option]", { timeout: 10000 });
+    const options = (await page.evaluate(`(() => {
+      const container = document.querySelector("[data-oc-question-option]")?.parentElement;
+      const cr = container?.getBoundingClientRect();
+      return Array.from(document.querySelectorAll("[data-oc-question-option]")).map((el) => {
+        const label = el.querySelector("[data-oc-question-option-label]");
+        const desc = el.querySelector("[data-oc-question-option-description]");
+        const r = el.getBoundingClientRect();
+        const lr = label?.getBoundingClientRect();
+        const dr = desc?.getBoundingClientRect();
+        return {
+          label: label?.textContent || "",
+          description: desc?.textContent || "",
+          descBelow: !!(lr && dr) && dr.top >= lr.bottom - 1,
+          fullWidth: !!cr && r.width >= cr.width * 0.98,
+          stacked: true,
+          muted: !!desc && desc.className.includes("text-weak"),
+          title: el.getAttribute("title") || "",
+          top: r.top,
+          bottom: r.bottom,
+        };
+      });
+    })()`)) as Array<{
+      label: string;
+      description: string;
+      descBelow: boolean;
+      fullWidth: boolean;
+      muted: boolean;
+      title: string;
+      top: number;
+      bottom: number;
+    }>;
+    await page.screenshot({ path: join(EVIDENCE, "task10-question.png") }).catch(() => {});
+    await rep.check("task10: question option descriptions render visibly under labels in full-width rows", async () => {
+      expect(options.length, "two question options rendered").toBe(2);
+      expect(options[0]?.label, "first label").toBe("Alpha");
+      expect(options[0]?.description, "first description visible").toBe("First option detailed explanation");
+      expect(options[1]?.description, "second description visible").toBe("Second option detailed explanation");
+      expect(options.every((o) => o.descBelow), "descriptions sit below their labels").toBe(true);
+      expect(options.every((o) => o.fullWidth), "options are full-width rows").toBe(true);
+      expect(options[1]!.top >= options[0]!.bottom - 1, "rows stack vertically").toBe(true);
+      expect(options.every((o) => o.muted), "description text is muted").toBe(true);
+      expect(options.every((o) => o.title !== o.description), "descriptions are not hidden behind tooltips").toBe(true);
+    });
+    await ctx.close();
+  }
+
   await browser.close();
   browser = null;
 } catch (err) {
