@@ -755,7 +755,7 @@ let stateBatchPending = false;
  * the reason just before the state update that clears `running`; the
  * transition watcher below consumes it (falling back to "idle").
  */
-const runEndReasons = new BoundedMap<string, string>(256, "runEndReasons");
+const runEndReasons = new BoundedMap<string, string>(256, "runEndReasons", sessionInUse);
 
 /** Publish derived run.started / run.ended on `running` slice transitions. */
 function emitRunTransitions(prev: State, next: State) {
@@ -957,8 +957,8 @@ const ACTIVE_READD_SUPPRESS_MS = 30_000;
 const RUNNING_WATCHDOG_MS = 15_000;
 const QUEUED_WATCHDOG_MS = 45_000;
 
-const lastRunEnd = new BoundedMap<string, number>(256, "lastRunEnd");
-const lastLiveSignal = new BoundedMap<string, number>(256, "lastLiveSignal");
+const lastRunEnd = new BoundedMap<string, number>(256, "lastRunEnd", sessionInUse);
+const lastLiveSignal = new BoundedMap<string, number>(256, "lastLiveSignal", sessionInUse);
 
 function noteRunEnd(sessionID: string) {
   if (sessionID) lastRunEnd.set(sessionID, Date.now());
@@ -983,6 +983,11 @@ class CoalescedRead {
   private queued: Promise<void> | null = null;
   private queuedAfter = 0;
   constructor(private readonly run: () => Promise<void>) {}
+
+  /** True while a read (or queued follow-up) is in flight — entry is in use. */
+  get busy(): boolean {
+    return this.inflight !== null || this.queued !== null;
+  }
 
   call(after = 0): Promise<void> {
     if (this.inflight && this.inflight.startedAt >= after) return this.inflight.promise;
@@ -1320,11 +1325,13 @@ export function loadMessages(sessionID: string, opts: { after?: number } = {}): 
   const existing = messageLoads.get(sessionID);
   if (existing && existing.startedAt >= (opts.after ?? 0)) return existing.promise;
   const entry: InflightRead = { promise: Promise.resolve(), startedAt: nowTick() };
+  // Register in-flight before the async load runs its synchronous prefix so
+  // protected BoundedMaps see this session as in use from its first write.
+  messageLoads.set(sessionID, entry);
   const promise = runLoadMessages(sessionID).finally(() => {
     if (messageLoads.get(sessionID) === entry) messageLoads.delete(sessionID);
   });
   entry.promise = promise;
-  messageLoads.set(sessionID, entry);
   return promise;
 }
 
@@ -1450,8 +1457,8 @@ export function retryMessages(sessionID: string): void {
 
 // ---- live message helpers ----------------------------------------------
 
-const messageRequests = new BoundedMap<string, number>(256, "messageRequests");
-const loadRequests = new BoundedMap<string, number>(256, "loadRequests");
+const messageRequests = new BoundedMap<string, number>(256, "messageRequests", (sid) => sessionInUse(sid) || messageLoads.has(sid));
+const loadRequests = new BoundedMap<string, number>(256, "loadRequests", (sid) => sessionInUse(sid) || messageLoads.has(sid));
 
 function beginMessageRequest(sessionID: string): number {
   const request = (messageRequests.get(sessionID) ?? 0) + 1;
@@ -1516,6 +1523,20 @@ function liveForSession(sessionID: string): LiveAssistant[] {
 function isWatched(sid: string): boolean {
   if (!sid) return false;
   return isPaneSession(sid) || sid === state.currentSessionID;
+}
+
+/**
+ * Sessions whose lazy-map entries are live state: mounted in a pane/focused,
+ * running/queued/engine-active, projecting live content, holding pending
+ * sends, or with an in-flight request. Bounded maps must never evict these.
+ */
+function sessionInUse(sid: string): boolean {
+  if (!sid) return false;
+  if (sid === state.currentSessionID || isPaneSession(sid)) return true;
+  if (state.running[sid] || state.queued[sid] || state.activeIDs.includes(sid)) return true;
+  if (liveForSession(sid).length > 0) return true;
+  if ((state.pending[sid]?.length ?? 0) > 0) return true;
+  return false;
 }
 
 /** Unique session ids this tab currently shows (panes + focused session). */
@@ -3011,7 +3032,7 @@ function adoptPendingAssistant(
 
 // ---- authoritative session detail & model pinning -----------------------
 
-const detailRequests = new BoundedMap<string, number>(256, "detailRequests");
+const detailRequests = new BoundedMap<string, number>(256, "detailRequests", (sid) => sessionInUse(sid) || detailLoads.has(sid));
 
 const detailLoads = new Map<string, InflightRead>();
 
@@ -3025,11 +3046,11 @@ export function loadSessionDetail(
   const existing = detailLoads.get(sessionID);
   if (!opts.fresh && existing && existing.startedAt >= (opts.after ?? 0)) return existing.promise;
   const entry: InflightRead = { promise: Promise.resolve(), startedAt: nowTick() };
+  detailLoads.set(sessionID, entry);
   const promise = runLoadSessionDetail(sessionID).finally(() => {
     if (detailLoads.get(sessionID) === entry) detailLoads.delete(sessionID);
   });
   entry.promise = promise;
-  detailLoads.set(sessionID, entry);
   return promise;
 }
 
@@ -3908,8 +3929,9 @@ export function handleEvent(event: V2Event) {
 // overlap is a no-op, gaps wait for the next snapshot, and repeated
 // characters cannot be mistaken for duplicates.
 
-const lastReplayID = new BoundedMap<string, string>(256, "lastReplayID");
-const replayReads = new BoundedMap<string, CoalescedRead>(256, "replayReads");
+const lastReplayID = new BoundedMap<string, string>(256, "lastReplayID", sessionInUse);
+let replayReads!: BoundedMap<string, CoalescedRead>;
+replayReads = new BoundedMap<string, CoalescedRead>(256, "replayReads", (sid) => sessionInUse(sid) || replayReads.get(sid)?.busy === true);
 
 export function fetchReplay(sessionID: string, opts: { after?: number } = {}): Promise<void> {
   if (!sessionID || isDraftSession(sessionID)) return Promise.resolve();
@@ -4058,7 +4080,7 @@ async function sessionWaitLoop(sessionID: string) {
 // the recorder still owns catch-up — we only TRACK the head (cheap, on
 // adopt/reconnect) so swapping to cursor-based catch-up later is a channel
 // change, not a redesign.
-const logHeadSeq = new BoundedMap<string, number>(256, "logHeadSeq");
+const logHeadSeq = new BoundedMap<string, number>(256, "logHeadSeq", sessionInUse);
 
 function noteLogHead(sessionID: string) {
   if (!sessionID || isDraftSession(sessionID)) return;
@@ -4459,7 +4481,7 @@ async function pollOnce() {
 }
 
 /** Consecutive message-fetch failures per session (see pollOnce). */
-const pollFailures = new BoundedMap<string, { count: number }>(256, "pollFailures");
+const pollFailures = new BoundedMap<string, { count: number }>(256, "pollFailures", sessionInUse);
 
 /**
  * A session the engine no longer serves (deleted, or the service lost it):
@@ -5780,6 +5802,7 @@ export async function sendPromptTo(
   }
   commitRevertOptimistically(sessionID);
   const beforeIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
+  const sendInboxBaseline = knownInboxBaseline(sessionID);
   const optimisticID = appendOptimisticUserMessage(sessionID, text, files);
   markPending(sessionID);
   try {
@@ -5809,7 +5832,7 @@ export async function sendPromptTo(
     removeOptimisticUserMessage(sessionID, optimisticID);
     recordSendFailure(sessionID, text, err, {
       beforeIDs,
-      beforeInboxIDs: knownInboxBaseline(sessionID),
+      beforeInboxIDs: sendInboxBaseline,
       kind: "prompt",
     });
     throw err;
@@ -5880,6 +5903,7 @@ async function admitWhileBusy(
 ) {
   const key = `pend_${Date.now().toString(36)}_${++pendingSendSeq}`;
   const beforeIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
+  const sendInboxBaseline = knownInboxBaseline(sessionID);
   pushPendingSend(sessionID, {
     key,
     text,
@@ -5917,7 +5941,7 @@ async function admitWhileBusy(
     removePendingSend(sessionID, key);
     recordSendFailure(sessionID, text, err, {
       beforeIDs,
-      beforeInboxIDs: knownInboxBaseline(sessionID),
+      beforeInboxIDs: sendInboxBaseline,
       kind: "prompt",
     });
     throw err;
@@ -6121,6 +6145,7 @@ export async function sendCommand(name: string, args?: string, targetSessionID?:
   commitRevertOptimistically(sid);
   const sentText = args ? `/${name} ${args}` : `/${name}`;
   const beforeIDs = new Set((state.messages[sid] ?? []).map((m) => m.id));
+  const sendInboxBaseline = knownInboxBaseline(sid);
   const optimisticID = appendOptimisticUserMessage(sid, sentText);
   markPending(sid);
   try {
@@ -6130,7 +6155,7 @@ export async function sendCommand(name: string, args?: string, targetSessionID?:
     removeOptimisticUserMessage(sid, optimisticID);
     recordSendFailure(sid, sentText, err, {
       beforeIDs,
-      beforeInboxIDs: knownInboxBaseline(sid),
+      beforeInboxIDs: sendInboxBaseline,
       kind: "command",
       commandName: name,
       commandArgs: args ?? "",
@@ -6148,6 +6173,7 @@ export async function sendShell(command: string, targetSessionID?: string) {
   commitRevertOptimistically(sid);
   const sentText = `!${command}`;
   const beforeIDs = new Set((state.messages[sid] ?? []).map((m) => m.id));
+  const sendInboxBaseline = knownInboxBaseline(sid);
   const optimisticID = appendOptimisticUserMessage(sid, sentText);
   markPending(sid);
   try {
@@ -6157,7 +6183,7 @@ export async function sendShell(command: string, targetSessionID?: string) {
     removeOptimisticUserMessage(sid, optimisticID);
     recordSendFailure(sid, sentText, err, {
       beforeIDs,
-      beforeInboxIDs: knownInboxBaseline(sid),
+      beforeInboxIDs: sendInboxBaseline,
       kind: "shell",
       shellCommand: command,
     });
@@ -6384,7 +6410,7 @@ const unconfirmedSends: UnconfirmedSend[] = [];
 let verifyUnconfirmedInFlight = false;
 let verifyTimer: ReturnType<typeof setTimeout> | null = null;
 /** Last known inbox item ids per session (baseline for "new inbox item" matches). */
-const lastInboxIDs = new BoundedMap<string, Set<string>>(256, "lastInboxIDs");
+const lastInboxIDs = new BoundedMap<string, Set<string>>(256, "lastInboxIDs", (sid) => sessionInUse(sid) || unconfirmedSends.some((c) => c.sessionID === sid));
 
 interface SessionProbe {
   ok: boolean;
@@ -6428,6 +6454,12 @@ function knownInboxBaseline(sessionID: string): Set<string> {
   for (const row of state.pending[sessionID] ?? []) {
     if (row.inboxID) ids.add(row.inboxID);
   }
+  // A delivered inbox item keeps the same id as its transcript message, so
+  // already-loaded messages are also an exact baseline even if the bounded
+  // lastInboxIDs map evicted this session while it was idle.
+  for (const m of state.messages[sessionID] ?? []) {
+    if (m.type === "user" && !m.id.startsWith("msg_local_")) ids.add(m.id);
+  }
   return ids;
 }
 
@@ -6467,7 +6499,8 @@ function matchesSendDelivery(check: UnconfirmedSend, probe: SessionProbe): "yes"
     (i) =>
       i.type === "user" &&
       inboxItemText(i) === check.text &&
-      !check.beforeInboxIDs.has(i.id),
+      !check.beforeInboxIDs.has(i.id) &&
+      !check.beforeIDs.has(i.id),
   );
   if (inboxHit) return "yes";
   return "no";
