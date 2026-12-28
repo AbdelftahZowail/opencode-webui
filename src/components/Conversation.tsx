@@ -48,6 +48,17 @@ import { SubagentStrip } from "./SubagentStrip";
 import { ThemePicker } from "./ThemePicker";
 import { WorkspacePicker } from "./WorkspacePicker";
 import { copyText } from "./markdown/clipboard";
+import {
+  addRowMeasurer,
+  isScrollIdle,
+  noteScrollActivity,
+  scrollDirection,
+  setTouchActive,
+  whenScrollIdle,
+} from "./markdown/scrollIdle";
+import { renderMermaidCached, warmMermaidChunk } from "./markdown/mermaidRuntime";
+import { highlightCached, warmShikiChunk } from "./markdown/shikiCache";
+import { prewarmMarkdown } from "./markdown";
 import { notify } from "../lib/notify";
 import {
   collectRevertDetail,
@@ -479,6 +490,53 @@ function ScrollToEndOnUserSend({
 /** Matches MessageScrollerContent's `gap-6` (1.5rem). */
 const GAP = 24;
 
+/** Extract mermaid diagrams + a bounded set of code blocks from loaded chat. */
+function scanChatAssets(messages: MessageInfo[]): {
+  diagrams: string[];
+  codes: Array<{ code: string; lang: string }>;
+} {
+  const diagrams = new Set<string>();
+  const codes = new Map<string, { code: string; lang: string }>();
+  let codeChars = 0;
+  const scanText = (text: string) => {
+    if (!text || !text.includes("```")) return;
+    let pos = 0;
+    while (diagrams.size < 8 && pos < text.length) {
+      const open = text.indexOf("```", pos);
+      if (open < 0) break;
+      const lineEnd = text.indexOf("\n", open + 3);
+      if (lineEnd < 0) break;
+      const info = text.slice(open + 3, lineEnd).trim();
+      const lang = (info.split(/\s+/)[0] ?? "").toLowerCase();
+      const close = text.indexOf("\n```", lineEnd);
+      const bodyEnd = close < 0 ? text.length : close;
+      const body = text.slice(lineEnd + 1, bodyEnd);
+      if (lang === "mermaid" || lang === "mmd") {
+        if (body.trim()) diagrams.add(body);
+      } else if (lang && codes.size < 12 && codeChars + body.length <= 40_000) {
+        const key = `${lang}\u0000${body}`;
+        if (!codes.has(key)) {
+          codes.set(key, { code: body, lang });
+          codeChars += body.length;
+        }
+      }
+      if (close < 0) break;
+      pos = close + 4;
+    }
+  };
+  for (const m of messages) {
+    if (m.type === "user") scanText((m as { text?: string }).text ?? "");
+    else if (m.type === "assistant") {
+      const content = (m as AssistantMessage).content;
+      if (!Array.isArray(content)) continue;
+      for (const p of content) {
+        if (p && p.type === "text" && typeof p.text === "string") scanText(p.text);
+      }
+    }
+  }
+  return { diagrams: [...diagrams], codes: [...codes.values()] };
+}
+
 /** Per-messages-array id→index map; rebuilt only when the array identity changes. */
 const messageIndexCache = new WeakMap<MessageInfo[], Map<string, number>>();
 function messageIndexMap(list: MessageInfo[]): Map<string, number> {
@@ -657,6 +715,8 @@ function TranscriptScroller({
     initialWindow(sessionID, messages, width, estimateViewportHeight()),
   );
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const vpElRef = useRef<HTMLElement | null>(null);
+  const contentElRef = useRef<HTMLElement | null>(null);
   const winTargetRef = useRef<ScrollWin>(win);
   const observedRef = useRef(new Map<Element, string>());
   const rowRORef = useRef<ResizeObserver | null>(null);
@@ -674,6 +734,8 @@ function TranscriptScroller({
   sessionRef.current = sessionID;
   const liveRef = useRef(live);
   liveRef.current = live;
+  const runningRef = useRef(running);
+  runningRef.current = running;
   const totalRef = useRef(total);
   totalRef.current = total;
   const anchorRef = useRef<{ id: string; offset: number } | null>(null);
@@ -682,6 +744,18 @@ function TranscriptScroller({
   const backfillPendingRef = useRef(backfillPending);
   backfillPendingRef.current = backfillPending;
   const suppressScrollSyncRef = useRef(false);
+  const [prefetchSpec, setPrefetchSpec] = useState<PrefetchRowSpec | null>(null);
+  const prefetchSpecRef = useRef<PrefetchRowSpec | null>(null);
+  prefetchSpecRef.current = prefetchSpec;
+  const prefetchedHeightsRef = useRef<
+    Map<string, { height: number; message: MessageInfo }>
+  >(new Map());
+  const prefetchAttemptedRef = useRef<Set<string>>(new Set());
+  const prefetchMetaRef = useRef<{ session: string; width: number }>({ session: "", width: 0 });
+  const prefetchBusyRef = useRef(false);
+  const prefetchAbortRef = useRef(false);
+  const prefetchContinueRef = useRef<(() => void) | null>(null);
+  const prefetchIdleCancelRef = useRef<(() => void) | null>(null);
   const adjustWindowRef = useRef<() => void>(() => {});
   const captureAnchor = useCallback((vp: HTMLElement) => {
     const host = wrapperRef.current;
@@ -741,16 +815,24 @@ function TranscriptScroller({
   }, []);
 
   const getViewport = useCallback((): HTMLElement | null => {
-    return wrapperRef.current?.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]') ?? null;
+    const cached = vpElRef.current;
+    if (cached && cached.isConnected) return cached;
+    const vp = wrapperRef.current?.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]') ?? null;
+    vpElRef.current = vp;
+    return vp;
   }, []);
 
   // Observe row sizes; remember realized heights and compensate when a row
   // above the viewport changes height. Only entries that actually resized are
   // measured, so this runs off the scroll path (ResizeObserver, pre-paint).
-  const syncHeights = useCallback((elements?: Iterable<Element>) => {
+  const syncHeights = useCallback(
+    (elements?: Iterable<Element>, hints?: Map<string, { height: number; message: MessageInfo }>) => {
     const wrap = wrapperRef.current;
     if (!wrap) return;
-    const content = wrap.querySelector<HTMLElement>("[data-oc-transcript]");
+    const content =
+      contentElRef.current && contentElRef.current.isConnected
+        ? contentElRef.current
+        : wrap.querySelector<HTMLElement>("[data-oc-transcript]");
     if (!content) return;
     const session = sessionRef.current;
     const wBucket = widthRef.current;
@@ -770,16 +852,32 @@ function TranscriptScroller({
       prevH: number;
       delta: number;
       rectTop: number;
-      rectBottom: number;
+      /** rectTop is model content coordinates (idle-prefetched height), not DOM viewport. */
+      modelTop: boolean;
     }
     const items: Measured[] = [];
     for (const el of rows) {
       if (targets && !targets.has(el)) continue;
       const id = el.getAttribute("data-message-id");
       if (!id) continue;
+      const idx = idToIndex.get(id);
+      const hint = targets && hints && idx !== undefined ? hints.get(id) : undefined;
+      if (hint !== undefined && idx !== undefined) {
+        // One-shot hint from idle measurement, only for the exact message it
+        // measured; content updates fall back to the normal DOM measurement.
+        hints!.delete(id);
+        if (hint.message === list[idx]) {
+          // Height was measured off-flow during idle: no forced layout read.
+          const prevH =
+            modelRef.current?.heights[idx] ?? estimateMessageHeight(list[idx] as HeightMessage, wBucket);
+          const modelTop = modelRef.current?.prefix[idx];
+          if (modelTop === undefined) continue;
+          items.push({ id, idx, h: hint.height, prevH, delta: hint.height - prevH, rectTop: modelTop, modelTop: true });
+          continue;
+        }
+      }
       const r = el.getBoundingClientRect();
       const h = r.height;
-      const idx = idToIndex.get(id);
       const cached = getRowHeight(session, wBucket, id);
       let prevH: number | undefined = cached;
       if (idx !== undefined) {
@@ -790,25 +888,31 @@ function TranscriptScroller({
         if (live) prevH = estimateMessageHeight(liveAssistantMessage(live) as HeightMessage, wBucket);
       }
       if (prevH === undefined) continue;
-      items.push({ id, idx, h, prevH, delta: h - prevH, rectTop: r.top, rectBottom: r.bottom });
+      items.push({ id, idx, h, prevH, delta: h - prevH, rectTop: r.top, modelTop: false });
     }
     if (items.length === 0) return;
     // Anchor to the reading position: height changes in rows wholly above
     // the viewport centre must not move the visible content. Only the rows
     // passed in (newly mounted or resized) need measuring — unchanged rows
     // keep their already-realized geometry.
-    const vp = wrap.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]');
+    const vp =
+      vpElRef.current && vpElRef.current.isConnected
+        ? vpElRef.current
+        : wrap.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]');
     if (!vp) return;
     const vpRect = vp.getBoundingClientRect();
     const centerY = vpRect.top + vpRect.height / 2;
+    const centerContent = vp.scrollTop - padTopRef.current + viewportHRef.current / 2;
     let runningDelta = 0;
     let deltaAbove = 0;
     const measured: Array<{ idx: number; h: number }> = [];
     for (const it of items) {
-      const oldTop = it.rectTop - runningDelta;
+      // Hinted rows carry old-model coordinates; DOM rows carry current layout
+      // positions (already shifted by earlier changed rows in this pass).
+      const oldTop = it.modelTop ? it.rectTop : it.rectTop - runningDelta;
       const oldBottom = oldTop + it.prevH;
       if (Math.abs(it.delta) > 0.25) {
-        if (oldBottom <= centerY) deltaAbove += it.delta;
+        if (oldBottom <= (it.modelTop ? centerContent : centerY)) deltaAbove += it.delta;
         setRowHeight(session, wBucket, it.id, it.h);
         if (it.idx !== undefined) measured.push({ idx: it.idx, h: it.h });
         runningDelta += it.delta;
@@ -844,6 +948,64 @@ function TranscriptScroller({
   const syncHeightsRef = useRef(syncHeights);
   syncHeightsRef.current = syncHeights;
 
+  // Let an in-row async renderer (Mermaid/CodeBlock) re-measure its row
+  // synchronously before paint when it changes height.
+  useLayoutEffect(() => addRowMeasurer((el) => syncHeightsRef.current([el])), []);
+
+  // Warm heavy assets (mermaid chunk + diagrams, shiki chunk + code blocks)
+  // during idle after the chat loads, so scrolling never pays a first-render
+  // burst. Re-armed only when the session/shape of the loaded history changes.
+  const prewarmKey = `${sessionID}|${messages.length}|${messages[0]?.id ?? ""}|${messages[messages.length - 1]?.id ?? ""}`;
+  useEffect(() => {
+    if (running) return;
+    const { diagrams, codes } = scanChatAssets(messagesRef.current);
+    if (diagrams.length === 0 && codes.length === 0) return;
+    let cancelled = false;
+    const cancelIdle = whenScrollIdle(() => {
+      if (cancelled) return;
+      if (diagrams.length > 0) void warmMermaidChunk();
+      if (codes.length > 0) warmShikiChunk();
+      let di = 0;
+      const nextDiagram = () => {
+        if (cancelled || di >= diagrams.length) {
+          let ci = 0;
+          const nextCode = () => {
+            if (cancelled || ci >= codes.length) return;
+            const item = codes[ci++]!;
+            void highlightCached(item.code, item.lang).then(() => {
+              if (!cancelled) whenScrollIdle(nextCode, 160);
+            });
+          };
+          if (codes.length > 0) whenScrollIdle(nextCode, 160);
+          return;
+        }
+        const source = diagrams[di++]!;
+        void renderMermaidCached(source)
+          .catch(() => {})
+          .then(() => {
+            if (!cancelled) whenScrollIdle(nextDiagram, 160);
+          });
+      };
+      if (diagrams.length > 0) nextDiagram();
+      else if (codes.length > 0) {
+        let ci = 0;
+        const nextCode = () => {
+          if (cancelled || ci >= codes.length) return;
+          const item = codes[ci++]!;
+          void highlightCached(item.code, item.lang).then(() => {
+            if (!cancelled) whenScrollIdle(nextCode, 160);
+          });
+        };
+        whenScrollIdle(nextCode, 160);
+      }
+    }, 150);
+    return () => {
+      cancelled = true;
+      cancelIdle();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prewarmKey, running]);
+
   // Scroll anchor: the unscrolled topmost row + at-end flag, updated from the
   // scroll position/model (no visibility-store subscription: its React updates
   // on every row crossing made scrolling render far too often).
@@ -857,7 +1019,8 @@ function TranscriptScroller({
       m = layoutModel(list, sessionRef.current, widthRef.current);
       modelRef.current = m;
     }
-    const yTop = vp.scrollTop - padTopRef.current;
+    const scrollTop = vp.scrollTop;
+    const yTop = scrollTop - padTopRef.current;
     const persistedBottom = m.prefix[n]! - GAP;
     let topId: string | null;
     if (yTop >= persistedBottom) {
@@ -872,7 +1035,12 @@ function TranscriptScroller({
       }
       topId = list[lo]!.id;
     }
-    const atEnd = vp.scrollHeight - vp.scrollTop - vp.clientHeight <= 8 && winTargetRef.current.end >= n;
+    // Derive content height from the model + cached viewport height instead
+    // of reading scrollHeight/clientHeight (which would force layout right
+    // after a window slide commit).
+    const ch = viewportHRef.current;
+    const contentHeight = padTopRef.current + persistedBottom + padTopRef.current;
+    const atEnd = contentHeight - scrollTop - ch <= 8 && winTargetRef.current.end >= n;
     anchorMemory.set(sessionRef.current, { topId, atEnd });
     railUpdateRef.current?.(topId);
   }, [getViewport]);
@@ -886,6 +1054,8 @@ function TranscriptScroller({
     const update = () => {
       const w = Math.round(vp.clientWidth);
       if (w > 0 && Math.abs(w - widthRef.current) > 1) setLayoutWidth(w);
+      const h = Math.round(vp.clientHeight);
+      if (h > 0) viewportHRef.current = h;
     };
     update();
     if (typeof ResizeObserver === "undefined") return;
@@ -894,19 +1064,46 @@ function TranscriptScroller({
     return () => ro.disconnect();
   }, [sessionID]);
 
-  // Observe mounted rows (including live ones) for size changes.
-  const layoutDeps = `${sessionID}|${win.start}|${win.end}`;
+  // Capture the stable viewport/content nodes and their layout-derived
+  // metrics only when the session/width changes — never on every window slide
+  // (reading clientWidth/getComputedStyle after a DOM mutation would force a
+  // synchronous style/layout before the row measurement we actually need).
   useLayoutEffect(() => {
     const wrap = wrapperRef.current;
     if (!wrap) return;
     const vp = wrap.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]');
     const content = wrap.querySelector<HTMLElement>("[data-oc-transcript]");
     if (!vp || !content) return;
-    const w = Math.round(vp.clientWidth);
-    if (w > 0 && Math.abs(w - widthRef.current) > 1) setLayoutWidth(w);
+    vpElRef.current = vp;
+    contentElRef.current = content;
+    const pm = prefetchMetaRef.current;
+    if (pm.session !== sessionID || pm.width !== width) {
+      prefetchMetaRef.current = { session: sessionID, width };
+      prefetchedHeightsRef.current.clear();
+      prefetchAttemptedRef.current.clear();
+      prefetchBusyRef.current = false;
+      prefetchSpecRef.current = null;
+      prefetchCancelRef.current?.();
+      prefetchCancelRef.current = null;
+      prefetchIdleCancelRef.current?.();
+      prefetchIdleCancelRef.current = null;
+      setPrefetchSpec((prev) => (prev ? null : prev));
+    }
     const ch = Math.round(vp.clientHeight);
     if (ch > 0) viewportHRef.current = ch;
     padTopRef.current = parseFloat(getComputedStyle(content).paddingTop) || 0;
+  }, [sessionID, width]);
+
+  // Observe mounted rows (including live ones) for size changes.
+  const layoutDeps = `${sessionID}|${win.start}|${win.end}`;
+  useLayoutEffect(() => {
+    const wrap = wrapperRef.current;
+    if (!wrap) return;
+    const content =
+      contentElRef.current && contentElRef.current.isConnected
+        ? contentElRef.current
+        : wrap.querySelector<HTMLElement>("[data-oc-transcript]");
+    if (!content) return;
     if (!rowRORef.current && typeof ResizeObserver !== "undefined") {
       rowRORef.current = new ResizeObserver((entries) => {
         syncHeightsRef.current(entries.map((e) => e.target));
@@ -931,16 +1128,31 @@ function TranscriptScroller({
         }
       }
     }
-    // Measure only the newly mounted rows (one on a window slide) so their
-    // remembered height and any above-centre compensation land before paint
-    // without re-measuring every mounted row.
-    if (added.length > 0) syncHeightsRef.current(added);
+    // Measure only the newly mounted rows (one on a window slide) whose
+    // height is not already remembered from an earlier mount/prefetch, so
+    // their measured height (and any above-centre compensation) lands before
+    // paint without re-laying-out rows whose exact height is already cached.
+    if (added.length > 0) {
+      const session = sessionRef.current;
+      const wBucket = widthRef.current;
+      const hints = prefetchedHeightsRef.current;
+      const needMeasure = added.filter((el) => {
+        const id = el.getAttribute("data-message-id");
+        if (id && getRowHeight(session, wBucket, id) !== undefined) {
+          hints.delete(id);
+          return false;
+        }
+        return true;
+      });
+      if (needMeasure.length > 0) syncHeightsRef.current(needMeasure, hints);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layoutDeps, total, live.length, width]);
 
   useEffect(() => {
     recordAnchorFromViewport();
-  }, [recordAnchorFromViewport, layoutDeps, total, width]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recordAnchorFromViewport, total, width, sessionID]);
 
   useEffect(
     () => () => {
@@ -1070,14 +1282,22 @@ function TranscriptScroller({
         prependRafRef.current = 0;
       }
     };
+    const onTouchStart = () => setTouchActive(true);
+    const onTouchEnd = () => setTouchActive(false);
     host.addEventListener("wheel", cancelPrepend, { passive: true });
     host.addEventListener("touchmove", cancelPrepend, { passive: true });
     host.addEventListener("keydown", cancelPrepend);
+    host.addEventListener("touchstart", onTouchStart, { passive: true });
+    host.addEventListener("touchend", onTouchEnd, { passive: true });
+    host.addEventListener("touchcancel", onTouchEnd, { passive: true });
     return () => {
       cancelPrepend();
       host.removeEventListener("wheel", cancelPrepend);
       host.removeEventListener("touchmove", cancelPrepend);
       host.removeEventListener("keydown", cancelPrepend);
+      host.removeEventListener("touchstart", onTouchStart);
+      host.removeEventListener("touchend", onTouchEnd);
+      host.removeEventListener("touchcancel", onTouchEnd);
     };
   }, []);
 
@@ -1085,6 +1305,144 @@ function TranscriptScroller({
     prevFirstIdRef.current = messages[0]?.id ?? null;
     prevLastIdRef.current = messages[messages.length - 1]?.id ?? null;
   }, [messages]);
+
+  const prefetchCancelRef = useRef<(() => void) | null>(null);
+  const warmMarkdownAhead = useCallback(() => {
+    const list = messagesRef.current;
+    const m = modelRef.current;
+    if (!m || m.total !== list.length) return;
+    const dir = scrollDirection();
+    if (dir === 0) return;
+    const prev = winTargetRef.current;
+    const indexes = dir < 0 ? [prev.start - 1, prev.start - 2] : [prev.end, prev.end + 1];
+    for (const idx of indexes) {
+      const msg = list[idx];
+      if (!msg) continue;
+      if (msg.type === "user") {
+        prewarmMarkdown((msg as { text?: string }).text ?? "");
+      } else if (msg.type === "assistant") {
+        const content = (msg as AssistantMessage).content;
+        if (!Array.isArray(content)) continue;
+        for (const p of content) {
+          if (p && p.type === "text" && typeof p.text === "string") prewarmMarkdown(p.text);
+        }
+      }
+    }
+  }, []);
+  const prefetchNext = useCallback((): boolean => {
+    if (runningRef.current || backfillPendingRef.current || prefetchBusyRef.current || prefetchSpecRef.current) {
+      return false;
+    }
+    const list = messagesRef.current;
+    const m = modelRef.current;
+    const n = list.length;
+    if (!m || m.total !== n || n === 0 || mountAllRows(m)) return false;
+    const dir = scrollDirection();
+    if (dir === 0) return false;
+    const win = winTargetRef.current;
+    const candidates =
+      dir < 0
+        ? [win.start - 1, win.start - 2, win.start - 3]
+        : [win.end, win.end + 1, win.end + 2];
+    for (const idx of candidates) {
+      if (idx < 0 || idx >= n) continue;
+      const message = list[idx]!;
+      const key = `${sessionRef.current}|${widthRef.current}|${message.id}`;
+      if (prefetchAttemptedRef.current.has(key)) continue;
+      prefetchAttemptedRef.current.add(key);
+      const isAssistant = message.type === "assistant";
+      const prevMessage = idx > 0 ? list[idx - 1] : undefined;
+      const compact = isAssistant && prevMessage?.type === "assistant";
+      const next = list[idx + 1];
+      const isTail = isAssistant && next?.type !== "assistant";
+      const weight = messageWeight(message as HeightMessage);
+      if (weight > 150) {
+        // Heavy tool rows are too expensive to mount twice in an idle gap;
+        // parse their markdown ahead instead (measurement happens on mount).
+        if (message.type === "user") {
+          prewarmMarkdown((message as { text?: string }).text ?? "");
+        } else if (isAssistant) {
+          const content = (message as AssistantMessage).content;
+          if (Array.isArray(content)) {
+            for (const p of content) {
+              if (p && p.type === "text" && typeof p.text === "string") prewarmMarkdown(p.text);
+            }
+          }
+        }
+        continue;
+      }
+      const collected = collectRowTail(isTail, list, idx);
+      const spec: PrefetchRowSpec = {
+        sessionID: sessionRef.current,
+        width: widthRef.current,
+        id: message.id,
+        message,
+        compact,
+        isTail,
+        responseText: collected.responseText,
+        turnTokens: collected.turnTokens,
+      };
+      prefetchBusyRef.current = true;
+      prefetchSpecRef.current = spec;
+      setPrefetchSpec(spec);
+      return true;
+    }
+    return false;
+  }, []);
+  const onPrefetched = useCallback((id: string, height: number) => {
+    const spec = prefetchSpecRef.current;
+    if (spec && spec.id === id && spec.sessionID === sessionRef.current && spec.width === widthRef.current && height > 0) {
+      prefetchedHeightsRef.current.set(id, { height, message: spec.message });
+    }
+    prefetchBusyRef.current = false;
+    prefetchSpecRef.current = null;
+    setPrefetchSpec((prev) => (prev && prev.id === id ? null : prev));
+    if (!prefetchAbortRef.current) prefetchContinueRef.current?.();
+  }, []);
+  const startPrefetchBurst = useCallback(() => {
+    prefetchAbortRef.current = false;
+    const burstStart = performance.now();
+    const step = () => {
+      prefetchCancelRef.current = null;
+      if (prefetchAbortRef.current || !isScrollIdle(90)) return;
+      if (performance.now() - burstStart > 70) return;
+      if (prefetchBusyRef.current || prefetchSpecRef.current) return;
+      if (!prefetchNext()) {
+        if (!runningRef.current && !backfillPendingRef.current) warmMarkdownAhead();
+        return;
+      }
+    };
+    const queueStep = () => {
+      if (prefetchAbortRef.current || performance.now() - burstStart > 70) return;
+      if (prefetchCancelRef.current || prefetchBusyRef.current || prefetchSpecRef.current) return;
+      const timer = window.setTimeout(step, 0);
+      prefetchCancelRef.current = () => window.clearTimeout(timer);
+    };
+    prefetchContinueRef.current = queueStep;
+    queueStep();
+  }, [prefetchNext, warmMarkdownAhead]);
+
+  // Arm one idle waiter; it fires only after 90 ms with no scroll activity, so
+  // an active gesture (or momentum) never sees hidden prefetch mounts.
+  const scheduleIdlePrefetch = useCallback(() => {
+    if (prefetchIdleCancelRef.current || prefetchCancelRef.current || prefetchBusyRef.current) return;
+    if (runningRef.current || backfillPendingRef.current) return;
+    prefetchIdleCancelRef.current = whenScrollIdle(() => {
+      prefetchIdleCancelRef.current = null;
+      if (!isScrollIdle(90)) return;
+      startPrefetchBurst();
+    }, 90);
+  }, [startPrefetchBurst]);
+
+  useEffect(
+    () => () => {
+      prefetchCancelRef.current?.();
+      prefetchCancelRef.current = null;
+      prefetchIdleCancelRef.current?.();
+      prefetchIdleCancelRef.current = null;
+    },
+    [],
+  );
 
   const adjustWindow = useCallback(() => {
     const wrap = wrapperRef.current;
@@ -1094,6 +1452,9 @@ function TranscriptScroller({
     const list = messagesRef.current;
     const n = list.length;
     if (n === 0) return;
+    // Update the rail/anchor from the pre-mutation scroll position; doing it
+    // after the window-slide commit would force a layout on the dirty tree.
+    recordAnchorFromViewport();
     let m = modelRef.current;
     if (!m || m.total !== n) {
       m = layoutModel(list, sessionRef.current, widthRef.current);
@@ -1101,7 +1462,6 @@ function TranscriptScroller({
     }
     if (mountAllRows(m)) {
       requestWin(() => ({ start: 0, end: n }));
-      recordAnchorFromViewport();
       return;
     }
     const clientH = vp.clientHeight;
@@ -1141,19 +1501,25 @@ function TranscriptScroller({
       if (visEnd === n - 1 && prev.end === n && topBuf >= 1) return prev;
       return windowAround(m, visStart, visEnd, n);
     });
-    recordAnchorFromViewport();
   }, [requestWin, recordAnchorFromViewport]);
 
   adjustWindowRef.current = adjustWindow;
 
   const onScroll = useCallback(
     (vp: HTMLElement) => {
+      noteScrollActivity(vp.scrollTop);
+      // Scrolling started: abort any idle prefetch burst so it can never mount
+      // hidden rows inside a gesture; re-arm the quiet waiter for after it.
+      prefetchAbortRef.current = true;
+      prefetchCancelRef.current?.();
+      prefetchCancelRef.current = null;
+      scheduleIdlePrefetch();
       // Only a pending older-history backfill needs the anchor kept fresh;
       // ordinary scrolling must not force layout work on every scroll event.
       if (backfillPendingRef.current) captureAnchor(vp);
       adjustWindow();
     },
-    [adjustWindow, captureAnchor],
+    [adjustWindow, captureAnchor, scheduleIdlePrefetch],
   );
 
   // A programmatic scrollTop jump (saved position, jump, direct caller) moves
@@ -1352,6 +1718,8 @@ function TranscriptScroller({
             model={model}
             width={width}
             revertDetail={revertDetail}
+            prefetch={prefetchSpec}
+            onPrefetched={onPrefetched}
           />
         </MessageScrollerViewport>
         <ScrollToEndOnUserSend sessionID={sessionID} messages={messages} />
@@ -1571,6 +1939,17 @@ function transcriptFingerprint(messages: MessageInfo[], live: LiveAssistant[]): 
   return parts.join("|");
 }
 
+interface PrefetchRowSpec {
+  sessionID: string;
+  width: number;
+  id: string;
+  message: MessageInfo;
+  compact: boolean;
+  isTail: boolean;
+  responseText?: string;
+  turnTokens?: TurnTokenStep[];
+}
+
 interface TranscriptProps {
   sessionID: string;
   messages: MessageInfo[];
@@ -1583,6 +1962,9 @@ interface TranscriptProps {
   width: number;
   /** Staged-revert detail banner data, or null. */
   revertDetail: RevertDetail | null;
+  /** One upcoming row measured off-flow in idle (parse + height ahead). */
+  prefetch?: PrefetchRowSpec | null;
+  onPrefetched?: (id: string, height: number) => void;
 }
 
 /** Value identity for the revert banner (avoids re-render on a new object). */
@@ -1598,6 +1980,8 @@ function areTranscriptsEqual(a: TranscriptProps, b: TranscriptProps): boolean {
     a.width !== b.width ||
     a.win.start !== b.win.start ||
     a.win.end !== b.win.end ||
+    (a.prefetch?.id ?? "") !== (b.prefetch?.id ?? "") ||
+    (a.prefetch?.width ?? 0) !== (b.prefetch?.width ?? 0) ||
     revertKey(a.revertDetail) !== revertKey(b.revertDetail)
   ) {
     return false;
@@ -1607,6 +1991,34 @@ function areTranscriptsEqual(a: TranscriptProps, b: TranscriptProps): boolean {
     transcriptFingerprint(a.messages, liveNotPersisted(a.messages, a.live)) ===
     transcriptFingerprint(b.messages, liveNotPersisted(b.messages, b.live))
   );
+}
+
+/** Tail-row aggregation (copy text + turn token line) for one assistant row. */
+function collectRowTail(
+  isTail: boolean,
+  messages?: MessageInfo[],
+  index?: number,
+): { responseText: string | undefined; turnTokens: TurnTokenStep[] | undefined } {
+  if (!isTail || !messages || index === undefined) {
+    return { responseText: undefined, turnTokens: undefined };
+  }
+  const parts: string[] = [];
+  const block: AssistantMessage[] = [];
+  for (let j = index; j >= 0; j--) {
+    const m = messages[j] as MessageInfo;
+    if (m.type !== "assistant") break;
+    block.unshift(m);
+    const textParts = (m as { content?: { type: string; text?: string }[] }).content
+      ?.filter((p) => p.type === "text" && p.text?.trim())
+      .map((p) => p.text!.trim());
+    if (textParts && textParts.length > 0) parts.unshift(textParts.join("\n\n"));
+  }
+  const combined = parts.join("\n\n");
+  const steps = turnSteps(block);
+  return {
+    responseText: combined || undefined,
+    turnTokens: steps.length > 0 ? steps : undefined,
+  };
 }
 
 /**
@@ -1630,28 +2042,10 @@ const TranscriptRow = React.memo(function TranscriptRow({
   messages?: MessageInfo[];
   index?: number;
 }) {
-  const collected = useMemo(() => {
-    if (!isTail || !messages || index === undefined) {
-      return { responseText: undefined as string | undefined, turnTokens: undefined as TurnTokenStep[] | undefined };
-    }
-    const parts: string[] = [];
-    const block: AssistantMessage[] = [];
-    for (let j = index; j >= 0; j--) {
-      const m = messages[j] as MessageInfo;
-      if (m.type !== "assistant") break;
-      block.unshift(m);
-      const textParts = (m as { content?: { type: string; text?: string }[] }).content
-        ?.filter((p) => p.type === "text" && p.text?.trim())
-        .map((p) => p.text!.trim());
-      if (textParts && textParts.length > 0) parts.unshift(textParts.join("\n\n"));
-    }
-    const combined = parts.join("\n\n");
-    const steps = turnSteps(block);
-    return {
-      responseText: combined || undefined,
-      turnTokens: steps.length > 0 ? steps : undefined,
-    };
-  }, [messages, index, isTail]);
+  const collected = useMemo(
+    () => collectRowTail(isTail, messages, index),
+    [messages, index, isTail],
+  );
   return (
     <MessageScrollerItem messageId={message.id} id={`msg-${message.id}`}>
       <MessageItem
@@ -1667,11 +2061,44 @@ const TranscriptRow = React.memo(function TranscriptRow({
 });
 
 /**
+ * Renders one upcoming row off-flow at the transcript width, measures its
+ * exact height, and reports it so the row mounts during scrolling with its
+ * markdown already parsed and its height known (no forced layout probe).
+ */
+function PrefetchMeasure({
+  spec,
+  onMeasured,
+}: {
+  spec: PrefetchRowSpec;
+  onMeasured?: (id: string, height: number) => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const height = el ? el.getBoundingClientRect().height : 0;
+    onMeasured?.(spec.id, height);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [spec]);
+  return (
+    <div ref={ref} className="min-w-0 shrink-0">
+      <MessageItem
+        message={spec.message}
+        compact={spec.compact}
+        sessionID={spec.sessionID}
+        isTail={spec.isTail}
+        responseText={spec.responseText}
+        turnTokens={spec.turnTokens}
+      />
+    </div>
+  );
+}
+
+/**
  * Memoized on CONTENT (fingerprint), not array identity: identical-content
  * polls must not touch the DOM at all, so the scroller's MutationObserver
  * never fires and its autoscroll/stick cycle stays quiescent.
  */
-const TranscriptList = React.memo(function TranscriptList({ sessionID, messages, live, running, win, model, revertDetail }: TranscriptProps) {
+const TranscriptList = React.memo(function TranscriptList({ sessionID, messages, live, running, win, model, revertDetail, prefetch, onPrefetched }: TranscriptProps) {
   const total = messages.length;
   const start = Math.max(0, Math.min(win.start, total));
   const end = Math.max(start, Math.min(win.end, total));
@@ -1795,8 +2222,30 @@ const TranscriptList = React.memo(function TranscriptList({ sessionID, messages,
           mutation. Keeping all rows inside this wrapper means window slides
           (row add/remove) happen below the observed node instead of firing
           the library's MutationObserver on every slide. */}
-      <div data-oc-transcript-rows className="flex flex-col gap-6">
+      <div data-oc-transcript-rows className="relative flex flex-col gap-6">
         {children}
+        {prefetch && (
+          <div
+            key="prefetch-measure"
+            aria-hidden
+            data-oc-prefetch-row
+            style={{
+              position: "absolute",
+              left: 0,
+              right: 0,
+              top: 0,
+              height: 0,
+              overflow: "hidden",
+              visibility: "hidden",
+              pointerEvents: "none",
+              display: "flex",
+              flexDirection: "column",
+              contain: "layout paint",
+            }}
+          >
+            <PrefetchMeasure spec={prefetch} onMeasured={onPrefetched} />
+          </div>
+        )}
       </div>
     </MessageScrollerContent>
   );
@@ -2100,6 +2549,16 @@ const MessageRail = React.memo(function MessageRail({
     return map;
   }, [messages]);
 
+  // User turns in transcript order for O(log n) active-dot lookup.
+  const userTurns = useMemo(() => {
+    const out: Array<{ idx: number; id: string }> = [];
+    for (const m of userMsgs) {
+      const idx = order.get(m.id);
+      if (idx !== undefined) out.push({ idx, id: m.id });
+    }
+    return out;
+  }, [userMsgs, order]);
+
   // Latest values for the stable click handler (below), so dot props stay
   // referentially stable and memoization holds.
   const latest = useRef({ messages, order, scrollToMessage, onReveal });
@@ -2117,27 +2576,35 @@ const MessageRail = React.memo(function MessageRail({
         // The transcript bottom spacer / live tail can be the pivot.
         pivot = Number.POSITIVE_INFINITY;
       }
-      let active: string | null = null;
-      for (const m of userMsgs) {
-        const idx = order.get(m.id);
-        if (idx == null) continue;
-        if (idx > pivot) break;
-        active = m.id;
+      // Last user turn at/before the pivot (userTurns is ascending).
+      let lo = 0;
+      let hi = userTurns.length - 1;
+      let pos = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (userTurns[mid]!.idx <= pivot) {
+          pos = mid;
+          lo = mid + 1;
+        } else hi = mid - 1;
       }
+      const active: string | null = pos >= 0 ? userTurns[pos]!.id : null;
       if (activeIdRef.current === active) return;
+      const prevActive = activeIdRef.current;
       activeIdRef.current = active;
       const rail = railRef.current;
       if (!rail) return;
-      for (const el of rail.querySelectorAll<HTMLElement>("[data-rail-id]")) {
-        const on = el.dataset.railId === active;
-        if (on) {
-          if (el.dataset.active !== "true") {
-            el.dataset.active = "true";
-            el.setAttribute("aria-current", "true");
-          }
-        } else if (el.dataset.active === "true") {
-          el.dataset.active = "false";
-          el.removeAttribute("aria-current");
+      if (prevActive) {
+        const old = rail.querySelector<HTMLElement>(`[data-rail-id="${CSS.escape(prevActive)}"]`);
+        if (old) {
+          old.dataset.active = "false";
+          old.removeAttribute("aria-current");
+        }
+      }
+      if (active) {
+        const el = rail.querySelector<HTMLElement>(`[data-rail-id="${CSS.escape(active)}"]`);
+        if (el) {
+          el.dataset.active = "true";
+          el.setAttribute("aria-current", "true");
         }
       }
       if (railScrollRaf.current) cancelAnimationFrame(railScrollRaf.current);
@@ -2158,7 +2625,7 @@ const MessageRail = React.memo(function MessageRail({
       if (activeRef.current === update) activeRef.current = null;
       if (railScrollRaf.current) cancelAnimationFrame(railScrollRaf.current);
     };
-  }, [activeRef, order, userMsgs]);
+  }, [activeRef, order, userMsgs, userTurns]);
   useEffect(() => {
     lastTopIdRef.current = undefined;
   }, [messages]);
