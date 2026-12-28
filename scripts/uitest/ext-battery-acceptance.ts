@@ -815,7 +815,15 @@ async function main(): Promise<void> {
     const legacyKindHits = grepFiles(
       roots,
       /kind\s*:\s*["'](region|message|tool\.renderer|command|slash|page|settings|contextMenu)["']/,
-    );
+    ).filter((hit) => {
+      // App data fields legitimately use these words too: SendFailureRecord.kind
+      // and the send-failure mock's read log are not extension registrations.
+      if (/\/src\/store\.ts:\d+:kind: "command",/.test(hit)) return false;
+      if (/\/scripts\/uitest\/send-failure-check\.ts:\d+:reads\.push\(\{ sid, kind: "message"/.test(hit)) {
+        return false;
+      }
+      return true;
+    });
     const configHits = grepFiles(roots, /ui-extensions\/config|webui-extensions\/config/);
     const legacyGetterHits = grepFiles(roots, /getSlot|getRegion|Slot region/);
     const staleDir = existsSync(join(ROOT, "ui-extensions"));

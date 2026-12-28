@@ -1,0 +1,6 @@
+{
+  "name": "opencode-webui-ext-status",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Engine payload for the status webui extension"
+}
