@@ -297,20 +297,22 @@ process.on("unhandledRejection", (reason) => {
 // ---------------------------------------------------------------------------
 // Live-event recorder (catch-up for late-joining browsers).
 //
-// The engine serves NO mid-stream text over REST (verified: part skeletons
-// appear with text:0 until each part ends) and a FRESH /api/event
-// subscription receives only future events — so a browser that attaches,
-// reloads or reconnects mid-run loses everything since the run started (the
-// "stream starts 5-15s late" bug). The TUI never detaches; the browser does.
+// A FRESH /api/event subscription receives only future events — so a browser
+// that attaches, reloads or reconnects mid-run loses everything since the run
+// started (the "stream starts 5-15s late" bug). The TUI never detaches; the
+// browser does. The stored session message exposes growing content snapshots,
+// but no event replay.
 //
 // This proxy is the always-on background: it holds ONE service-side event
 // subscription of its own and keeps a bounded per-session ring buffer of
 // recent session-scoped events. Browsers fetch
 //   GET /api/webui/replay?sessionID=X[&since=<eventID>]
 // on session join and on (re)connect and feed the events through the exact
-// same reducer path — id-based dedupe plus per-part delta provenance (exact
-// event ids and seeded-prefix position) make replaying already-seen events
-// harmless without any text-overlap guessing.
+// same reducer path. Delta events are annotated with a recorder-computed
+// per-part `streamOffset` (cumulative characters from the part's stream start,
+// even after old ring entries are dropped); clients combine that exact
+// position with the stored snapshot's prefix length and event-id dedupe —
+// never text-overlap guessing.
 // ---------------------------------------------------------------------------
 
 const RECORDER_MAX_EVENTS = 400; // per session
@@ -322,8 +324,19 @@ const RECORDER_SEEN_MAX = 20_000; // engine-replay dedupe window
 // `bytes` is the event's JSON size, computed ONCE at record time — the ring
 // caps used to re-stringify on every push AND every drop. (Served replay
 // payloads carry the extra field; the client picks only known fields.)
-type RecordedEvent = { id: string; created: number; type: string; data: unknown; bytes: number };
-const replayBuffers = new Map<string, { events: RecordedEvent[]; bytes: number; lastAt: number }>();
+type RecordedEvent = {
+  id: string;
+  created: number;
+  type: string;
+  data: unknown;
+  bytes: number;
+  /** Exact character offset of a delta inside its part's text stream (recorder-derived). */
+  streamOffset?: number;
+};
+const replayBuffers = new Map<
+  string,
+  { events: RecordedEvent[]; bytes: number; lastAt: number; offsets: Map<string, number | null> }
+>();
 const recorderSeenIds = new Set<string>();
 
 // ---- Browser SSE fan-out ---------------------------------------------------
@@ -461,18 +474,46 @@ function serveEventStream(req: Request): Response {
   });
 }
 
-function recordEvent(evt: RecordedEvent) {
+/** Per-part stream identity for cumulative character offsets. */
+function streamLaneKey(evt: RecordedEvent): string | null {
+  const d = evt.data as { assistantMessageID?: unknown; ordinal?: unknown; id?: unknown } | undefined;
+  const mid = typeof d?.assistantMessageID === "string" ? d.assistantMessageID : "";
+  switch (evt.type) {
+    case "session.text.started":
+    case "session.text.delta":
+    case "session.text.ended":
+      return `text:${mid}:${typeof d?.ordinal === "number" ? d.ordinal : 0}`;
+    case "session.reasoning.started":
+    case "session.reasoning.delta":
+    case "session.reasoning.ended":
+      return `reasoning:${mid}:${typeof d?.ordinal === "number" ? d.ordinal : 0}`;
+    case "session.tool.input.started":
+    case "session.tool.input.delta":
+    case "session.tool.input.ended":
+      return `tool:${mid}:${typeof d?.id === "string" ? d.id : ""}`;
+    default:
+      return null;
+  }
+}
+
+/**
+ * Record one deduped session event. Delta events are enriched with an exact
+ * `streamOffset` (character position of the delta inside its part's full
+ * text), computed from the cumulative stream even after old ring entries
+ * were dropped. Returns null when the event has no sessionID; a duplicate
+ * returns `duplicate: true` so the live fan-out does not re-send it.
+ */
+function recordEvent(
+  evt: RecordedEvent,
+): { event: RecordedEvent; duplicate: boolean } | null {
   const sessionID = (evt.data as { sessionID?: string } | undefined)?.sessionID;
-  if (!sessionID) return;
+  if (!sessionID) return null;
   // Engine replays overlap on reconnect — dedupe by event id (bounded).
   if (evt.id) {
-    if (recorderSeenIds.has(evt.id)) return;
+    if (recorderSeenIds.has(evt.id)) return { event: evt, duplicate: true };
     recorderSeenIds.add(evt.id);
     if (recorderSeenIds.size > RECORDER_SEEN_MAX) recorderSeenIds.clear();
   }
-  // Proxy-stratum event tap (spec §8): headless extensions observe the same
-  // deduped stream the replay buffer keeps. Fire-and-forget, never blocks.
-  void dispatchExtEvent(evt).catch((err) => console.error("[webui] ext onEvent failed:", err));
   let buf = replayBuffers.get(sessionID);
   if (!buf) {
     // Hard cap on tracked sessions; drop the least recently active.
@@ -487,10 +528,37 @@ function recordEvent(evt: RecordedEvent) {
       }
       if (oldestKey) replayBuffers.delete(oldestKey);
     }
-    buf = { events: [], bytes: 0, lastAt: Date.now() };
+    buf = { events: [], bytes: 0, lastAt: Date.now(), offsets: new Map() };
     replayBuffers.set(sessionID, buf);
   }
-  const entry: RecordedEvent = { ...evt, bytes: JSON.stringify(evt).length };
+  let enriched: RecordedEvent = evt;
+  const lane = streamLaneKey(evt);
+  if (lane) {
+    if (evt.type.endsWith(".started")) {
+      buf.offsets.set(lane, 0);
+    } else if (evt.type.endsWith(".ended")) {
+      buf.offsets.delete(lane);
+    } else if (typeof (evt.data as { delta?: unknown }).delta === "string") {
+      const delta = (evt.data as { delta: string }).delta;
+      const next = buf.offsets.get(lane);
+      if (typeof next === "number") {
+        enriched = { ...evt, streamOffset: next };
+        buf.offsets.set(lane, next + delta.length);
+      } else if (next === undefined) {
+        // Proxy attached mid-part (no started seen): this and subsequent
+        // offsets for the part are unknown; clients fall back to snapshots.
+        buf.offsets.set(lane, null);
+      }
+    }
+    if (buf.offsets.size > 512) {
+      const oldest = buf.offsets.keys().next().value;
+      if (oldest !== undefined) buf.offsets.delete(oldest);
+    }
+  }
+  // Proxy-stratum event tap (spec §8): headless extensions observe the same
+  // deduped stream the replay buffer keeps. Fire-and-forget, never blocks.
+  void dispatchExtEvent(enriched).catch((err) => console.error("[webui] ext onEvent failed:", err));
+  const entry: RecordedEvent = { ...enriched, bytes: JSON.stringify(enriched).length };
   buf.events.push(entry);
   buf.bytes += entry.bytes;
   buf.lastAt = Date.now();
@@ -507,6 +575,7 @@ function recordEvent(evt: RecordedEvent) {
       if (now - v.lastAt > RECORDER_SESSION_TTL_MS) replayBuffers.delete(k);
     }
   }
+  return { event: entry, duplicate: false };
 }
 
 // Reconnect backoff. A fixed retry turned a hard-down engine into a permanent
@@ -553,18 +622,20 @@ async function startEventRecorder() {
           if (frameData.length === 0) return;
           const payload = frameData.join("");
           frameData = [];
-          // Fan the frame out to every attached browser FIRST, so
-          // non-session events (heartbeats/banners) keep clients' byte-age
-          // clocks warm exactly as the engine's own stream did.
-          broadcastEngineLine(payload);
+          let outbound = payload;
           try {
             const parsed = JSON.parse(payload) as RecordedEvent;
             if (typeof parsed.type === "string" && parsed.type.startsWith("session.")) {
-              recordEvent(parsed);
+              const recorded = recordEvent(parsed);
+              if (recorded?.duplicate) return; // deduped engine replay — don't re-send
+              if (recorded) outbound = JSON.stringify(recorded.event);
             }
           } catch {
-            /* malformed frame — skip */
+            /* malformed frame — forward raw (non-session / non-JSON) */
           }
+          // Fan the frame out to attached browsers (with streamOffset on delta
+          // events), so clients share one exact offset source with replay.
+          broadcastEngineLine(outbound);
         };
         for (;;) {
           const { done, value } = await reader.read();

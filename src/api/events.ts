@@ -38,6 +38,7 @@ export interface V2EventData {
   resources?: string[];
   retryAt?: number;
   at?: number;
+  streamOffset?: number;
 }
 
 export interface V2Event {
@@ -45,6 +46,8 @@ export interface V2Event {
   created: number;
   type: string;
   data: V2EventData;
+  /** Exact character offset of this delta inside its part's text stream (proxy recorder). */
+  streamOffset?: number;
 }
 
 export interface EventEnvelope {
@@ -156,7 +159,7 @@ export async function connectEvents(
       // such an event silently corrupted the live projection.
       let pendingData: string | null = null;
       const dispatchData = (payload: string) => {
-        let parsed: { id?: string | null; created?: number; type?: string };
+        let parsed: { id?: string | null; created?: number; type?: string; streamOffset?: unknown };
         try {
           parsed = JSON.parse(payload);
         } catch {
@@ -169,6 +172,9 @@ export async function connectEvents(
           created: typeof parsed.created === "number" ? parsed.created : Date.now(),
           type,
           data: ((parsed as Record<string, unknown>).data ?? {}) as V2EventData,
+          ...(typeof parsed.streamOffset === "number" && Number.isFinite(parsed.streamOffset)
+            ? { streamOffset: parsed.streamOffset }
+            : {}),
         };
         onEvent({ id: v2.id, event: type, data: v2 });
         return true;
