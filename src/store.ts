@@ -6766,15 +6766,24 @@ function abandonPreparedDraft(sid: string, opts: { notBefore?: number } = {}): v
 export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}): void {
   const d = preparedDrafts.get(sid);
   if (!d) return;
-  const sameDraft =
+  const stillOnDraft =
     state.currentSessionID === DRAFT_SESSION_ID &&
     state.draftWorkspace === d.workspace &&
-    latestPreparedSid === sid &&
-    draftTextMatches(d);
-  if (opts.late && !sameDraft) {
+    latestPreparedSid === sid;
+  const sameDraft = stillOnDraft && draftTextMatches(d);
+  // A late confirmation only switches back while the user is still on this
+  // exact unchanged draft. A normal successful send switches when still on
+  // the same draft (carrying text edited in flight), but never yanks the user
+  // away from a conversation they navigated to while the prompt was in flight.
+  if (!stillOnDraft || (opts.late && !sameDraft)) {
+    const otherDraftActive =
+      state.currentSessionID === DRAFT_SESSION_ID &&
+      latestPreparedSid !== null &&
+      latestPreparedSid !== sid;
     preparedDrafts.delete(sid);
     if (latestPreparedSid === sid) latestPreparedSid = null;
-    clearDraftIfUnchanged(d);
+    if (!otherDraftActive) clearDraftIfUnchanged(d);
+    if (!opts.late) void loadSessionDetail(sid);
     void refreshSessions();
     return;
   }
