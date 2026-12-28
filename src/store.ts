@@ -309,6 +309,8 @@ export interface LiveAssistant {
   started: number;
   /** Client wall-clock ms when this projection was created (for local ghost-age checks). */
   startedWall?: number;
+  /** Restored from localStorage on this page before any history/event confirmed it. */
+  restored?: boolean;
   completed?: number;
 }
 
@@ -1374,9 +1376,10 @@ async function runLoadMessages(sessionID: string) {
       // poll (a newer, smaller 50-message read) raced us, don't overwrite its
       // fresher rows — add only what the transcript is missing.
       if (messageRequests.get(sessionID) === request) {
-        applyFetchedMessages(sessionID, [...firstChunk].reverse(), { onAdded });
+        applyFetchedMessages(sessionID, [...firstChunk].reverse(), { onAdded, fullHistory: true });
       } else {
         applyBackfilledMessages(sessionID, [...firstChunk].reverse(), { onAdded });
+        retireRestoredLiveOrphans(sessionID, firstChunk as MessageInfo[]);
       }
       if (!loadIsCurrent(sessionID, request)) return;
       published = true;
@@ -1794,6 +1797,7 @@ function tryRestoreLiveFromStorage(sessionID: string): boolean {
         ...(typeof entry.startedWall === "number" && Number.isFinite(entry.startedWall)
           ? { startedWall: entry.startedWall as number }
           : {}),
+        restored: true,
         completed: entry.completed as number | undefined,
       };
       restored.push(withLiveContent(base, content));
@@ -2144,12 +2148,33 @@ function mergeFetchedMessages(sessionID: string, history: MessageInfo[]): Messag
   );
 }
 
+/** A restored local snapshot is only a reload buffer; once a full history
+ *  page proves the live id is absent while the session is inactive, retire it. */
+function retireRestoredLiveOrphans(sessionID: string, history: MessageInfo[]) {
+  const fetchedIDs = new Set(history.map((m) => m.id));
+  const idle = !state.running[sessionID] && !state.queued[sessionID];
+  if (!idle || state.activeIDs.includes(sessionID)) return;
+  const own = liveForSession(sessionID);
+  const retired = new Set(
+    own
+      .filter((live) => live.restored === true && live.id !== "pending" && !fetchedIDs.has(live.id))
+      .map((live) => live.id),
+  );
+  if (retired.size === 0) return;
+  const nextLive = state.live.filter(
+    (live) => !(live.sessionID === sessionID && retired.has(live.id)),
+  );
+  setState({ live: nextLive });
+  if (!nextLive.some((live) => live.sessionID === sessionID)) clearPersistedLive(sessionID);
+}
+
 function applyFetchedMessages(
   sessionID: string,
   history: MessageInfo[],
-  opts: { onAdded?: (m: MessageInfo) => void } = {},
+  opts: { onAdded?: (m: MessageInfo) => void; fullHistory?: boolean } = {},
 ) {
   hydrateLiveFromHistory(sessionID, history);
+  const fullHistoryLoaded = opts.fullHistory === true || state.messageLoad[sessionID]?.loaded === true;
   const prevIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
   const merged = mergeFetchedMessages(sessionID, history);
   // Derived lifecycle (roadmap 3): every message that first becomes visible in
@@ -2168,11 +2193,20 @@ function applyFetchedMessages(
     // ActivityStrip ("active" while actually stopped).
     const fetchedByID = new Map(history.map((message) => [message.id, message]));
     const idle = !state.running[sessionID] && !state.queued[sessionID];
+    const inactive = idle && !state.activeIDs.includes(sessionID);
     const own = liveForSession(sessionID);
     const retired = new Set(
       own
         .filter((live) => {
           if (live.id === "pending") return false;
+          if (
+            live.restored &&
+            fullHistoryLoaded &&
+            inactive &&
+            !fetchedByID.has(live.id)
+          ) {
+            return true;
+          }
           if (idle && !fetchedByID.has(live.id) && Date.now() - (live.startedWall ?? live.started) > 30_000) return true;
           const persisted = fetchedByID.get(live.id);
           return persisted?.type === "assistant" && persisted.time.completed !== undefined;
@@ -2217,12 +2251,15 @@ function applyFetchedMessages(
   // bug. Once the session is idle and the entry had a fair chance (~30s) to
   // show up in history, retire it.
   const idle = !state.running[sessionID] && !state.queued[sessionID];
+  const inactive = idle && !state.activeIDs.includes(sessionID);
   const ghosts = new Set(
-    idle
-      ? own
-          .filter((live) => live.id !== "pending" && !fetchedByID.has(live.id) && Date.now() - (live.startedWall ?? live.started) > 30_000)
-          .map((live) => live.id)
-      : [],
+    own
+      .filter((live) => {
+        if (live.id === "pending" || fetchedByID.has(live.id)) return false;
+        if (live.restored && fullHistoryLoaded && inactive) return true;
+        return idle && Date.now() - (live.startedWall ?? live.started) > 30_000;
+      })
+      .map((live) => live.id),
   );
   const running = { ...state.running };
   if (pendingSettled) {

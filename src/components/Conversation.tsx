@@ -152,7 +152,11 @@ export function Conversation({
   const allMessages = useStore((s) => s.messages[sessionID] ?? []);
   const messageLoad = useStore((s) => s.messageLoad[sessionID]);
   const initialMessagesLoading =
-    !isDraftSession(sessionID) && !messageLoad?.loaded && allMessages.length === 0;
+    !isDraftSession(sessionID) &&
+    !messageLoad?.loaded &&
+    (messageLoad?.status === "loading" ||
+      messageLoad?.status === "error" ||
+      allMessages.length === 0);
   // Per-pane isolation: this pane renders ONLY its own session's live
   // projection, never another pane's streaming entries.
   const live = useStore((s) => s.live.filter((a) => a.sessionID === sessionID));

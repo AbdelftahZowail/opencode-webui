@@ -158,7 +158,10 @@ lifecycle and keeps an ordered live projection:
 - **Fresh open / reload loading**: until the current messages arrive the
   transcript area shows a loading state (including the composer, whose
   draft stays editable and persisted); a restored local live snapshot is
-  never presented as current history. A failed load shows the error and a
+  never presented as current history. The loading gate stays up until the
+  full history load reports `loaded` even if a live poll wrote newer rows
+  meanwhile, and a restored live snapshot whose id is absent from the loaded
+  history for an inactive session is retired. A failed load shows the error and a
   Retry button instead of old content. The newest message page publishes
   first (leaving the loading state as soon as it lands); older cursor pages
   merge in add-only, with the mounted transcript window shifted and its
