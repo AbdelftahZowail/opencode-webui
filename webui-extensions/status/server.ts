@@ -476,7 +476,6 @@ async function tick(): Promise<void> {
   const initial = loadState();
   const cfg = initial.config;
   if (!cfg.enabled) return;
-  const baseMs = intervalMs(cfg);
   const now = Date.now();
   let expired = false;
   for (const rec of Object.values(initial.statuses)) {
@@ -509,58 +508,73 @@ async function tick(): Promise<void> {
     const snapshotTask = snapshot.longTask;
     if (!snapshotTask) continue;
     const sessionID = snapshot.sessionID;
-    const current = loadState().statuses[sessionID];
-    if (!current?.longTask) continue;
-    if (current.longTask.checksStopped) continue;
-    if (Date.now() >= current.longTask.declaredAt + MAX_LONG_TASK_MS) {
+    const before = loadState().statuses[sessionID];
+    if (!before?.longTask) continue;
+    if (before.longTask.checksStopped) continue;
+    if (Date.now() >= before.longTask.declaredAt + MAX_LONG_TASK_MS) {
       stopChecks(sessionID, snapshotTask.declaredAt, "expired");
       continue;
     }
-    if (Date.now() < current.longTask.nextCheckAt) continue;
-    if (current.longTask.declaredAt !== snapshotTask.declaredAt) continue;
+    if (Date.now() < before.longTask.nextCheckAt) continue;
+    if (before.longTask.declaredAt !== snapshotTask.declaredAt) continue;
 
     const checks = await pendingRequests(sessionID);
+    // Re-load after the await and re-check the task before acting on it: the
+    // user may have cleared, changed or stopped the task while we waited.
+    const freshState = loadState();
+    const current = freshState.statuses[sessionID];
+    const currentTask = current?.longTask;
+    if (!current || !currentTask) continue;
+    if (currentTask.checksStopped) continue;
+    if (currentTask.declaredAt !== snapshotTask.declaredAt) continue;
+    if (Date.now() >= currentTask.declaredAt + MAX_LONG_TASK_MS) {
+      stopChecks(sessionID, snapshotTask.declaredAt, "expired");
+      continue;
+    }
+    if (Date.now() < currentTask.nextCheckAt) continue;
+    const effectiveBaseMs = intervalMs(freshState.config);
+
     const busy = Object.prototype.hasOwnProperty.call(active ?? {}, sessionID);
     if (busy && !checks.waiting) {
-      applyReschedule(sessionID, snapshotTask.declaredAt, Date.now() + Math.min(baseMs, 15_000));
+      applyReschedule(sessionID, snapshotTask.declaredAt, Date.now() + Math.min(effectiveBaseMs, 15_000));
       continue;
     }
 
-    const parsedProbe = parseProbe(current.longTask.probe);
+    const parsedProbe = parseProbe(currentTask.probe);
     const probeRunnable =
       parsedProbe !== null &&
-      (parsedProbe.kind === "file" || probeApprovalFor(current, current.longTask.probe) === "approved");
+      (parsedProbe.kind === "file" || probeApprovalFor(current, currentTask.probe) === "approved");
     if (probeRunnable) {
-      const percent = await runProbe(current, current.longTask);
+      const percent = await runProbe(current, currentTask);
       const fresh = loadState();
       const rec = fresh.statuses[sessionID];
       const lt = rec?.longTask;
-      if (!rec || !lt || lt.declaredAt !== snapshotTask.declaredAt) continue;
+      if (!rec || !lt || lt.declaredAt !== snapshotTask.declaredAt || lt.checksStopped) continue;
       if (typeof percent === "number") {
         lt.probePercent = percent;
         lt.probeAt = Date.now();
       }
-      applyCheck(lt, rec.milestones, Date.now(), baseMs, "probe");
+      applyCheck(lt, rec.milestones, Date.now(), intervalMs(fresh.config), "probe");
       rec.updatedAt = Date.now();
       saveState(fresh);
       continue;
     }
 
     if (checks.waiting || !checks.known) {
-      applyReschedule(sessionID, snapshotTask.declaredAt, Date.now() + Math.min(baseMs, 30_000));
+      applyReschedule(sessionID, snapshotTask.declaredAt, Date.now() + Math.min(effectiveBaseMs, 30_000));
       continue;
     }
 
     const sent = await sendCheckPrompt(current);
     if (!sent) {
-      applyReschedule(sessionID, snapshotTask.declaredAt, Date.now() + Math.min(baseMs, 30_000));
+      applyReschedule(sessionID, snapshotTask.declaredAt, Date.now() + Math.min(effectiveBaseMs, 30_000));
       continue;
     }
     const fresh = loadState();
     const rec = fresh.statuses[sessionID];
     const lt = rec?.longTask;
-    if (!rec || !lt || lt.declaredAt !== snapshotTask.declaredAt) continue;
-    applyCheck(lt, rec.milestones, Date.now(), baseMs, "prompt");
+    if (!rec || !lt || lt.declaredAt !== snapshotTask.declaredAt || lt.checksStopped) continue;
+    applyCheck(lt, rec.milestones, Date.now(), intervalMs(fresh.config), "prompt");
     rec.updatedAt = Date.now();
     saveState(fresh);
   }

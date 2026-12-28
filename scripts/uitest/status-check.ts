@@ -10,7 +10,7 @@
  */
 
 import { createRequire } from "node:module";
-import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Reporter, expect, start, type TestkitHandle } from "../testkit/harness";
 
@@ -654,6 +654,122 @@ try {
       } catch {
         /* already disposed */
       }
+    }
+  });
+
+  await rep.check("tick re-loads state after awaited engine checks before acting", async () => {
+    const tmpRoot = `/tmp/opencode/status-race-${process.pid}-${Date.now()}`;
+    const stateDir = join(tmpRoot, "opencode-webui", "status");
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const stateFile = join(stateDir, "state.json");
+    const marker = join(tmpRoot, "stale-command-ran.txt");
+    const command = `echo 88% > ${JSON.stringify(marker)}; echo 88%`;
+    const sessionID = "ses_race_status";
+    const now = Date.now();
+    const savedEnv = {
+      XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+      WEBUI_ENGINE_URL: process.env.WEBUI_ENGINE_URL,
+      WEBUI_ENGINE_PASSWORD: process.env.WEBUI_ENGINE_PASSWORD,
+      WEBUI_SANDBOX: process.env.WEBUI_SANDBOX,
+    };
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        statuses: {
+          [sessionID]: {
+            sessionID,
+            milestones: [{ title: "Race task", percent: 10, state: "in_progress" }],
+            longTask: {
+              label: "Race task",
+              probe: `cmd:${command}`,
+              declaredAt: now,
+              lastCheckAt: now,
+              nextCheckAt: now - 1,
+              unchangedChecks: 0,
+              lastFingerprint: `Race task|10||in_progress;probe:`,
+            },
+            updatedAt: now,
+            probeApprovals: { [command]: "approved" },
+          },
+        },
+        config: { enabled: true, intervalMinutes: 5 },
+      }),
+      { mode: 0o600 },
+    );
+    chmodSync(stateFile, 0o600);
+
+    let pendingStarted!: () => void;
+    const pendingStartedPromise = new Promise<void>((resolve) => {
+      pendingStarted = resolve;
+    });
+    let releasePending!: () => void;
+    const releasePendingPromise = new Promise<void>((resolve) => {
+      releasePending = resolve;
+    });
+    let syntheticCount = 0;
+    const fakeEngine = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === "/api/session/active") return Response.json({ data: {} });
+        if (u.pathname === `/api/session/${sessionID}/permission`) {
+          pendingStarted();
+          await releasePendingPromise;
+          return Response.json({ data: [] });
+        }
+        if (u.pathname === `/api/session/${sessionID}/form`) return Response.json({ data: [] });
+        if (u.pathname === `/api/session/${sessionID}/synthetic`) {
+          syntheticCount += 1;
+          return Response.json({ data: {} });
+        }
+        if (u.pathname === `/api/session/${sessionID}`) {
+          return Response.json({ data: { location: { directory: tmpRoot } } });
+        }
+        return Response.json({ data: [] });
+      },
+    });
+    let disposeFn: (() => void) | undefined;
+    try {
+      process.env.XDG_STATE_HOME = tmpRoot;
+      process.env.WEBUI_ENGINE_URL = `http://127.0.0.1:${Number(fakeEngine.port)}`;
+      delete process.env.WEBUI_ENGINE_PASSWORD;
+      delete process.env.WEBUI_SANDBOX;
+      const imported = (await import(join(EXT_DIR, "server.ts"))) as {
+        default: {
+          pollers?: Array<{ id: string; run: () => unknown }>;
+          dispose?: () => void;
+        };
+      };
+      disposeFn = imported.default.dispose;
+      const poller = imported.default.pollers?.find((p) => p.id === "long-task-watch");
+      expect(Boolean(poller), "long-task-watch poller exists").toBe(true);
+      const tickPromise = Promise.resolve(poller!.run());
+      await pendingStartedPromise;
+      // Clear the long task while the poller is still awaiting engine checks.
+      const state = JSON.parse(readFileSync(stateFile, "utf8")) as {
+        statuses: Record<string, { longTask: unknown }>;
+      };
+      state.statuses[sessionID]!.longTask = null;
+      writeFileSync(stateFile, JSON.stringify(state), { mode: 0o600 });
+      chmodSync(stateFile, 0o600);
+      releasePending();
+      await tickPromise;
+      expect(existsSync(marker), "no stale approved command runs after the task was cleared mid-check").toBe(false);
+      expect(syntheticCount, "no stale check-in prompt is sent after clear").toBe(0);
+    } finally {
+      releasePending();
+      try {
+        disposeFn?.();
+      } catch {
+        /* already stopped */
+      }
+      fakeEngine.stop(true);
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 
