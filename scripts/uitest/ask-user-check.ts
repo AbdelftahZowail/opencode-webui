@@ -10,7 +10,7 @@
  * log, webhook payload, state file and stored engine message.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { Reporter, expect, start, type TestkitHandle } from "../testkit/harness";
@@ -111,12 +111,32 @@ async function createSession(title: string): Promise<string> {
   return created.id;
 }
 
-async function bridgeFile(): Promise<{ url: string; token: string }> {
-  const file = join(h!.paths.state, "opencode-webui", "ask-user", "bridge.json");
-  const parsed = JSON.parse(readFileSync(file, "utf8")) as { url: string; token: string };
+async function bridgeFile(): Promise<{ url: string; token: string; pid?: number }> {
+  const dir = join(h!.paths.state, "opencode-webui", "ask-user");
+  const file = ["bridge.sandbox.json", "bridge.json"]
+    .map((name) => join(dir, name))
+    .find((candidate) => existsSync(candidate));
+  if (!file) throw new Error("ask-user bridge file not found");
+  const parsed = JSON.parse(readFileSync(file, "utf8")) as { url: string; token: string; pid?: number };
   const mode = statSync(file).mode & 0o777;
   expect(mode).toBe(0o600);
   return parsed;
+}
+
+function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | null)?.code === "EPERM";
+  }
+}
+
+function findDeadPid(start = 9_000_000): number {
+  let pid = start;
+  while (pid < 9_100_000 && pidAlive(pid)) pid += 1;
+  return pid;
 }
 
 async function bridgeCall(path: string, body?: unknown): Promise<unknown> {
@@ -146,7 +166,10 @@ async function grepEvidence(secret: string, sessions: string[]): Promise<string[
   const requests = await proxyJSON<{ data?: unknown }>("/api/webui/ext/ask-user/requests");
   check("GET requests response", requests.text);
   check("state.json", readFileSync(stateFile, "utf8"));
-  check("bridge.json", readFileSync(join(stateDir, "bridge.json"), "utf8"));
+  for (const name of ["bridge.json", "bridge.sandbox.json"]) {
+    const p = join(stateDir, name);
+    if (existsSync(p)) check(name, readFileSync(p, "utf8"));
+  }
   check("proxy log", h!.proxyLog());
   check("engine log", h!.engineLog());
   const events = h!.client.events.all();
@@ -769,6 +792,111 @@ try {
         else process.env[k] = v;
       }
       rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  await rep.check("bridge recovery: sandbox owns bridge.sandbox.json, rewrites missing/dead, keeps main sentinel", async () => {
+    const stateDir = join(h!.paths.state, "opencode-webui", "ask-user");
+    const sandboxFile = join(stateDir, "bridge.sandbox.json");
+    const mainFile = join(stateDir, "bridge.json");
+    const original = JSON.parse(readFileSync(sandboxFile, "utf8")) as { url: string; token: string; pid: number };
+    expect(pidAlive(original.pid), "sandbox bridge owner pid is alive").toBe(true);
+
+    const sid = await createSession("Ask user bridge recovery session");
+    sessionsUsed.push(sid);
+    const mainSentinel = JSON.stringify({
+      url: "http://127.0.0.1:1",
+      token: "main-owner-sentinel",
+      pid: findDeadPid(),
+    });
+    writeFileSync(mainFile, mainSentinel, { mode: 0o600 });
+    chmodSync(mainFile, 0o600);
+    try {
+      // The sandbox file works and a dead-pid main bridge file is skipped.
+      const first = await runTool("user_progress", { label: "bridge sentinel", done: true }, sid);
+      expect(first, "engine tool reaches sandbox bridge while main sentinel is dead").toContain("Progress cleared");
+      await new Promise((r) => setTimeout(r, 1_200));
+      expect(readFileSync(mainFile, "utf8"), "sandbox never rewrites main bridge.json").toBe(mainSentinel);
+      expect(existsSync(sandboxFile), "sandbox bridge file exists").toBe(true);
+
+      // Deleting the sandbox file: the running instance rewrites it.
+      unlinkSync(sandboxFile);
+      await h!.waitFor(() => existsSync(sandboxFile), { timeoutMs: 5_000, label: "sandbox bridge rewritten after delete" });
+      const rewritten = JSON.parse(readFileSync(sandboxFile, "utf8")) as { url: string; token: string; pid: number };
+      expect(rewritten.pid, "rewritten by the same proxy process").toBe(original.pid);
+      expect(rewritten.token, "rewritten with the same live token").toBe(original.token);
+      const afterDelete = await runTool("user_progress", { label: "bridge deleted", done: true }, sid);
+      expect(afterDelete, "engine tool works after bridge file was deleted").toContain("Progress cleared");
+
+      // Overwriting it with a dead owner pid: the running instance rewrites it.
+      const deadPid = findDeadPid();
+      writeFileSync(
+        sandboxFile,
+        JSON.stringify({ url: "http://127.0.0.1:1", token: "dead-owner-token", pid: deadPid }),
+        { mode: 0o600 },
+      );
+      chmodSync(sandboxFile, 0o600);
+      await h!.waitFor(() => {
+        try {
+          const now = JSON.parse(readFileSync(sandboxFile, "utf8")) as { token?: string; pid?: number };
+          return now.token === original.token && now.pid === original.pid && pidAlive(Number(now.pid));
+        } catch {
+          return false;
+        }
+      }, { timeoutMs: 5_000, label: "sandbox bridge rewritten after dead owner" });
+      const afterDead = await runTool("user_progress", { label: "bridge dead owner", done: true }, sid);
+      expect(afterDead, "engine tool works after dead-pid bridge overwrite").toContain("Progress cleared");
+      expect(readFileSync(mainFile, "utf8"), "main bridge.json sentinel survives recovery").toBe(mainSentinel);
+    } finally {
+      if (existsSync(mainFile)) unlinkSync(mainFile);
+    }
+
+    // An isolated sandbox start/stop writes and deletes its own file only.
+    const tempRoot = `/tmp/opencode/ask-user-bridge-${process.pid}-${Date.now()}`;
+    const tempDir = join(tempRoot, "opencode-webui", "ask-user");
+    mkdirSync(tempDir, { recursive: true, mode: 0o700 });
+    const tempMain = join(tempDir, "bridge.json");
+    const tempSandbox = join(tempDir, "bridge.sandbox.json");
+    const tempSentinel = JSON.stringify({
+      url: "http://127.0.0.1:1",
+      token: "temp-main-owner",
+      pid: findDeadPid(),
+    });
+    writeFileSync(tempMain, tempSentinel, { mode: 0o600 });
+    chmodSync(tempMain, 0o600);
+    const savedEnv = {
+      XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+      WEBUI_SANDBOX: process.env.WEBUI_SANDBOX,
+      WEBUI_ENGINE_URL: process.env.WEBUI_ENGINE_URL,
+      WEBUI_ENGINE_PASSWORD: process.env.WEBUI_ENGINE_PASSWORD,
+    };
+    let sandboxModule: { default: { dispose?: () => void } } | undefined;
+    try {
+      process.env.XDG_STATE_HOME = tempRoot;
+      process.env.WEBUI_SANDBOX = "1";
+      delete process.env.WEBUI_ENGINE_URL;
+      delete process.env.WEBUI_ENGINE_PASSWORD;
+      sandboxModule = (await import(`${join(EXT_DIR, "server.ts")}?sandbox-bridge=${Date.now()}`)) as typeof sandboxModule;
+      expect(existsSync(tempSandbox), "sandbox start writes bridge.sandbox.json").toBe(true);
+      const tempBridge = JSON.parse(readFileSync(tempSandbox, "utf8")) as { token?: string; pid?: number };
+      expect(tempBridge.pid, "sandbox bridge points at this process").toBe(process.pid);
+      expect(tempBridge.token === "temp-main-owner", "sandbox bridge has its own token").toBe(false);
+      expect(readFileSync(tempMain, "utf8"), "sandbox start leaves main bridge.json alone").toBe(tempSentinel);
+      sandboxModule?.default.dispose?.();
+      sandboxModule = undefined;
+      expect(existsSync(tempSandbox), "sandbox stop deletes its own bridge file").toBe(false);
+      expect(readFileSync(tempMain, "utf8"), "sandbox stop leaves main bridge.json alone").toBe(tempSentinel);
+    } finally {
+      try {
+        sandboxModule?.default.dispose?.();
+      } catch {
+        /* already stopped */
+      }
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 

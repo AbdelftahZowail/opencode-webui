@@ -28,18 +28,29 @@ function stateDir() {
   return path.join(base, "opencode-webui", "ask-user");
 }
 
-function bridgeFile() {
-  return path.join(stateDir(), "bridge.json");
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === "EPERM");
+  }
 }
 
 function readBridge() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(bridgeFile(), "utf8"));
-    if (parsed && typeof parsed.url === "string" && typeof parsed.token === "string") {
+  // Main instance owns bridge.json; sandbox instances use bridge.sandbox.json.
+  // Prefer the main bridge, fall back to the sandbox one, and skip a file whose
+  // owner process is gone.
+  for (const name of ["bridge.json", "bridge.sandbox.json"]) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(stateDir(), name), "utf8"));
+      if (!parsed || typeof parsed.url !== "string" || typeof parsed.token !== "string") continue;
+      if (typeof parsed.pid === "number" && parsed.pid > 0 && !pidAlive(parsed.pid)) continue;
       return { url: parsed.url.replace(/\/+$/, ""), token: parsed.token };
+    } catch {
+      /* missing/invalid or proxy half stopped */
     }
-  } catch {
-    /* proxy half not up yet or stopped */
   }
   return null;
 }

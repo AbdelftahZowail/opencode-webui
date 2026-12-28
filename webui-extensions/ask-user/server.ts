@@ -101,8 +101,20 @@ function stateFile(): string {
 function secretsDir(): string {
   return join(stateRoot(), "secrets");
 }
+function bridgeFileName(): string {
+  return process.env.WEBUI_SANDBOX === "1" ? "bridge.sandbox.json" : "bridge.json";
+}
 function bridgeFile(): string {
-  return join(stateRoot(), "bridge.json");
+  return join(stateRoot(), bridgeFileName());
+}
+function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | null)?.code === "EPERM";
+  }
 }
 
 function ensureDir(dir: string): void {
@@ -682,6 +694,29 @@ async function handleBridge(req: Request, url: URL): Promise<Response> {
 let bridgeServer: ReturnType<typeof Bun.serve> | null = null;
 let bridgeUrl = "";
 
+function ensureBridge(): void {
+  if (!bridgeServer || !bridgeUrl) return;
+  const file = bridgeFile();
+  try {
+    const current = JSON.parse(readFileSync(file, "utf8")) as { pid?: unknown };
+    if (
+      typeof current?.pid === "number" &&
+      current.pid !== process.pid &&
+      pidAlive(current.pid)
+    ) {
+      // Another live instance of the same kind owns this file; leave it alone.
+      return;
+    }
+  } catch {
+    /* missing or invalid — rewrite our own */
+  }
+  try {
+    writeAtomic(file, JSON.stringify({ url: bridgeUrl, token: BRIDGE_TOKEN, pid: process.pid }));
+  } catch (err) {
+    console.error(`[ask-user] bridge file write failed:`, err instanceof Error ? err.message : err);
+  }
+}
+
 function startBridge(): void {
   seedDir();
   try {
@@ -698,7 +733,7 @@ function startBridge(): void {
     });
     const port = Number(bridgeServer.port);
     bridgeUrl = `http://127.0.0.1:${port}`;
-    writeAtomic(bridgeFile(), JSON.stringify({ url: bridgeUrl, token: BRIDGE_TOKEN, pid: process.pid }));
+    ensureBridge();
   } catch (err) {
     console.error(`[ask-user] loopback bridge failed to start:`, err instanceof Error ? err.message : err);
   }
@@ -923,6 +958,13 @@ export default {
     if (changed) saveState(state);
   },
   pollers: [
+    {
+      id: "bridge-recovery",
+      intervalMs: 1_000,
+      run: () => {
+        ensureBridge();
+      },
+    },
     {
       id: "cleanup",
       intervalMs: 30_000,
