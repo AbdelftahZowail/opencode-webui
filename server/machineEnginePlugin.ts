@@ -1,0 +1,160 @@
+/**
+ * Managed OpenCode engine plugin for moving work between paired machines.
+ *
+ * Registers three tools that reach the LOCAL webui proxy over loopback using
+ * the random bearer token written to a 0600 file in the proxy state directory
+ * (see server/machines/moveAgentPlugin.ts -> server/machines/move.ts). The
+ * plugin is embedded as source (like shelf/preview) so npm and compiled
+ * binaries share one path. The source avoids template literals and `${}`.
+ */
+
+export const MACHINE_ENGINE_PLUGIN_ID = "opencode-webui-machines";
+
+export const MACHINE_ENGINE_PLUGIN_SOURCE = `// opencode-webui machines plugin
+//
+// Managed by opencode-webui — do not edit. (Re)written on every webui boot and
+// removed by \`opencode-webui uninstall\`.
+//
+// Tools: machines_list, session_move, machine_get_files. They call the local
+// proxy over loopback with the bearer token from the webui state directory.
+
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const ID = "opencode-webui-machines";
+const OUTPUT_SCHEMA = { type: "object", properties: { output: { type: "string" } }, additionalProperties: true };
+
+function agentFile() {
+  var base = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
+  return path.join(base, "opencode-webui", "move-agent.json");
+}
+
+function agentInfo() {
+  var raw = fs.readFileSync(agentFile(), "utf8");
+  var info = JSON.parse(raw);
+  if (!info || typeof info.url !== "string" || typeof info.token !== "string") {
+    throw new Error("machine agent bridge is not ready");
+  }
+  return info;
+}
+
+async function call(method, route, body, signal) {
+  var info = agentInfo();
+  var res = await fetch(info.url + route, {
+    method: method,
+    headers: { authorization: "Bearer " + info.token, "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: signal,
+  });
+  var text = await res.text();
+  var data = null;
+  try { data = JSON.parse(text); } catch (err) { data = { error: text }; }
+  if (!res.ok) {
+    var msg = data && data.error ? data.error : "HTTP " + res.status;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function outputOf(data) {
+  if (data && typeof data.output === "string") return data.output;
+  return JSON.stringify(data);
+}
+
+async function setup(api) {
+  if (!api || !api.tool || typeof api.tool.transform !== "function") return undefined;
+  await api.tool.transform(function (tools) {
+    tools.add({
+      name: "machines_list",
+      description:
+        "List this machine and its paired webui machines with their ids, online state, encryption flag, relay path and home directory. Use the ids as 'to' for session_move and 'from' for machine_get_files.",
+      input: { type: "object", properties: {}, required: [], additionalProperties: false },
+      output: OUTPUT_SCHEMA,
+      execute: async function (args, context) {
+        try {
+          var data = await call("GET", "/api/webui/move/agent/machines", undefined, context && context.signal);
+          return { output: outputOf(data) };
+        } catch (err) {
+          return { output: "Error: " + String(err && err.message ? err.message : err) };
+        }
+      },
+    });
+
+    tools.add({
+      name: "session_move",
+      description:
+        "Move this session (transcript plus uncommitted work files) to another paired machine and continue it there after this turn ends. Only use when the user asked to move or continue the work on another machine. The move is recorded as made by the agent on both sides.",
+      input: {
+        type: "object",
+        properties: {
+          to: { type: "string", description: "Destination machine id from machines_list." },
+          instruction: { type: "string", description: "Optional instruction for the continued session on the destination." },
+        },
+        required: ["to"],
+        additionalProperties: false,
+      },
+      output: OUTPUT_SCHEMA,
+      execute: async function (args, context) {
+        try {
+          var data = await call(
+            "POST",
+            "/api/webui/move/agent/session-move",
+            { sessionID: context && context.sessionID, to: args && args.to, instruction: args && args.instruction },
+            context && context.signal,
+          );
+          return { output: outputOf(data) };
+        } catch (err) {
+          return { output: "Error: " + String(err && err.message ? err.message : err) };
+        }
+      },
+    });
+
+    tools.add({
+      name: "machine_get_files",
+      description:
+        "Fetch files or directories from a paired machine into a NEW path under this session's directory. Paths are absolute on that machine or relative to its home. Ignored files such as .env travel only when the link to that machine is encrypted. Existing destination paths are never overwritten.",
+      input: {
+        type: "object",
+        properties: {
+          from: { type: "string", description: "Source machine id from machines_list." },
+          paths: { type: "array", items: { type: "string" }, description: "Files or directories on the source machine." },
+          destination: { type: "string", description: "New path relative to this session's directory." },
+        },
+        required: ["from", "paths", "destination"],
+        additionalProperties: false,
+      },
+      output: OUTPUT_SCHEMA,
+      execute: async function (args, context) {
+        try {
+          var data = await call(
+            "POST",
+            "/api/webui/move/agent/get-files",
+            {
+              sessionID: context && context.sessionID,
+              from: args && args.from,
+              paths: args && args.paths,
+              destination: args && args.destination,
+            },
+            context && context.signal,
+          );
+          return { output: outputOf(data) };
+        } catch (err) {
+          return { output: "Error: " + String(err && err.message ? err.message : err) };
+        }
+      },
+    });
+  });
+  return undefined;
+}
+
+module.exports = { id: ID, setup };
+`;
+
+export const MACHINE_ENGINE_PLUGIN_PACKAGE_JSON = `{
+  "name": "opencode-webui-machines",
+  "private": true,
+  "main": "index.js",
+  "description": "Machine tools (machines_list / session_move / machine_get_files) for opencode-webui. Managed by opencode-webui."
+}
+`;

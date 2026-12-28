@@ -321,8 +321,10 @@ What is painted between first content and the newest message:
 
 ## 7. Proposals outside file ownership (measured gain)
 
-`src/store.ts` is owned by another worker; not edited. Measured from
-`flow-vps-tunnel-after`/`phone-vps-slow-after` (per boot):
+Proposals 1–4 (`src/store.ts`) and 5 (`src/components/Composer.tsx`) were
+implemented on 2026-12-27 in separate commits; proposals 6–9 remain outside
+this work. Measured from `flow-vps-tunnel-after`/`phone-vps-slow-after`
+(per boot):
 
 1. `src/store.ts:920-921` — `refreshSessions` awaits `api.listSessions(...)`
    then `api.activeSessions()` serially. Parallelize with `Promise.all`; saves
@@ -345,10 +347,17 @@ What is painted between first content and the newest message:
    the newest page as soon as it arrives (and backfilling older pages) would
    paint the newest message at the first page's arrival (~1.0 s in the VPS
    trace vs 2.45 s transcript after) instead of after all pages.
+   **Implemented:** `refreshSessions` starts list/active in parallel; the
+   other boot reads coalesce in flight with an event-time guard; message and
+   detail loads share one in-flight promise per session; the newest message
+   page publishes before older pages, which merge add-only and keep the
+   reader's scroll anchor. Verification and figures are in section 7a.
 5. `src/components/Composer.tsx:434-437` — `/api/skill` (638 KB → 138 KB br)
    and `/api/command` are fetched at mount; skills are only needed when the
    skills picker opens. Deferring `/api/skill` saves 138 KB compressed (~0.7 s
-   at 1.6 Mbit/s) on every transcript load.
+   at 1.6 Mbit/s) on every transcript load. **Implemented for `/api/skill`**:
+   loaded once on first slash-menu or skills-picker need; `/api/command`
+   still loads at mount.
 6. `src/styles.css:7-18` — `JetBrainsMonoNerdFontMono-Regular.woff2` is
    1,060,580 B and loaded whenever a code block renders; `Inter.ttf` is
    874,708 B on desktop. Subsetting the mono font (or using a smaller/system
@@ -364,6 +373,76 @@ What is painted between first content and the newest message:
    ImageViewer/ConnectDialog are imported for their `openImage`/`openConnect`
    runtime entry points, keeping their UI code in the entry chunk; split the
    opener helpers from the components to move the dialogs out.
+
+### Implemented C1–C5: before / after (2026-12-27)
+
+Method: isolated engine + production proxy (loopback, passwordless sandbox),
+320-message seeded session plus one live message per page load, fresh Chromium
+context per run at 390×844 touch (same driver as section 4). `none` =
+unthrottled loopback; `slow` = CDP `Network.emulateNetworkConditions` 1.6 Mbit/s
+down/up + 150 ms latency. "Before" is the pre-Task-A/B baseline; "After B" is
+the state before the C proposals; "After C1–C5" is the final branch. Critical
+bytes = resources started before the newest message is visible (uncompressed
+total wire bytes; section 2's VPS browser runs include JSON compression, these
+loopback runs do not). Times are page navigation to newest message visible.
+
+| Net | Case | Metric | Before A/B | After B | After C1–C5 |
+| --- | --- | --- | ---: | ---: | ---: |
+| none | fresh | requests / critical req | 54 / 70 | 57 / 80 | 46 / 65 |
+| none | fresh | critical wire | 2.39 MB | 2.56 MB | 1.91 MB |
+| none | fresh | newest visible | 493 ms | 481 ms | 480 ms |
+| none | reload | requests / critical req | 54 / 71 | 58 / 80 | 46 / 63 |
+| none | reload | critical wire | 0.48 MB | 0.64 MB | 0.52 MB |
+| none | reload | newest visible | 250 ms | 325 ms | 209 ms |
+| slow | fresh | requests / critical req | 47 / 32 | 61 / 81 | 47 / 74 |
+| slow | fresh | critical wire | 0.32 MB | 0.62 MB | 0.61 MB |
+| slow | fresh | newest visible | 2,175 ms | 6,003 ms | 5,154 ms |
+| slow | reload | requests / critical req | 48 / 55 | 63 / 85 | 47 / 75 |
+| slow | reload | critical wire | 0.13 MB | 0.39 MB | 0.38 MB |
+| slow | reload | newest visible | 722 ms | 2,391 ms | 2,084 ms |
+
+Hidden-return and recovery cases (time from return/restore to newest message
+visible; 5 s and 60 s hidden holds, bfcache history restore, service-worker
+controlled page):
+
+| Net | Case | Before A/B | After B | After C1–C5 |
+| --- | --- | ---: | ---: | ---: |
+| none | hidden 5 s / hidden 60 s | 119 / 113 ms | 65 / 93 ms | 72 / 122 ms |
+| none | bfcache / SW 5 s | 56 / 107 ms | 65 / 136 ms | 131 / 121 ms |
+| slow | hidden 5 s / hidden 60 s | 468 / 532 ms | 393 / 341 ms | 319 / 262 ms |
+| slow | bfcache / SW 5 s | 117 / 432 ms | 107 / 253 ms | 123 / 293 ms |
+
+The baseline 10-minute hidden hold (`before-none-hidden600.json`) showed
+16,031 ms because the return watchdog stalled after 600 s of freeze; after the
+fix, 60 s hidden returns in 122 ms unthrottled / 262 ms slow. A 10-minute hold
+was not re-run after the fix because a single hold exceeds the 9-minute
+heavy-run lock budget.
+
+Findings:
+
+- **C1–C4** remove boot duplicates and publish useful content earlier. On the
+  unthrottled fresh boot the final run issued 46 requests (critical 65) vs 57
+  (critical 80) after B, and 1.91 MB critical wire vs 2.56 MB; session-detail
+  requests fell from 8–9 to 4 and the fresh trace includes one cursor backfill
+  request per load. C2's coalescing collapses same-tick refresh/queue/replay
+  calls while event-triggered reads still start a post-event fetch.
+- **C5** removes the 638 KB `/api/skill` fetch from boot entirely (1.91 MB
+  critical vs 2.56 MB unthrottled fresh; the ~0.64 MB delta is that JSON).
+  The resume check verifies `/api/skill` is absent from the boot fetch log and
+  is requested once when the slash menu first opens.
+- On slow network, C4 publishes the newest page before all history pages are
+  backfilled: slow fresh newest-visible drops from 6,003 ms to 5,154 ms and
+  slow reload from 2,391 ms to 2,084 ms; the cursor page still arrives and
+  backfills older rows without moving a scrolled reader (resume-check: newest
+  page visible while older pages are held, anchor row unchanged after release,
+  oldest row reachable). A concurrent 50-message poll no longer cancels the
+  full-history backfill.
+- Baseline/After-B/After-C raw runs: `before-*-suite.json`,
+  `afterB-*-suite.json`, `afterAll-*-suite.json` in the session evidence
+  directory. Final timing runs: unthrottled load average 2.68 / 2.89 / 3.38
+  (≈6.4 GB available); slow load average 1.46 / 2.35 / 3.12 (≈8.9 GB
+  available), both below the 6.0 pre-measurement rule; earlier suites were
+  taken at load averages 2–6.2 as noted in the run logs.
 
 ## 8. Budgets (checked against after medians)
 

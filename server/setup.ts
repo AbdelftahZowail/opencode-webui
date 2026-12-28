@@ -642,12 +642,18 @@ export function stopRunning(): boolean {
   return true;
 }
 
-/** Spawn the given launch command detached so it outlives this process. */
+/**
+ * Spawn the given launch command detached so it outlives this process and a
+ * terminal hangup/logout. `detached: true` starts a new session on POSIX
+ * (`setsid()`) or a detached process on Windows — a plain Bun.spawn().unref()
+ * stays in the terminal's session and dies when that terminal closes.
+ */
 export function spawnDetached(launch: LaunchCommand): boolean {
   try {
     const child = Bun.spawn(launch.cmd, {
       stdio: ["ignore", "ignore", "ignore"],
       env: { ...process.env, WEBUI_SPAWNED_BY: "cli" },
+      detached: true,
     });
     child.unref();
     return true;

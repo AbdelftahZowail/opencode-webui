@@ -9,6 +9,7 @@ import {
   isDraftSession,
   liveToolPart,
   loadMessages,
+  retryMessages,
   openMobileSidebar,
   pendingRequests,
   revertMarkerFor,
@@ -41,6 +42,7 @@ import { PendingRequestsPanel } from "./PendingRequestsPanel";
 import { QueueStrip } from "./QueueStrip";
 import { RunsPanel } from "./RunsPanel";
 import { SendErrorStrip } from "./SendErrorStrip";
+import { Spinner } from "./ui";
 import { SessionMenu } from "./SessionMenu";
 import { SubagentStrip } from "./SubagentStrip";
 import { ThemePicker } from "./ThemePicker";
@@ -154,6 +156,9 @@ export function Conversation({
   const cancelHighlight = useRef<() => void>(() => {});
   const session = useStore((s) => s.sessions.find((x) => x.id === sessionID) ?? s.sessionDetails[sessionID]);
   const allMessages = useStore((s) => s.messages[sessionID] ?? []);
+  const messageLoad = useStore((s) => s.messageLoad[sessionID]);
+  const initialMessagesLoading =
+    !isDraftSession(sessionID) && !messageLoad?.loaded && allMessages.length === 0;
   // Per-pane isolation: this pane renders ONLY its own session's live
   // projection, never another pane's streaming entries.
   const live = useStore((s) => s.live.filter((a) => a.sessionID === sessionID));
@@ -335,15 +340,45 @@ export function Conversation({
       />
       {!isDraftSession(sessionID) && <SubagentStrip sessionID={sessionID} onNavigate={onNavigate} />}
 
-      <MessageScrollerProvider defaultScrollPosition="end" autoScroll>
-        <TranscriptScroller
-          sessionID={sessionID}
-          messages={messages}
-          live={live}
-          running={running}
-          revertDetail={revertDetail}
-        />
-      </MessageScrollerProvider>
+      {initialMessagesLoading ? (
+        messageLoad?.status === "error" ? (
+          <div
+            data-oc-messages-error
+            role="alert"
+            className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center text-sm text-[var(--text-weak)]"
+          >
+            <p>Could not load messages{messageLoad.error ? `: ${messageLoad.error}` : ""}</p>
+            <button
+              type="button"
+              data-oc-messages-retry
+              onClick={() => retryMessages(sessionID)}
+              className="cursor-pointer rounded-md border border-[var(--border-weak-base)] px-3 py-1.5 text-xs text-[var(--text-weak)] transition-colors hover:border-[var(--border-selected)] hover:text-[var(--text-strong)]"
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <div
+            data-oc-messages-loading
+            role="status"
+            aria-live="polite"
+            className="flex min-h-0 flex-1 items-center justify-center gap-2 text-sm text-[var(--text-weak)]"
+          >
+            <Spinner className="size-4" />
+            Loading messages…
+          </div>
+        )
+      ) : (
+        <MessageScrollerProvider defaultScrollPosition="end" autoScroll>
+          <TranscriptScroller
+            sessionID={sessionID}
+            messages={messages}
+            live={live}
+            running={running}
+            revertDetail={revertDetail}
+          />
+        </MessageScrollerProvider>
+      )}
 
       {/* Mobile keyboard: every strip above the input box docks away while
           typing — only the input field rides above the keyboard. Wrappers
@@ -602,6 +637,7 @@ function TranscriptScroller({
   const padTopRef = useRef(16);
   const viewportHRef = useRef(estimateViewportHeight());
   const railUpdateRef = useRef<((topId: string | null) => void) | null>(null);
+  const backfillPending = useStore((s) => !!s.backfillPending[sessionID]);
 
   // Latest values for the stable handlers/effects below.
   const messagesRef = useRef(messages);
@@ -614,6 +650,36 @@ function TranscriptScroller({
   liveRef.current = live;
   const totalRef = useRef(total);
   totalRef.current = total;
+  const anchorRef = useRef<{ id: string; offset: number } | null>(null);
+  const pendingPrependRef = useRef<{ id: string; offset: number } | null>(null);
+  const prependRafRef = useRef(0);
+  const backfillPendingRef = useRef(backfillPending);
+  backfillPendingRef.current = backfillPending;
+  const captureAnchor = useCallback((vp: HTMLElement) => {
+    const host = wrapperRef.current;
+    if (!host) return;
+    const vr = vp.getBoundingClientRect();
+    const record = (row: HTMLElement) => {
+      const rr = row.getBoundingClientRect();
+      if (rr.bottom <= vr.top || rr.top >= vr.bottom) return false;
+      anchorRef.current = { id: row.getAttribute("data-message-id")!, offset: rr.top - vr.top };
+      return true;
+    };
+    for (const row of host.querySelectorAll<HTMLElement>("[data-oc-transcript] [data-message-id]")) {
+      if (record(row)) return;
+    }
+    anchorRef.current = null;
+  }, []);
+
+  // Capture the scroll anchor once the newest page is visible and older
+  // history pages are still fetching — right before they are prepended.
+  // Steady-state renders and scrolling never force a layout read.
+  useLayoutEffect(() => {
+    if (!backfillPending) return;
+    const host = wrapperRef.current;
+    const vp = host?.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]');
+    if (vp) captureAnchor(vp);
+  }, [backfillPending, sessionID, captureAnchor]);
 
   const modelCacheRef = useRef<{ messages: MessageInfo[]; sessionID: string; width: number; model: RowModel } | null>(null);
   const modelRef = useRef<RowModel | null>(null);
@@ -861,6 +927,8 @@ function TranscriptScroller({
   // the window already reaches it, leave history rows alone otherwise.
   const winSessionRef = useRef(sessionID);
   const prevTotalRef = useRef(total);
+  const prevFirstIdRef = useRef<string | null>(messages[0]?.id ?? null);
+  const prevLastIdRef = useRef<string | null>(messages[messages.length - 1]?.id ?? null);
   const sessionSwitchedThisRender = winSessionRef.current !== sessionID;
   const totalChangedThisRender = !sessionSwitchedThisRender && prevTotalRef.current !== total;
   let effectiveWin = win;
@@ -868,7 +936,33 @@ function TranscriptScroller({
     effectiveWin = initialWindow(sessionID, messages, width, estimateViewportHeight());
   } else if (totalChangedThisRender) {
     const prevTotal = prevTotalRef.current;
-    if (mountAllRows(model)) {
+    let prepended = 0;
+    if (total > prevTotal && prevFirstIdRef.current) {
+      const idx = messages.findIndex((m) => m.id === prevFirstIdRef.current);
+      if (
+        idx > 0 &&
+        idx <= total - prevTotal &&
+        messages[idx + prevTotal - 1]?.id === prevLastIdRef.current
+      ) {
+        prepended = idx;
+      }
+    }
+    if (prepended > 0) {
+      // Older history was prepended: shift the mounted window by the same
+      // delta so the same rows stay mounted and the reader's position holds.
+      pendingPrependRef.current = anchorRef.current;
+      if (mountAllRows(model)) {
+        effectiveWin = { start: 0, end: total };
+      } else {
+        const appended = total - (prevTotal + prepended);
+        let s = win.start + prepended;
+        let e = win.end + prepended + (win.end >= prevTotal ? appended : 0);
+        if (win.end >= prevTotal && e - s > WINDOW_MAX_ROWS) s = e - WINDOW_MAX_ROWS;
+        s = Math.max(0, Math.min(s, total));
+        e = Math.max(s, Math.min(e, total));
+        effectiveWin = { start: s, end: e };
+      }
+    } else if (mountAllRows(model)) {
       effectiveWin = { start: 0, end: total };
     } else if (prevTotal === 0 && win.start === 0 && win.end === 0) {
       effectiveWin = initialWindow(sessionID, messages, width, estimateViewportHeight());
@@ -892,6 +986,65 @@ function TranscriptScroller({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionID, total, effectiveWin.start, effectiveWin.end]);
+
+  // Keep the row the reader was looking at fixed when older rows are mounted
+  // above it (the headless scroller's own prepend restore is not reliable
+  // when the visible window grows at the same time).
+  useLayoutEffect(() => {
+    const pending = pendingPrependRef.current;
+    if (!pending) return;
+    pendingPrependRef.current = null;
+    const host = wrapperRef.current;
+    const vp = host?.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]');
+    if (!host || !vp) return;
+    if (prependRafRef.current) cancelAnimationFrame(prependRafRef.current);
+    const fix = () => {
+      const row = host.querySelector<HTMLElement>(
+        `[data-oc-transcript] [data-message-id="${CSS.escape(pending.id)}"]`,
+      );
+      if (!row) return;
+      const offset = row.getBoundingClientRect().top - vp.getBoundingClientRect().top;
+      const delta = offset - pending.offset;
+      if (Math.abs(delta) > 0.5) vp.scrollTop += delta;
+    };
+    let frames = 0;
+    fix();
+    const settle = () => {
+      fix();
+      frames++;
+      if (frames < 8) {
+        prependRafRef.current = requestAnimationFrame(settle);
+      } else {
+        prependRafRef.current = 0;
+      }
+    };
+    prependRafRef.current = requestAnimationFrame(settle);
+  });
+
+  useEffect(() => {
+    const host = wrapperRef.current;
+    if (!host) return;
+    const cancelPrepend = () => {
+      if (prependRafRef.current) {
+        cancelAnimationFrame(prependRafRef.current);
+        prependRafRef.current = 0;
+      }
+    };
+    host.addEventListener("wheel", cancelPrepend, { passive: true });
+    host.addEventListener("touchmove", cancelPrepend, { passive: true });
+    host.addEventListener("keydown", cancelPrepend);
+    return () => {
+      cancelPrepend();
+      host.removeEventListener("wheel", cancelPrepend);
+      host.removeEventListener("touchmove", cancelPrepend);
+      host.removeEventListener("keydown", cancelPrepend);
+    };
+  }, []);
+
+  useEffect(() => {
+    prevFirstIdRef.current = messages[0]?.id ?? null;
+    prevLastIdRef.current = messages[messages.length - 1]?.id ?? null;
+  }, [messages]);
 
   const adjustWindow = useCallback(() => {
     const wrap = wrapperRef.current;
@@ -950,10 +1103,12 @@ function TranscriptScroller({
 
   const onScroll = useCallback(
     (vp: HTMLElement) => {
-      void vp;
+      // Only a pending older-history backfill needs the anchor kept fresh;
+      // ordinary scrolling must not force layout work on every scroll event.
+      if (backfillPendingRef.current) captureAnchor(vp);
       adjustWindow();
     },
-    [adjustWindow],
+    [adjustWindow, captureAnchor],
   );
 
   // Expand the mounted window to include one message (rail jumps, search hits).
