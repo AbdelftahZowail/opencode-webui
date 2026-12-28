@@ -6,7 +6,6 @@ import type { AgentInfo, CommandInfo, FileAttachment, ModelInfo, SkillInfo, User
 import {
   attachmentPromptFile,
   collectImageAttachments,
-  ENGINE_IMAGE_ACCEPT,
   engineImageMimeFromName,
   fileToAttachment,
   isEngineImageFile,
@@ -71,6 +70,14 @@ import { reloadEngineConfig } from "../lib/engineActions";
 import { openSettings } from "./settings/SettingsDialog";
 import { hasCoarsePointer } from "../lib/platform";
 import { isHardwareKeyEvent, isSoftKeyboardDevice } from "../lib/composerKeyboard";
+import {
+  formatFileSize,
+  isTextFile,
+  startUpload,
+  TEXT_FILE_MAX_BYTES,
+  type UploadEntry,
+  type UploadResult,
+} from "../lib/uploads";
 import { findHome } from "../lib/workspaces";
 import { contractHome, resolveDirectory } from "../lib/dirRecents";
 import {
@@ -282,6 +289,7 @@ interface StagedCarryover {
   pickedFiles: { path: string; content?: string }[];
   attachments: PendingAttachment[];
   pasteBlocks: PasteBlock[];
+  uploads: UploadEntry[];
 }
 const stagedCarryover = new Map<string, StagedCarryover>();
 
@@ -340,6 +348,8 @@ export function Composer({
   const [pasteBlocks, setPasteBlocks] = useState<PasteBlock[]>(
     () => carried?.pasteBlocks.slice() ?? loadPasteBlocks(sessionID),
   );
+  const [uploads, setUploads] = useState<UploadEntry[]>(() => carried?.uploads.slice() ?? []);
+  const uploadRunsRef = useRef(new Map<string, Promise<UploadResult | null>>());
   // Latest staged lists for async send cleanup: only the snapshot sent with
   // this prompt is removed; items added while the send is in flight stay.
   const pickedFilesRef = useRef(pickedFiles);
@@ -348,6 +358,8 @@ export function Composer({
   attachmentsRef.current = attachments;
   const pasteBlocksRef = useRef(pasteBlocks);
   pasteBlocksRef.current = pasteBlocks;
+  const uploadsRef = useRef(uploads);
+  uploadsRef.current = uploads;
   const applyPasteRef = useRef<((payload: ComposerPastePayload) => boolean) | null>(null);
   const [btw, setBtw] = useState<BtwState | null>(null);
   const btwSeqRef = useRef(0);
@@ -1088,24 +1100,130 @@ export function Composer({
     setAttachments((prev) => [...prev, ...taken]);
   }
 
-  /**
-   * Stage user-provided files: engine-supported images become attachments,
-   * everything else is reported. Never throws — a rejected file must not
-   * abort the paste/drop that carried it.
-   */
-  async function stageImageFiles(files: Iterable<File>) {
-    const { attachments: staged, errors, unsupported } = await collectImageAttachments(files);
-    addAttachments(staged);
-    for (const error of errors) {
-      notify({ title: "Attachment failed", description: error, variant: "destructive" });
-    }
-    if (unsupported > 0) {
-      notify({
-        title: `${unsupported} file${unsupported === 1 ? "" : "s"} skipped`,
-        description: "The engine only accepts PNG, JPEG, GIF and WebP images.",
-        variant: "destructive",
+  function startUploadEntry(file: File, existingId?: string): string {
+    const id =
+      existingId ?? `upload_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const entry: UploadEntry = {
+      id,
+      name: file.name || "file",
+      size: file.size,
+      status: "uploading",
+      progress: 0,
+      file,
+    };
+    setUploads((prev) => {
+      const exists = prev.some((u) => u.id === id);
+      return exists ? prev.map((u) => (u.id === id ? entry : u)) : [...prev, entry];
+    });
+    const handle = startUpload(
+      file,
+      isDraftSession(sessionID) ? undefined : sessionID,
+      (loaded, total) => {
+        const progress = total > 0 ? Math.min(1, loaded / total) : 0;
+        setUploads((prev) => prev.map((u) => (u.id === id ? { ...u, progress } : u)));
+      },
+    );
+    const run = handle.promise
+      .then((res): UploadResult | null => {
+        setUploads((prev) =>
+          prev.map((u) =>
+            u.id === id
+              ? {
+                  ...u,
+                  status: "done",
+                  progress: 1,
+                  path: res.path,
+                  storedName: res.name,
+                  size: res.size,
+                }
+              : u,
+          ),
+        );
+        insertUploadMention(res.path);
+        return res;
+      })
+      .catch((err: unknown): null => {
+        if ((err as { name?: string } | null)?.name === "AbortError") return null;
+        setUploads((prev) =>
+          prev.map((u) =>
+            u.id === id
+              ? {
+                  ...u,
+                  status: "error",
+                  error: err instanceof Error ? err.message : String(err),
+                }
+              : u,
+          ),
+        );
+        return null;
+      })
+      .finally(() => {
+        uploadRunsRef.current.delete(id);
       });
+    uploadRunsRef.current.set(id, run);
+    void run;
+    return id;
+  }
+
+  function insertUploadMention(path: string) {
+    const token = `@${path}`;
+    setText((prev) => {
+      if (prev.includes(token)) return prev;
+      const base = prev.replace(/[ \t]+$/, "");
+      const sep = !base ? "" : base.endsWith("\n") ? "" : " ";
+      return `${base}${sep}${token} `;
+    });
+    setPickedFiles((prev) =>
+      prev.some((f) => f.path === path) ? prev : [...prev, { path }],
+    );
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      setCaret(el.value.length);
+      if (document.activeElement === el) el.setSelectionRange(el.value.length, el.value.length);
+    });
+  }
+
+  /**
+   * Stage any user-provided files: engine images become inline attachments,
+   * small text files become collapsed paste blocks named after the file, and
+   * everything else uploads to the webui state dir and is mentioned by path.
+   */
+  async function stageFiles(files: Iterable<File>) {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    const imageFiles: File[] = [];
+    const textFiles: File[] = [];
+    const uploadFiles: File[] = [];
+    for (const file of list) {
+      if (isEngineImageFile(file)) imageFiles.push(file);
+      else if (isTextFile(file) && file.size <= TEXT_FILE_MAX_BYTES) textFiles.push(file);
+      else uploadFiles.push(file);
     }
+    if (imageFiles.length > 0) {
+      const { attachments: staged, errors } = await collectImageAttachments(imageFiles);
+      addAttachments(staged);
+      for (const error of errors) {
+        notify({ title: "Attachment failed", description: error, variant: "destructive" });
+      }
+    }
+    for (const file of textFiles) {
+      try {
+        const content = await file.text();
+        insertPasteBlock(content, {
+          name: file.name || "file",
+          force: true,
+          atEnd: true,
+        });
+      } catch (err) {
+        notify({
+          title: "Could not read file",
+          description: `${file.name}: ${err instanceof Error ? err.message : "unreadable"}`,
+          variant: "destructive",
+        });
+      }
+    }
+    for (const file of uploadFiles) startUploadEntry(file);
   }
 
   /** Stage an image attachment from raw workspace-file bytes. */
@@ -1205,13 +1323,19 @@ export function Composer({
    */
   function insertPasteBlock(
     pasted: string,
-    opts: { name?: string; force?: boolean; textarea?: HTMLTextAreaElement | null } = {},
+    opts: {
+      name?: string;
+      force?: boolean;
+      textarea?: HTMLTextAreaElement | null;
+      atEnd?: boolean;
+    } = {},
   ): boolean {
     if (!pasted) return false;
     const el = opts.textarea ?? textareaRef.current;
     const current = el ? el.value : text;
-    const start = el ? (el.selectionStart ?? current.length) : current.length;
-    const end = el ? (el.selectionEnd ?? start) : current.length;
+    const atEnd = opts.atEnd === true;
+    const start = el ? (atEnd ? current.length : (el.selectionStart ?? current.length)) : current.length;
+    const end = el ? (atEnd ? current.length : (el.selectionEnd ?? start)) : current.length;
     const existing = pasteBlocks.find((b) => b.text === pasted);
     if (existing) {
       const placeholder = pasteLabel(existing);
@@ -1274,21 +1398,8 @@ export function Composer({
    */
   function applyPaste(payload: ComposerPastePayload): boolean {
     if (payload.files.length > 0) {
-      if (!payload.files.some(isEngineImageFile)) {
-        if (payload.text.length > 0) {
-          // A paste can carry both files and text; fall through to text.
-        } else {
-          notify({
-            title: "Unsupported paste",
-            description: "The engine only accepts PNG, JPEG, GIF and WebP images.",
-            variant: "destructive",
-          });
-          return true;
-        }
-      } else {
-        void stageImageFiles(payload.files);
-        return true;
-      }
+      void stageFiles(payload.files);
+      return true;
     }
     const pasted = payload.text;
     if (!pasted) return false;
@@ -1491,6 +1602,7 @@ export function Composer({
           pickedFiles: remainingPicked.slice(),
           attachments: remainingAttachments.slice(),
           pasteBlocks: remainingPastes.slice(),
+          uploads: uploadsRef.current.slice(),
         });
         savePasteBlocks(preparedSid, remainingPastes);
         if (submittedSessionID !== preparedSid) clearPasteBlocks(submittedSessionID);
@@ -1612,11 +1724,8 @@ export function Composer({
               onDrop={(e) => {
                 setDragDepth(0);
                 if (e.dataTransfer.files.length === 0) return;
-                // Dropping engine-supported images stages them; anything else
-                // is reported (never silently swallowed). Plain text files
-                // still belong to the @-mention flow.
                 e.preventDefault();
-                void stageImageFiles(e.dataTransfer.files);
+                void stageFiles(e.dataTransfer.files);
               }}
               className={`rounded-lg border bg-[color:var(--input-base)] p-2 transition-colors focus-within:border-[color:var(--border-selected)] ${
                 dragDepth > 0 || shellMode
@@ -1729,6 +1838,42 @@ export function Composer({
                       >
                         <X className="size-2.5" />
                       </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {uploads.length > 0 && (
+                <div
+                  data-oc-composer-uploads
+                  className="mb-1.5 flex flex-wrap items-center gap-2 border-b border-[color:var(--border-weak-base)] pb-1.5"
+                >
+                  {uploads.map((upload) => (
+                    <span
+                      key={upload.id}
+                      data-oc-composer-upload
+                      data-status={upload.status}
+                      className="inline-flex max-w-full items-center gap-1 rounded-md border border-[color:var(--border-weak-base)] bg-[color:var(--surface-inset-base)] px-1.5 py-0.5 text-[11px] text-[color:var(--text-weak)]"
+                    >
+                      <Paperclip className="size-3 shrink-0" />
+                      <span className="min-w-0 truncate font-mono">{upload.name}</span>
+                      <span className="text-[10px] text-[color:var(--text-weaker)]">
+                        {formatFileSize(upload.size)}
+                      </span>
+                      {upload.status === "uploading" && (
+                        <span className="text-[10px] text-[color:var(--text-weaker)]">
+                          {Math.round(upload.progress * 100)}%
+                        </span>
+                      )}
+                      {upload.status === "done" && upload.path && (
+                        <span className="max-w-52 truncate font-mono text-[10px] text-[color:var(--text-weaker)]">
+                          {upload.path}
+                        </span>
+                      )}
+                      {upload.status === "error" && (
+                        <span className="text-[10px] text-[color:var(--surface-critical-strong)]">
+                          {upload.error}
+                        </span>
+                      )}
                     </span>
                   ))}
                 </div>
@@ -1982,13 +2127,12 @@ export function Composer({
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept={ENGINE_IMAGE_ACCEPT}
                     multiple
                     data-oc-composer-attach-input
                     className="hidden"
                     onChange={(e) => {
                       const picked = e.currentTarget.files;
-                      if (picked && picked.length > 0) void stageImageFiles(picked);
+                      if (picked && picked.length > 0) void stageFiles(picked);
                       // Reset so re-picking the same file fires change again.
                       e.currentTarget.value = "";
                     }}
@@ -1998,8 +2142,8 @@ export function Composer({
                     variant="outline"
                     size="icon-sm"
                     data-oc-composer-attach
-                    aria-label="Attach images"
-                    title="Attach images (PNG, JPEG, GIF, WebP)"
+                    aria-label="Attach files"
+                    title="Attach files"
                     onClick={() => fileInputRef.current?.click()}
                   >
                     <Paperclip />

@@ -553,6 +553,78 @@ try {
     await ctx.close();
   }
 
+  // ---- Task 8a: paste/drop/attach any file (text inline, others upload) ----
+  if (want("task8a")) {
+    const sid = await newSession("task8a");
+    const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+    await ctx.addInitScript(GATE_INIT);
+    const page = await openPage(ctx, `/session/${sid}`);
+    // Text file paste -> collapsed paste block named after the file.
+    await page.evaluate(() => {
+      const el = document.querySelector("[data-oc-composer-input]") as HTMLTextAreaElement;
+      const dt = new DataTransfer();
+      dt.items.add(new File(["text-line-1\ntext-line-2\ntext-line-3\n"], "notes.txt", { type: "text/plain" }));
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+      el.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+      return true;
+    });
+    await waitFor(async () => (await page.locator("[data-oc-composer-paste]").count()) === 1, {
+      timeoutMs: 5000, intervalMs: 40, label: "text file became paste block",
+    });
+    const textFileState = await page.evaluate(`(() => ({
+      value: document.querySelector("[data-oc-composer-input]").value,
+      chip: document.querySelector("[data-oc-composer-paste] button[title]")?.textContent || "",
+      preview: document.querySelector("[data-oc-composer-paste-preview]")?.textContent || "",
+    }))()`) as { value: string; chip: string; preview: string };
+    // Binary file paste -> real upload landing on disk + automatic mention.
+    const bytes = Array.from({ length: 64 }, (_, i) => i + 1);
+    await page.evaluate((arr: number[]) => {
+      const el = document.querySelector("[data-oc-composer-input]") as HTMLTextAreaElement;
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array(arr)], "data.bin", { type: "application/octet-stream" }));
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+      el.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+      return true;
+    }, bytes);
+    await waitFor(async () => (await page.locator('[data-oc-composer-upload][data-status="done"]').count()) === 1, {
+      timeoutMs: 10000, intervalMs: 50, label: "binary paste uploaded",
+    });
+    const uploadState = await page.evaluate(`(() => ({
+      value: document.querySelector("[data-oc-composer-input]").value,
+      path: document.querySelector("[data-oc-composer-upload]")?.textContent || "",
+      picked: Array.from(document.querySelectorAll("[data-oc-composer-picked-item]")).map((e) => e.textContent || ""),
+    }))()`) as { value: string; path: string; picked: string[] };
+    const uploadPath = join(h.paths.state, "opencode-webui", "uploads", sid, "data.bin");
+    const disk = await Bun.file(uploadPath).bytes().catch(() => null);
+    const diskMatches = !!disk && disk.length === bytes.length && bytes.every((b, i) => disk[i] === b);
+    const mode = await Bun.spawnSync(["stat", "-c", "%a", uploadPath]).stdout.toString().trim();
+    // Paperclip accepts any file type (not only images).
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "attach.bin",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.from([9, 8, 7, 6]),
+    });
+    await waitFor(async () => (await page.locator('[data-oc-composer-upload][data-status="done"]').count()) === 2, {
+      timeoutMs: 10000, intervalMs: 50, label: "paperclip file uploaded",
+    });
+    const attachPath = join(h.paths.state, "opencode-webui", "uploads", sid, "attach.bin");
+    const attachExists = await Bun.file(attachPath).exists();
+    await page.screenshot({ path: join(EVIDENCE, "task8a-files.png") }).catch(() => {});
+    await rep.check("task8a: text files inline as named paste blocks, other files upload to disk and are mentioned", async () => {
+      expect(textFileState.value, "text file placeholder").toContain("notes.txt");
+      expect(textFileState.chip, "paste chip label includes file name").toContain("notes.txt");
+      expect(textFileState.preview, "paste preview shows text line").toContain("text-line-1");
+      expect(uploadState.value.includes(`@${uploadPath}`), `mention inserted=${uploadState.value}`).toBe(true);
+      expect(uploadState.picked.some((p) => p.includes(uploadPath)), "mention chip present").toBe(true);
+      expect(diskMatches, `uploaded file bytes on disk at ${uploadPath}`).toBe(true);
+      expect(mode, "uploaded file mode 0600").toBe("600");
+      expect(attachExists, "paperclip accepts non-image file").toBe(true);
+    });
+    await ctx.close();
+  }
+
   await browser.close();
   browser = null;
 } catch (err) {
