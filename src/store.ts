@@ -5376,12 +5376,19 @@ export async function sendPromptTo(
     // Scoped to shown sessions like every other wait arm — an unshown target
     // relies on the active-map watchdog instead of pinning a socket.
     if (isWatched(sessionID)) ensureSessionWait(sessionID);
-    if (sessionID === DRAFT_SESSION_ID || (state.messages[DRAFT_SESSION_ID]?.length ?? 0) === 0) {
+    // A prepared draft commit owns the draft entry: it compares the text the
+    // user typed while this send was in flight and carries it to the new
+    // session. Clearing it here would erase that edit before the compare.
+    if (
+      !preparedDrafts.has(sessionID) &&
+      (sessionID === DRAFT_SESSION_ID || materializedDraftSessions.has(sessionID))
+    ) {
       try {
         const { clearDraft } = await import("./lib/drafts");
         clearDraft(DRAFT_SESSION_ID);
       } catch {}
     }
+    materializedDraftSessions.delete(sessionID);
   } catch (err) {
     clearPending(sessionID);
     removeOptimisticUserMessage(sessionID, optimisticID);
@@ -6600,6 +6607,9 @@ export async function createRealSession(directory: string | null): Promise<strin
   return sid;
 }
 
+/** Sessions created by the legacy materializeDraft path that still own the draft entry. */
+const materializedDraftSessions = new Set<string>();
+
 export async function materializeDraft(text: string): Promise<string> {
   if (!isDraftSession(state.currentSessionID) && state.draftWorkspace === null) {
     throw new Error("no draft session");
@@ -6616,6 +6626,7 @@ export async function materializeDraft(text: string): Promise<string> {
       recordSendFailure(DRAFT_SESSION_ID, text, err, { definite: true });
       throw err;
     }
+    materializedDraftSessions.add(sid);
     // Carry any optimistic user copy across so the transcript never blanks
     // between the draft surface and the real session.
     const draftMessages = state.messages[DRAFT_SESSION_ID] ?? [];
