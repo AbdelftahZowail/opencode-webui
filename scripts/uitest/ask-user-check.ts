@@ -716,10 +716,12 @@ try {
     const requestWebhookPromise = new Promise<void>((resolve) => {
       requestWebhookStarted = resolve;
     });
+    const engineAuthHeaders: Array<string | null> = [];
     const fakeEngine = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       async fetch(req) {
+        engineAuthHeaders.push(req.headers.get("authorization"));
         const u = new URL(req.url);
         if (u.pathname === "/api/session/slow-title") {
           slowTitleStarted();
@@ -750,6 +752,12 @@ try {
     });
     let disposeFn: (() => void) | undefined;
     try {
+      mkdirSync(join(tmpRoot, "opencode"), { recursive: true, mode: 0o700 });
+      writeFileSync(
+        join(tmpRoot, "opencode", "service.json"),
+        JSON.stringify({ url: "http://127.0.0.1:1", password: "REGISTERED_ENGINE_SECRET" }),
+        { mode: 0o600 },
+      );
       process.env.XDG_STATE_HOME = tmpRoot;
       process.env.WEBUI_ENGINE_URL = `http://127.0.0.1:${Number(fakeEngine.port)}`;
       delete process.env.WEBUI_ENGINE_PASSWORD;
@@ -799,6 +807,10 @@ try {
       // 1. /request awaits sessionTitle() before touching state.
       const reqA = await postBridge("/request", { sessionID: "fast-a", title: "Request A", kind: "info" });
       expect(reqA.status).toBe(200);
+      expect(
+        engineAuthHeaders.length > 0 && engineAuthHeaders.every((h) => h === null),
+        "WEBUI_ENGINE_URL never receives the registered engine password",
+      ).toBe(true);
       const idA = ((await reqA.json()) as { id: string }).id;
       const slowReqPromise = postBridge("/request", { sessionID: "slow-title", title: "Request B", kind: "info" });
       await slowTitlePromise;

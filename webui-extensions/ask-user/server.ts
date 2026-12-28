@@ -301,7 +301,7 @@ async function engineFetch(path: string, init: RequestInit = {}): Promise<Respon
   const base = envUrl ? envUrl.replace(/\/+$/, "") : info?.url;
   if (!base) throw new Error("engine undiscoverable");
   const headers = new Headers(init.headers);
-  const password = envPassword !== undefined && envPassword !== "" ? envPassword : envUrl ? info?.password : info?.password;
+  const password = envPassword && envPassword !== "" ? envPassword : !envUrl ? info?.password : undefined;
   if (password) headers.set("authorization", "Basic " + Buffer.from(`opencode:${password}`).toString("base64"));
   return fetch(`${base}${path.startsWith("/") ? path : `/${path}`}`, {
     ...init,
