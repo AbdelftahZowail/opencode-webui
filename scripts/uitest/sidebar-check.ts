@@ -998,6 +998,99 @@ try {
       expect(firstWorkspaceRow, "Workspaces newest session first").toBe(recentID);
       await h!.ui.evaluate(`localStorage.setItem("webui.sidebarPrefs", JSON.stringify({ layout: "sessions", autoSettleDays: 7 }))`);
     });
+
+    // --- review item 2: manifest settings/requires/capabilities reach pages --
+    await rep.check("user-installed enabled and paused extensions deliver manifest settings and contract", async () => {
+      const extRoot = h!.env.WEBUI_EXTENSION_DIR ?? "";
+      if (!extRoot) throw new Error("isolated extension dir unavailable");
+      const enabledID = "review2-manifest-enabled";
+      const pausedID = "review2-manifest-paused";
+      mkdirSync(join(extRoot, enabledID), { recursive: true });
+      writeFileSync(
+        join(extRoot, enabledID, "manifest.json"),
+        JSON.stringify(
+          {
+            id: enabledID,
+            name: "Review2 Manifest Enabled",
+            version: "1.0.0",
+            description: "User-installed extension with declared settings.",
+            settings: [
+              { key: "enabled", type: "boolean", title: "Enabled fixture", description: "Boolean fixture", default: true },
+              { key: "threshold", type: "number", title: "Threshold fixture", default: 3, min: 1, max: 9 },
+            ],
+            requires: { api: 3, slots: ["sidebar.header.actions"] },
+            capabilities: ["notify"],
+          },
+          null,
+          2,
+        ),
+      );
+      writeFileSync(join(extRoot, enabledID, "index.tsx"), `export const id = ${JSON.stringify(enabledID)};\n`);
+      mkdirSync(join(extRoot, pausedID), { recursive: true });
+      writeFileSync(
+        join(extRoot, pausedID, "manifest.json"),
+        JSON.stringify(
+          {
+            id: pausedID,
+            name: "Review2 Manifest Paused",
+            version: "1.0.0",
+            description: "Paused extension that still declares settings.",
+            disabled: true,
+            settings: [{ key: "mode", type: "enum", title: "Mode fixture", options: ["fast", "slow"], default: "fast" }],
+            requires: { api: 3, targets: ["sidebar.sessionRow"] },
+            capabilities: ["notify"],
+          },
+          null,
+          2,
+        ),
+      );
+      {
+        const deadline = Date.now() + 20_000;
+        let ready = false;
+        while (Date.now() < deadline && !ready) {
+          const res = await fetch(`${h!.proxy.url}/api/webui/extensions`);
+          const json = (await res.json()) as { data?: { id?: string; settings?: unknown }[] };
+          ready = [enabledID, pausedID].every((id) => (json.data ?? []).some((e) => e.id === id && Array.isArray(e.settings)));
+          if (!ready) await new Promise((r) => setTimeout(r, 250));
+        }
+        expect(ready, "manifest fields delivered by /api/webui/extensions").toBe(true);
+      }
+      await h!.ui.goto("/");
+      await h!.ui.waitForSelector("[data-oc-sidebar]", { timeoutMs: 20_000 });
+      await h!.ui.evaluate(
+        `(() => { const b = Array.from(document.querySelectorAll('[data-oc-sidebar] button')).find((x) => x.textContent.trim() === 'Settings'); if (!b) throw new Error('no Settings button'); b.click(); })()`,
+      );
+      await h!.ui.waitForSelector("[data-oc-ext-index]", { timeoutMs: 15_000 });
+
+      await h!.ui.click(`[data-oc-ext-index-row][data-oc-ext-id="${enabledID}"] [data-oc-ext-open]`);
+      await h!.ui.waitForSelector(`[data-oc-ext-page][data-oc-ext-id="${enabledID}"]`, { timeoutMs: 10_000 });
+      const enabledPage = await h!.ui.evaluate<string>(`document.querySelector('[data-oc-ext-page]').innerText`);
+      expect(enabledPage, "enabled page has declared boolean switch").toContain("Enabled fixture");
+      expect(enabledPage, "enabled page has declared number field").toContain("Threshold fixture");
+      expect(await h!.ui.count('[data-oc-ext-settings] [role="switch"]'), "boolean control rendered").toBe(1);
+      expect(await h!.ui.count('[data-oc-ext-settings] input[type="number"]'), "number control rendered").toBe(1);
+      expect(enabledPage, "enabled contract shows api").toContain("api v3");
+      expect(enabledPage, "enabled contract shows slot").toContain("sidebar.header.actions");
+      expect(enabledPage, "enabled capabilities shown").toContain("notify");
+      expect(await h!.ui.count("[data-oc-ext-no-settings]"), "enabled page not settings-less").toBe(0);
+      await h!.ui.click("[data-oc-ext-back]");
+      await h!.ui.waitForSelector("[data-oc-ext-index]", { timeoutMs: 10_000 });
+
+      await h!.ui.click(`[data-oc-ext-index-row][data-oc-ext-id="${pausedID}"] [data-oc-ext-open]`);
+      await h!.ui.waitForSelector(`[data-oc-ext-page][data-oc-ext-id="${pausedID}"]`, { timeoutMs: 10_000 });
+      const pausedPage = await h!.ui.evaluate<string>(`document.querySelector('[data-oc-ext-page]').innerText`);
+      expect(await h!.ui.count('[data-oc-ext-page] [data-oc-ext-paused]'), "paused page marked").toBe(1);
+      expect(pausedPage, "paused page has declared enum field").toContain("Mode fixture");
+      expect(await h!.ui.count('[data-oc-ext-settings] select'), "enum control rendered").toBe(1);
+      expect(pausedPage, "paused contract shows target").toContain("sidebar.sessionRow");
+      expect(await h!.ui.count("[data-oc-ext-no-settings]"), "paused page not settings-less").toBe(0);
+      await h!.ui.click("[data-oc-ext-back]");
+      await h!.ui.waitForSelector("[data-oc-ext-index]", { timeoutMs: 10_000 });
+      await h!.ui.evaluate(
+        `(() => { const btn = Array.from(document.querySelectorAll('[role="dialog"] button')).find((b) => b.textContent.includes('Close')); if (btn) btn.click(); })()`,
+      );
+      await h!.ui.waitFor(`!document.querySelector('[role="dialog"]')`, { timeoutMs: 10_000 });
+    });
   }
 } finally {
   await h?.stop();

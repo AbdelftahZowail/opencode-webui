@@ -884,6 +884,9 @@ async function buildExtensionManifest(): Promise<ManifestItem[]> {
         origin: e.origin,
         name: e.name,
         description: e.description,
+        ...(e.settings !== undefined ? { settings: e.settings } : {}),
+        ...(e.requires !== undefined ? { requires: e.requires } : {}),
+        ...(e.capabilities !== undefined ? { capabilities: e.capabilities } : {}),
         disabled: true as const,
       };
     }
@@ -893,6 +896,9 @@ async function buildExtensionManifest(): Promise<ManifestItem[]> {
       origin?: UIEntry["origin"];
       name?: string;
       description?: string;
+      settings?: unknown;
+      requires?: unknown;
+      capabilities?: unknown;
       url?: string;
       domUrl?: string;
     } = {
@@ -901,6 +907,9 @@ async function buildExtensionManifest(): Promise<ManifestItem[]> {
       origin: e.origin,
       name: e.name,
       description: e.description,
+      ...(e.settings !== undefined ? { settings: e.settings } : {}),
+      ...(e.requires !== undefined ? { requires: e.requires } : {}),
+      ...(e.capabilities !== undefined ? { capabilities: e.capabilities } : {}),
     };
     // Shipped browser stratum loads via the in-repo Vite glob
     // (webui-extensions/index.ts, Vite HMR) — never via a bundle URL, or
