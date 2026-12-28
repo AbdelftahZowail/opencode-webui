@@ -925,6 +925,7 @@ async function handleBrowser(req: Request, url: URL): Promise<Response> {
 
 export default {
   routes: [
+    { method: "GET", path: "health", handler: () => Response.json({ ok: true, id: "ask-user" }) },
     { method: "GET", path: "requests", handler: (req: Request, ctx: { url: URL }) => handleBrowser(req, ctx.url) },
     { method: "POST", path: "answer", handler: (req: Request, ctx: { url: URL }) => handleBrowser(req, ctx.url) },
     { method: "POST", path: "forget", handler: (req: Request, ctx: { url: URL }) => handleBrowser(req, ctx.url) },

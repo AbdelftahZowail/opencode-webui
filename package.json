@@ -27,7 +27,8 @@
     "server",
     "skills",
     "scripts/testkit",
-    "webui-extensions/README.md"
+    "webui-extensions/README.md",
+    "webui-extensions/ask-user"
   ],
   "scripts": {
     "dev": "bun run scripts/dev.ts",
