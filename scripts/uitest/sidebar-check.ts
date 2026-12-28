@@ -444,6 +444,54 @@ try {
       for (const id of bulk) await postFlags(id, { settledAt: null, keptAt: null });
       await h!.ui.waitFor(`!document.querySelector('[data-oc-settled-count]')`, { timeoutMs: 15_000 });
     });
+
+    // --- task 5: compact sidebar footer -------------------------------------
+    await rep.check("footer shows Settings/Files/Shelf and a More menu opening upward", async () => {
+      await h!.ui.goto("/");
+      await h!.ui.waitForSelector("[data-oc-footer]", { timeoutMs: 20_000 });
+      const visible = await h!.ui.evaluate<string[]>(
+        `Array.from(document.querySelectorAll('[data-oc-footer] [data-oc-footer-action]')).map((el) => el.getAttribute('data-oc-footer-action'))`,
+      );
+      expect(JSON.stringify(visible), "footer visible actions").toBe(
+        JSON.stringify(["settings", "files", "shelf"]),
+      );
+      expect(
+        await h!.ui.evaluate(
+          `!!document.querySelector('[data-oc-footer]') && /\\b(Stats|Debug|Pair)\\b/.test(Array.from(document.querySelectorAll('[data-oc-footer] button, [data-oc-footer] a')).map((el) => el.textContent).join(' '))`,
+        ),
+        "Stats/Debug/Pair not loose in footer",
+      ).toBe(false);
+      await h!.ui.click("[data-oc-footer-more]");
+      await h!.ui.waitForSelector('[role="menu"]', { timeoutMs: 10_000 });
+      for (const item of ["stats", "debug", "pair"]) {
+        expect(await h!.ui.count(`[data-oc-more-item="${item}"]`), `more menu has ${item}`).toBe(1);
+      }
+      expect(await h!.ui.count("[data-oc-more-version]"), "version in More").toBe(1);
+      const geometry = await h!.ui.evaluate<{ menuBottom: number; triggerTop: number; side: string }>(
+        `(() => {
+          const menu = document.querySelector('[role="menu"]').getBoundingClientRect();
+          const trigger = document.querySelector('[data-oc-footer-more]').getBoundingClientRect();
+          return { menuBottom: menu.bottom, triggerTop: trigger.top, side: document.querySelector('[role="menu"]').getAttribute('data-side') || '' };
+        })()`,
+      );
+      expect(geometry.menuBottom <= geometry.triggerTop + 4, "More menu opens upward").toBe(true);
+
+      // Keyboard open/close.
+      await h!.ui.press('[data-oc-footer-more]', "Escape");
+      await h!.ui.waitFor(`!document.querySelector('[role="menu"]')`, { timeoutMs: 10_000 });
+      await h!.ui.evaluate(`document.querySelector('[data-oc-footer-more]').focus()`);
+      await h!.ui.press('[data-oc-footer-more]', "Enter");
+      await h!.ui.waitForSelector('[role="menu"]', { timeoutMs: 10_000 });
+      await h!.ui.press('[role="menu"]', "Escape");
+      await h!.ui.waitFor(`!document.querySelector('[role="menu"]')`, { timeoutMs: 10_000 });
+
+      // Stats is reachable from More.
+      await h!.ui.click("[data-oc-footer-more]");
+      await h!.ui.waitForSelector('[data-oc-more-item="stats"]', { timeoutMs: 10_000 });
+      await h!.ui.click('[data-oc-more-item="stats"]');
+      await h!.ui.waitFor(`location.pathname === '/stats'`, { timeoutMs: 10_000 });
+      await h!.ui.goto("/");
+    });
   }
 } finally {
   await h?.stop();

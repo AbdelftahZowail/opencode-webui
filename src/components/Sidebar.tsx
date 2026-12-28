@@ -1,14 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent } from "react";
 import {
-  BarChart3,
-  Bug,
   FolderTree,
   Library,
   List,
   PanelLeftClose,
   PanelLeftOpen,
-  Puzzle,
-  QrCode,
   Search,
   Settings as SettingsIcon,
 } from "lucide-react";
@@ -16,8 +12,6 @@ import {
   closeMobileSidebar,
   isDraftSession,
   loadMoreSessions,
-  openDebug,
-  openPair,
   openSessionList,
   selectQuickSlot,
   setPendingWorkspace,
@@ -26,10 +20,9 @@ import {
   useSessionPinRefs,
   useStore,
 } from "../store";
-import { registerPoller } from "../lib/scheduler";
 import { baselineOpened, markSessionOpened } from "../lib/sessionActivity";
 import { OPEN_SEARCH_EVENT } from "../lib/uiEvents";
-import { autoRegister, getContributions, subscribeRegistry, Target, type PageContribution } from "../extensions/registry";
+import { autoRegister, Target } from "../extensions/registry";
 import { Slot } from "../extensions/slots";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -43,6 +36,7 @@ import { NewSessionMenu } from "./sidebar/NewSessionMenu";
 import { useSidebarPrefs } from "./sidebar/sidebarPrefs";
 import { initSessionFlags } from "./sidebar/sessionFlags";
 import { ensureSidebarCommands } from "./sidebar/sidebarCommands";
+import { SidebarMoreMenu } from "./sidebar/SidebarMoreMenu";
 
 const EXT_NAVIGATE_EVENT = "webui:navigate";
 const SIDEBAR_DEFAULT_WIDTH = 288;
@@ -332,6 +326,7 @@ export function Sidebar() {
             >
               <SettingsIcon className="size-4" />
             </button>
+            <SidebarMoreMenu collapsed />
           </div>
         )}
         <FileExplorer open={filesOpen} onOpenChange={setFilesOpen} />
@@ -364,130 +359,44 @@ export function Sidebar() {
   );
 }
 
-type BuildPayload = {
-  tree?: string | null;
-  rev?: string | null;
-  dirty?: boolean;
-  changedAt?: number | null;
-};
-
-function WebUIVersion() {
-  const [version, setVersion] = useState<string | null>(null);
-  const [build, setBuild] = useState<BuildPayload | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    const refresh = () => {
-      void fetch("/api/webui/config")
-        .then((r) => (r.ok ? (r.json() as Promise<{ version?: string; build?: BuildPayload }>) : null))
-        .then((cfg) => {
-          if (cancelled) return;
-          if (cfg?.version) setVersion(cfg.version);
-          if (cfg?.build) setBuild(cfg.build);
-        })
-        .catch(() => {});
-    };
-    refresh();
-    const stop = registerPoller({ name: "webui-version", minInterval: 30_000, run: refresh });
-    return () => {
-      cancelled = true;
-      stop();
-    };
-  }, []);
-  if (!version) return null;
-  const isDev = import.meta.env.DEV;
-  const label = isDev ? `${version}-dev${build?.tree ? `+${build.tree}` : ""}` : version;
-  const changed = build?.changedAt
-    ? new Date(build.changedAt).toLocaleString([], {
-        month: "short",
-        day: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-      })
-    : null;
-  const title = [
-    `webui ${label}`,
-    build?.tree ? `tree ${build.tree} (git ${build?.rev ?? "?"}${build?.dirty ? ", dirty" : ""})` : null,
-    changed ? `changed ${changed}` : null,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-  return (
-    <span className="shrink-0 font-mono text-[10px] text-[var(--text-weaker)]" title={title}>
-      {label}
-    </span>
-  );
-}
-
 function SidebarFooter({ onFiles }: { onFiles: () => void }) {
   return (
-    <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-border px-3 py-2 text-xs text-[var(--text-weak)]">
-      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-        <button type="button" onClick={onFiles} className="inline-flex cursor-pointer items-center gap-1.5 hover:text-foreground">
+    <div
+      data-oc-footer
+      className="flex min-w-0 items-center justify-between gap-2 border-t border-border px-3 py-2 text-xs text-[var(--text-weak)]"
+    >
+      <div className="flex min-w-0 items-center gap-3">
+        <button
+          type="button"
+          onClick={() => openSettings()}
+          data-oc-footer-action="settings"
+          className="inline-flex cursor-pointer items-center gap-1.5 hover:text-foreground"
+        >
+          <SettingsIcon className="size-3" />
+          Settings
+        </button>
+        <button
+          type="button"
+          onClick={onFiles}
+          data-oc-footer-action="files"
+          className="inline-flex cursor-pointer items-center gap-1.5 hover:text-foreground"
+        >
           <FolderTree className="size-3" />
           Files
         </button>
         <a
           href="/shelf"
           onClick={handleShelfNavClick}
+          data-oc-footer-action="shelf"
           title="File shelf — browse shared files"
           className="inline-flex cursor-pointer items-center gap-1.5 hover:text-foreground"
         >
           <Library className="size-3" />
           Shelf
         </a>
-        <a
-          href="/stats"
-          onClick={handleStatsNavClick}
-          title="Stats — token usage and activity"
-          className="inline-flex cursor-pointer items-center gap-1.5 hover:text-foreground"
-        >
-          <BarChart3 className="size-3" />
-          Stats
-        </a>
-        <button type="button" onClick={() => openSettings()} className="inline-flex cursor-pointer items-center gap-1.5 hover:text-foreground">
-          <SettingsIcon className="size-3" />
-          Settings
-        </button>
-        <button type="button" onClick={() => openDebug()} className="inline-flex cursor-pointer items-center gap-1.5 hover:text-foreground">
-          <Bug className="size-3" />
-          Debug
-        </button>
-        <button type="button" onClick={() => openPair()} className="inline-flex cursor-pointer items-center gap-1.5 hover:text-foreground">
-          <QrCode className="size-3" />
-          Pair
-        </button>
-        <WebUIVersion />
-        <ExtensionPagesNav />
       </div>
+      <SidebarMoreMenu />
     </div>
-  );
-}
-
-function ExtensionPagesNav() {
-  const [, setVersion] = useState(0);
-  useEffect(() => subscribeRegistry(() => setVersion((v) => v + 1)), []);
-  const pages = getContributions<PageContribution>("pages");
-  if (pages.length === 0) return null;
-  return (
-    <>
-      {pages.map((page) => (
-        <a
-          key={page.id}
-          href={`/ext/${page.id}`}
-          title={page.item.description ? `${page.item.title} — ${page.item.description}` : page.item.title}
-          onClick={(event) => {
-            if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-            event.preventDefault();
-            window.history.pushState({}, "", `/ext/${page.id}`);
-            window.dispatchEvent(new Event(EXT_NAVIGATE_EVENT));
-          }}
-          className="inline-flex cursor-pointer items-center gap-1.5 hover:text-foreground"
-        >
-          <Puzzle className="size-3" />
-          {page.item.title}
-        </a>
-      ))}
-    </>
   );
 }
 
@@ -495,13 +404,6 @@ function handleShelfNavClick(event: MouseEvent<HTMLAnchorElement>) {
   if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
   window.history.pushState({}, "", "/shelf");
-  window.dispatchEvent(new Event(EXT_NAVIGATE_EVENT));
-}
-
-function handleStatsNavClick(event: MouseEvent<HTMLAnchorElement>) {
-  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-  event.preventDefault();
-  window.history.pushState({}, "", "/stats");
   window.dispatchEvent(new Event(EXT_NAVIGATE_EVENT));
 }
 
