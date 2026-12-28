@@ -185,11 +185,15 @@ export function SidebarSections() {
             onClick={() => setSettledOpen((v) => !v)}
             className="mb-1 flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] font-medium text-[var(--text-base)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10"
           >
-            {settledOpen ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
             <span>Settled</span>
             <span data-oc-settled-count className="font-mono text-[10px]">
               {settled.length}
             </span>
+            {settledOpen ? (
+              <ChevronDown className="ml-auto size-3" />
+            ) : (
+              <ChevronRight className="ml-auto size-3" />
+            )}
           </button>
           {settledOpen && (
             <div data-oc-settled-list>

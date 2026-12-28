@@ -63,8 +63,8 @@ export function NewSessionMenu({
   }
 
   return (
-    <div className="flex shrink-0 items-center gap-0.5" data-oc-new-session-menu>
-      <Button asChild variant="default" size="sm" className="max-md:h-10 max-md:px-3">
+    <div className="flex shrink-0 items-stretch" data-oc-new-session-menu>
+      <Button asChild variant="default" size="sm" className="rounded-r-none max-md:h-10 max-md:px-3">
         <a
           href={newSessionHref(workspace)}
           aria-label="New session"
@@ -82,9 +82,9 @@ export function NewSessionMenu({
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button
-            variant="outline"
+            variant="default"
             size="icon-sm"
-            className="max-md:size-10"
+            className="-ml-px rounded-l-none border-l border-[color-mix(in_oklch,var(--primary-foreground)_26%,transparent)] max-md:size-10"
             data-oc-new-session-workspace-trigger
             aria-label="Choose workspace for new session"
             title={currentDirectory ? `New session in ${currentDirectory}` : "Choose workspace for new session"}
