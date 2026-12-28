@@ -394,7 +394,8 @@ try {
     check("30 s gap: new text after catch-up appends immediately", livePartText(sid, mid, "text") === full + more.join(""));
   }
 
-  // 7) No-offset legacy fallback (old snapshot + truncated replay) never drops new text.
+  // 7) No-offset legacy proxy: offset-less replay/live deltas are never
+  //    appended (safe mode); ended supplies the authoritative full text.
   {
     const sid = "ses_resil_legacy";
     const mid = "msg_resil_legacy";
@@ -439,10 +440,13 @@ try {
     }
     const afterNew = livePartText(sid, mid, "text");
     check(
-      "legacy no-offset: new deltas after a truncated replay are never dropped",
-      afterNew === afterReplay + chunks.slice(120, 130).join(""),
-      `afterReplay=${afterReplay.length} afterNew=${afterNew.length}`,
+      "legacy no-offset: offset-less deltas are not appended/guessed (safe mode keeps snapshot)",
+      afterReplay === prefix && afterNew === prefix,
+      `afterReplay=${afterReplay.length} afterNew=${afterNew.length} prefix=${prefix.length}`,
     );
+    const full = chunks.join("");
+    emit(sid, "session.text.ended", { assistantMessageID: mid, ordinal: 0, text: full });
+    check("legacy no-offset: ended supplies the exact full text", livePartText(sid, mid, "text") === full);
   }
 
   check("every intermediate live text stayed an exact prefix of its final text", prefixFailures.length === 0, prefixFailures.slice(0, 3).join(" | "));

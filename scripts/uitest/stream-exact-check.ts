@@ -91,13 +91,23 @@ globalThis.fetch = (async (url: string | URL) => {
 
 // ---- event helpers --------------------------------------------------------
 let seq = 0;
-function ev(type: string, data: Record<string, unknown>, id?: string): V2Event {
+function ev(type: string, data: Record<string, unknown>, id?: string, streamOffset?: number): V2Event {
   return {
     id: id ?? `evt_exact_${++seq}`,
     created: 1000 + seq,
     type,
     data: { sessionID: data.sessionID, ...data } as V2Event["data"],
+    ...(streamOffset !== undefined ? { streamOffset } : {}),
   };
+}
+function offsetsOf(chunks: string[]): number[] {
+  const out: number[] = [];
+  let pos = 0;
+  for (const c of chunks) {
+    out.push(pos);
+    pos += c.length;
+  }
+  return out;
 }
 function liveEntry(sid: string, mid: string) {
   return getState().live.find((m) => m.sessionID === sid && m.id === mid);
@@ -183,8 +193,9 @@ try {
     let expected = "";
     let firstBad = "";
     for (const chunk of chunks) {
+      const offset = expected.length;
       expected += chunk;
-      handleEvent(ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: chunk }));
+      handleEvent(ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: chunk }, undefined, offset));
       const got = livePartText(sid, mid);
       if (got !== expected && !firstBad) firstBad = `after ${expected.length} chars got ${got.length}: ${JSON.stringify(got.slice(Math.max(0, expected.length - 20)))}`;
     }
@@ -207,8 +218,9 @@ try {
     let expected = "";
     let firstBad = "";
     for (const chunk of chunks) {
+      const offset = expected.length;
       expected += chunk;
-      handleEvent(ev("session.reasoning.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: chunk }));
+      handleEvent(ev("session.reasoning.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: chunk }, undefined, offset));
       const got = livePartText(sid, mid, "reasoning");
       if (got !== expected && !firstBad) firstBad = `after ${expected.length} got ${got.length}`;
     }
@@ -232,8 +244,9 @@ try {
     let expected = "";
     let firstBad = "";
     for (const chunk of chunks) {
+      const offset = expected.length;
       expected += chunk;
-      const e = ev("session.tool.input.delta", { sessionID: sid, assistantMessageID: mid, id: toolID, delta: chunk });
+      const e = ev("session.tool.input.delta", { sessionID: sid, assistantMessageID: mid, id: toolID, delta: chunk }, undefined, offset);
       events.push(e);
       handleEvent(e);
       const got = liveTool(sid, mid, toolID)?.inputText ?? "";
@@ -267,8 +280,9 @@ try {
     await setupSession(sid);
     handleEvent(ev("session.text.started", { sessionID: sid, assistantMessageID: mid, ordinal: 0 }));
     const chunks = splitRandom(SAMPLE_TEXT, 404, 6);
-    const events: V2Event[] = chunks.map((delta) =>
-      ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta }),
+    const offsets = offsetsOf(chunks);
+    const events: V2Event[] = chunks.map((delta, i) =>
+      ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta }, undefined, offsets[i]),
     );
     const cut = Math.floor(events.length * 0.45);
     for (let i = 0; i < cut; i++) handleEvent(events[i]!);
@@ -298,12 +312,14 @@ try {
     const sid = "ses_exact_old_snapshot";
     const mid = "msg_asst_old_snap";
     const chunks = splitRandom(SAMPLE_TEXT, 505, 5);
-    const fullEvents: { delta: string; id: string }[] = [];
+    const fullEvents: { delta: string; id: string; offset: number }[] = [];
     let full = "";
+    let offset = 0;
     for (const delta of chunks) {
       const id = `evt_oldsnap_${seq++}`;
+      fullEvents.push({ delta, id, offset });
+      offset += delta.length;
       full += delta;
-      fullEvents.push({ delta, id });
     }
     // Seed a prefix ending in the middle of a chunk (arbitrary stored length).
     const prefixLen = 37;
@@ -330,7 +346,7 @@ try {
     check("old snapshot restored with seeded prefix", livePartText(sid, mid) === prefix, JSON.stringify(livePartText(sid, mid)));
     handleEvent(ev("session.text.started", { sessionID: sid, assistantMessageID: mid, ordinal: 0 }));
     for (const e of fullEvents) {
-      handleEvent(ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: e.delta }, e.id));
+      handleEvent(ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: e.delta }, e.id, e.offset));
     }
     check("point 11: old snapshot + full replay from start skips seeded prefix by position, exact final",
       livePartText(sid, mid) === full,
@@ -347,10 +363,11 @@ try {
     await setupSession(sidA);
     handleEvent(ev("session.text.started", { sessionID: sidA, assistantMessageID: mid, ordinal: 0 }));
     const chunks = splitRandom(SAMPLE_TEXT, 606, 4);
+    const offsets = offsetsOf(chunks);
     const evIds = chunks.map(() => `evt_reload_${seq++}`);
     const cut = Math.floor(chunks.length * 0.4);
     for (let i = 0; i < cut; i++) {
-      handleEvent(ev("session.text.delta", { sessionID: sidA, assistantMessageID: mid, ordinal: 0, delta: chunks[i]! }, evIds[i]));
+      handleEvent(ev("session.text.delta", { sessionID: sidA, assistantMessageID: mid, ordinal: 0, delta: chunks[i]! }, evIds[i], offsets[i]));
     }
     const savedText = chunks.slice(0, cut).join("");
     check("reload setup: live prefix before persist", livePartText(sidA, mid) === savedText);
@@ -379,7 +396,7 @@ try {
     await sleep(20);
     check("reload restore starts from snapshot text", livePartText(sidB, mid) === savedText, JSON.stringify(livePartText(sidB, mid).slice(0, 60)));
     for (let i = 0; i < chunks.length; i++) {
-      handleEvent(ev("session.text.delta", { sessionID: sidB, assistantMessageID: mid, ordinal: 0, delta: chunks[i]! }, evIds[i]));
+      handleEvent(ev("session.text.delta", { sessionID: sidB, assistantMessageID: mid, ordinal: 0, delta: chunks[i]! }, evIds[i], offsets[i]));
     }
     check("point 11: reload mid-stream + replay overlap + missed deltas equals exact final text",
       livePartText(sidB, mid) === SAMPLE_TEXT,
@@ -395,10 +412,11 @@ try {
     await setupSession(sid);
     handleEvent(ev("session.text.started", { sessionID: sid, assistantMessageID: mid, ordinal: 0 }));
     const chunks = splitRandom(SAMPLE_TEXT, 707, 6);
+    const offsets = offsetsOf(chunks);
     const evIds = chunks.map(() => `evt_switch_${seq++}`);
     const cut = Math.floor(chunks.length * 0.35);
     for (let i = 0; i < cut; i++) {
-      handleEvent(ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: chunks[i]! }, evIds[i]));
+      handleEvent(ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: chunks[i]! }, evIds[i], offsets[i]));
     }
     const prefix = chunks.slice(0, cut).join("");
     await setupSession("ses_exact_switch_other");
@@ -407,10 +425,10 @@ try {
     check("point 11: live projection survives session switch and back",
       livePartText(sid, mid) === prefix, `got ${livePartText(sid, mid).length} want ${prefix.length}`);
     for (let i = 0; i < cut; i++) {
-      handleEvent(ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: chunks[i]! }, evIds[i]));
+      handleEvent(ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: chunks[i]! }, evIds[i], offsets[i]));
     }
     for (let i = cut; i < chunks.length; i++) {
-      handleEvent(ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: chunks[i]! }, evIds[i]));
+      handleEvent(ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: chunks[i]! }, evIds[i], offsets[i]));
     }
     check("point 11: session switch mid-stream + replayed overlap + rest equals exact final text",
       livePartText(sid, mid) === SAMPLE_TEXT,
@@ -424,13 +442,14 @@ try {
     const sid = "ses_exact_merge";
     const mid = "msg_asst_merge";
     const chunks = splitRandom(SAMPLE_TEXT, 808, 5);
+    const offsets = offsetsOf(chunks);
     const evIds = chunks.map(() => `evt_merge_${seq++}`);
     const liveCut = Math.floor(chunks.length * 0.3);
     const persistedCut = Math.floor(chunks.length * 0.55);
     await setupSession(sid);
     handleEvent(ev("session.text.started", { sessionID: sid, assistantMessageID: mid, ordinal: 0 }));
     for (let i = 0; i < liveCut; i++) {
-      handleEvent(ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: chunks[i]! }, evIds[i]));
+      handleEvent(ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: chunks[i]! }, evIds[i], offsets[i]));
     }
     // Mid-run history page has a longer persisted prefix of the same assistant.
     messagesBySid.set(sid, [
@@ -451,7 +470,7 @@ try {
     // Replay from the start must skip the persisted prefix positionally and
     // append the remaining tail exactly.
     for (let i = 0; i < chunks.length; i++) {
-      handleEvent(ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: chunks[i]! }, evIds[i]));
+      handleEvent(ev("session.text.delta", { sessionID: sid, assistantMessageID: mid, ordinal: 0, delta: chunks[i]! }, evIds[i], offsets[i]));
     }
     check("point 11: persisted-snapshot seed + replay equals exact final text",
       livePartText(sid, mid) === SAMPLE_TEXT,

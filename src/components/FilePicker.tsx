@@ -151,6 +151,12 @@ export function FilePicker({ open, query, location, onOpenChange, onPick, childr
   const [cat, setCat] = useState<MentionCatalog>(catalog ?? EMPTY_CATALOG);
   const [resolvedLocation, setResolvedLocation] = useState<string | undefined>(location);
 
+  // Session location can arrive after the picker mounts (session list/hydration);
+  // keep the workspace in sync so relative file picks resolve in that session.
+  useEffect(() => {
+    if (location !== undefined) setResolvedLocation(location);
+  }, [location]);
+
   useEffect(() => {
     if (open && !location && !resolvedLocation) {
       void api
