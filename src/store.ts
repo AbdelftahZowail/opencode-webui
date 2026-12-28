@@ -25,6 +25,14 @@ import { fireHooks } from "./extensions/hooks";
 import { promptFilesToHistory } from "./lib/attachments";
 import { BoundedMap } from "./lib/boundedMap";
 import { clearDraft, loadDraft, saveDraft } from "./lib/drafts";
+import {
+  confirmSentDraft,
+  findPreparedSentDraft,
+  forgetSentDraft,
+  moveDraftSession,
+  releasePreparedSentDraft,
+  type SentDraftRecord,
+} from "./lib/draftStore";
 import { log } from "./lib/log";
 import { VCS_DIFF_CONTEXT_LINES, type DiffSource } from "./lib/sessionDiff";
 import { getDismissedUpdateVersion } from "./lib/updateNotice";
@@ -5772,6 +5780,8 @@ export interface SendPromptOptions {
    * URIs). Rides both the idle send and the busy steer/queue admission.
    */
   files?: PromptFile[];
+  /** Draft-store send record, so the later delivery check can clean its items. */
+  stagedSend?: SentDraftRecord;
 }
 
 /**
@@ -5811,7 +5821,7 @@ export async function sendPromptTo(
   await ensureSessionModel(sessionID);
   if (!isDraftSession(sessionID) && sessionBusy(sessionID)) {
     commitRevertOptimistically(sessionID);
-    await admitWhileBusy(sessionID, text, delivery, files);
+    await admitWhileBusy(sessionID, text, delivery, files, opts?.stagedSend);
     return;
   }
   commitRevertOptimistically(sessionID);
@@ -5848,6 +5858,7 @@ export async function sendPromptTo(
       beforeIDs,
       beforeInboxIDs: sendInboxBaseline,
       kind: "prompt",
+      stagedSend: opts?.stagedSend,
     });
     throw err;
   }
@@ -5914,6 +5925,7 @@ async function admitWhileBusy(
   text: string,
   delivery?: PromptDelivery,
   files?: PromptFile[],
+  stagedSend?: SentDraftRecord,
 ) {
   const key = `pend_${Date.now().toString(36)}_${++pendingSendSeq}`;
   const beforeIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
@@ -5957,6 +5969,7 @@ async function admitWhileBusy(
       beforeIDs,
       beforeInboxIDs: sendInboxBaseline,
       kind: "prompt",
+      stagedSend,
     });
     throw err;
   }
@@ -6414,6 +6427,8 @@ interface UnconfirmedSend {
   failedAt: number;
   baseType: string;
   baseMessage: string;
+  /** Draft-store record of exactly what this prompt consumed, if any. */
+  stagedSend?: SentDraftRecord;
 }
 
 const SEND_RECHECK_MS = 10_000;
@@ -6543,10 +6558,12 @@ function finishUnconfirmed(check: UnconfirmedSend, outcome: "delivered" | "not-s
     cancelDraftCleanup(check.sessionID);
     clearUnconfirmedError(check);
     if (prepared) commitPreparedDraft(check.sessionID, { late: true });
+    if (check.stagedSend && !check.stagedSend.confirmed) confirmSentDraft(check.stagedSend);
     void loadMessages(check.sessionID, { after: nowTick() });
     void refreshSessions();
     return;
   }
+  forgetSentDraft(check.stagedSend);
   if (outcome === "not-sent") {
     setSendErrorForCheck(check, {
       type: check.baseType,
@@ -6792,6 +6809,7 @@ function recordSendFailure(
     shellCommand?: string;
     commandName?: string;
     commandArgs?: string;
+    stagedSend?: SentDraftRecord;
   } = {},
 ) {
   const base = structuredSendError(err);
@@ -6805,6 +6823,7 @@ function recordSendFailure(
     (typeof status === "number" && status >= 400 && status < 500);
   const uiSessionID = preparedDrafts.has(sessionID) ? DRAFT_SESSION_ID : sessionID;
   if (definite) {
+    forgetSentDraft(ctx.stagedSend);
     const error: StructuredError = { type: base.type, message: `Not sent — ${base.message}` };
     console.warn("send failed:", error.type, error.message);
     setState({ sendErrors: { ...state.sendErrors, [uiSessionID]: error } });
@@ -6835,6 +6854,7 @@ function recordSendFailure(
     failedAt,
     baseType: base.type,
     baseMessage: base.message,
+    stagedSend: ctx.stagedSend,
   });
   void verifyUnconfirmedSends();
 }
@@ -7299,6 +7319,7 @@ function abandonPreparedDraft(sid: string, opts: { notBefore?: number } = {}): v
 export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}): boolean {
   const d = preparedDrafts.get(sid);
   if (!d) return false;
+  const stagedSend = findPreparedSentDraft(sid);
   const stillOnDraft =
     state.currentSessionID === DRAFT_SESSION_ID &&
     state.draftWorkspace === d.workspace &&
@@ -7315,6 +7336,10 @@ export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}):
       latestPreparedSid !== sid;
     preparedDrafts.delete(sid);
     if (latestPreparedSid === sid) latestPreparedSid = null;
+    // Confirmation still consumes exactly the sent items from the draft key,
+    // while preserving anything edited or staged meanwhile.
+    confirmSentDraft(stagedSend);
+    releasePreparedSentDraft(sid, stagedSend);
     if (!otherDraftActive) clearDraftIfUnchanged(d);
     if (!opts.late) void loadSessionDetail(sid);
     void refreshSessions();
@@ -7330,6 +7355,8 @@ export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}):
     draftNow = null;
   }
   const draftChanged = draftNow !== null && draftNow !== d.draftText;
+  // Confirm the sent items before moving what is left to the real session.
+  confirmSentDraft(stagedSend);
   preparedDrafts.delete(sid);
   if (latestPreparedSid === sid) latestPreparedSid = null;
   seenEventIDs.clear();
@@ -7352,7 +7379,10 @@ export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}):
   });
   rememberLastSession(sid);
   if (typeof window !== "undefined") updateSessionHistory(sid, "replace");
-  if (draftChanged) {
+  if (stagedSend) {
+    moveDraftSession(DRAFT_SESSION_ID, sid);
+    releasePreparedSentDraft(sid, stagedSend);
+  } else if (draftChanged) {
     try {
       if (draftNow) saveDraft(sid, draftNow);
       clearDraft(DRAFT_SESSION_ID);
