@@ -3835,6 +3835,7 @@ export function startStore() {
   if (started) return;
   started = true;
   log("boot", "start");
+  restoreDraftCleanups();
   log("boot", `build pending-panel-v6`);
   if (typeof window !== "undefined") {
     const syncLocation = () => {
@@ -6068,6 +6069,7 @@ function cancelDraftCleanup(sid: string): void {
   const entry = draftCleanups.get(sid);
   if (entry?.timer) clearTimeout(entry.timer);
   draftCleanups.delete(sid);
+  persistDraftCleanups();
 }
 
 function finishUnconfirmed(check: UnconfirmedSend, outcome: "delivered" | "not-sent" | "cannot-confirm"): void {
@@ -6168,6 +6170,55 @@ interface DraftCleanup {
 }
 
 const draftCleanups = new Map<string, DraftCleanup>();
+const DRAFT_CLEANUPS_KEY = "webui.draftCleanups";
+const DRAFT_CLEANUPS_MAX = 64;
+
+/** Persist pending safe-delete bookkeeping so a reload cannot orphan it. */
+function persistDraftCleanups(): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    const out: Record<string, { notBefore: number; firstEmptyAt: number | null }> = {};
+    for (const [sid, entry] of draftCleanups) {
+      out[sid] = { notBefore: entry.notBefore, firstEmptyAt: entry.firstEmptyAt };
+    }
+    if (Object.keys(out).length === 0) localStorage.removeItem(DRAFT_CLEANUPS_KEY);
+    else localStorage.setItem(DRAFT_CLEANUPS_KEY, JSON.stringify(out));
+  } catch {
+    /* private mode / quota */
+  }
+}
+
+let draftCleanupsRestored = false;
+function restoreDraftCleanups(): void {
+  if (draftCleanupsRestored || typeof localStorage === "undefined") return;
+  draftCleanupsRestored = true;
+  try {
+    const raw = localStorage.getItem(DRAFT_CLEANUPS_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const now = Date.now();
+    const entries = Object.entries(parsed as Record<string, unknown>).slice(0, DRAFT_CLEANUPS_MAX);
+    for (const [sid, value] of entries) {
+      if (!sid || isDraftSession(sid) || !value || typeof value !== "object") continue;
+      const v = value as { notBefore?: unknown; firstEmptyAt?: unknown };
+      const notBefore =
+        typeof v.notBefore === "number" && Number.isFinite(v.notBefore) ? v.notBefore : 0;
+      const firstEmptyAt =
+        typeof v.firstEmptyAt === "number" &&
+        Number.isFinite(v.firstEmptyAt) &&
+        v.firstEmptyAt > 0 &&
+        v.firstEmptyAt <= now + 60_000
+          ? v.firstEmptyAt
+          : null;
+      draftCleanups.set(sid, { firstEmptyAt, notBefore, timer: null, inFlight: false });
+    }
+    persistDraftCleanups();
+    for (const sid of [...draftCleanups.keys()]) void checkDraftSessionCleanup(sid);
+  } catch {
+    /* ignore malformed bookkeeping */
+  }
+}
 
 function scheduleDraftCleanup(sid: string, delay: number): void {
   const entry = draftCleanups.get(sid);
@@ -6193,6 +6244,7 @@ async function checkDraftSessionCleanup(sid: string): Promise<void> {
     if (!probe.ok) {
       if (probe.gone) {
         draftCleanups.delete(sid);
+        persistDraftCleanups();
         return;
       }
       scheduleDraftCleanup(sid, 1_000); // inconclusive: keep, retry
@@ -6202,11 +6254,15 @@ async function checkDraftSessionCleanup(sid: string): Promise<void> {
     const empty = probe.messages.length === 0 && probe.inbox.length === 0 && !probe.active;
     if (!empty) {
       draftCleanups.delete(sid);
+      persistDraftCleanups();
       void refreshSessions(); // kept: user may have a delivered message here
       return;
     }
     const now = Date.now();
-    if (entry.firstEmptyAt === null) entry.firstEmptyAt = now;
+    if (entry.firstEmptyAt === null) {
+      entry.firstEmptyAt = now;
+      persistDraftCleanups();
+    }
     const secondReadAt = Math.max(entry.firstEmptyAt + DRAFT_DELETE_RECHECK_MS, entry.notBefore);
     if (now < secondReadAt) {
       scheduleDraftCleanup(sid, secondReadAt - now);
@@ -6215,11 +6271,13 @@ async function checkDraftSessionCleanup(sid: string): Promise<void> {
     try {
       await api.deleteSession(sid);
       draftCleanups.delete(sid);
+      persistDraftCleanups();
       void refreshSessions();
     } catch (err) {
       const status = (err as { status?: number } | null)?.status;
       if (status === 404) {
         draftCleanups.delete(sid);
+        persistDraftCleanups();
         return;
       }
       // Deletion failed (e.g. proxy/network blip): keep verifying before any retry.
@@ -6235,8 +6293,19 @@ function requestDraftSessionCleanup(sid: string, opts: { notBefore?: number } = 
   const existing = draftCleanups.get(sid);
   if (existing) {
     if (opts.notBefore !== undefined) existing.notBefore = Math.max(existing.notBefore, opts.notBefore);
+    persistDraftCleanups();
     if (!existing.inFlight && !existing.timer) scheduleDraftCleanup(sid, 0);
     return;
+  }
+  if (draftCleanups.size >= DRAFT_CLEANUPS_MAX) {
+    // Bounded: drop the oldest pending notification rather than growing
+    // localStorage/memory without limit (the session itself stays intact).
+    const oldest = draftCleanups.keys().next().value;
+    if (oldest) {
+      const old = draftCleanups.get(oldest);
+      if (old?.timer) clearTimeout(old.timer);
+      draftCleanups.delete(oldest);
+    }
   }
   draftCleanups.set(sid, {
     firstEmptyAt: null,
@@ -6244,6 +6313,7 @@ function requestDraftSessionCleanup(sid: string, opts: { notBefore?: number } = 
     timer: null,
     inFlight: false,
   });
+  persistDraftCleanups();
   void checkDraftSessionCleanup(sid);
 }
 
