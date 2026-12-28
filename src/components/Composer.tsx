@@ -114,6 +114,11 @@ import { Textarea } from "@/components/ui/textarea";
 import { useKeyboardOpen } from "../hooks/useKeyboardOpen";
 import { useCatalog } from "../lib/catalog";
 import {
+  readClipboardPayload,
+  registerComposerPasteHandler,
+  type ComposerPastePayload,
+} from "../lib/composerPaste";
+import {
   agentsCatalog,
   commandsCatalog,
   modelsCatalog,
@@ -338,6 +343,7 @@ export function Composer({
   attachmentsRef.current = attachments;
   const pasteBlocksRef = useRef(pasteBlocks);
   pasteBlocksRef.current = pasteBlocks;
+  const applyPasteRef = useRef<((payload: ComposerPastePayload) => boolean) | null>(null);
   const [btw, setBtw] = useState<BtwState | null>(null);
   const btwSeqRef = useRef(0);
   const models = useCatalog(modelsCatalog, EMPTY_MODELS, { eager: true });
@@ -1187,6 +1193,55 @@ export function Composer({
   }
 
   /**
+   * The one paste executor: direct textarea paste and the paste-anywhere
+   * handoff both route here (see lib/composerPaste.ts).
+   */
+  function applyPaste(payload: ComposerPastePayload): boolean {
+    if (payload.files.length > 0) {
+      if (!payload.files.some(isEngineImageFile)) {
+        if (payload.text.length > 0) {
+          // A paste can carry both files and text; fall through to text.
+        } else {
+          notify({
+            title: "Unsupported paste",
+            description: "The engine only accepts PNG, JPEG, GIF and WebP images.",
+            variant: "destructive",
+          });
+          return true;
+        }
+      } else {
+        void stageImageFiles(payload.files);
+        return true;
+      }
+    }
+    const pasted = payload.text;
+    if (!pasted) return false;
+    const el = textareaRef.current;
+    const current = el ? el.value : text;
+    const start = el ? (el.selectionStart ?? current.length) : current.length;
+    const end = el ? (el.selectionEnd ?? start) : current.length;
+    if (insertPasteBlock(pasted)) return true;
+    const next = current.slice(0, start) + pasted + current.slice(end);
+    const caretNext = start + pasted.length;
+    setText(next);
+    setCaret(caretNext);
+    requestAnimationFrame(() => {
+      const t = textareaRef.current;
+      if (!t) return;
+      t.focus();
+      t.setSelectionRange(caretNext, caretNext);
+    });
+    return true;
+  }
+  applyPasteRef.current = applyPaste;
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    return registerComposerPasteHandler(el, (payload) => applyPasteRef.current?.(payload) ?? false);
+  }, []);
+
+  /**
    * Every send kind routes through here so the draft session is materialized
    * exactly once per submission: sends against "__draft__" would otherwise
    * hit api.prompt("__draft__") and fail. Returns the real target id, or
@@ -1599,38 +1654,9 @@ export function Composer({
                     onClick={(e) => syncCaret(e.currentTarget)}
                     onKeyUp={(e) => syncCaret(e.currentTarget)}
                     onPaste={(e) => {
-                      // Image paste (screenshots): stage as attachments.
-                      // Only intercept when an engine-supported image is
-                      // present so normal text/file pastes keep working; a
-                      // lone unsupported file is reported, never silently
-                      // dropped.
-                      const files: File[] = [];
-                      for (const item of Array.from(e.clipboardData?.items ?? [])) {
-                        if (item.kind !== "file") continue;
-                        const file = item.getAsFile();
-                        if (file) files.push(file);
-                      }
-                      if (files.length > 0) {
-                        if (!files.some(isEngineImageFile)) {
-                          // Keep a paste that also carries text (some apps add
-                          // both); only swallow when there's nothing else.
-                          if ((e.clipboardData?.getData("text/plain") ?? "").length > 0) return;
-                          e.preventDefault();
-                          notify({
-                            title: "Unsupported paste",
-                            description: "The engine only accepts PNG, JPEG, GIF and WebP images.",
-                            variant: "destructive",
-                          });
-                          return;
-                        }
-                        e.preventDefault();
-                        void stageImageFiles(files);
-                        return;
-                      }
-                      // R8: collapse a large TEXT paste to a placeholder; repeating
-                      // the same text while collapsed expands its existing block.
-                      const pasted = e.clipboardData?.getData("text/plain") ?? "";
-                      if (insertPasteBlock(pasted)) e.preventDefault();
+                      const payload = readClipboardPayload(e.clipboardData);
+                      if (payload.files.length === 0 && !payload.text) return;
+                      if (applyPasteRef.current?.(payload)) e.preventDefault();
                     }}
                     onKeyDown={(e) => {
                       if (isSlash) {

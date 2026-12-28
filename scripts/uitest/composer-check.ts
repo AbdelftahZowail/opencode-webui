@@ -363,6 +363,43 @@ try {
     await ctx2.close();
   }
 
+  // ---- Task 5: paste-anywhere handoff compacts like a direct paste ----
+  if (want("task5")) {
+    const sid = await newSession("task5");
+    const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+    await ctx.addInitScript(GATE_INIT);
+    const page = await openPage(ctx, `/session/${sid}`);
+    const text = Array.from({ length: 14 }, (_, i) => `handoff-line-${i}-xxxxxxxx`).join("\n");
+    await page.evaluate((t: string) => {
+      const input = document.querySelector("[data-oc-composer-input]") as HTMLTextAreaElement;
+      input.blur();
+      const dt = new DataTransfer();
+      dt.setData("text/plain", t);
+      document.body.dispatchEvent(
+        new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }),
+      );
+      return true;
+    }, text);
+    await waitFor(async () => {
+      const state = await page.evaluate(`(() => ({
+        value: document.querySelector("[data-oc-composer-input]").value,
+        chips: document.querySelectorAll("[data-oc-composer-paste]").length,
+      }))()`) as { value: string; chips: number };
+      return state.chips === 1;
+    }, { timeoutMs: 5000, intervalMs: 40, label: "handoff paste collapsed into block" });
+    const state = await page.evaluate(`(() => ({
+      value: document.querySelector("[data-oc-composer-input]").value,
+      chips: document.querySelectorAll("[data-oc-composer-paste]").length,
+    }))()`) as { value: string; chips: number };
+    await page.screenshot({ path: join(EVIDENCE, "task5-handoff.png") }).catch(() => {});
+    await rep.check("task5: paste without composer focus goes through the composer paste path and collapses", async () => {
+      expect(state.value, "placeholder inserted").toBe("[Pasted ~14 lines]");
+      expect(state.value.includes("handoff-line-13"), "raw long paste not inserted").toBe(false);
+      expect(state.chips, "paste chip shown").toBe(1);
+    });
+    await ctx.close();
+  }
+
   await browser.close();
   browser = null;
 } catch (err) {
