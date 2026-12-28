@@ -21,7 +21,11 @@ let h: TestkitHandle | null = null;
 try {
   const streamText = "streaming output line ".repeat(120);
   h = await start({
-    mockModel: { turns: [[{ text: streamText }], [{ text: streamText }]], chunkSize: 8, chunkDelayMs: 35 },
+    mockModel: {
+      turns: Array.from({ length: 8 }, () => [{ text: streamText }]),
+      chunkSize: 8,
+      chunkDelayMs: 35,
+    },
     artifactsDir: EVIDENCE,
   });
   rep.onFailure(() => {
@@ -112,6 +116,86 @@ try {
         JSON.stringify(before.sidebar),
       );
       await h!.ui.screenshot(join(EVIDENCE, "task2-stable-running.png"));
+    });
+
+    // --- task 3: agents and shells are coloured individually ---------------
+    await rep.check("composer colours agents and shells independently when running", async () => {
+      const parent = await create({ title: "Composer parent" });
+      const child = await create({ parentID: parent.id, title: "Composer agent" });
+      const createShell = async (command: string) => {
+        const res = await fetch(
+          `${h!.proxy.url}/api/shell?location%5Bdirectory%5D=${encodeURIComponent(dir)}`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ command, cwd: dir }),
+          },
+        );
+        expect(res.ok, `shell create ${command} status`).toBe(true);
+        return ((await res.json()) as { data?: { id?: string } }).data?.id;
+      };
+      const sleepID = await createShell("sleep 30");
+      await h!.ui.goto(`/session/${parent.id}`);
+      // Child idle, shell running: shells highlighted, agents not.
+      await h!.ui.waitFor(
+        `(() => { const a = document.querySelector('[data-oc-runs-agents]'); const s = document.querySelector('[data-oc-runs-shells]'); return !!a && !!s && a.getAttribute('data-active') === 'false' && s.getAttribute('data-active') === 'true'; })()`,
+        { timeoutMs: 25_000 },
+      );
+      const first = await h!.ui.evaluate<{ agents: string; shells: string }>(
+        `(() => { const a = document.querySelector('[data-oc-runs-agents]'); const s = document.querySelector('[data-oc-runs-shells]'); return { agents: a.className, shells: s.className }; })()`,
+      );
+      expect(first.agents.includes("surface-brand-base"), "idle agents not highlighted").toBe(false);
+      expect(first.shells, "running shells highlighted").toContain("surface-brand-base");
+
+      // Prompting the child activates the agents colour too.
+      await h!.client.prompt(child.id as string, "run child");
+      await h!.ui.waitFor(`!!document.querySelector('[data-oc-runs-agents][data-active="true"]')`, {
+        timeoutMs: 25_000,
+      });
+      const both = await h!.ui.evaluate<{ agents: string; shells: string; agentsText: string; shellsText: string }>(
+        `(() => {
+          const a = document.querySelector('[data-oc-runs-agents]');
+          const s = document.querySelector('[data-oc-runs-shells]');
+          return { agents: a.className, shells: s.className, agentsText: a.textContent, shellsText: s.textContent };
+        })()`,
+      );
+      expect(both.agents, "agents active").toContain("surface-brand-base");
+      expect(both.shells, "shells active").toContain("surface-brand-base");
+      expect(both.agentsText, "agents text").toContain("agents");
+      expect(both.shellsText, "shells text").toContain("shells");
+      await h!.ui.screenshot(join(EVIDENCE, "task3-runs-colours.png"));
+
+      // Remove the running shell; a retained exited PTY keeps the shells label
+      // present but inactive while the agents stay active.
+      if (sleepID) {
+        await fetch(`${h!.proxy.url}/api/shell/${sleepID}?location%5Bdirectory%5D=${encodeURIComponent(dir)}`, {
+          method: "DELETE",
+        });
+      }
+      const ptyRes = await fetch(
+        `${h!.proxy.url}/api/pty?location%5Bdirectory%5D=${encodeURIComponent(dir)}`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ command: "true", cwd: dir }),
+        },
+      );
+      expect(ptyRes.ok, "pty create status").toBe(true);
+      const pty = ((await ptyRes.json()) as { data?: { id?: string } }).data;
+      await h!.ui.waitFor(
+        `(() => { const a = document.querySelector('[data-oc-runs-agents]'); const s = document.querySelector('[data-oc-runs-shells]'); return !!a && !!s && a.getAttribute('data-active') === 'true' && s.getAttribute('data-active') === 'false'; })()`,
+        { timeoutMs: 30_000 },
+      );
+      const second = await h!.ui.evaluate<{ agents: string; shells: string }>(
+        `(() => { const a = document.querySelector('[data-oc-runs-agents]'); const s = document.querySelector('[data-oc-runs-shells]'); return { agents: a.className, shells: s.className }; })()`,
+      );
+      expect(second.agents, "agents still highlighted").toContain("surface-brand-base");
+      expect(second.shells.includes("surface-brand-base"), "inactive shells not highlighted").toBe(false);
+      if (pty?.id) {
+        await fetch(`${h!.proxy.url}/api/pty/${encodeURIComponent(pty.id)}?location%5Bdirectory%5D=${encodeURIComponent(dir)}`, {
+          method: "DELETE",
+        });
+      }
     });
   }
 } finally {
