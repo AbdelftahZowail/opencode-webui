@@ -501,7 +501,7 @@ function scanChatAssets(messages: MessageInfo[]): {
   const scanText = (text: string) => {
     if (!text || !text.includes("```")) return;
     let pos = 0;
-    while (diagrams.size < 8 && pos < text.length) {
+    while (diagrams.size < 4 && pos < text.length) {
       const open = text.indexOf("```", pos);
       if (open < 0) break;
       const lineEnd = text.indexOf("\n", open + 3);
@@ -513,7 +513,7 @@ function scanChatAssets(messages: MessageInfo[]): {
       const body = text.slice(lineEnd + 1, bodyEnd);
       if (lang === "mermaid" || lang === "mmd") {
         if (body.trim()) diagrams.add(body);
-      } else if (lang && codes.size < 12 && codeChars + body.length <= 40_000) {
+      } else if (lang && codes.size < 6 && codeChars + body.length <= 16_000) {
         const key = `${lang}\u0000${body}`;
         if (!codes.has(key)) {
           codes.set(key, { code: body, lang });
@@ -524,7 +524,10 @@ function scanChatAssets(messages: MessageInfo[]): {
       pos = close + 4;
     }
   };
-  for (const m of messages) {
+  // Walk recent messages first: the viewport opens at the tail, so warm the
+  // diagrams/code the reader is most likely to see first.
+  for (let mi = messages.length - 1; mi >= 0; mi--) {
+    const m = messages[mi]!;
     if (m.type === "user") scanText((m as { text?: string }).text ?? "");
     else if (m.type === "assistant") {
       const content = (m as AssistantMessage).content;
@@ -973,17 +976,17 @@ function TranscriptScroller({
             if (cancelled || ci >= codes.length) return;
             const item = codes[ci++]!;
             void highlightCached(item.code, item.lang).then(() => {
-              if (!cancelled) whenScrollIdle(nextCode, 160);
+              if (!cancelled) whenScrollIdle(nextCode, 400);
             });
           };
-          if (codes.length > 0) whenScrollIdle(nextCode, 160);
+          if (codes.length > 0) whenScrollIdle(nextCode, 400);
           return;
         }
         const source = diagrams[di++]!;
         void renderMermaidCached(source)
           .catch(() => {})
           .then(() => {
-            if (!cancelled) whenScrollIdle(nextDiagram, 160);
+            if (!cancelled) whenScrollIdle(nextDiagram, 400);
           });
       };
       if (diagrams.length > 0) nextDiagram();
@@ -993,10 +996,10 @@ function TranscriptScroller({
           if (cancelled || ci >= codes.length) return;
           const item = codes[ci++]!;
           void highlightCached(item.code, item.lang).then(() => {
-            if (!cancelled) whenScrollIdle(nextCode, 160);
+            if (!cancelled) whenScrollIdle(nextCode, 400);
           });
         };
-        whenScrollIdle(nextCode, 160);
+        whenScrollIdle(nextCode, 400);
       }
     }, 150);
     return () => {
