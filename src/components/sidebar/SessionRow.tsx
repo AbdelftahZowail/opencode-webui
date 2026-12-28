@@ -96,6 +96,12 @@ export function SessionRow({
   );
   const [confirmDelete, setConfirmDelete] = useState(false);
   const live = useStore((s) => sessionOrSubagentsLive(s, id));
+  const waiting = useStore(
+    (s) =>
+      s.permissions.some((p) => p.sessionID === id) ||
+      s.questions.some((q) => q.sessionID === id) ||
+      s.forms.some((f) => f.sessionID === id),
+  );
   const derivedUnseen = useSessionUnseen(id, updated);
   const unseen = unseenOverride ?? (!selected && !live && derivedUnseen);
 
@@ -122,45 +128,58 @@ export function SessionRow({
             }}
             onMouseEnter={() => prefetchSession(id)}
             onFocus={() => prefetchSession(id)}
-            className={`block w-full min-w-0 max-w-full overflow-hidden rounded-md px-2.5 py-2 pr-[5.75rem] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50 ${
+            className={`block w-full min-w-0 max-w-full overflow-hidden rounded-md px-2 py-2 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50 ${
               selected ? "bg-[var(--surface-raised-base)]" : "hover:bg-[var(--surface-base-hover)]"
             }`}
           >
             <div className="flex min-w-0 max-w-full items-center gap-2">
-              {quickSlot !== undefined && (
-                <span
-                  data-oc-session-slot
-                  className="w-4 shrink-0 text-center font-mono text-[10px] text-[var(--text-base)]"
-                  title={`Quick slot ${quickSlot}`}
-                >
-                  {quickSlot}
-                </span>
-              )}
               <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground">{title}</span>
-              {machine ? <MachineBadge machine={machine} /> : null}
-              {unseen && <SessionUnseenBadge updated={updated} />}
-              {live && (
-                <Badge
-                  data-oc-session-run-state="running"
-                  className="shrink-0 border-transparent bg-[var(--surface-success-base)] text-[var(--text-on-success-base)]"
-                >
-                  run
-                </Badge>
-              )}
+              <span
+                data-oc-session-meta
+                className="flex shrink-0 items-center gap-1.5 group-hover:invisible group-focus-within:invisible"
+              >
+                {quickSlot !== undefined && (
+                  <span
+                    data-oc-session-slot
+                    className="shrink-0 text-center font-mono text-[10px] text-[var(--text-base)]"
+                    title={`Quick slot ${quickSlot}`}
+                  >
+                    {quickSlot}
+                  </span>
+                )}
+                {machine ? <MachineBadge machine={machine} /> : null}
+                {unseen && <SessionUnseenBadge updated={updated} />}
+                {waiting ? (
+                  <Badge
+                    data-oc-session-waiting="true"
+                    title="Waiting for your input"
+                    className="shrink-0 border-transparent bg-[var(--surface-warning-base)] text-[var(--surface-warning-strong)]"
+                  >
+                    waiting
+                  </Badge>
+                ) : live ? (
+                  <Badge
+                    data-oc-session-run-state="running"
+                    className="shrink-0 border-transparent bg-[var(--surface-success-base)] text-[var(--text-on-success-base)]"
+                  >
+                    run
+                  </Badge>
+                ) : null}
+                <span data-oc-session-time className="shrink-0 text-[11px] text-[var(--text-base)]">
+                  {timeAgo(updated)}
+                </span>
+              </span>
             </div>
-            <div className="mt-0.5 flex min-w-0 max-w-full items-center gap-2 text-xs text-[var(--text-base)]">
+            <div className="mt-0.5 flex min-w-0 max-w-full items-center text-xs text-[var(--text-base)]">
               <span
                 data-oc-session-folder
                 className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--text-base)]"
               >
                 {folder === undefined ? id.slice(0, 12) : folder}
               </span>
-              <span data-oc-session-time className="shrink-0 text-[11px] text-[var(--text-base)]">
-                {timeAgo(updated)}
-              </span>
             </div>
           </a>
-          <div className="invisible absolute right-2 bottom-1.5 flex items-center gap-1 group-hover:visible group-focus-within:visible">
+          <div className="invisible absolute top-1.5 right-2 flex items-center gap-0.5 group-hover:visible group-focus-within:visible">
             {onToggleSettle && (
               <button
                 type="button"
@@ -169,7 +188,7 @@ export function SessionRow({
                 title={settled ? "Un-settle session" : "Settle session"}
                 aria-label={settled ? `Un-settle ${title}` : `Settle ${title}`}
                 onClick={() => onToggleSettle()}
-                className="cursor-pointer rounded-sm text-[var(--text-weak)] outline-none hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:ring-2 focus-visible:ring-ring/50"
+                className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-weak)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:ring-2 focus-visible:ring-ring/50"
               >
                 {settled ? <ArchiveRestore className="size-3.5" /> : <Archive className="size-3.5" />}
               </button>
@@ -182,7 +201,7 @@ export function SessionRow({
                 aria-pressed={pinned}
                 data-oc-session-pin-toggle
                 onClick={() => onTogglePin()}
-                className={`cursor-pointer rounded-sm outline-none hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:ring-2 focus-visible:ring-ring/50 ${
+                className={`inline-flex size-6 cursor-pointer items-center justify-center rounded-md outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:ring-2 focus-visible:ring-ring/50 ${
                   pinned ? "text-[var(--text-interactive-base)]" : "text-[var(--text-weak)]"
                 }`}
               >
@@ -193,7 +212,7 @@ export function SessionRow({
               <>
                 <button
                   type="button"
-                  className="cursor-pointer rounded-sm text-[var(--text-on-critical-strong)] outline-none hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-on-critical-base)] focus-visible:ring-2 focus-visible:ring-ring/50"
+                  className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-[10px] text-[var(--text-on-critical-strong)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-on-critical-base)] focus-visible:ring-2 focus-visible:ring-ring/50"
                   onClick={() => {
                     void deleteSession(id);
                   }}
@@ -202,7 +221,7 @@ export function SessionRow({
                 </button>
                 <button
                   type="button"
-                  className="cursor-pointer rounded-sm text-[var(--text-weak)] outline-none hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
+                  className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-[10px] text-[var(--text-weak)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
                   onClick={() => setConfirmDelete(false)}
                 >
                   no
@@ -213,7 +232,7 @@ export function SessionRow({
                 type="button"
                 title="Delete session"
                 aria-label={`Delete ${title}`}
-                className="cursor-pointer rounded-sm text-[var(--text-weak)] outline-none hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-on-critical-base)] focus-visible:ring-2 focus-visible:ring-ring/50"
+                className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-weak)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-on-critical-base)] focus-visible:ring-2 focus-visible:ring-ring/50"
                 onClick={() => setConfirmDelete(true)}
               >
                 <X className="size-3.5" />
@@ -237,13 +256,24 @@ export function SessionRow({
             {item.item.label}
           </ContextMenuItem>
         ))}
-        {extensionMenus.length > 0 && onToggleSettle ? <ContextMenuSeparator /> : null}
+        {extensionMenus.length > 0 && (onToggleSettle || onTogglePin) ? <ContextMenuSeparator /> : null}
         {onToggleSettle && (
           <ContextMenuItem data-oc-context-settle onSelect={() => onToggleSettle()}>
             {settled ? <ArchiveRestore className="size-3.5" /> : <Archive className="size-3.5" />}
             {settled ? "Un-settle" : "Settle"}
           </ContextMenuItem>
         )}
+        {onTogglePin && (
+          <ContextMenuItem data-oc-context-pin onSelect={() => onTogglePin()}>
+            {pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
+            {pinned ? "Unpin" : "Pin to quick slot"}
+          </ContextMenuItem>
+        )}
+        {(extensionMenus.length > 0 || onToggleSettle || onTogglePin) && <ContextMenuSeparator />}
+        <ContextMenuItem data-oc-context-delete variant="destructive" onSelect={() => void deleteSession(id)}>
+          <X className="size-3.5" />
+          Delete session
+        </ContextMenuItem>
       </ContextMenuContent>
     </ContextMenu>
   );

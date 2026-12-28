@@ -80,8 +80,7 @@ export function SessionPins({
       data-oc-tabs-enabled={tabsEnabled ? "true" : "false"}
       className="flex min-w-0 flex-col gap-0.5 border-b border-[var(--border-weak-base)] px-2 py-1.5"
     >
-      <div className="mb-0.5 flex items-center gap-1">
-        <Pin className="size-3 shrink-0 text-[var(--text-base)]" />
+      <div className="mb-0.5 flex items-center gap-1 px-2">
         <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-[var(--text-base)]">
           {tabsEnabled ? "Pinned" : "Pinned · quick switch"}
         </span>
@@ -92,9 +91,9 @@ export function SessionPins({
             title="Pin the current session (Ctrl+F)"
             aria-label="Pin the current session"
             onClick={onPinCurrent}
-            className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-sm p-0.5 text-[var(--text-base)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10 max-md:p-0"
+            className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10"
           >
-            <Pin className="size-3" />
+            <Pin className="size-3.5" />
           </button>
         )}
         <button
@@ -102,10 +101,11 @@ export function SessionPins({
           data-oc-pins-toggle-tabs
           title={tabsEnabled ? "Use pins instead of tabs" : "Use session tabs"}
           aria-label={tabsEnabled ? "Use pins instead of tabs" : "Use session tabs"}
+          aria-pressed={!tabsEnabled}
           onClick={onToggleTabs}
-          className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-sm border border-[var(--border-weak-base)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--text-base)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10 max-md:min-w-10 max-md:px-2"
+          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:ring-2 focus-visible:ring-ring/50 aria-pressed:text-[var(--text-strong)] max-md:size-10"
         >
-          {tabsEnabled ? "pins" : "tabs"}
+          <Pin className="size-3.5" />
         </button>
       </div>
 
@@ -119,21 +119,24 @@ export function SessionPins({
           data-oc-pin-status={pin.status}
           title={`${pin.slot}. ${pin.title}`}
           onClick={() => onSelectSlot(pin.slot)}
-          className={`group flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10 ${
+          className={`group relative flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10 ${
             isCurrent(pin.sessionID)
-              ? "bg-[var(--surface-raised-base)] text-[var(--text-strong)]"
-              : "text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+              ? "bg-[var(--surface-raised-base)]"
+              : "hover:bg-[var(--surface-base-hover)]"
           } ${
             pin.indicators.attention
               ? "ring-1 ring-[color-mix(in_oklch,var(--surface-warning-strong)_45%,transparent)]"
               : ""
           }`}
         >
-          <span className="w-3 shrink-0 text-center font-mono text-[10px] text-[var(--text-base)]" data-oc-pin-number>
+          <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground">{pin.title}</span>
+          <PinIndicators pin={pin} />
+          <span
+            className="w-3 shrink-0 text-right font-mono text-[10px] text-[var(--text-base)] group-hover:invisible group-focus-within:invisible"
+            data-oc-pin-number
+          >
             {pin.slot}
           </span>
-          <span className="min-w-0 flex-1 truncate">{pin.title}</span>
-          <PinIndicators pin={pin} />
           <span
             role="button"
             aria-label={`Unpin ${pin.title}`}
@@ -142,9 +145,9 @@ export function SessionPins({
               e.stopPropagation();
               onUnpin(pin.sessionID);
             }}
-            className="invisible shrink-0 cursor-pointer rounded-sm p-0.5 text-[var(--text-base)] transition-colors hover:text-[var(--text-strong)] group-hover:visible"
+            className="invisible absolute top-1/2 right-2 inline-flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] group-hover:visible group-focus-within:visible"
           >
-            <PinOff className="size-3" />
+            <PinOff className="size-3.5" />
           </span>
         </button>
       ))}

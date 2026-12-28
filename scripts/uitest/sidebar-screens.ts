@@ -13,9 +13,29 @@ import { start } from "../testkit/harness";
 const EVIDENCE = "/tmp/opencode/evidence/sidebar";
 mkdirSync(EVIDENCE, { recursive: true });
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 const h = await start({
   artifactsDir: join(EVIDENCE, "screens-artifacts"),
+  mockModel: {
+    chunkSize: 16,
+    chunkDelayMs: 100,
+    turns: [
+      [{ text: "streaming output line ".repeat(400) }],
+      [{ tool: { name: "shell", args: { command: "echo WAITING_FOR_PERMISSION" } } }],
+    ],
+  },
 });
+
+async function waitForPermission(id: string): Promise<void> {
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    const body = await h.client.json<{ data?: unknown[] }>(`/api/session/${id}/permission`);
+    if (Array.isArray(body.data) && body.data.length > 0) return;
+    await sleep(150);
+  }
+  throw new Error("waiting-for-you permission request never appeared");
+}
 
 try {
   // Seed representative sessions in a few workspaces.
@@ -66,45 +86,73 @@ try {
     "Let's simplify the sidebar sections.",
     "Pinned, Active and Settled are in place now.",
   ]);
-  const active2 = await seed("Refactor session search", dirs[0]!, now + 80_000, [
-    "Seach needs a this-session toggle.",
-    "Added progressive results and whole-transcript scope.",
+  const unseenID = await seed("Review deployment notes", dirs[2]!, now + 80_000, [
+    "Check the release notes before tagging.",
+    "Deployment notes are ready for review.",
   ]);
-  const active3 = await seed("Fix auth redirect bug", dirs[1]!, now + 70_000, [
-    "Login redirects to the wrong route.",
-    "Patched the redirect target.",
-  ]);
+  const longTitleID = await seed(
+    "Investigate intermittent gateway retry failures across the workspace",
+    dirs[1]!,
+    now + 70_000,
+    ["Why do retries fail intermittently?", "Tracing the gateway backoff path."],
+  );
   const pinnedID = await seed("Release checklist", dirs[2]!, now + 60_000, [
     "Run the release gates and tag.",
     "All gates are green.",
   ]);
-  const active4 = await seed("Extension settings review", dirs[3]!, now + 50_000, [
-    "Split the extension cards into index + page.",
-    "Looks much cleaner now.",
+  const refactorID = await seed("Refactor session search", dirs[0]!, now + 50_000, [
+    "Search needs a this-session toggle.",
+    "Added progressive results and whole-transcript scope.",
   ]);
-  await seed(
-    "Inspect transcript cache",
-    dirs[0]!,
-    now + 45_000,
-    ["Check cache invalidation.", "Invalidation lands on updated changes."],
-    active1,
-  );
   const settledA = await seed("Audit telemetry payload", dirs[1]!, now - 9 * 86400_000, ["Old work."]);
   const settledB = await seed("Clean up old docs", dirs[2]!, now - 10 * 86400_000, ["Old docs."]);
 
-  // Explicitly settle two sessions through the shared flags route.
+  // Explicitly settle two sessions through the shared flags route. The engine
+  // normalizes imported timestamps, so stamp in the near future.
+  const stamp = Date.now() + 60_000;
   await fetch(`${h.proxy.url}/api/webui/session-flags`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       flags: {
-        [settledA]: { settledAt: now },
-        [settledB]: { settledAt: now },
+        [settledA]: { settledAt: stamp },
+        [settledB]: { settledAt: stamp },
       },
     }),
   });
 
-  await h.ui.goto("/");
+  // Running session (mock model streaming turn 0).
+  const runningSession = await h.client.createSession({
+    title: "Deploy preview build",
+    location: { directory: dirs[0] },
+  });
+  const runningID = runningSession.id as string;
+  // Waiting-for-you session (mock model tool call turn 1 asks for permission).
+  const waitingSession = await h.client.createSession({
+    title: "Approve production credential rotation",
+    location: { directory: dirs[1] },
+  });
+  const waitingID = waitingSession.id as string;
+  const permissionPatch = await h.client.request(`/api/session/${waitingID}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ permissions: [{ action: "shell", resource: "*", effect: "ask" }] }),
+  });
+  if (![200, 204].includes(permissionPatch.status)) {
+    throw new Error(`permission rules PATCH failed: ${permissionPatch.status}`);
+  }
+
+  // Unseen: mark every session read except the target, with the baseline
+  // already recorded so baselineOpened() leaves the target badge on.
+  const sessions = await h.client.listSessions(100);
+  const opened: Record<string, number> = {};
+  const openedAt = Date.now() + 120_000;
+  for (const s of sessions) {
+    const id = typeof s.id === "string" ? s.id : "";
+    if (id && id !== unseenID) opened[id] = openedAt;
+  }
+
+  await h.ui.start();
   const appUrl = h.ui.appUrl;
   if (!appUrl) throw new Error("app URL unavailable");
   const { chromium } = await import("playwright-core");
@@ -118,7 +166,7 @@ try {
   const newContext = async (width: number, height: number, mode: "dark" | "light") => {
     const context = await browser.newContext({ viewport: { width, height } });
     await context.addInitScript(
-      ([pinned, themeMode]) => {
+      ([pinned, themeMode, readState]) => {
         try {
           localStorage.setItem("webui.theme.mode", themeMode as string);
           localStorage.setItem("webui.theme", "opencode");
@@ -126,31 +174,45 @@ try {
             "webui.tabs",
             JSON.stringify({ open: [], closed: [], pins: [pinned as string], enabled: true }),
           );
+          localStorage.setItem(
+            "webui.sessionActivity",
+            JSON.stringify({ opened: readState as Record<string, number>, baselined: Date.now() }),
+          );
         } catch {
           /* ignore */
         }
       },
-      [pinnedID, mode] as const,
+      [pinnedID, mode, opened] as const,
     );
     return context;
   };
 
+  // Open every sidebar page BEFORE starting the runs: the waiting-for-you
+  // permission arrives as an SSE event, and these pages must be listening.
+  type SidebarPageSet = {
+    desktop: import("playwright-core").Page;
+    narrow: import("playwright-core").Page;
+    collapsed: import("playwright-core").Page;
+    phone: import("playwright-core").Page;
+    hover: import("playwright-core").Page;
+    contexts: import("playwright-core").BrowserContext[];
+  };
+  const pages = {} as Record<"dark" | "light", SidebarPageSet>;
   for (const mode of ["dark", "light"] as const) {
-    // Desktop
+    const entry = { contexts: [] as import("playwright-core").BrowserContext[] } as unknown as SidebarPageSet;
+    // Desktop base + states.
     {
       const context = await newContext(1200, 800, mode);
+      entry.contexts.push(context);
       const page = await context.newPage();
       await page.goto(`${appUrl}/session/${active1}`);
-      await page.waitForSelector(`[data-oc-session-row][data-oc-session-id="${active2}"]`, { timeout: 25_000 });
-      await page.waitForTimeout(500);
-      const path = join(EVIDENCE, `sidebar-desktop-${mode}.png`);
-      await page.screenshot({ path });
-      shots.push(path);
-      await context.close();
+      await page.waitForSelector(`[data-oc-session-row][data-oc-session-id="${active1}"]`, { timeout: 25_000 });
+      entry.desktop = page;
     }
     // Narrow (240px)
     {
       const context = await newContext(1000, 800, mode);
+      entry.contexts.push(context);
       const page = await context.newPage();
       await page.goto(`${appUrl}/session/${active1}`);
       await page.waitForSelector("[data-oc-sidebar]", { timeout: 25_000 });
@@ -165,29 +227,21 @@ try {
           return !!el && Math.abs(el.getBoundingClientRect().width - 240) < 1.5;
         });
       }
-      await page.waitForTimeout(300);
-      const path = join(EVIDENCE, `sidebar-narrow-${mode}.png`);
-      await page.screenshot({ path });
-      shots.push(path);
-      await context.close();
+      entry.narrow = page;
     }
     // Collapsed rail (56px)
     {
       const context = await newContext(1000, 800, mode);
+      entry.contexts.push(context);
       const page = await context.newPage();
       await page.goto(`${appUrl}/session/${active1}`);
       await page.waitForSelector("[data-oc-sidebar]", { timeout: 25_000 });
-      await page.locator('[data-oc-sidebar] button[title="Collapse sidebar"]').click();
-      await page.waitForSelector("[data-oc-collapsed-rail]", { timeout: 5_000 });
-      await page.waitForTimeout(300);
-      const path = join(EVIDENCE, `sidebar-collapsed-${mode}.png`);
-      await page.screenshot({ path });
-      shots.push(path);
-      await context.close();
+      entry.collapsed = page;
     }
-    // Phone drawer (390px)
+    // Phone drawer (390px) base + states.
     {
       const context = await newContext(390, 800, mode);
+      entry.contexts.push(context);
       const page = await context.newPage();
       await page.goto(`${appUrl}/`);
       await page.waitForSelector('button[title="Open sessions"]', { timeout: 25_000 });
@@ -196,12 +250,129 @@ try {
         const el = document.querySelector("[data-oc-sidebar]");
         return !!el && el.getBoundingClientRect().left >= 0;
       });
+      entry.phone = page;
+    }
+    // Desktop hover state.
+    {
+      const context = await newContext(1200, 800, mode);
+      entry.contexts.push(context);
+      const page = await context.newPage();
+      await page.goto(`${appUrl}/session/${active1}`);
+      await page.waitForSelector(`[data-oc-session-row][data-oc-session-id="${refactorID}"]`, { timeout: 25_000 });
+      entry.hover = page;
+    }
+    pages[mode] = entry;
+  }
+
+  // Start the real run and the tool call that waits for permission.
+  await h.client.prompt(runningID, "Start the preview build");
+  {
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      if (h.mockModel?.requests().some((r) => !r.auxiliary)) break;
+      await sleep(100);
+    }
+    if (!h.mockModel?.requests().some((r) => !r.auxiliary)) {
+      throw new Error("running session never reached the mock model");
+    }
+  }
+  await h.client.prompt(waitingID, "Rotate the production credentials");
+  await waitForPermission(waitingID);
+
+  const waitStates = async (page: import("playwright-core").Page) => {
+    await page.waitForSelector(
+      `[data-oc-session-row][data-oc-session-id="${runningID}"] [data-oc-session-run-state="running"]`,
+      { timeout: 25_000 },
+    );
+    await page.waitForSelector(
+      `[data-oc-session-row][data-oc-session-id="${waitingID}"] [data-oc-session-waiting="true"]`,
+      { timeout: 25_000 },
+    );
+    await page.waitForSelector(
+      `[data-oc-session-row][data-oc-session-id="${unseenID}"] [data-oc-session-unseen="true"]`,
+      { timeout: 25_000 },
+    );
+    await page.waitForSelector(
+      `[data-oc-session-row][data-oc-session-id="${longTitleID}"]`,
+      { timeout: 10_000 },
+    );
+    await page.waitForFunction(
+      `document.querySelector('[data-oc-settled-count]')?.textContent === '2'`,
+      undefined,
+      { timeout: 15_000 },
+    );
+  };
+
+  for (const mode of ["dark", "light"] as const) {
+    const entry = pages[mode];
+    // Desktop base + states (settled-open).
+    {
+      const page = entry.desktop;
+      await waitStates(page);
+      await page.waitForTimeout(500);
+      const path = join(EVIDENCE, `sidebar-desktop-${mode}.png`);
+      await page.screenshot({ path });
+      shots.push(path);
+
+      await page.click("[data-oc-settled-toggle]");
+      await page.waitForSelector("[data-oc-settled-list]", { timeout: 10_000 });
+      await page.waitForTimeout(250);
+      const statePath = join(EVIDENCE, `sidebar-states-desktop-${mode}.png`);
+      await page.screenshot({ path: statePath });
+      shots.push(statePath);
+    }
+    // Narrow (240px)
+    {
+      const page = entry.narrow;
+      await waitStates(page);
+      await page.waitForTimeout(300);
+      const path = join(EVIDENCE, `sidebar-narrow-${mode}.png`);
+      await page.screenshot({ path });
+      shots.push(path);
+    }
+    // Collapsed rail (56px)
+    {
+      const page = entry.collapsed;
+      await waitStates(page);
+      await page.locator('[data-oc-sidebar] button[title="Collapse sidebar"]').click();
+      await page.waitForSelector("[data-oc-collapsed-rail]", { timeout: 5_000 });
+      await page.waitForTimeout(300);
+      const path = join(EVIDENCE, `sidebar-collapsed-${mode}.png`);
+      await page.screenshot({ path });
+      shots.push(path);
+    }
+    // Phone drawer (390px) base + states (settled-open).
+    {
+      const page = entry.phone;
+      await waitStates(page);
       await page.waitForTimeout(400);
       const path = join(EVIDENCE, `sidebar-phone-${mode}.png`);
       await page.screenshot({ path });
       shots.push(path);
-      await context.close();
+
+      await page.click("[data-oc-settled-toggle]");
+      await page.waitForSelector("[data-oc-settled-list]", { timeout: 10_000 });
+      await page.waitForTimeout(250);
+      const statePath = join(EVIDENCE, `sidebar-states-phone-${mode}.png`);
+      await page.screenshot({ path: statePath });
+      shots.push(statePath);
     }
+    // Desktop hover state: action buttons replace the time on the title line.
+    {
+      const page = entry.hover;
+      await waitStates(page);
+      const row = page.locator(`[data-oc-session-row][data-oc-session-id="${refactorID}"]`);
+      await row.hover();
+      await page.waitForSelector(
+        `[data-oc-session-row][data-oc-session-id="${refactorID}"] [data-oc-session-settle]`,
+        { state: "visible", timeout: 5_000 },
+      );
+      await page.waitForTimeout(200);
+      const path = join(EVIDENCE, `sidebar-hover-${mode}.png`);
+      await page.screenshot({ path });
+      shots.push(path);
+    }
+    for (const context of entry.contexts) await context.close();
   }
 
   // The extension fixture supplies the index/page detail target; install it
@@ -240,8 +411,6 @@ try {
   await browser.close();
   writeFileSync(join(EVIDENCE, "screens.txt"), shots.join("\n") + "\n");
   console.log(`saved ${shots.length} screenshots:\n${shots.join("\n")}`);
-  void active3;
-  void active4;
 } finally {
   await h.stop();
 }

@@ -196,7 +196,7 @@ export function Sidebar() {
           className={`border-b border-border ${
             sidebarCollapsed
               ? "flex flex-col items-center gap-2 px-2 py-2.5"
-              : "flex min-w-0 flex-col gap-2 px-3 py-2.5"
+              : "flex min-w-0 flex-col gap-2 px-4 py-2.5"
           }`}
         >
           {sidebarCollapsed ? (
@@ -244,13 +244,14 @@ export function Sidebar() {
           ) : (
             <>
               <div className="flex min-w-0 items-center justify-between gap-1">
-                <div className="flex min-w-0 items-center gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate text-sm font-semibold text-foreground">OpenCode</span>
                   <span
                     className={`size-1.5 shrink-0 rounded-full ${
                       connected ? "bg-[var(--surface-success-strong)]" : "bg-[var(--surface-warning-strong)]"
                     }`}
+                    title={connected ? "Connected" : "Connecting"}
                   />
-                  <span className="truncate text-sm font-semibold text-foreground">OpenCode</span>
                 </div>
                 <div className="flex shrink-0 items-center gap-0.5">
                   <Button

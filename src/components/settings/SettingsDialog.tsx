@@ -526,13 +526,13 @@ function ExtensionsSection({ openExtensionID }: { openExtensionID?: string | nul
                     key={item.id}
                     data-oc-ext-index-row
                     data-oc-ext-id={item.id}
-                    className="flex items-center gap-2 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-2"
+                    className="group relative flex items-center gap-5 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] pr-3 transition-colors hover:border-[var(--border-hover)] hover:bg-[var(--surface-raised-base-hover)]"
                   >
                     <button
                       type="button"
                       data-oc-ext-open
                       onClick={() => setSelectedID(item.id)}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-2 pl-3 text-left outline-none after:absolute after:inset-0 after:content-[''] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
                     >
                       <span className="min-w-0 flex-1">
                         <span className="flex min-w-0 items-center gap-1.5">
@@ -568,10 +568,10 @@ function ExtensionsSection({ openExtensionID }: { openExtensionID?: string | nul
                       </span>
                       <ChevronRight
                         data-oc-ext-chevron
-                        className="size-4 shrink-0 text-[var(--text-base)]"
+                        className="size-4 shrink-0 text-[var(--text-weak)] transition-transform group-hover:translate-x-0.5"
                       />
                     </button>
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="relative z-10 flex shrink-0 items-center gap-1.5 py-2">
                       {busy === item.id && <Spinner className="size-3.5" />}
                       <Switch
                         checked={!item.disabled}
