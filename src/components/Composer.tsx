@@ -19,7 +19,6 @@ import {
   compactSession,
   consumeRevertPrompt,
   consumeStashPrompt,
-  exportSession,
   forkSession,
   focusedPaneKey,
   interrupt,
@@ -31,7 +30,11 @@ import {
   commitPreparedDraft,
   preparedDraftSendFailed,
   closeRunsPanel,
+  openDebug,
   openDiffViewer,
+  openMcpServers,
+  openOpenPicker,
+  openPair,
   openRunsPanel,
   openStashPanel,
   openTimeline,
@@ -39,6 +42,7 @@ import {
   refreshStash,
   renameSession,
   requestInterrupt,
+  requestShellPanel,
   selectSession,
   sendCommand,
   sendPromptTo,
@@ -58,6 +62,11 @@ import { registerPoller } from "../lib/scheduler";
 import { loadDraft, saveDraft } from "../lib/drafts";
 import { recordModelUsed, resolveNewSessionModel } from "../lib/modelMemory";
 import { notify } from "../lib/notify";
+import { copyText } from "./markdown/clipboard";
+import { lastAssistantResponseText } from "../lib/grouping";
+import { OPEN_SEARCH_EVENT } from "../lib/uiEvents";
+import { reloadEngineConfig } from "../lib/engineActions";
+import { openSettings } from "./settings/SettingsDialog";
 import { hasCoarsePointer } from "../lib/platform";
 import { findHome } from "../lib/workspaces";
 import { contractHome, resolveDirectory } from "../lib/dirRecents";
@@ -85,7 +94,10 @@ import "./DirectoryPicker";
 // Side-effect import: registers the `composer.usageBar` core default (defined
 // in its own file) rendered via <Target> below.
 import "./ComposerUsageBar";
-import { downloadTranscript, formatTranscript } from "./SessionMenu";
+// Side-effect import: registers the `composer.btwCard` target rendered below.
+import "./composer/BtwCard";
+import type { BtwState } from "./composer/BtwCard";
+import { downloadTranscript } from "./SessionMenu";
 import { Spinner } from "./ui";
 import { Button } from "@/components/ui/button";
 import {
@@ -112,42 +124,15 @@ const EMPTY_SKILLS: SkillInfo[] = [];
 const EMPTY_MODELS: ModelInfo[] = [];
 const EMPTY_AGENTS: AgentInfo[] = [];
 
-/** TUI /copy — transcript markdown to the clipboard. */
-async function copyTranscript(sessionID: string) {
-  try {
-    // Guard before fetching: on the `auth: "none"` + non-loopback deployments
-    // this webui supports over HTTP/Tailscale, `navigator.clipboard` is
-    // simply undefined — without this the user read a raw TypeError instead
-    // of a reason, after waiting on a request that could not have worked.
-    if (!navigator.clipboard) {
-      notify({
-        title: "Copy unavailable",
-        description: "This browser blocks clipboard access over plain HTTP. Use HTTPS, or “Export” to download instead.",
-        variant: "destructive",
-      });
-      return;
-    }
-    const data = await exportSession(sessionID);
-    await navigator.clipboard.writeText(formatTranscript(data));
-  } catch (err) {
-    // Covers BOTH failure modes the old empty catch hid: the clipboard being
-    // unavailable (permissions/insecure context) and the fetch failing.
-    notify({
-      title: "Copy failed",
-      description: err instanceof Error ? err.message : String(err),
-      variant: "destructive",
-    });
-  }
-}
-
 // ---- slash menu (v2 TUI autocomplete parity) -----------------------------
 //
 // Upstream (packages/tui/src/component/prompt/autocomplete.tsx) shows ONE
 // flat list for "/" mode: built-in palette actions that have a slashName and
 // server commands, sorted alphabetically by display, capped at 10 items,
-// fuzzy-filtered over [name, description, aliases]. Built-ins execute
-// immediately on select; server commands insert "/<name> " into the input
-// (insert-with-args). Rows show the display text plus a muted trailing
+// fuzzy-filtered over [name, description, aliases]. Built-ins without
+// arguments execute immediately on select; argument-taking built-ins, server
+// commands and skills insert "/<name> " into the input (insert-with-args) and
+// show a muted [text] marker. Rows show the display text plus a muted trailing
 // description — no icons, no group headings.
 
 const SLASH_MENU_LIMIT = 10;
@@ -352,6 +337,8 @@ export function Composer({
   attachmentsRef.current = attachments;
   const pasteBlocksRef = useRef(pasteBlocks);
   pasteBlocksRef.current = pasteBlocks;
+  const [btw, setBtw] = useState<BtwState | null>(null);
+  const btwSeqRef = useRef(0);
   const models = useCatalog(modelsCatalog, EMPTY_MODELS, { eager: true });
   const agents = useCatalog(agentsCatalog, EMPTY_AGENTS, { eager: true });
   const running = useStore((s) => s.running[sessionID] ?? false);
@@ -409,6 +396,8 @@ export function Composer({
     setHistIdx(null);
     if (textSessionRef.current === sessionID) return;
     textSessionRef.current = sessionID;
+    btwSeqRef.current += 1;
+    setBtw(null);
     setText(loadDraft(sessionID));
     setPasteBlocks(loadPasteBlocks(sessionID));
   }, [sessionID]);
@@ -600,6 +589,55 @@ export function Composer({
     applyDirectory(dir);
   }
 
+  const BTW_INSTRUCTION =
+    "The user is asking a quick side question about the conversation so far. Answer directly and concisely in markdown from what you already know. Do not call any tools and do not take any actions.";
+
+  function askBtw(question: string) {
+    const q = question.trim();
+    if (!q) {
+      setBtw({ question: "", answer: "", loading: false, error: null, asking: true });
+      return;
+    }
+    const seq = ++btwSeqRef.current;
+    if (isDraftSession(sessionID)) {
+      setBtw({ question: q, answer: "", loading: false, error: "Open a session first", asking: false });
+      return;
+    }
+    setBtw({ question: q, answer: "", loading: true, error: null, asking: false });
+    void api
+      .sessionGenerate(sessionID, `${BTW_INSTRUCTION}\n${q}`)
+      .then((res) => {
+        if (seq !== btwSeqRef.current) return;
+        setBtw({
+          question: q,
+          answer: res.data.text?.trim() ?? "",
+          loading: false,
+          error: null,
+          asking: false,
+        });
+      })
+      .catch((err: unknown) => {
+        if (seq !== btwSeqRef.current) return;
+        setBtw({
+          question: q,
+          answer: "",
+          loading: false,
+          error: err instanceof Error ? err.message : String(err),
+          asking: false,
+        });
+      });
+  }
+
+  function dismissBtw() {
+    btwSeqRef.current += 1;
+    setBtw(null);
+  }
+
+  function openStats() {
+    window.history.pushState({}, "", "/stats");
+    window.dispatchEvent(new Event("webui:navigate"));
+  }
+
   const slashActions = useMemo<SlashAction[]>(
     () => [
       {
@@ -677,8 +715,17 @@ export function Composer({
       },
       {
         name: "copy",
-        description: "Copy session transcript",
-        run: () => void copyTranscript(sessionID),
+        description: "Copy last assistant message",
+        run: () => {
+          const response = lastAssistantResponseText(getState().messages[sessionID] ?? []);
+          if (!response) {
+            notify({ title: "No assistant message to copy" });
+            return;
+          }
+          void copyText(response).then((ok) => {
+            if (!ok) notify({ title: "Copy failed", variant: "destructive" });
+          });
+        },
       },
       {
         name: "compact",
@@ -688,7 +735,7 @@ export function Composer({
       },
       {
         name: "connect",
-        aliases: ["login"],
+        aliases: ["login", "auth"],
         description: "Connect model providers",
         run: () => openConnect(),
       },
@@ -700,6 +747,7 @@ export function Composer({
       },
       {
         name: "variants",
+        aliases: ["effort"],
         description: "Switch model variant",
         run: () => signalUI("variants"),
       },
@@ -730,12 +778,100 @@ export function Composer({
         run: () => openTimeline(sessionID),
       },
       {
+        name: "btw",
+        description: "Ask a side question",
+        takesText: true,
+        run: (args) => askBtw(args),
+      },
+      {
+        name: "find",
+        description: "Find in session",
+        run: () => window.dispatchEvent(new Event(OPEN_SEARCH_EVENT)),
+      },
+      {
+        name: "open",
+        aliases: ["projects", "project"],
+        description: "Open session or project",
+        run: () => openOpenPicker(),
+      },
+      {
+        name: "worktrees",
+        description: "Manage workspaces",
+        run: () => openOpenPicker(),
+      },
+      {
+        name: "terminal",
+        description: "New terminal",
+        run: () => requestShellPanel(),
+      },
+      {
+        name: "usage",
+        description: "View usage",
+        run: () => openStats(),
+      },
+      {
         name: "stats",
         description: "Open stats",
+        run: () => openStats(),
+      },
+      {
+        name: "mcps",
+        description: "MCP servers",
+        run: () => openMcpServers(),
+      },
+      {
+        name: "settings",
+        description: "Open settings",
+        run: () => openSettings(),
+      },
+      {
+        name: "status",
+        description: "View status",
+        run: () => openDebug(),
+      },
+      {
+        name: "update",
+        description: "Update OpenCode",
+        run: () => openSettings("about"),
+      },
+      {
+        name: "pair",
+        aliases: ["web"],
+        description: "Pair device",
+        run: () => openPair(),
+      },
+      {
+        name: "reload",
+        description: "Reload configuration",
         run: () => {
-          window.history.pushState({}, "", "/stats");
-          window.dispatchEvent(new Event("webui:navigate"));
+          void reloadEngineConfig()
+            .then(() => {
+              void Promise.all([
+                commandsCatalog.refresh(true),
+                skillsCatalog.refresh(true),
+                agentsCatalog.refresh(true),
+                modelsCatalog.refresh(true),
+              ]);
+              notify({ title: "Configuration reloaded" });
+            })
+            .catch((err: unknown) =>
+              notify({
+                title: "Reload failed",
+                description: err instanceof Error ? err.message : String(err),
+                variant: "destructive",
+              }),
+            );
         },
+      },
+      {
+        name: "debug",
+        description: "View debug info",
+        run: () => openDebug(),
+      },
+      {
+        name: "plugins",
+        description: "Plugins",
+        run: () => openSettings("plugins"),
       },
       {
         name: "help",
@@ -1228,6 +1364,7 @@ export function Composer({
   return (
     <div className="shrink-0 border-t border-[color:var(--border-weak-base)] bg-[var(--background-base)] px-2 pt-2 pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:px-3">
       <div className="mx-auto max-w-3xl">
+        <Target id="composer.btwCard" btw={btw} onAsk={askBtw} onDismiss={dismissBtw} />
         <div className="relative">
           {skillsMenu && (
             <div

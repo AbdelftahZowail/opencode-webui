@@ -1707,6 +1707,12 @@ const apiRaw = {
 
   // misc
   /**
+   * `POST /api/session/{id}/generate` — transient one-shot answer from the
+   * session's context without mutating session history (`/btw`).
+   */
+  sessionGenerate: (sessionID: string, prompt: string) =>
+    post<GenerateResponse>(`/api/session/${encodeURIComponent(sessionID)}/generate`, { prompt }),
+  /**
    * Stateless one-shot generation. The route moved `/api/generate` →
    * `POST /api/experimental/generate`; fall back to the legacy path on
    * 404/405. Client-only (plugins/tools call it via `ctx.generate.text`).

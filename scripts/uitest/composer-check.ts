@@ -19,7 +19,7 @@ let h: TestkitHandle | null = null;
 let browser: any = null;
 
 const GATE_INIT = `(() => {
-  window.__gate = { posts: [], gets: [], delayCommandGet: 0 };
+  window.__gate = { posts: [], gets: [], delayCommandGet: 0, btwDelay: 0, failBtw: false };
   const orig = window.fetch;
   window.fetch = async function(input, init) {
     const url = typeof input === "string" ? input : (input && input.url) || String(input);
@@ -32,6 +32,15 @@ const GATE_INIT = `(() => {
       if (window.__gate.delayCommandGet > 0 && /\\/api\\/command/.test(url)) {
         await new Promise((r) => setTimeout(r, window.__gate.delayCommandGet));
       }
+    }
+    if (method === "POST" && /\\/api\\/session\\/[^/]+\\/generate$/.test(url)) {
+      window.__gate.posts.push({ method, url, body: String((init && init.body) || "") });
+      if (window.__gate.btwDelay > 0) await new Promise((r) => setTimeout(r, window.__gate.btwDelay));
+      if (window.__gate.failBtw) {
+        window.__gate.failBtw = false;
+        return new Response(JSON.stringify({ message: "btw boom" }), { status: 500, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ data: { text: "**BTW_ANSWER_42**" } }), { status: 200, headers: { "content-type": "application/json" } });
     }
     if (method === "POST" && /\\/api\\/session\\/[^/]+\\/prompt$/.test(url)) {
       let parsed = {};
@@ -182,6 +191,60 @@ try {
       expect(cachedVisible, "cached rows show immediately while refresh is in flight").toBe(true);
       expect(commandAfterFocus, "window focus refetches").toBeGreaterThan(commandAfterReopen);
       expect(commandAfterEvent, "catalog event refetches").toBeGreaterThan(commandAfterFocus);
+    });
+    await ctx.close();
+  }
+
+  // ---- Task 3: /btw answer card + slash command parity ----
+  if (want("task3")) {
+    const sid = await newSession("task3");
+    const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+    await ctx.addInitScript(GATE_INIT);
+    const page = await openPage(ctx, `/session/${sid}`);
+    const messageCount = async () =>
+      (await page.locator("[data-oc-message]").count());
+    const beforeCount = await messageCount();
+    await page.evaluate(`(() => { window.__gate.btwDelay = 350; return true; })()`);
+    await page.fill("[data-oc-composer-input]", "/btw WHAT IS 2+2");
+    await page.press("[data-oc-composer-input]", "Enter");
+    await page.waitForSelector("[data-oc-btw-card]", { timeout: 5000 });
+    const loadingVisible = await page.evaluate(`document.body.innerText.includes("Thinking")`);
+    await page.waitForSelector("[data-oc-btw-answer]", { timeout: 5000 });
+    const answerText = await page.locator("[data-oc-btw-answer]").innerText();
+    const answerHtml = await page.locator("[data-oc-btw-answer]").innerHTML();
+    const btwReq = await page.evaluate(`(() => window.__gate.posts.find((p) => p.url.endsWith("/generate")))()`) as { body: string };
+    const afterCount = await messageCount();
+    const promptPosts = await page.evaluate(`window.__gate.posts.filter((p) => p.url.endsWith("/prompt")).length`) as number;
+    // Error state
+    await page.evaluate(`(() => { window.__gate.failBtw = true; return true; })()`);
+    await page.fill("[data-oc-composer-input]", "/btw FAIL ONCE");
+    await page.press("[data-oc-composer-input]", "Enter");
+    await page.waitForSelector("[data-oc-btw-error]", { timeout: 5000 });
+    const errorText = await page.locator("[data-oc-btw-error]").innerText();
+    // Dismiss
+    await page.click("[data-oc-btw-close]");
+    const cardGone = (await page.locator("[data-oc-btw-card]").count()) === 0;
+    // A few newly-added slash actions must be present and registered.
+    await page.fill("[data-oc-composer-input]", "/mcps");
+    await sleep(150);
+    const mcpsRow = await page.evaluate(`Array.from(document.querySelectorAll('[data-slot="command-item"]')).some((el) => (el.textContent || "").includes("/mcps"))`);
+    await page.fill("[data-oc-composer-input]", "/find");
+    await sleep(150);
+    const findRow = await page.evaluate(`Array.from(document.querySelectorAll('[data-slot="command-item"]')).some((el) => (el.textContent || "").includes("/find"))`);
+    await page.fill("[data-oc-composer-input]", "");
+    await page.screenshot({ path: join(EVIDENCE, "task3-btw.png") }).catch(() => {});
+    await rep.check("task3: /btw shows a dismissible markdown answer card with loading/error and never touches the transcript", async () => {
+      expect(loadingVisible, "loading state visible while generating").toBe(true);
+      expect(answerText.includes("BTW_ANSWER_42"), `answer rendered=${answerText}`).toBe(true);
+      expect(answerHtml.includes("<strong>"), "answer rendered as markdown").toBe(true);
+      const reqBody = JSON.parse(btwReq.body) as { prompt: string };
+      expect(reqBody.prompt.includes("WHAT IS 2+2"), "question sent to generate route").toBe(true);
+      expect(promptPosts, "btw never posts a prompt").toBe(0);
+      expect(afterCount, "transcript message count unchanged").toBe(beforeCount);
+      expect(errorText.includes("btw boom"), `error state shown=${errorText}`).toBe(true);
+      expect(cardGone, "card dismisses").toBe(true);
+      expect(mcpsRow, "/mcps slash action registered").toBe(true);
+      expect(findRow, "/find slash action registered").toBe(true);
     });
     await ctx.close();
   }
