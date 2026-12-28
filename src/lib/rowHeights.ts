@@ -35,7 +35,7 @@ export function getRowHeight(sessionID: string, width: number, key: string): num
 }
 
 export function setRowHeight(sessionID: string, width: number, key: string, height: number): void {
-  if (!(height > 0) || !Number.isFinite(height)) return;
+  if (!(height >= 0) || !Number.isFinite(height)) return;
   bucket(sessionID, width, true)!.set(key, Math.round(height * 2) / 2);
 }
 
