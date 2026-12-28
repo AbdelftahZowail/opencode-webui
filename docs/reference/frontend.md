@@ -211,10 +211,12 @@ lifecycle and keeps an ordered live projection:
   `showReasoning` preference resets it (other preference changes do not).
 - **Render cost**: transcript fingerprints cache a per-message fingerprint in a
   `WeakMap` keyed by the message object (the store replaces objects, never
-  mutates them), and `MessageItem` is memoized on that fingerprint plus its
-  other props, so finished rows do not re-render while a live row streams.
-  The mounted row window includes a newly persisted row in the same commit
-  that retires its live entry.
+  mutates them), with nested per-part/array canonical caches and exact tokens
+  for very large strings, so a live delta around an unchanged multi-megabyte
+  tool output does not reserialize it. `MessageItem` is memoized on that
+  fingerprint plus its other props, so finished rows do not re-render while a
+  live row streams. The mounted row window includes a newly persisted row in
+  the same commit that retires its live entry.
 - **Ghost live GC**: a live assistant that never persisted and whose
   session is idle is retired after ~30s.
 - Consecutive assistant messages render compact (header only on the first
