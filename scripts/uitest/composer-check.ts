@@ -625,6 +625,119 @@ try {
     await ctx.close();
   }
 
+  // ---- Task 8b: uploads UX (progress, wait on send, error/retry, remove deletes) ----
+  if (want("task8b")) {
+    const sid = await newSession("task8b");
+    const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+    await ctx.addInitScript(GATE_INIT);
+    let uploadPosts = 0;
+    await ctx.route(/\/api\/webui\/uploads/, async (route: any) => {
+      const req = route.request();
+      if (req.method() !== "POST") return route.continue();
+      uploadPosts += 1;
+      if (uploadPosts === 1) {
+        await sleep(1200);
+        return route.continue();
+      }
+      if (uploadPosts === 2) {
+        return route.fulfill({
+          status: 500,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "simulated upload failure" }),
+        });
+      }
+      return route.continue();
+    });
+    const page = await openPage(ctx, `/session/${sid}`);
+    const fileInput = page.locator('input[type="file"]');
+    await fileInput.setInputFiles({
+      name: "delayed.bin",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.alloc(24 * 1024, 3),
+    });
+    await page.fill("[data-oc-composer-input]", "SENT_DURING_UPLOAD");
+    await page.press("[data-oc-composer-input]", "Enter");
+    await sleep(350);
+    const mid = (await page.evaluate(`(() => ({
+      status: document.querySelector("[data-oc-composer-upload]")?.getAttribute("data-status"),
+      prompts: window.__gate.posts.filter((p) => /\\/prompt$/.test(p.url)).length,
+    }))()`)) as { status: string | null; prompts: number };
+    await waitFor(async () => {
+      const n = (await page.evaluate(`window.__gate.posts.filter((p) => /\\/prompt$/.test(p.url)).length`)) as number;
+      return n >= 1;
+    }, { timeoutMs: 10000, intervalMs: 50, label: "send resumed after upload" });
+    await waitFor(async () => (await page.locator('[data-oc-composer-upload][data-status="done"]').count()) === 1, {
+      timeoutMs: 5000, intervalMs: 40, label: "first upload done",
+    });
+    const doneState = (await page.evaluate(`(() => {
+      const chip = document.querySelector("[data-oc-composer-upload]");
+      return {
+        text: chip?.textContent || "",
+        path: chip?.querySelector("[data-oc-upload-path]")?.textContent || "",
+      };
+    })()`)) as { text: string; path: string };
+    const promptBody = JSON.parse(
+      (await page.evaluate(`window.__gate.posts.find((p) => /\\/prompt$/.test(p.url)).body`)) as string,
+    ) as { text: string; files?: Array<{ uri: string; name?: string }> };
+    const delayedPath = join(h.paths.state, "opencode-webui", "uploads", sid, "delayed.bin");
+    const delayedExists = await Bun.file(delayedPath).exists();
+    // Error + retry.
+    await fileInput.setInputFiles({
+      name: "retry.bin",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.from([5, 4, 3, 2, 1]),
+    });
+    await waitFor(async () => (await page.locator('[data-oc-composer-upload][data-status="error"]').count()) === 1, {
+      timeoutMs: 8000, intervalMs: 40, label: "second upload errored",
+    });
+    const errorState = (await page.evaluate(`(() => {
+      const chip = document.querySelector('[data-oc-composer-upload][data-status="error"]');
+      return {
+        text: chip?.textContent || "",
+        retry: !!chip?.querySelector("[data-oc-upload-retry]"),
+      };
+    })()`)) as { text: string; retry: boolean };
+    await page.locator('[data-oc-composer-upload][data-status="error"] [data-oc-upload-retry]').click();
+    await waitFor(async () => (await page.locator('[data-oc-composer-upload][data-status="done"]').count()) === 2, {
+      timeoutMs: 8000, intervalMs: 40, label: "retry finished",
+    });
+    const retryPath = join(h.paths.state, "opencode-webui", "uploads", sid, "retry.bin");
+    const retryExists = await Bun.file(retryPath).exists();
+    const retryMentioned = (await page.evaluate(
+      `(document.querySelector("[data-oc-composer-input]").value || "").includes(${JSON.stringify(`@${retryPath}`)})`,
+    )) as boolean;
+    await page.screenshot({ path: join(EVIDENCE, "task8b-uploads.png") }).catch(() => {});
+    // Remove the first upload: deletes its file from disk and drops the chip.
+    await page.locator("[data-oc-composer-upload]").first().locator("[data-oc-upload-remove]").click();
+    await waitFor(async () => !(await Bun.file(delayedPath).exists()), {
+      timeoutMs: 5000, intervalMs: 50, label: "removed upload deleted from disk",
+    });
+    const afterRemove = (await page.evaluate(`(() => ({
+      chips: document.querySelectorAll("[data-oc-composer-upload]").length,
+      value: document.querySelector("[data-oc-composer-input]").value,
+    }))()`)) as { chips: number; value: string };
+    await rep.check("task8b: uploads show progress/path, send waits for upload, retry recovers, remove deletes, uploads persist after send", async () => {
+      expect(mid.status, "uploading while send pressed").toBe("uploading");
+      expect(mid.prompts, "prompt waited for upload").toBe(0);
+      expect(promptBody.text.includes(`@${delayedPath}`), `sent prompt mentions landed path=${promptBody.text}`).toBe(true);
+      expect(
+        (promptBody.files ?? []).some((f) => f.uri === `file://${encodeURI(delayedPath)}`),
+        "sent files include uploaded path",
+      ).toBe(true);
+      expect(doneState.path, "chip shows landed path").toBe(delayedPath);
+      expect(doneState.text.includes("delayed.bin"), "chip shows name").toBe(true);
+      expect(delayedExists, "upload stays on disk after send").toBe(true);
+      expect(
+        errorState.retry && errorState.text.includes("simulated upload failure"),
+        "error chip shows message and retry",
+      ).toBe(true);
+      expect(retryExists && retryMentioned, "retry uploaded and mentioned").toBe(true);
+      expect(afterRemove.chips, "removed chip gone while sent upload chip stays").toBe(1);
+      expect(!afterRemove.value.includes(delayedPath), "removed path dropped from mention text").toBe(true);
+    });
+    await ctx.close();
+  }
+
   await browser.close();
   browser = null;
 } catch (err) {

@@ -57,6 +57,16 @@ about the shipped frontend and its streaming model.
   payloads always expand every block. Long user messages in the transcript
   render collapsed with a preview and Show more/Show less, with the full text
   kept in the DOM and copy payload.
+- **Composer uploads**: paste, drop and the paperclip accept any file. Engine
+  images stay inline attachments; text files up to 50 KB become collapsed
+  paste blocks named after the file; everything else uploads to
+  `<webui state>/uploads/<session or "new">/` through the cookie-authenticated
+  `POST /api/webui/uploads` (default 200 MB cap, `WEBUI_UPLOAD_MAX_BYTES`;
+  0600 files, collision-safe sanitised names) and is mentioned by absolute
+  path automatically with the same file/mention payload as `@file`. The chip
+  above the input shows name, size, progress, error + Retry, remove (which
+  also `DELETE`s the stored file) and the landed path; sending waits for
+  running uploads and uploads stay staged until removed.
 - **Composer drafts** (`src/lib/drafts.ts`): unsent input is silently saved
   per session (localStorage) and restored when the session returns. Shared
   catalogs (`src/lib/catalog.ts`: commands, skills, agents, models, MCP

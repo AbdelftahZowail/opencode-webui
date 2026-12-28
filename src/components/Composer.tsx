@@ -71,7 +71,7 @@ import { openSettings } from "./settings/SettingsDialog";
 import { hasCoarsePointer } from "../lib/platform";
 import { isHardwareKeyEvent, isSoftKeyboardDevice } from "../lib/composerKeyboard";
 import {
-  formatFileSize,
+  deleteUpload,
   isTextFile,
   startUpload,
   TEXT_FILE_MAX_BYTES,
@@ -108,6 +108,8 @@ import "./ComposerUsageBar";
 // Side-effect import: registers the `composer.btwCard` target rendered below.
 import "./composer/BtwCard";
 import type { BtwState } from "./composer/BtwCard";
+// Side-effect import: registers the `composer.uploads` target rendered below.
+import "./composer/UploadChips";
 import { downloadTranscript } from "./SessionMenu";
 import { Spinner } from "./ui";
 import { Button } from "@/components/ui/button";
@@ -312,6 +314,8 @@ export function Composer({
   // saved on every change (typing, history walk, /undo restore), cleared on
   // send. No labels, no UI — switching away and back just works.
   const [text, setText] = useState(() => loadDraft(sessionID));
+  const textRef = useRef(text);
+  textRef.current = text;
   const [busy, setBusy] = useState(false);
   // Mobile keyboard: while a text entry owns focus (keyboard open) only the
   // typing box rides above it — the meta-row (runs/shell/pickers) and hint
@@ -350,6 +354,7 @@ export function Composer({
   );
   const [uploads, setUploads] = useState<UploadEntry[]>(() => carried?.uploads.slice() ?? []);
   const uploadRunsRef = useRef(new Map<string, Promise<UploadResult | null>>());
+  const uploadAbortsRef = useRef(new Map<string, () => void>());
   // Latest staged lists for async send cleanup: only the snapshot sent with
   // this prompt is removed; items added while the send is in flight stay.
   const pickedFilesRef = useRef(pickedFiles);
@@ -1111,10 +1116,11 @@ export function Composer({
       progress: 0,
       file,
     };
-    setUploads((prev) => {
-      const exists = prev.some((u) => u.id === id);
-      return exists ? prev.map((u) => (u.id === id ? entry : u)) : [...prev, entry];
-    });
+    const nextUploads = uploadsRef.current.some((u) => u.id === id)
+      ? uploadsRef.current.map((u) => (u.id === id ? entry : u))
+      : [...uploadsRef.current, entry];
+    uploadsRef.current = nextUploads;
+    setUploads(nextUploads);
     const handle = startUpload(
       file,
       isDraftSession(sessionID) ? undefined : sessionID,
@@ -1123,7 +1129,9 @@ export function Composer({
         setUploads((prev) => prev.map((u) => (u.id === id ? { ...u, progress } : u)));
       },
     );
-    const run = handle.promise
+    uploadAbortsRef.current.set(id, handle.abort);
+    let run: Promise<UploadResult | null> = Promise.resolve(null);
+    run = handle.promise
       .then((res): UploadResult | null => {
         setUploads((prev) =>
           prev.map((u) =>
@@ -1158,24 +1166,74 @@ export function Composer({
         return null;
       })
       .finally(() => {
-        uploadRunsRef.current.delete(id);
+        if (uploadRunsRef.current.get(id) === run) uploadRunsRef.current.delete(id);
+        if (uploadAbortsRef.current.get(id) === handle.abort) uploadAbortsRef.current.delete(id);
       });
     uploadRunsRef.current.set(id, run);
     void run;
     return id;
   }
 
+  function retryUpload(id: string) {
+    const entry = uploadsRef.current.find((u) => u.id === id);
+    if (!entry || entry.status === "uploading") return;
+    startUploadEntry(entry.file, id);
+  }
+
+  /** Remove a staged upload: abort it in flight, delete any landed file. */
+  function removeUpload(id: string) {
+    const entry = uploadsRef.current.find((u) => u.id === id);
+    if (!entry) return;
+    const abort = uploadAbortsRef.current.get(id);
+    uploadAbortsRef.current.delete(id);
+    abort?.();
+    const nextUploads = uploadsRef.current.filter((u) => u.id !== id);
+    uploadsRef.current = nextUploads;
+    setUploads(nextUploads);
+    if (entry.path) {
+      void deleteUpload(entry.path).catch((err) =>
+        notify({
+          title: "Could not delete upload",
+          description: err instanceof Error ? err.message : String(err),
+          variant: "destructive",
+        }),
+      );
+      forgetUploadMention(entry.path);
+    }
+  }
+
+  /** Drop the stage mention/pick for a path whose upload was removed. */
+  function forgetUploadMention(path: string) {
+    const nextPicked = pickedFilesRef.current.filter((f) => f.path !== path);
+    pickedFilesRef.current = nextPicked;
+    setPickedFiles(nextPicked);
+    const token = `@${path}`;
+    const prev = textRef.current;
+    if (!prev.includes(token)) return;
+    const next = prev
+      .split(token)
+      .join("")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/[ \t]+$/, "");
+    textRef.current = next;
+    setText(next);
+  }
+
   function insertUploadMention(path: string) {
     const token = `@${path}`;
-    setText((prev) => {
-      if (prev.includes(token)) return prev;
+    const prev = textRef.current;
+    if (!prev.includes(token)) {
       const base = prev.replace(/[ \t]+$/, "");
       const sep = !base ? "" : base.endsWith("\n") ? "" : " ";
-      return `${base}${sep}${token} `;
-    });
-    setPickedFiles((prev) =>
-      prev.some((f) => f.path === path) ? prev : [...prev, { path }],
-    );
+      const next = `${base}${sep}${token} `;
+      textRef.current = next;
+      setText(next);
+    }
+    if (!pickedFilesRef.current.some((f) => f.path === path)) {
+      const nextPicked = [...pickedFilesRef.current, { path }];
+      pickedFilesRef.current = nextPicked;
+      setPickedFiles(nextPicked);
+    }
     requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (!el) return;
@@ -1439,7 +1497,7 @@ export function Composer({
   async function resolveSendTarget(): Promise<string | null> {
     if (isDraftSession(sessionID)) {
       try {
-        return await prepareDraftSend(text);
+        return await prepareDraftSend(textRef.current);
       } catch {
         return null; // error is already recorded on the draft for SendErrorStrip
       }
@@ -1448,11 +1506,26 @@ export function Composer({
   }
 
   async function submit(opts?: SendPromptOptions) {
-    const submittedRaw = text;
-    const value = text.trim();
+    if (busy) return;
+    // Sending waits for in-flight uploads so their landed paths are mentioned
+    // in the snapshot below (and carried in the prompt's files list).
+    if (uploadRunsRef.current.size > 0) {
+      setBusy(true);
+      try {
+        await Promise.all([...uploadRunsRef.current.values()]);
+      } finally {
+        setBusy(false);
+      }
+    }
+    const submittedRaw = textRef.current;
+    const value = submittedRaw.trim();
     // Image-only sends (empty text) are allowed — the engine takes {text,
     // files} and a bare attachment prompt is meaningful.
-    if ((!value && attachments.length === 0) || busy) return;
+    if ((!value && attachmentsRef.current.length === 0) || busy) return;
+    // Fresh staged lists: uploads that landed while waiting updated the refs.
+    const pickedFiles = pickedFilesRef.current;
+    const attachments = attachmentsRef.current;
+    const pasteBlocks = pasteBlocksRef.current;
     // R8: expand collapsed pastes back to their full text before anything goes
     // out. Classification above stays on the compact `value`; the wire payload
     // (and mention offsets) use the expanded text.
@@ -1842,42 +1915,12 @@ export function Composer({
                   ))}
                 </div>
               )}
-              {uploads.length > 0 && (
-                <div
-                  data-oc-composer-uploads
-                  className="mb-1.5 flex flex-wrap items-center gap-2 border-b border-[color:var(--border-weak-base)] pb-1.5"
-                >
-                  {uploads.map((upload) => (
-                    <span
-                      key={upload.id}
-                      data-oc-composer-upload
-                      data-status={upload.status}
-                      className="inline-flex max-w-full items-center gap-1 rounded-md border border-[color:var(--border-weak-base)] bg-[color:var(--surface-inset-base)] px-1.5 py-0.5 text-[11px] text-[color:var(--text-weak)]"
-                    >
-                      <Paperclip className="size-3 shrink-0" />
-                      <span className="min-w-0 truncate font-mono">{upload.name}</span>
-                      <span className="text-[10px] text-[color:var(--text-weaker)]">
-                        {formatFileSize(upload.size)}
-                      </span>
-                      {upload.status === "uploading" && (
-                        <span className="text-[10px] text-[color:var(--text-weaker)]">
-                          {Math.round(upload.progress * 100)}%
-                        </span>
-                      )}
-                      {upload.status === "done" && upload.path && (
-                        <span className="max-w-52 truncate font-mono text-[10px] text-[color:var(--text-weaker)]">
-                          {upload.path}
-                        </span>
-                      )}
-                      {upload.status === "error" && (
-                        <span className="text-[10px] text-[color:var(--surface-critical-strong)]">
-                          {upload.error}
-                        </span>
-                      )}
-                    </span>
-                  ))}
-                </div>
-              )}
+              <Target
+                id="composer.uploads"
+                uploads={uploads}
+                onRetry={retryUpload}
+                onRemove={removeUpload}
+              />
               <FilePicker
                 // One autocomplete at a time: anchoring "/" at index 0 lets a
                 // leading slash region and a later @-query coexist in the
