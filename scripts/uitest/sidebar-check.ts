@@ -923,6 +923,81 @@ try {
         globalThis.fetch = originalFetch;
       }
     });
+
+    // --- review item 1: recent-session order in palette + Workspaces --------
+    await rep.check("palette and Workspaces layout show the most recently updated session first", async () => {
+      const dirs = ["order-old", "order-mid", "order-recent"].map((name) => {
+        const d = join(h!.paths.root, name);
+        mkdirSync(d, { recursive: true });
+        return d;
+      });
+      const now = Date.now();
+      const seedOrder = async (id: string, title: string, directory: string, created: number, updated: number) => {
+        const res = await fetch(`${h!.proxy.url}/api/experimental/session/import`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            info: {
+              id,
+              projectID: "proj_sidebar_order",
+              title,
+              cost: 0,
+              tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+              model: { id: "echo", providerID: "stub" },
+              time: { created, updated },
+              location: { directory },
+            },
+            messages: [],
+            location: { directory },
+          }),
+        });
+        expect(res.ok, `seed order ${title}`).toBe(true);
+      };
+      const tag = now.toString(36);
+      const oldID = `ses_orderA${tag}001`;
+      const midID = `ses_orderB${tag}002`;
+      const recentID = `ses_orderR${tag}003`;
+      await seedOrder(oldID, "Order old workspace session", dirs[0]!, now + 1, now + 10);
+      await seedOrder(midID, "Order mid workspace session", dirs[1]!, now + 2, now + 20);
+      await seedOrder(recentID, "Order recent workspace session", dirs[2]!, now + 3, now + 5_000_000);
+
+      await h!.ui.evaluate(`localStorage.setItem("webui.sidebarPrefs", JSON.stringify({ layout: "sessions", autoSettleDays: 7 }))`);
+      await h!.ui.goto("/");
+      await h!.ui.waitFor(`document.querySelector('[data-oc-sidebar]')?.innerText.includes('Order recent workspace session')`, {
+        timeoutMs: 20_000,
+      });
+      // Palette: most recently updated session is first among session items.
+      let paletteOpen = false;
+      for (let attempt = 0; attempt < 10 && !paletteOpen; attempt++) {
+        await h!.ui.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', ctrlKey: true, bubbles: true }))`);
+        paletteOpen = await h!.ui
+          .waitForSelector('[data-slot="command-item"]', { timeoutMs: 1_000 })
+          .then(() => true)
+          .catch(() => false);
+      }
+      expect(paletteOpen, "palette opened").toBe(true);
+      const paletteItems = await h!.ui.evaluate<string[]>(
+        `Array.from(document.querySelectorAll('[data-slot="command-item"]')).map((el) => el.textContent || '')`,
+      );
+      const paletteOrder = paletteItems.filter((t) => /Order (old|mid|recent) workspace session/.test(t));
+      expect(paletteOrder[0] ?? "", `palette newest session first (items: ${JSON.stringify(paletteItems.slice(-12))})`).toContain(
+        "Order recent workspace session",
+      );
+      await h!.ui.evaluate(`document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await h!.ui.waitFor(`!document.querySelector('[data-slot="command-dialog"]') && !document.body.innerText.includes('Type a command')`, {
+        timeoutMs: 10_000,
+      }).catch(() => undefined);
+
+      // Workspaces layout: first session row belongs to the most recent session.
+      await h!.ui.evaluate(`localStorage.setItem("webui.sidebarPrefs", JSON.stringify({ layout: "workspaces", autoSettleDays: 7 }))`);
+      await h!.ui.goto("/");
+      await h!.ui.waitForSelector(`[data-oc-workspace]`, { timeoutMs: 20_000 });
+      const firstWorkspaceRow = await h!.ui.evaluate<string>(
+        `document.querySelector('[data-oc-sidebar] [data-oc-session-row]')?.getAttribute('data-oc-session-id') || ''`,
+      );
+      expect(firstWorkspaceRow, "Workspaces newest session first").toBe(recentID);
+      await h!.ui.evaluate(`localStorage.setItem("webui.sidebarPrefs", JSON.stringify({ layout: "sessions", autoSettleDays: 7 }))`);
+    });
   }
 } finally {
   await h?.stop();
