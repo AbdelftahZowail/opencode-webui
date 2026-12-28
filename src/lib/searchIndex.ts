@@ -4,11 +4,11 @@ import type { MessageInfo, SessionInfo } from "../api/types";
 /**
  * Sidebar content-search index (layer C of session search).
  *
- * Lazily builds a per-app-session cache of sessionID -> per-message
- * searchable text (user + assistant prose, plus shell commands / skill
- * notes / compaction summaries). Cached forever for the page lifetime;
- * queries scan only the cache, fetching uncached sessions in small parallel
- * batches and reporting partial matches as they land.
+ * Per-session cache of searchable message prose. Entries are invalidated when
+ * the session's engine `time.updated` changes. Normal searches read the newest
+ * bounded pages; current-session search reads the whole transcript. Entries
+ * that stopped at MAX_MESSAGE_PAGES are flagged truncated so the UI can say
+ * older messages were not indexed.
  */
 
 export interface MessageHit {
@@ -18,10 +18,7 @@ export interface MessageHit {
   matchEnd: number;
 }
 
-export type ContentHits = Map<string, MessageHit[]>;
-
-/** Never index more than the N most recently updated sessions per query. */
-const MAX_INDEXED_SESSIONS = 300;
+export type ContentHits = Map<string, MessageHit[]> & { truncated?: Set<string> };
 
 /** Parallel message fetches while building the cache. */
 const FETCH_CONCURRENCY = 4;
@@ -37,9 +34,13 @@ const MAX_MESSAGE_PAGES = 5;
 /** Chars of context on each side of the match (~80 total). */
 const SNIPPET_CONTEXT = 40;
 
+type IndexedMessage = { id: string; text: string; lower: string };
 type IndexedEntry = {
-  messages: { id: string; text: string; lower: string }[];
+  messages: IndexedMessage[];
   combinedLower: string;
+  updated: number;
+  truncated: boolean;
+  full: boolean;
 };
 
 const index = new Map<string, IndexedEntry>();
@@ -98,15 +99,16 @@ function buildSnippet(text: string, qLower: string, qLen: number): { snippet: st
   return { snippet, matchStart, matchEnd };
 }
 
-async function indexSession(id: string): Promise<void> {
+async function indexSession(session: SessionInfo, opts: { full?: boolean } = {}): Promise<void> {
+  const id = session.id;
+  const fullRequested = opts.full === true;
+  const maxPages = fullRequested ? Number.POSITIVE_INFINITY : MAX_MESSAGE_PAGES;
   const all: MessageInfo[] = [];
+  let truncated = false;
   try {
-    // Follow the cursor through the whole (bounded) timeline, newest page
-    // first. A single 100-message page used to skip older matches in long
-    // sessions entirely.
     let cursor: string | null | undefined;
     let pages = 0;
-    do {
+    for (;;) {
       const res = cursor
         ? await api.messagesWithCursor(id, MESSAGES_PER_PAGE, cursor)
         : await api.messages(id, MESSAGES_PER_PAGE);
@@ -114,12 +116,24 @@ async function indexSession(id: string): Promise<void> {
       cursor = res.cursor?.next ?? null;
       pages++;
       if (res.data.length < MESSAGES_PER_PAGE) break;
-    } while (cursor && pages < MAX_MESSAGE_PAGES);
+      if (!cursor) break;
+      if (pages >= maxPages) {
+        truncated = true;
+        break;
+      }
+    }
   } catch {
     // First-page failure (unreachable/deleted session): cache an empty doc so
-    // it is never retried. A later-page failure keeps the pages already read.
+    // it is not retried until the session updates. A later-page failure keeps
+    // the pages already read.
     if (all.length === 0) {
-      index.set(id, { messages: [], combinedLower: "" });
+      index.set(id, {
+        messages: [],
+        combinedLower: "",
+        updated: session.time.updated,
+        truncated: false,
+        full: true,
+      });
       return;
     }
   }
@@ -128,15 +142,24 @@ async function indexSession(id: string): Promise<void> {
       const t = messageText(m);
       return t ? { id: m.id, text: t, lower: t.toLowerCase() } : null;
     })
-    .filter((x): x is { id: string; text: string; lower: string } => !!x);
+    .filter((x): x is IndexedMessage => !!x);
   const combinedLower = msgs.map((m) => m.lower).join("\n");
-  index.set(id, { messages: msgs, combinedLower });
+  index.set(id, {
+    messages: msgs,
+    combinedLower,
+    updated: session.time.updated,
+    truncated,
+    full: !truncated,
+  });
 }
 
-function scan(qLower: string): ContentHits {
-  const hits: ContentHits = new Map();
+function scan(qLower: string, allowed?: Set<string>): ContentHits {
+  const hits = new Map<string, MessageHit[]>() as ContentHits;
+  const truncated = new Set<string>();
   const qLen = qLower.length;
   for (const [id, entry] of index) {
+    if (allowed && !allowed.has(id)) continue;
+    if (entry.truncated) truncated.add(id);
     if (!entry.combinedLower.includes(qLower)) continue;
     const perMsg: MessageHit[] = [];
     for (const m of entry.messages) {
@@ -147,37 +170,65 @@ function scan(qLower: string): ContentHits {
     }
     if (perMsg.length > 0) hits.set(id, perMsg);
   }
+  hits.truncated = truncated;
   return hits;
 }
 
+export interface SearchContentOptions {
+  /** Restrict to one session and read its whole transcript. */
+  sessionID?: string;
+}
+
 /**
- * Return per-session per-message hits whose MESSAGES contain `query` (lowercased
- * substring). `sessions` is the caller's known session list (already sorted
- * newest-first is fine — re-sorted defensively); only the most recent
- * MAX_INDEXED_SESSIONS are eligible for indexing. `onProgress` fires after
- * each fetch batch with the match set so far, enabling progressive UI.
+ * Return per-session per-message hits whose MESSAGES contain `query`.
+ *
+ * `sessions` is the caller's known session list. Entries whose engine-updated
+ * timestamp changed are discarded and re-indexed. With `opts.sessionID` only
+ * that session is searched and its transcript is read to the end (no page
+ * cap). `onProgress` fires after each fetch batch with partial hits.
  */
 export function searchContent(
   query: string,
   sessions: SessionInfo[],
   onProgress?: (matches: ContentHits) => void,
+  opts: SearchContentOptions = {},
 ): Promise<ContentHits> {
   const q = query.trim().toLowerCase();
-  if (!q) return Promise.resolve(new Map());
+  if (!q) {
+    const empty = new Map<string, MessageHit[]>() as ContentHits;
+    empty.truncated = new Set();
+    return Promise.resolve(empty);
+  }
 
-  const targets = [...sessions]
-    .sort((a, b) => b.time.updated - a.time.updated)
-    .slice(0, MAX_INDEXED_SESSIONS)
-    .map((s) => s.id)
-    .filter((id) => !index.has(id));
+  const sessionMap = new Map(sessions.map((s) => [s.id, s]));
+  // Invalidate cached transcripts whose session changed since they were read.
+  for (const [id, entry] of [...index.entries()]) {
+    const session = sessionMap.get(id);
+    if (session && entry.updated !== session.time.updated) index.delete(id);
+  }
+
+  const scopeID = opts.sessionID ?? null;
+  const eligible = scopeID
+    ? sessions.filter((s) => s.id === scopeID)
+    : [...sessions].sort((a, b) => b.time.updated - a.time.updated);
+  const full = scopeID !== null;
+  const allowed = scopeID ? new Set([scopeID]) : undefined;
+
+  const targets = eligible.filter((s) => {
+    const entry = index.get(s.id);
+    if (!entry) return true;
+    if (entry.updated !== s.time.updated) return true;
+    return full && !entry.full;
+  });
 
   const run = async (): Promise<ContentHits> => {
+    if (targets.length === 0) return scan(q, allowed);
     for (let i = 0; i < targets.length; i += FETCH_CONCURRENCY) {
       const batch = targets.slice(i, i + FETCH_CONCURRENCY);
-      await Promise.all(batch.map(indexSession));
-      onProgress?.(scan(q));
+      await Promise.all(batch.map((s) => indexSession(s, full ? { full: true } : undefined)));
+      onProgress?.(scan(q, allowed));
     }
-    return scan(q);
+    return scan(q, allowed);
   };
   return run();
 }

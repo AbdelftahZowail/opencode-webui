@@ -437,22 +437,20 @@ export function Composer({
     runs.shells.filter((s) => s.status === "running").length + runs.ptys.filter((p) => p.status === "running").length;
   // One chip for both run kinds, opening the shared RunsPanel (same as ↓).
   const shellTotal = runs.shells.length + runs.ptys.length;
-  const runsLabel =
-    [
-      children.length > 0
-        ? runningChildrenCount > 0
-          ? `${runningChildrenCount}/${children.length} agents`
-          : `${children.length} agents`
-        : null,
-      shellTotal > 0
-        ? runningShellCount > 0
-          ? `${runningShellCount}/${shellTotal} shells`
-          : `${shellTotal} shells`
-        : null,
-    ]
-      .filter(Boolean)
-      .join(" · ") || "runs";
-  const anyRunning = runningChildrenCount > 0 || runningShellCount > 0;
+  const agentsLabel =
+    children.length > 0
+      ? runningChildrenCount > 0
+        ? `${runningChildrenCount}/${children.length} agents`
+        : `${children.length} agents`
+      : null;
+  const shellsLabel =
+    shellTotal > 0
+      ? runningShellCount > 0
+        ? `${runningShellCount}/${shellTotal} shells`
+        : `${shellTotal} shells`
+      : null;
+  const agentsRunning = runningChildrenCount > 0;
+  const shellsRunning = runningShellCount > 0;
   const runsPanelOpen = useStore((s) => s.runsPanelOpen);
   const [skillsMenu, setSkillsMenu] = useState(false);
   const skillsMenuRef = useDismiss(skillsMenu, () => setSkillsMenu(false));
@@ -1738,14 +1736,34 @@ export function Composer({
                     data-runs-panel-trigger
                     onClick={() => (runsPanelOpen ? closeRunsPanel() : openRunsPanel())}
                     title={runsPanelOpen ? "Close subagents & shells (↓)" : "Subagents & shells — opens the runs panel (↓)"}
-                    className={`flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 font-mono text-[11px] transition-colors ${
-                      anyRunning
-                        ? "text-[color:var(--surface-brand-base)] hover:bg-[color:var(--surface-base-hover)]"
-                        : "text-[color:var(--text-weaker)] hover:bg-[color:var(--surface-base-hover)] hover:text-[color:var(--text-weak)]"
-                    }`}
+                    className="flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 font-mono text-[11px] text-[color:var(--text-weaker)] transition-colors hover:bg-[color:var(--surface-base-hover)] hover:text-[color:var(--text-weak)]"
                   >
                     <ListTree className="size-3" />
-                    {runsLabel}
+                    {agentsLabel || shellsLabel ? (
+                      <>
+                        {agentsLabel && (
+                          <span
+                            data-oc-runs-agents
+                            data-active={agentsRunning ? "true" : "false"}
+                            className={agentsRunning ? "text-[color:var(--surface-brand-base)]" : undefined}
+                          >
+                            {agentsLabel}
+                          </span>
+                        )}
+                        {agentsLabel && shellsLabel && <span aria-hidden>·</span>}
+                        {shellsLabel && (
+                          <span
+                            data-oc-runs-shells
+                            data-active={shellsRunning ? "true" : "false"}
+                            className={shellsRunning ? "text-[color:var(--surface-brand-base)]" : undefined}
+                          >
+                            {shellsLabel}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      "runs"
+                    )}
                   </button>
                   <button
                     type="button"

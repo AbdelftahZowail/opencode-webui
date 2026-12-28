@@ -1,0 +1,10 @@
+{
+  "id": "sidebar-header-ext",
+  "name": "Sidebar Header Fixture",
+  "version": "1.0.0",
+  "description": "Two compact header action buttons and a page for sidebar regression checks.",
+  "requires": {
+    "api": 3,
+    "slots": ["sidebar.header.actions"]
+  }
+}

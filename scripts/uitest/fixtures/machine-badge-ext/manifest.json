@@ -1,0 +1,6 @@
+{
+  "id": "machine-badge-ext",
+  "name": "Machine Badge Fixture",
+  "version": "1.0.0",
+  "description": "Test fixture registering the machine.badge target."
+}

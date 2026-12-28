@@ -26,7 +26,7 @@ export function SectionHeader({
     <div className="mb-2 flex items-center justify-between gap-2">
       <div className="flex min-w-0 items-baseline gap-2">
         <h3 className="shrink-0 text-[13px] font-medium text-[var(--text-strong)]">{title}</h3>
-        {note && <span className="truncate text-[11px] text-[var(--text-weaker)]">{note}</span>}
+        {note && <span className="truncate text-[11px] text-[var(--text-base)]">{note}</span>}
       </div>
       {onRefresh && (
         <Button variant="ghost" size="icon-sm" title="Refresh" disabled={loading} onClick={onRefresh}>
@@ -38,7 +38,7 @@ export function SectionHeader({
 }
 
 export function Empty({ children }: { children: ReactNode }) {
-  return <p className="py-3 text-center text-xs text-[var(--text-weaker)]">{children}</p>;
+  return <p className="py-3 text-center text-xs text-[var(--text-base)]">{children}</p>;
 }
 
 export function useAsync<T>(loader: () => Promise<T>) {

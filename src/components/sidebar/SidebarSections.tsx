@@ -1,0 +1,213 @@
+import { useEffect, useMemo, useState } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
+import { selectSession, toggleSessionPin, useSessionPinRefs, useStore } from "../../store";
+import type { SessionInfo } from "../../api/types";
+import { Target } from "../../extensions/registry";
+import { useSidebarPrefs } from "./sidebarPrefs";
+import { isSessionSettled, useSessionFlags } from "./sessionFlags";
+import { toggleSessionSettled } from "./sidebarActions";
+import { folderLabel, useStableActiveOrder } from "./sidebarModel";
+
+export function SidebarSections() {
+  const sessions = useStore((s) => s.sessions);
+  const current = useStore((s) => s.currentSessionID);
+  const running = useStore((s) => s.running);
+  const queued = useStore((s) => s.queued);
+  const activeIDs = useStore((s) => s.activeIDs);
+  const permissions = useStore((s) => s.permissions);
+  const questions = useStore((s) => s.questions);
+  const forms = useStore((s) => s.forms);
+  const pins = useSessionPinRefs();
+  const flags = useSessionFlags();
+  const prefs = useSidebarPrefs();
+  const orderKeys = useStableActiveOrder(sessions, running, queued);
+  const [settledOpen, setSettledOpen] = useState(false);
+  const [settledLimit, setSettledLimit] = useState(20);
+  const [expandedFinished, setExpandedFinished] = useState<Set<string>>(() => new Set());
+
+  const pinnedIDs = useMemo(() => new Set(pins.map((p) => p.sessionID)), [pins]);
+  const pendingIDs = useMemo(
+    () =>
+      new Set([
+        ...permissions.map((p) => p.sessionID),
+        ...questions.map((q) => q.sessionID),
+        ...forms.map((f) => f.sessionID),
+      ]),
+    [permissions, questions, forms],
+  );
+
+  const isLive = (id: string) => !!running[id] || !!queued[id] || activeIDs.includes(id);
+  const childByParent = useMemo(() => {
+    const map = new Map<string, SessionInfo[]>();
+    for (const s of sessions) {
+      if (!s.parentID) continue;
+      const list = map.get(s.parentID) ?? [];
+      list.push(s);
+      map.set(s.parentID, list);
+    }
+    // Already in creation order from the session list, but keep the one
+    // ordering rule explicit.
+    for (const list of map.values()) list.sort((a, b) => a.time.created - b.time.created || a.id.localeCompare(b.id));
+    return map;
+  }, [sessions]);
+
+  const { active, settled } = useMemo(() => {
+    const activeList: SessionInfo[] = [];
+    const settledList: SessionInfo[] = [];
+    for (const session of sessions) {
+      if (session.parentID || pinnedIDs.has(session.id)) continue;
+      const children = childByParent.get(session.id) ?? [];
+      const blocked =
+        isLive(session.id) ||
+        pendingIDs.has(session.id) ||
+        children.some((c) => isLive(c.id) || pendingIDs.has(c.id));
+      const isSettled = isSessionSettled(session, flags[session.id], {
+        autoSettleDays: prefs.autoSettleDays,
+        blocked,
+      });
+      if (isSettled) settledList.push(session);
+      else activeList.push(session);
+    }
+    activeList.sort(
+      (a, b) =>
+        (orderKeys.get(b.id) ?? b.time.updated) - (orderKeys.get(a.id) ?? a.time.updated) ||
+        b.time.created - a.time.created ||
+        a.id.localeCompare(b.id),
+    );
+    settledList.sort((a, b) => b.time.updated - a.time.updated || a.id.localeCompare(b.id));
+    return { active: activeList, settled: settledList };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- isLive closes over slices above
+  }, [sessions, pinnedIDs, childByParent, pendingIDs, flags, prefs.autoSettleDays, orderKeys, running, queued, activeIDs]);
+
+  const communication = (s: SessionInfo, opts: { settled: boolean; depth: number }) => {
+    const pin = pins.find((p) => p.sessionID === s.id);
+    const title = s.title ?? "Untitled session";
+    const machine = (s as SessionInfo & { machine?: string }).machine;
+    return (
+      <div key={s.id}>
+        <Target
+          id="sidebar.sessionRow"
+          sessionID={s.id}
+          title={title}
+          updated={s.time.updated}
+          selected={s.id === current}
+          quickSlot={pin?.slot}
+          pinned={!!pin}
+          onTogglePin={opts.depth === 0 ? () => toggleSessionPin(s.id) : undefined}
+          onSelect={() => void selectSession(s.id)}
+          folder={folderLabel(s)}
+          settled={opts.settled}
+          onToggleSettle={
+            opts.depth === 0 ? () => toggleSessionSettled(s.id, title, opts.settled) : undefined
+          }
+          machine={machine}
+          depth={opts.depth}
+        />
+      </div>
+    );
+  };
+
+  const renderWithSubagents = (s: SessionInfo, settled: boolean) => {
+    const children = childByParent.get(s.id) ?? [];
+    const liveChildren = children.filter((c) => isLive(c.id) || pendingIDs.has(c.id));
+    const finishedChildren = children.filter((c) => !liveChildren.includes(c));
+    const finishedExpanded = expandedFinished.has(s.id);
+    const toggleFinished = () =>
+      setExpandedFinished((prev) => {
+        const next = new Set(prev);
+        if (next.has(s.id)) next.delete(s.id);
+        else next.add(s.id);
+        return next;
+      });
+    return (
+      <div key={s.id} data-oc-session-group={s.id}>
+        {communication(s, { settled, depth: 0 })}
+        {liveChildren.map((child) => (
+          <div key={child.id} data-oc-subagent-running={child.id}>
+            {communication(child, { settled: false, depth: 1 })}
+          </div>
+        ))}
+        {finishedChildren.length > 0 && (
+          <div className="pl-4">
+            <button
+              type="button"
+              data-oc-subagents-finished
+              data-oc-subagents-count={finishedChildren.length}
+              aria-expanded={finishedExpanded}
+              onClick={toggleFinished}
+              className="flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-[11px] text-[var(--text-base)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10"
+            >
+              {finishedExpanded ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
+              {finishedChildren.length} finished
+            </button>
+            {finishedExpanded &&
+              finishedChildren.map((child) => (
+                <div key={child.id} data-oc-subagent-finished={child.id}>
+                  {communication(child, { settled: false, depth: 1 })}
+                </div>
+              ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  useEffect(() => {
+    if (settled.length > 0) return;
+    setSettledOpen(false);
+    setSettledLimit(20);
+  }, [settled.length]);
+
+  const shownSettled = settled.slice(0, settledLimit);
+
+  return (
+    <div data-oc-sidebar-sections className="flex flex-col gap-4">
+      <section data-oc-section-active>
+        <div className="mb-1 flex items-center gap-2 px-2 py-1 text-[11px] font-medium text-[var(--text-base)]">
+          <span>Active</span>
+          <span data-oc-active-count className="font-mono text-[10px]">
+            {active.length}
+          </span>
+        </div>
+        {active.length === 0 ? (
+          <p className="px-2.5 py-1 text-xs text-[var(--text-base)]">No active sessions.</p>
+        ) : (
+          active.map((session) => renderWithSubagents(session, false))
+        )}
+      </section>
+
+      {settled.length > 0 && (
+        <section data-oc-section-settled>
+          <button
+            type="button"
+            data-oc-settled-toggle
+            aria-expanded={settledOpen}
+            onClick={() => setSettledOpen((v) => !v)}
+            className="mb-1 flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] font-medium text-[var(--text-base)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10"
+          >
+            {settledOpen ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
+            <span>Settled</span>
+            <span data-oc-settled-count className="font-mono text-[10px]">
+              {settled.length}
+            </span>
+          </button>
+          {settledOpen && (
+            <div data-oc-settled-list>
+              {shownSettled.map((session) => renderWithSubagents(session, true))}
+              {settled.length > settledLimit && (
+                <button
+                  type="button"
+                  data-oc-settled-more
+                  onClick={() => setSettledLimit((n) => n + 20)}
+                  className="mt-1 w-full cursor-pointer rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--text-base)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10"
+                >
+                  Show more
+                </button>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
