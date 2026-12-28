@@ -77,6 +77,7 @@ import {
   loadPasteBlocks,
   makePasteBlock,
   pasteLabel,
+  pastePreview,
   removePlaceholder,
   savePasteBlocks,
   shouldCollapsePaste,
@@ -1114,7 +1115,7 @@ export function Composer({
 
   /** R8: expand a collapsed `[Pasted ~N lines]` block back into the buffer. */
   function expandPaste(block: PasteBlock) {
-    const next = expandPlaceholder(text, pasteLabel(block.lines), block.text);
+    const next = expandPlaceholder(text, pasteLabel(block), block.text);
     setText(next);
     setCaret(next.length);
     setPasteBlocks((prev) => prev.filter((b) => b.id !== block.id));
@@ -1123,8 +1124,66 @@ export function Composer({
 
   /** Drop a collapsed block and its placeholder without expanding it. */
   function removePaste(block: PasteBlock) {
-    setText(removePlaceholder(text, pasteLabel(block.lines)));
+    setText(removePlaceholder(text, pasteLabel(block)));
     setPasteBlocks((prev) => prev.filter((b) => b.id !== block.id));
+  }
+
+  function nextPasteOrdinal(blocks: PasteBlock[]): number {
+    if (blocks.length === 0) return 1;
+    return blocks.reduce((max, block) => Math.max(max, block.ordinal ?? 1), 0) + 1;
+  }
+
+  /**
+   * Collapse a large text block at the caret (shared by direct paste, file
+   * content, drop and the paste-anywhere handoff). Pasting the same text again
+   * while its block is collapsed expands that block instead of adding another.
+   */
+  function insertPasteBlock(
+    pasted: string,
+    opts: { name?: string; force?: boolean; textarea?: HTMLTextAreaElement | null } = {},
+  ): boolean {
+    if (!pasted) return false;
+    const el = opts.textarea ?? textareaRef.current;
+    const current = el ? el.value : text;
+    const start = el ? (el.selectionStart ?? current.length) : current.length;
+    const end = el ? (el.selectionEnd ?? start) : current.length;
+    const existing = pasteBlocks.find((b) => b.text === pasted);
+    if (existing) {
+      const placeholder = pasteLabel(existing);
+      const idx = current.indexOf(placeholder);
+      if (idx !== -1) {
+        const next = current.slice(0, idx) + existing.text + current.slice(idx + placeholder.length);
+        const caretNext = idx + existing.text.length;
+        setText(next);
+        setCaret(caretNext);
+        setPasteBlocks((prev) => prev.filter((b) => b.id !== existing.id));
+        requestAnimationFrame(() => {
+          const t = textareaRef.current;
+          if (!t) return;
+          t.focus();
+          t.setSelectionRange(caretNext, caretNext);
+        });
+        return true;
+      }
+    }
+    if (!opts.force && !shouldCollapsePaste(pasted)) return false;
+    const block = makePasteBlock(pasted, {
+      ...(opts.name ? { name: opts.name } : {}),
+      ordinal: nextPasteOrdinal(pasteBlocks),
+    });
+    const placeholder = pasteLabel(block);
+    setPasteBlocks((prev) => [...prev, block]);
+    const next = current.slice(0, start) + placeholder + current.slice(end);
+    setText(next);
+    const caretNext = start + placeholder.length;
+    setCaret(caretNext);
+    requestAnimationFrame(() => {
+      const t = textareaRef.current;
+      if (!t) return;
+      t.focus();
+      t.setSelectionRange(caretNext, caretNext);
+    });
+    return true;
   }
 
   /**
@@ -1172,7 +1231,7 @@ export function Composer({
       // "/r/some-url", a lone "/"). That keeps "Missing key"/"Command not
       // found" errors scoped to commands the user really invoked instead of
       // erroring on any text that happens to start with a slash.
-      const slashParts = value.startsWith("/") ? value.slice(1).split(" ") : null;
+      const slashParts = outgoing.startsWith("/") ? outgoing.slice(1).split(" ") : null;
       const slashName = slashParts?.[0] ?? "";
       const slashArgs = slashParts ? slashParts.slice(1).join(" ") : "";
       const matchedSkill =
@@ -1224,7 +1283,7 @@ export function Composer({
       // before the prompt goes out. An explicit pick (including one carried off
       // a draft by `materializeDraft`) always wins, and shell sends never
       // consume a model.
-      const isShellSend = shellMode || value.startsWith("!");
+      const isShellSend = shellMode || outgoing.startsWith("!");
       if (!isShellSend) {
         const st = getState();
         const sessionModel = st.sessionDetails[sid]?.model ?? st.sessions.find((s) => s.id === sid)?.model;
@@ -1242,7 +1301,7 @@ export function Composer({
         stBefore.sessions.find((s) => s.id === sid)?.model;
       if (shellMode) {
         await sendShell(outgoing.startsWith("!") ? outgoing.slice(1) : outgoing, sid);
-      } else if (value.startsWith("!")) {
+      } else if (outgoing.startsWith("!")) {
         await sendShell(outgoing.slice(1), sid);
       } else if (isEngineCommand) {
         await sendCommand(slashName, slashArgs || undefined, sid);
@@ -1463,8 +1522,16 @@ export function Composer({
                         title="Click to expand into the composer"
                         className="cursor-pointer font-mono transition-colors hover:text-[color:var(--text-strong)]"
                       >
-                        {pasteLabel(block.lines)}
+                        {pasteLabel(block)}
                       </button>
+                      {pastePreview(block) && (
+                        <span
+                          data-oc-composer-paste-preview
+                          className="max-w-44 truncate text-[10px] text-[color:var(--text-weaker)]"
+                        >
+                          {pastePreview(block)}
+                        </span>
+                      )}
                       <button
                         type="button"
                         onClick={() => removePaste(block)}
@@ -1560,21 +1627,10 @@ export function Composer({
                         void stageImageFiles(files);
                         return;
                       }
-                      // R8: collapse a large TEXT paste to `[Pasted ~N lines]`.
+                      // R8: collapse a large TEXT paste to a placeholder; repeating
+                      // the same text while collapsed expands its existing block.
                       const pasted = e.clipboardData?.getData("text/plain") ?? "";
-                      if (!shouldCollapsePaste(pasted)) return;
-                      e.preventDefault();
-                      const el = e.currentTarget;
-                      const current = el.value;
-                      const start = el.selectionStart ?? current.length;
-                      const end = el.selectionEnd ?? start;
-                      const block = makePasteBlock(pasted);
-                      const placeholder = pasteLabel(block.lines);
-                      setPasteBlocks((prev) => [...prev, block]);
-                      setText(current.slice(0, start) + placeholder + current.slice(end));
-                      const caretNext = start + placeholder.length;
-                      setCaret(caretNext);
-                      requestAnimationFrame(() => el.setSelectionRange(caretNext, caretNext));
+                      if (insertPasteBlock(pasted)) e.preventDefault();
                     }}
                     onKeyDown={(e) => {
                       if (isSlash) {

@@ -45,6 +45,13 @@ about the shipped frontend and its streaming model.
   (`requestInterrupt`): first press arms (yellow hint, self-reverts after
   2.5s), second press aborts. Esc yields to the focused composer and to
   open overlays.
+- **Long pastes and sent messages**: pasted text at/over 8 lines or 800
+  characters collapses to a `[Pasted ~N lines]` placeholder (unique `#N`
+  suffix for subsequent blocks, chip preview of the first lines); pasting the
+  same text again expands the existing block. Slash arguments and prompt
+  payloads always expand every block. Long user messages in the transcript
+  render collapsed with a preview and Show more/Show less, with the full text
+  kept in the DOM and copy payload.
 - **Composer drafts** (`src/lib/drafts.ts`): unsent input is silently saved
   per session (localStorage) and restored when the session returns. Shared
   catalogs (`src/lib/catalog.ts`: commands, skills, agents, models, MCP

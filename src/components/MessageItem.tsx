@@ -27,6 +27,7 @@ import {
   type TurnTokenStep,
 } from "../lib/grouping";
 import { Spinner } from "./ui";
+import "./composer/CollapsibleUserText";
 import { Marker, MarkerContent } from "./ui/marker";
 import { getPrefs, subscribePrefs } from "../prefs";
 import {
@@ -439,9 +440,7 @@ function renderMessageBody(message: MessageInfo, compact: boolean, sessionID?: s
               You
             </div>
             {message.files && message.files.length > 0 && <UserFiles files={message.files} />}
-            <div className="mt-1 text-sm leading-relaxed text-[var(--text-strong)] whitespace-pre-wrap break-words">
-              {message.text}
-            </div>
+            <Target id="message.userText" text={message.text} />
           </div>
         </div>
       );

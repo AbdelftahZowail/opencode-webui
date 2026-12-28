@@ -17,6 +17,10 @@ export interface PasteBlock {
   text: string;
   /** Line count the label reports. */
   lines: number;
+  /** 1-based ordinal for unique placeholders; absent on legacy drafts. */
+  ordinal?: number;
+  /** File name when the block came from pasting a text file. */
+  name?: string;
 }
 
 /** Collapse a paste at/over either threshold. Kept low enough that a big
@@ -35,17 +39,35 @@ export function shouldCollapsePaste(text: string): boolean {
   return countLines(text) >= PASTE_COLLAPSE_MIN_LINES || text.length >= PASTE_COLLAPSE_MIN_CHARS;
 }
 
-/** The visible placeholder for a paste of `lines` lines. */
-export function pasteLabel(lines: number): string {
-  return `[Pasted ~${lines} lines]`;
+/** The visible placeholder for a paste block (legacy call with just lines works). */
+export function pasteLabel(blockOrLines: number | PasteBlock, blockMaybe?: PasteBlock): string {
+  const block = typeof blockOrLines === "number" ? blockMaybe : blockOrLines;
+  const lines = typeof blockOrLines === "number" ? blockOrLines : blockOrLines.lines;
+  const parts = ["Pasted"];
+  if (block?.ordinal && block.ordinal > 1) parts.push(`#${block.ordinal}`);
+  if (block?.name) parts.push(block.name);
+  parts.push(`~${lines} lines`);
+  return `[${parts.join(" ")}]`;
+}
+
+/** First line or two, for the compact paste-chip preview. */
+export function pastePreview(block: PasteBlock): string {
+  const lines = block.text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 2);
+  return lines.join(" · ").slice(0, 90);
 }
 
 /** Build a remembered block (id is unique per paste). */
-export function makePasteBlock(text: string): PasteBlock {
+export function makePasteBlock(text: string, opts: { ordinal?: number; name?: string } = {}): PasteBlock {
   return {
     id: `paste_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
     text,
     lines: countLines(text),
+    ...(opts.ordinal !== undefined ? { ordinal: opts.ordinal } : {}),
+    ...(opts.name ? { name: opts.name } : {}),
   };
 }
 
@@ -67,7 +89,7 @@ export function removePlaceholder(draft: string, placeholder: string): string {
 /** Expand every remembered placeholder back to its full text (send-time). */
 export function expandAllPastes(draft: string, blocks: PasteBlock[]): string {
   let out = draft;
-  for (const block of blocks) out = expandPlaceholder(out, pasteLabel(block.lines), block.text);
+  for (const block of blocks) out = expandPlaceholder(out, pasteLabel(block), block.text);
   return out;
 }
 
@@ -86,7 +108,9 @@ function isBlock(value: unknown): value is PasteBlock {
   return (
     typeof block.id === "string" &&
     typeof block.text === "string" &&
-    typeof block.lines === "number"
+    typeof block.lines === "number" &&
+    (block.ordinal === undefined || typeof block.ordinal === "number") &&
+    (block.name === undefined || typeof block.name === "string")
   );
 }
 

@@ -19,7 +19,7 @@ let h: TestkitHandle | null = null;
 let browser: any = null;
 
 const GATE_INIT = `(() => {
-  window.__gate = { posts: [], gets: [], delayCommandGet: 0, btwDelay: 0, failBtw: false };
+  window.__gate = { posts: [], gets: [], delayCommandGet: 0, btwDelay: 0, failBtw: false, passthroughPrompt: false };
   const orig = window.fetch;
   window.fetch = async function(input, init) {
     const url = typeof input === "string" ? input : (input && input.url) || String(input);
@@ -43,6 +43,7 @@ const GATE_INIT = `(() => {
       return new Response(JSON.stringify({ data: { text: "**BTW_ANSWER_42**" } }), { status: 200, headers: { "content-type": "application/json" } });
     }
     if (method === "POST" && /\\/api\\/session\\/[^/]+\\/prompt$/.test(url)) {
+      if (window.__gate.passthroughPrompt) return orig.call(this, input, init);
       let parsed = {};
       try { parsed = JSON.parse(String((init && init.body) || "{}")); } catch {}
       const sid = (url.match(/\\/session\\/([^/]+)\\/prompt/) || [])[1] || "";
@@ -247,6 +248,119 @@ try {
       expect(findRow, "/find slash action registered").toBe(true);
     });
     await ctx.close();
+  }
+
+  // ---- Task 4: long paste blocks + collapsed sent messages + expanded slash args ----
+  if (want("task4")) {
+    const linesA = Array.from({ length: 12 }, (_, i) => `A-line-${i}`).join("\n");
+    const linesB = Array.from({ length: 12 }, (_, i) => `B-line-${i}`).join("\n");
+    const pasteInto = async (page: any, text: string) => {
+      await page.evaluate((t: string) => {
+        const el = document.querySelector("[data-oc-composer-input]") as HTMLTextAreaElement;
+        const dt = new DataTransfer();
+        dt.setData("text/plain", t);
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+        el.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+        return true;
+      }, text);
+      await sleep(150);
+    };
+    const pasteState = async (page: any) =>
+      (await page.evaluate(`(() => ({
+        value: document.querySelector("[data-oc-composer-input]").value,
+        chips: Array.from(document.querySelectorAll("[data-oc-composer-paste] button[title='Click to expand into the composer']")).map((b) => b.textContent || ""),
+        previews: Array.from(document.querySelectorAll("[data-oc-composer-paste-preview]")).map((s) => s.textContent || ""),
+      }))()`)) as { value: string; chips: string[]; previews: string[] };
+
+    const sid = await newSession("task4-labels");
+    const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+    await ctx.addInitScript(GATE_INIT);
+    const page = await openPage(ctx, `/session/${sid}`);
+    await pasteInto(page, linesA);
+    await waitFor(async () => (await pasteState(page)).chips.length === 1, { timeoutMs: 5000, intervalMs: 40, label: "first paste collapsed" });
+    const first = await pasteState(page);
+    await pasteInto(page, linesA);
+    await waitFor(async () => (await pasteState(page)).value.includes("A-line-11"), { timeoutMs: 5000, intervalMs: 40, label: "identical paste expands block" });
+    const expandedState = await pasteState(page);
+    await page.fill("[data-oc-composer-input]", "");
+    await sleep(120);
+    await pasteInto(page, linesA);
+    await pasteInto(page, linesB);
+    await waitFor(async () => (await pasteState(page)).chips.length === 2, { timeoutMs: 5000, intervalMs: 40, label: "two pastes collapsed" });
+    const two = await pasteState(page);
+    await page.screenshot({ path: join(EVIDENCE, "task4-pastes.png") }).catch(() => {});
+    await rep.check("task4: same paste expands, same line counts get unique placeholders, chips preview text", async () => {
+      expect(first.value, "first placeholder").toBe("[Pasted ~12 lines]");
+      expect(first.chips[0], "first chip label").toContain("~12 lines");
+      expect(first.previews[0], `chip preview=${JSON.stringify(first.previews)}`).toContain("A-line-0");
+      expect(first.previews[0]).toContain("A-line-1");
+      expect(expandedState.chips.length, "same paste did not add a second block").toBe(0);
+      expect(expandedState.value.includes("A-line-0") && expandedState.value.includes("A-line-11"), "same paste expanded its text").toBe(true);
+      expect(two.chips[0], `first of two=${JSON.stringify(two.chips)}`).toContain("~12 lines");
+      expect(two.chips[1], `second of two=${JSON.stringify(two.chips)}`).toContain("#2 ~12 lines");
+      expect(two.value, "placeholders unique in buffer").toContain("[Pasted #2 ~12 lines]");
+    });
+    await ctx.close();
+
+    const sid2 = await newSession("task4-send");
+    const ctx2 = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+    await ctx2.addInitScript(GATE_INIT);
+    const page2 = await openPage(ctx2, `/session/${sid2}`);
+    await page2.evaluate(`(() => { window.__gate.passthroughPrompt = true; return true; })()`);
+    await pasteInto(page2, linesA);
+    await page2.press("[data-oc-composer-input]", "Enter");
+    await waitFor(async () => {
+      const n = await page2.evaluate(`window.__gate.posts.filter((p) => p.url.endsWith("/prompt")).length`) as number;
+      return n >= 1;
+    }, { timeoutMs: 10000, intervalMs: 50, label: "collapsed paste prompt sent" });
+    await sleep(500);
+    const userMsg = await page2.evaluate(`(() => {
+      const el = document.querySelector('[data-oc-message-type="user"]');
+      if (!el) return null;
+      return {
+        text: el.textContent || "",
+        hasPreview: !!el.querySelector("[data-oc-message-preview]"),
+        toggle: el.querySelector("[data-oc-message-collapse-toggle]")?.textContent || "",
+        full: !!el.querySelector("[data-oc-message-full-text]"),
+      };
+    })()`) as { text: string; hasPreview: boolean; toggle: string; full: boolean } | null;
+    // Expand the sent message.
+    await page2.locator("[data-oc-message-collapse-toggle]").first().click();
+    const expandedMsg = await page2.evaluate(`(() => {
+      const el = document.querySelector('[data-oc-message-type="user"]');
+      return { toggle: el?.querySelector("[data-oc-message-collapse-toggle]")?.textContent || "", text: el?.textContent || "" };
+    })()`) as { toggle: string; text: string };
+    await page2.locator("[data-oc-message-collapse-toggle]").first().click();
+    // Send the same text expanded directly.
+    await page2.fill("[data-oc-composer-input]", linesA);
+    await page2.press("[data-oc-composer-input]", "Enter");
+    await waitFor(async () => {
+      const n = await page2.evaluate(`window.__gate.posts.filter((p) => p.url.endsWith("/prompt")).length`) as number;
+      return n >= 2;
+    }, { timeoutMs: 10000, intervalMs: 50, label: "expanded prompt sent" });
+    const promptBodies = await page2.evaluate(`window.__gate.posts.filter((p) => p.url.endsWith("/prompt")).map((p) => p.body)`) as string[];
+    // Slash command arguments from a collapsed paste must be expanded too.
+    await page2.fill("[data-oc-composer-input]", "/btw ");
+    await pasteInto(page2, linesB);
+    await page2.press("[data-oc-composer-input]", "Enter");
+    await waitFor(async () => {
+      const n = await page2.evaluate(`window.__gate.posts.filter((p) => p.url.endsWith("/generate")).length`) as number;
+      return n >= 1;
+    }, { timeoutMs: 8000, intervalMs: 50, label: "btw collapsed paste sent" });
+    const btwBody = await page2.evaluate(`window.__gate.posts.find((p) => p.url.endsWith("/generate")).body`) as string;
+    await page2.screenshot({ path: join(EVIDENCE, "task4-sent.png") }).catch(() => {});
+    await rep.check("task4: sent long user messages collapse with preview, payload bytes identical to expanded text, slash args expand", async () => {
+      expect(userMsg?.hasPreview, "long sent user message rendered collapsed preview").toBe(true);
+      expect(userMsg?.toggle, "Show more control shown").toBe("Show more");
+      expect(userMsg?.full, "full text present in DOM").toBe(true);
+      expect(userMsg?.text.includes("A-line-11"), "full text in DOM model").toBe(true);
+      expect(expandedMsg.toggle, "Show less after expanding").toBe("Show less");
+      expect(promptBodies.length, "two prompts sent").toBe(2);
+      expect(promptBodies[0], "collapsed paste expands to identical payload bytes as expanded text").toBe(promptBodies[1]);
+      expect(btwBody.includes("B-line-11"), `slash args expanded=${btwBody.slice(0, 200)}`).toBe(true);
+    });
+    await ctx2.close();
   }
 
   await browser.close();
