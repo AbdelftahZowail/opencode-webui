@@ -9,7 +9,7 @@
  * loading it keeps a quiet placeholder; a failed render falls back to plain
  * source so a malformed diagram cannot blank the transcript.
  */
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useFenceClosed } from "../../lib/markdown/fenceStream";
 import { registerCodeBlockRenderer } from "../../lib/markdown/codeBlockRenderers";
 import { FenceFallback } from "./BlockBoundary";
@@ -79,7 +79,7 @@ export const MermaidBlock = memo(function MermaidBlock({ source }: { source: str
 
   // Reuse the dangerouslySetInnerHTML container while the SVG string is
   // unchanged; a fresh object would rewrite innerHTML on every parent render.
-  const html = svg ? { __html: svg } : undefined;
+  const html = useMemo(() => (svg ? { __html: svg } : undefined), [svg]);
 
   // When a deferred diagram finishes (or a theme swap changes its size),
   // re-measure the row synchronously so any above-centre growth is compensated
