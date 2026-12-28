@@ -1091,6 +1091,90 @@ try {
       );
       await h!.ui.waitFor(`!document.querySelector('[role="dialog"]')`, { timeoutMs: 10_000 });
     });
+
+    // --- review item 3: update dot + machine badge target --------------------
+    await rep.check("More update dot appears for an available update; machine badge renders only when registered", async () => {
+      const { chromium } = await import("playwright-core");
+      const base = h!.ui.appUrl;
+      if (!base) throw new Error("app URL unavailable");
+      const machineSession = await h!.client.createSession({
+        title: "Review3 machine session",
+        location: { directory: dir },
+      });
+      const machineID = machineSession.id as string;
+      const browser = await chromium.launch({
+        headless: true,
+        args: ["--no-sandbox", "--disable-dev-shm-usage"],
+        ...(h!.browser.executablePath ? { executablePath: h!.browser.executablePath } : {}),
+      });
+      try {
+        const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+        let updateCheckCalled = false;
+        await context.route(/\/api\/webui\/update\/check$/, async (route) => {
+          updateCheckCalled = true;
+          await route.fulfill({
+            json: { current: "3.4.2", latest: "9.9.9", updateAvailable: true, channel: "published" },
+          });
+        });
+        await context.route(/\/api\/session(\?.*)?$/, async (route) => {
+          const response = await route.fetch();
+          const json = (await response.json()) as { data?: Record<string, unknown>[] };
+          if (Array.isArray(json.data)) {
+            for (const session of json.data) if (session.id === machineID) session.machine = "laptop-two";
+          }
+          await route.fulfill({ response, json });
+        });
+        const page = await context.newPage();
+        await page.goto(base);
+        await page.waitForSelector(`[data-oc-session-row][data-oc-session-id="${machineID}"]`, { timeout: 20_000 });
+        expect(await page.locator("[data-oc-footer-more] [data-oc-footer-update-dot]").count(), "update dot on More").toBe(1);
+        await page.locator("[data-oc-footer-more]").click();
+        await page.waitForSelector("[data-oc-more-update]", { timeout: 10_000 });
+        await page.keyboard.press("Escape");
+        expect(updateCheckCalled, "stubbed update check hit").toBe(true);
+
+        // Target not registered yet: the row suppresses the machine badge.
+        expect(
+          await page.locator(`[data-oc-session-row][data-oc-session-id="${machineID}"] [data-oc-test-machine-badge]`).count(),
+          "machine badge hidden before target registration",
+        ).toBe(0);
+
+        await h!.install(join(import.meta.dir, "fixtures/machine-badge-ext"));
+        await page.reload();
+        await page.waitForSelector(`[data-oc-session-row][data-oc-session-id="${machineID}"]`, { timeout: 20_000 });
+        await page.waitForSelector(
+          `[data-oc-session-row][data-oc-session-id="${machineID}"] [data-oc-test-machine-badge]`,
+          { timeout: 15_000 },
+        );
+        expect(
+          await page.locator(`[data-oc-session-row][data-oc-session-id="${machineID}"] [data-oc-test-machine-badge]`).innerText(),
+          "machine badge shows machineID",
+        ).toBe("laptop-two");
+        await context.close();
+
+        // No update: no dot and no update item in More.
+        const quietContext = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+        let quietCalled = false;
+        await quietContext.route(/\/api\/webui\/update\/check$/, async (route) => {
+          quietCalled = true;
+          await route.fulfill({
+            json: { current: "3.4.2", updateAvailable: false, channel: "published" },
+          });
+        });
+        const quietPage = await quietContext.newPage();
+        await quietPage.goto(base);
+        await quietPage.waitForSelector("[data-oc-footer-more]", { timeout: 20_000 });
+        for (let i = 0; i < 30 && !quietCalled; i++) await quietPage.waitForTimeout(100);
+        await quietPage.waitForTimeout(200);
+        expect(await quietPage.locator("[data-oc-footer-update-dot]").count(), "no dot when current").toBe(0);
+        await quietPage.locator("[data-oc-footer-more]").click();
+        await quietPage.waitForSelector('[role="menu"]', { timeout: 10_000 });
+        expect(await quietPage.locator("[data-oc-more-update]").count(), "no update menu item when current").toBe(0);
+        await quietContext.close();
+      } finally {
+        await browser.close();
+      }
+    });
   }
 } finally {
   await h?.stop();
