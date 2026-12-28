@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Archive, ClipboardPaste, ListTree, Paperclip, Pencil, Send, Square, Terminal, X } from "lucide-react";
 import { api } from "../api/client";
 import type { PromptFile, PtyInfo, ShellInfo } from "../api/client";
-import type { AgentInfo, CommandInfo, ModelInfo, SkillInfo, UserMessage } from "../api/types";
+import type { AgentInfo, CommandInfo, FileAttachment, ModelInfo, SkillInfo, UserMessage } from "../api/types";
 import {
   attachmentPromptFile,
   collectImageAttachments,
@@ -10,6 +10,8 @@ import {
   engineImageMimeFromName,
   fileToAttachment,
   isEngineImageFile,
+  isEngineImageMime,
+  normalizeImageMime,
   type PendingAttachment,
 } from "../lib/attachments";
 import {
@@ -502,26 +504,80 @@ export function Composer({
     setCaret(el.value.length);
   }, [sessionID]);
 
-  // /undo hands the reverted message's text back to the composer (TUI puts
-  // it into the prompt so it can be edited and re-sent).
-  const revertPrompt = useStore((s) => s.revertPrompt);
-  useEffect(() => {
-    if (revertPrompt) {
-      setText(revertPrompt);
-      consumeRevertPrompt();
-      // Land the caret at the END so an Edit/undo puts the text in the
-      // composer ready to continue typing, not with the cursor at offset 0.
-      setCaret(revertPrompt.length);
-      requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (!el) return;
-        // Only the focused pane's composer takes focus — a split view mounts
-        // one per pane and the global revertPrompt reaches all of them.
-        if (focusedPaneKey() === paneKey) el.focus();
-        placeCaretEnd(el);
+  /** Re-stage a restored message's files (edit / undo): images as removable
+   *  attachments, other files as picked-file mention chips. */
+  function restoreMessageFiles(files: FileAttachment[]) {
+    if (files.length === 0) return;
+    const restoredAtts: PendingAttachment[] = [];
+    const restoredPicked: { path: string; content?: string }[] = [];
+    for (const file of files) {
+      const mime =
+        engineImageMimeFromName(file.name) ??
+        (isEngineImageMime(file.mime) ? normalizeImageMime(file.mime) : undefined);
+      if (mime) {
+        let uri = "";
+        if (file.data) uri = `data:${mime};base64,${file.data}`;
+        else if (file.source?.type === "uri") uri = file.source.uri;
+        if (!uri) continue;
+        const name = file.name || "image";
+        restoredAtts.push({
+          id: `att_restored_${Date.now().toString(36)}_${restoredAtts.length}_${Math.random().toString(36).slice(2, 6)}`,
+          name,
+          mime,
+          uri,
+        });
+        continue;
+      }
+      let path = file.name ?? "";
+      if (!path && file.source?.type === "uri") {
+        const uri = file.source.uri;
+        if (uri.startsWith("file://")) {
+          try {
+            path = decodeURIComponent(new URL(uri).pathname);
+          } catch {
+            /* no display name either */
+          }
+        } else if (uri.startsWith("/")) {
+          path = uri;
+        }
+      }
+      if (path) restoredPicked.push({ path });
+    }
+    if (restoredAtts.length > 0) {
+      setAttachments((prev) => {
+        const have = new Set(prev.map((a) => `${a.name}|${a.uri}`));
+        return [...prev, ...restoredAtts.filter((a) => !have.has(`${a.name}|${a.uri}`))];
       });
     }
-  }, [revertPrompt]);
+    if (restoredPicked.length > 0) {
+      setPickedFiles((prev) => {
+        const have = new Set(prev.map((f) => f.path));
+        return [...prev, ...restoredPicked.filter((f) => !have.has(f.path))];
+      });
+    }
+  }
+
+  // /undo and message edit hand the reverted message's text and files back to
+  // the composer so they can be edited and re-sent.
+  const revertPrompt = useStore((s) => s.revertPrompt);
+  const revertFiles = useStore((s) => s.revertFiles);
+  useEffect(() => {
+    if (revertPrompt === null) return;
+    setText(revertPrompt);
+    restoreMessageFiles(revertFiles);
+    consumeRevertPrompt();
+    // Land the caret at the END so an Edit/undo puts the text in the
+    // composer ready to continue typing, not with the cursor at offset 0.
+    setCaret(revertPrompt.length);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      // Only the focused pane's composer takes focus — a split view mounts
+      // one per pane and the global revertPrompt reaches all of them.
+      if (focusedPaneKey() === paneKey) el.focus();
+      placeCaretEnd(el);
+    });
+  }, [revertPrompt, revertFiles]);
 
   // P6 stash: popping an entry hands its text to the composer (same one-shot
   // channel as /undo). The panel owns the list; the composer owns the buffer.
@@ -1372,11 +1428,14 @@ export function Composer({
         const fileBase = sessionLocation ?? draftWorkspace ?? undefined;
         const files: PromptFile[] = [];
         for (const picked of pickedFiles) {
-          if (!fileBase) continue;
+          if (!fileBase && !picked.path.startsWith("/")) continue;
           const token = `@${picked.path}`;
           const idx = outgoing.indexOf(token);
+          const fullPath = picked.path.startsWith("/")
+            ? picked.path
+            : `${(fileBase ?? "").replace(/\/+$/, "")}/${picked.path}`;
           files.push({
-            uri: `file://${encodeURI(`${fileBase.replace(/\/+$/, "")}/${picked.path}`)}`,
+            uri: `file://${encodeURI(fullPath)}`,
             name: picked.path,
             mention: idx !== -1 ? { start: idx, end: idx + token.length, text: token } : undefined,
           });
@@ -1625,6 +1684,33 @@ export function Composer({
                   <span className="self-center text-[11px] text-[color:var(--text-weaker)]">
                     image{attachments.length === 1 ? "" : "s"} attached
                   </span>
+                </div>
+              )}
+              {pickedFiles.length > 0 && (
+                <div
+                  data-oc-composer-picked
+                  className="mb-1.5 flex flex-wrap items-center gap-2 border-b border-[color:var(--border-weak-base)] pb-1.5"
+                >
+                  {pickedFiles.map((picked) => (
+                    <span
+                      key={picked.path}
+                      data-oc-composer-picked-item
+                      className="inline-flex max-w-full items-center gap-1 rounded-md border border-[color:var(--border-weak-base)] bg-[color:var(--surface-inset-base)] px-1.5 py-0.5 text-[11px] text-[color:var(--text-weak)]"
+                    >
+                      <Paperclip className="size-3 shrink-0" />
+                      <span className="min-w-0 truncate font-mono">@{picked.path}</span>
+                      <button
+                        type="button"
+                        title="Remove file"
+                        onClick={() =>
+                          setPickedFiles((prev) => prev.filter((p) => p.path !== picked.path))
+                        }
+                        className="flex cursor-pointer items-center justify-center rounded transition-colors hover:text-[color:var(--text-strong)]"
+                      >
+                        <X className="size-2.5" />
+                      </button>
+                    </span>
+                  ))}
                 </div>
               )}
               <FilePicker

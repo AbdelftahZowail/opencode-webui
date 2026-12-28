@@ -5,11 +5,15 @@
  *
  * Filter during development: COMPOSER_CHECK=task1 bun scripts/uitest/composer-check.ts
  */
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Reporter, expect, sleep, start, waitFor, type TestkitHandle } from "../testkit/harness";
 
 const EVIDENCE = "/tmp/opencode/evidence/composer/checks";
+const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
 mkdirSync(EVIDENCE, { recursive: true });
 const rep = new Reporter();
 const only = process.env.COMPOSER_CHECK ?? "";
@@ -396,6 +400,89 @@ try {
       expect(state.value, "placeholder inserted").toBe("[Pasted ~14 lines]");
       expect(state.value.includes("handoff-line-13"), "raw long paste not inserted").toBe(false);
       expect(state.chips, "paste chip shown").toBe(1);
+    });
+    await ctx.close();
+  }
+
+  // ---- Task 6: editing / undo restores message images and files ----
+  if (want("task6")) {
+    const sid = await newSession("task6");
+    writeFileSync(join(h.paths.cwd, "note.txt"), "NOTE_CONTENT\n");
+    const promptRes = await fetch(`${h.proxy.url}/api/session/${sid}/prompt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        text: "EDITABLE_MSG",
+        files: [
+          { uri: `data:image/png;base64,${PNG.toString("base64")}`, name: "pic.png" },
+          { uri: `file://${encodeURI(join(h.paths.cwd, "note.txt"))}`, name: "note.txt" },
+        ],
+      }),
+    });
+    if (!promptRes.ok) throw new Error(`task6 seed prompt failed: ${promptRes.status} ${await promptRes.text()}`);
+    await waitFor(async () => {
+      const msgs = await h!.client.messages(sid);
+      return msgs.some((m: any) => m.type === "user" && m.text === "EDITABLE_MSG");
+    }, { timeoutMs: 10000, intervalMs: 100, label: "seeded user message" });
+    const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+    await ctx.addInitScript(GATE_INIT);
+    const page = await openPage(ctx, `/session/${sid}`);
+    await page.evaluate(`(() => { window.__gate.passthroughPrompt = true; return true; })()`);
+    await waitFor(async () => (await page.locator('[data-oc-message-type="user"]').count()) > 0, {
+      timeoutMs: 10000, intervalMs: 100, label: "user message rendered",
+    });
+    const row = page.locator('[data-oc-message-type="user"]').first();
+    await row.hover();
+    await page.locator('button[title="Edit from here"]').first().click();
+    await waitFor(async () => {
+      const st = await page.evaluate(`(() => ({
+        value: document.querySelector("[data-oc-composer-input]").value,
+        img: !!document.querySelector('[data-oc-composer-attachments] img[alt="pic.png"]'),
+        removeImg: !!document.querySelector('[data-oc-composer-attachments] button[title="Remove attachment"]'),
+        picked: Array.from(document.querySelectorAll("[data-oc-composer-picked-item]")).map((e) => e.textContent || ""),
+      }))()`) as { value: string; img: boolean; removeImg: boolean; picked: string[] };
+      return st.img && st.picked.some((p) => p.includes("note.txt"));
+    }, { timeoutMs: 10000, intervalMs: 50, label: "edit restored files into composer" });
+    const restored = await page.evaluate(`(() => ({
+      value: document.querySelector("[data-oc-composer-input]").value,
+      img: !!document.querySelector('[data-oc-composer-attachments] img[alt="pic.png"]'),
+      removeImg: !!document.querySelector('[data-oc-composer-attachments] button[title="Remove attachment"]'),
+      picked: Array.from(document.querySelectorAll("[data-oc-composer-picked-item]")).map((e) => e.textContent || ""),
+    }))()`) as { value: string; img: boolean; removeImg: boolean; picked: string[] };
+    await page.fill("[data-oc-composer-input]", "EDITABLE_MSG EDITED");
+    await page.press("[data-oc-composer-input]", "Enter");
+    await waitFor(async () => {
+      const n = await page.evaluate(`window.__gate.posts.filter((p) => p.url.endsWith("/prompt")).length`) as number;
+      return n >= 1;
+    }, { timeoutMs: 12000, intervalMs: 50, label: "edited prompt sent" });
+    const editedBody = await page.evaluate(`window.__gate.posts.filter((p) => p.url.endsWith("/prompt")).map((p) => p.body)`);
+    const edited = JSON.parse((editedBody as string[])[0]!) as { text: string; files?: Array<{ uri: string; name?: string }> };
+    // /undo restores the last message's text and files again.
+    await page.fill("[data-oc-composer-input]", "/undo");
+    await page.locator('[data-slot="command-item"]', { hasText: "/undo" }).first().click();
+    await waitFor(async () => {
+      const st = await page.evaluate(`(() => ({
+        value: document.querySelector("[data-oc-composer-input]").value,
+        img: !!document.querySelector('[data-oc-composer-attachments] img[alt="pic.png"]'),
+        picked: Array.from(document.querySelectorAll("[data-oc-composer-picked-item]")).map((e) => e.textContent || ""),
+      }))()`) as { value: string; img: boolean; picked: string[] };
+      return st.value.includes("EDITABLE_MSG EDITED") && st.img && st.picked.some((p) => p.includes("note.txt"));
+    }, { timeoutMs: 12000, intervalMs: 50, label: "undo restored files into composer" });
+    const undone = await page.evaluate(`(() => ({
+      value: document.querySelector("[data-oc-composer-input]").value,
+      img: !!document.querySelector('[data-oc-composer-attachments] img[alt="pic.png"]'),
+      picked: Array.from(document.querySelectorAll("[data-oc-composer-picked-item]")).map((e) => e.textContent || ""),
+    }))()`) as { value: string; img: boolean; picked: string[] };
+    await page.screenshot({ path: join(EVIDENCE, "task6-edit-undo.png") }).catch(() => {});
+    await rep.check("task6: editing/undo restores image attachments and file chips and sends them", async () => {
+      expect(restored.value, "restored text").toBe("EDITABLE_MSG");
+      expect(restored.img && restored.removeImg, "image restored as removable attachment").toBe(true);
+      expect(restored.picked.some((p) => p.includes("note.txt")), "other file restored as chip").toBe(true);
+      expect(edited.text, "edited text sent").toBe("EDITABLE_MSG EDITED");
+      const files = edited.files ?? [];
+      expect(files.some((f) => f.name === "pic.png" && f.uri.startsWith("data:image/png;base64,")), "image sent with edit").toBe(true);
+      expect(files.some((f) => f.name === "note.txt" && f.uri.startsWith("file://")), "other file sent with edit").toBe(true);
+      expect(undone.img && undone.picked.some((p) => p.includes("note.txt")), "/undo restores image and file").toBe(true);
     });
     await ctx.close();
   }

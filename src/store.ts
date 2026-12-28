@@ -64,6 +64,7 @@ import { registerPoller, startScheduler } from "./lib/scheduler";
 import { getPrefs } from "./prefs";
 import type {
   AssistantMessage,
+  FileAttachment,
   InboxInfo,
   MessageInfo,
   ModelRef,
@@ -476,6 +477,8 @@ export interface State {
   uiSignals: UiSignals;
   /** Text restored by /undo — the composer consumes it once and clears it. */
   revertPrompt: string | null;
+  /** Files of the restored /undo (or edit) message — consumed with revertPrompt. */
+  revertFiles: FileAttachment[];
   runsPanelOpen: boolean;
   /**
    * Mobile navigation drawer: open while the sidebar drawer is visible on
@@ -537,7 +540,12 @@ export interface State {
   /** Incremented on each highlight navigation so re-clicks on the same message re-fire. */
   highlightTick: number;
   /** Pending edit — staged on click, committed only when the user sends. */
-  pendingEdit: { sessionID: string; messageID: string; originalText: string } | null;
+  pendingEdit: {
+    sessionID: string;
+    messageID: string;
+    originalText: string;
+    files: FileAttachment[];
+  } | null;
   /**
    * Revert (undo/edit) view cut per session: messageID = transcript is cut
    * AT that message (exclusive); null = known-cleared; absent = unknown —
@@ -704,6 +712,7 @@ const initialState: State = {
   shellPanelTick: 0,
   uiSignals: { models: 0, agents: 0, themes: 0, explorer: 0, runsDialog: 0, help: 0, variants: 0, mcp: 0, debug: 0, pair: 0, sessionList: 0, openPicker: 0 },
   revertPrompt: null,
+  revertFiles: [],
   runsPanelOpen: false,
   mobileSidebarOpen: false,
   runsSelection: null,
@@ -5193,7 +5202,9 @@ export function revealSubagentComposer() {
 /** Composer takes ownership of /undo's restored text. */
 export function consumeRevertPrompt(): string | null {
   const value = state.revertPrompt;
-  if (state.revertPrompt !== null) setState({ revertPrompt: null });
+  if (state.revertPrompt !== null || state.revertFiles.length > 0) {
+    setState({ revertPrompt: null, revertFiles: [] });
+  }
   return value;
 }
 
@@ -7454,7 +7465,9 @@ export async function undoSession(sessionID: string) {
     void loadMessages(sessionID, { after: nowTick() });
     debouncedRefreshSessions();
   }
-  setState({ revertPrompt: lastUser.text ?? null });
+  const files =
+    lastUser.type === "user" ? (lastUser as { files?: FileAttachment[] }).files ?? [] : [];
+  setState({ revertPrompt: lastUser.text ?? null, revertFiles: files });
 }
 
 /** TUI session.redo: revert forward to the next user message, or clear. */
@@ -7484,7 +7497,14 @@ export async function redoSession(sessionID: string) {
 
 export function startEditAtMessage(sessionID: string, messageID: string, text: string) {
   // Staged — not committed until the user actually sends. Accident-free: no history is truncated on click.
-  setState({ pendingEdit: { sessionID, messageID, originalText: text ?? "" }, revertPrompt: text ?? null });
+  const message = (state.messages[sessionID] ?? []).find((m) => m.id === messageID);
+  const files =
+    message && message.type === "user" ? (message as { files?: FileAttachment[] }).files ?? [] : [];
+  setState({
+    pendingEdit: { sessionID, messageID, originalText: text ?? "", files },
+    revertPrompt: text ?? null,
+    revertFiles: files,
+  });
 }
 
 export function clearPendingEdit() {
