@@ -478,6 +478,18 @@ function ScrollToEndOnUserSend({
 
 /** Matches MessageScrollerContent's `gap-6` (1.5rem). */
 const GAP = 24;
+
+/** Per-messages-array id→index map; rebuilt only when the array identity changes. */
+const messageIndexCache = new WeakMap<MessageInfo[], Map<string, number>>();
+function messageIndexMap(list: MessageInfo[]): Map<string, number> {
+  let map = messageIndexCache.get(list);
+  if (!map) {
+    map = new Map();
+    for (let i = 0; i < list.length; i++) map.set(list[i]!.id, i);
+    messageIndexCache.set(list, map);
+  }
+  return map;
+}
 /** Small transcripts mount every row; long or heavy ones stay windowed. */
 const FULL_MOUNT_ROWS = 80;
 const FULL_MOUNT_WEIGHT = 5000;
@@ -735,32 +747,34 @@ function TranscriptScroller({
   // Observe row sizes; remember realized heights and compensate when a row
   // above the viewport changes height. Only entries that actually resized are
   // measured, so this runs off the scroll path (ResizeObserver, pre-paint).
-  const syncHeights = useCallback(() => {
+  const syncHeights = useCallback((elements?: Iterable<Element>) => {
     const wrap = wrapperRef.current;
     if (!wrap) return;
-    const vp = wrap.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]');
     const content = wrap.querySelector<HTMLElement>("[data-oc-transcript]");
-    if (!vp || !content) return;
+    if (!content) return;
     const session = sessionRef.current;
     const wBucket = widthRef.current;
     const list = messagesRef.current;
-    const idToIndex = new Map<string, number>();
-    for (let i = 0; i < list.length; i++) idToIndex.set(list[i]!.id, i);
-    const liveById = new Map<string, LiveAssistant>();
-    for (const a of liveRef.current) liveById.set(a.id, a);
-    const vpRect = vp.getBoundingClientRect();
-    const centerY = vpRect.top + vpRect.height / 2;
-    const rows = content.querySelectorAll<HTMLElement>(":scope > [data-message-id]");
+    const idToIndex = messageIndexMap(list);
+    let liveById: Map<string, LiveAssistant> | null = null;
+    let targets: Set<Element> | null = null;
+    if (elements) {
+      targets = new Set();
+      for (const el of elements) targets.add(el);
+    }
+    const rows = content.querySelectorAll<HTMLElement>("[data-oc-transcript-rows] > [data-message-id]");
     interface Measured {
       id: string;
       idx: number | undefined;
       h: number;
       prevH: number;
       delta: number;
-      newTop: number;
+      rectTop: number;
+      rectBottom: number;
     }
     const items: Measured[] = [];
     for (const el of rows) {
+      if (targets && !targets.has(el)) continue;
       const id = el.getAttribute("data-message-id");
       if (!id) continue;
       const r = el.getBoundingClientRect();
@@ -771,33 +785,33 @@ function TranscriptScroller({
       if (idx !== undefined) {
         prevH = cached ?? modelRef.current?.heights[idx] ?? estimateMessageHeight(list[idx] as HeightMessage, wBucket);
       } else if (prevH === undefined) {
+        liveById ??= new Map(liveRef.current.map((a) => [a.id, a]));
         const live = liveById.get(id);
         if (live) prevH = estimateMessageHeight(liveAssistantMessage(live) as HeightMessage, wBucket);
       }
       if (prevH === undefined) continue;
-      items.push({ id, idx, h, prevH, delta: h - prevH, newTop: r.top });
+      items.push({ id, idx, h, prevH, delta: h - prevH, rectTop: r.top, rectBottom: r.bottom });
     }
     if (items.length === 0) return;
-    // Anchor to the row under the viewport centre (the reading position):
-    // height changes in rows above it must not move the visible content, while
-    // the anchor row's own growth changes only its bottom edge.
-    let anchorIndex = items.length;
+    // Anchor to the reading position: height changes in rows wholly above
+    // the viewport centre must not move the visible content. Only the rows
+    // passed in (newly mounted or resized) need measuring — unchanged rows
+    // keep their already-realized geometry.
+    const vp = wrap.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]');
+    if (!vp) return;
+    const vpRect = vp.getBoundingClientRect();
+    const centerY = vpRect.top + vpRect.height / 2;
     let runningDelta = 0;
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i]!;
-      const oldTop = it.newTop - runningDelta;
-      const oldBottom = oldTop + it.prevH;
-      if (anchorIndex === items.length && oldBottom > centerY) anchorIndex = i;
-      runningDelta += Math.abs(it.delta) > 0.25 ? it.delta : 0;
-    }
     let deltaAbove = 0;
     const measured: Array<{ idx: number; h: number }> = [];
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i]!;
+    for (const it of items) {
+      const oldTop = it.rectTop - runningDelta;
+      const oldBottom = oldTop + it.prevH;
       if (Math.abs(it.delta) > 0.25) {
-        if (i < anchorIndex) deltaAbove += it.delta;
+        if (oldBottom <= centerY) deltaAbove += it.delta;
         setRowHeight(session, wBucket, it.id, it.h);
         if (it.idx !== undefined) measured.push({ idx: it.idx, h: it.h });
+        runningDelta += it.delta;
       }
     }
     if (Math.abs(deltaAbove) > 0.5) {
@@ -894,12 +908,12 @@ function TranscriptScroller({
     if (ch > 0) viewportHRef.current = ch;
     padTopRef.current = parseFloat(getComputedStyle(content).paddingTop) || 0;
     if (!rowRORef.current && typeof ResizeObserver !== "undefined") {
-      rowRORef.current = new ResizeObserver(() => {
-        syncHeightsRef.current();
+      rowRORef.current = new ResizeObserver((entries) => {
+        syncHeightsRef.current(entries.map((e) => e.target));
       });
     }
     const ro = rowRORef.current;
-    const rows = Array.from(content.querySelectorAll<HTMLElement>(":scope > [data-message-id]"));
+    const rows = Array.from(content.querySelectorAll<HTMLElement>("[data-oc-transcript-rows] > [data-message-id]"));
     const current = new Set<Element>(rows);
     const added: Element[] = [];
     if (ro) {
@@ -917,7 +931,10 @@ function TranscriptScroller({
         }
       }
     }
-    if (added.length > 0) syncHeightsRef.current();
+    // Measure only the newly mounted rows (one on a window slide) so their
+    // remembered height and any above-centre compensation land before paint
+    // without re-measuring every mounted row.
+    if (added.length > 0) syncHeightsRef.current(added);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layoutDeps, total, live.length, width]);
 
@@ -1773,7 +1790,14 @@ const TranscriptList = React.memo(function TranscriptList({ sessionID, messages,
   children.push(...liveNodes);
   return (
     <MessageScrollerContent className="mx-auto w-full max-w-3xl px-3 py-4 sm:px-4 sm:py-6" data-oc-transcript>
-      {children}
+      {/* One stable direct child: the scroller library observes the content
+          element's direct childList and runs anchor/geometry work on every
+          mutation. Keeping all rows inside this wrapper means window slides
+          (row add/remove) happen below the observed node instead of firing
+          the library's MutationObserver on every slide. */}
+      <div data-oc-transcript-rows className="flex flex-col gap-6">
+        {children}
+      </div>
     </MessageScrollerContent>
   );
 }, areTranscriptsEqual);
