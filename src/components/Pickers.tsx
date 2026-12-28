@@ -475,9 +475,16 @@ export function ModelPicker({
         className={ITEM_CLASSES}
         onClick={() => pickModel(index)}
       >
-        <span className="min-w-0 truncate">
-          <span className="font-mono text-[color:var(--text-strong)]">{m.name}</span>
-          <span className="ml-2 font-mono text-[color:var(--text-weaker)]">{m.providerID}</span>
+        <span className="flex min-w-0 flex-col">
+          <span data-oc-model-name className="truncate font-mono text-[color:var(--text-strong)]">
+            {m.name}
+          </span>
+          <span
+            data-oc-model-provider
+            className="truncate text-[11px] text-[color:var(--text-weaker)]"
+          >
+            {m.providerID}
+          </span>
         </span>
         <span className="flex shrink-0 items-center gap-1.5">
           {isPinned && (

@@ -738,6 +738,44 @@ try {
     await ctx.close();
   }
 
+  // ---- Task 9: model picker shows provider below the model name ----
+  if (want("task9")) {
+    const sid = await newSession("task9");
+    const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+    await ctx.addInitScript(GATE_INIT);
+    const page = await openPage(ctx, `/session/${sid}`);
+    await page.locator('button[title="Switch model"]').first().click();
+    await page.waitForSelector("#menu-models [role='option']", { timeout: 8000 });
+    const row = (await page.evaluate(`(() => {
+      const option = document.querySelector("#menu-models [role='option']");
+      if (!option) return null;
+      const nameEl = option.querySelector("[data-oc-model-name]");
+      const provEl = option.querySelector("[data-oc-model-provider]");
+      if (!nameEl || !provEl) return { missing: true, text: option.textContent || "" };
+      const nr = nameEl.getBoundingClientRect();
+      const pr = provEl.getBoundingClientRect();
+      return {
+        text: option.textContent || "",
+        name: nameEl.textContent || "",
+        provider: provEl.textContent || "",
+        nameSize: parseFloat(getComputedStyle(nameEl).fontSize),
+        providerSize: parseFloat(getComputedStyle(provEl).fontSize),
+        providerBelow: pr.top >= nr.bottom - 1,
+        providerMuted: provEl.className.includes("text-weaker"),
+        missing: false,
+      };
+    })()`)) as any;
+    await page.screenshot({ path: join(EVIDENCE, "task9-model-picker.png") }).catch(() => {});
+    await rep.check("task9: model picker shows provider below the model name, small and muted", async () => {
+      expect(row?.missing, "model row has name and provider elements").toBe(false);
+      expect(row?.name?.length > 0 && row?.provider?.length > 0, `name/provider present=${row?.text}`).toBe(true);
+      expect(row.providerBelow, "provider is below the model name").toBe(true);
+      expect(row.providerSize < row.nameSize, `provider smaller (${row.providerSize} < ${row.nameSize})`).toBe(true);
+      expect(row.providerMuted, "provider uses muted text color").toBe(true);
+    });
+    await ctx.close();
+  }
+
   await browser.close();
   browser = null;
 } catch (err) {

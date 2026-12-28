@@ -39,8 +39,10 @@ about the shipped frontend and its streaming model.
   sessions are created WITH that model (`POST /session`); legacy unpinned
   sessions get pinned on first send (`ensureSessionModel`). A committed send
   records the model as last-used/recents, and the pickers expose the pin footer
-  + a Recent section (`Pickers.tsx`, `src/lib/modelMemory.ts`). The pickers read
-  the authoritative `GET /api/session/{id}` from the `sessionDetails` slice.
+  + a Recent section (`Pickers.tsx`, `src/lib/modelMemory.ts`); each model row
+  shows the model name with the provider small and muted underneath. The
+  pickers read the authoritative `GET /api/session/{id}` from the
+  `sessionDetails` slice.
 - **Esc** interrupts the active run site-wide in TWO steps
   (`requestInterrupt`): first press arms (yellow hint, self-reverts after
   2.5s), second press aborts. Esc yields to the focused composer and to
