@@ -64,7 +64,7 @@ export function RunsPanel({ sessionID, paneKey = "main" }: { sessionID: string; 
   // children — this session's siblings plus itself.
   const children = childSessionsOf(sessions, session?.parentID ?? sessionID);
   const isRunning = (id: string) => runningMap[id] || activeIDs.includes(id);
-  const subagents = [...children].sort((a, b) => Number(isRunning(b.id)) - Number(isRunning(a.id)));
+  const subagents = children;
   const selIdx = Math.max(0, subagents.findIndex((c) => c.id === selectedSubID));
 
   useEffect(() => {

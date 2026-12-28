@@ -219,12 +219,9 @@ export default function App() {
 
   function cycleChild(direction: 1 | -1) {
     if (!sessionID || !session?.parentID || overlayOpen()) return;
-    // TUI moveChild: cycle the parent's subagent children in id order —
-    // the same order the gate strip renders, so → walks the chips
+    // Same order as the gate strip renders, so → walks the chips
     // left-to-right and ← walks them back.
-    const siblings = childSessionsOf(sessions, session.parentID)
-      .slice()
-      .sort((a, b) => (a.id < b.id ? -1 : 1));
+    const siblings = childSessionsOf(sessions, session.parentID);
     if (siblings.length === 0) return;
     const idx = siblings.findIndex((x) => x.id === sessionID);
     const next = ((((idx === -1 ? 0 : idx) + direction) % siblings.length) + siblings.length) % siblings.length;

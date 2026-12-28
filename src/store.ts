@@ -1039,7 +1039,7 @@ async function doRefreshSessions() {
       if (now - lastLiveSignalAt(sid) < QUEUED_WATCHDOG_MS) continue;
       delete queued[sid];
     }
-    const sessions = [...res.data].sort((a, b) => b.time.updated - a.time.updated);
+    const sessions = [...res.data].sort((a, b) => a.time.created - b.time.created || a.id.localeCompare(b.id));
     // Compare-before-set: this sweep runs every 10-20s forever, and replacing
     // the sessions array (or the flags) unconditionally re-rendered the
     // Sidebar even when nothing changed — the visible "refresh every few
@@ -1095,7 +1095,7 @@ export async function loadMoreSessions() {
     const merged = new Map<string, SessionInfo>();
     for (const s of state.sessions) merged.set(s.id, s);
     for (const s of res.data) merged.set(s.id, s);
-    const sessions = [...merged.values()].sort((a, b) => b.time.updated - a.time.updated);
+    const sessions = [...merged.values()].sort((a, b) => a.time.created - b.time.created || a.id.localeCompare(b.id));
     setState({ sessions, sessionsCursor: res.cursor.next });
   } catch (err) {
     console.warn("loadMoreSessions failed:", err);
@@ -4745,11 +4745,11 @@ export function consumeRevertPrompt(): string | null {
   return value;
 }
 
-/** Child/subagent sessions of the given parent, newest first. */
+/** Child/subagent sessions of the given parent, oldest first (id breaks ties). */
 export function childSessionsOf(sessions: SessionInfo[], parentID: string): SessionInfo[] {
   return sessions
     .filter((s) => s.parentID === parentID)
-    .sort((a, b) => b.time.updated - a.time.updated);
+    .sort((a, b) => a.time.created - b.time.created || a.id.localeCompare(b.id));
 }
 
 /**
