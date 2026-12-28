@@ -151,8 +151,21 @@ try {
     await waitFor(async () => (await getCount("/api/command")) >= 1 && (await getCount("/api/model")) >= 1 && (await getCount("/api/agent")) >= 1, {
       timeoutMs: 10000, intervalMs: 50, label: "eager catalogs loaded",
     });
-    await sleep(300);
+    // Engine startup emits catalog/config events that legitimately refetch
+    // catalogs; let them settle so the throttle assertions below only measure
+    // refreshes triggered by the menu/focus/event steps of this check.
+    let lastTotal = (await page.evaluate(`window.__gate.gets.length`)) as number;
+    let quietSince = Date.now();
+    while (Date.now() - quietSince < 1000) {
+      await sleep(100);
+      const total = (await page.evaluate(`window.__gate.gets.length`)) as number;
+      if (total !== lastTotal) {
+        lastTotal = total;
+        quietSince = Date.now();
+      }
+    }
     const skillLoadedAtStart = await getCount("/api/skill");
+    await page.evaluate(`(() => { window.__gate.gets = []; return true; })()`);
     const commandBase = await getCount("/api/command");
     await page.fill("[data-oc-composer-input]", "/");
     await page.waitForSelector('[data-slot="command-item"]', { timeout: 8000 });

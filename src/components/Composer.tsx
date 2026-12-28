@@ -322,7 +322,6 @@ export function Composer({
   // line collapse on <sm. Shared hook so strips/activity/chip gate on the
   // same value. Desktop keeps everything visible.
   const inputFocused = useKeyboardOpen();
-  const commands = useCatalog(commandsCatalog, EMPTY_COMMANDS, { eager: true });
   const prefs = usePrefs();
   const softKeyboard = useMemo(() => isSoftKeyboardDevice(), []);
   const hardwareKeyboardRef = useRef(false);
@@ -639,8 +638,10 @@ export function Composer({
     !/^\S+\s+\S/.test(slashRegion) &&
     dismissedAt !== slashRegion;
   const slashQuery = slashRegion.slice(1);
-  // The skill catalog is ~638 KB: refreshed lazily when either menu opens,
-  // with cached rows shown immediately on subsequent opens.
+  // Cached rows show immediately; opening the slash menu refreshes commands
+  // (eager-loaded at mount) and the large skill catalog (lazy until needed),
+  // throttled to once per 5 s by the shared catalog cache.
+  const commands = useCatalog(commandsCatalog, EMPTY_COMMANDS, { eager: true, active: isSlash });
   const skills = useCatalog(skillsCatalog, EMPTY_SKILLS, { active: isSlash || skillsMenu });
 
   /**
