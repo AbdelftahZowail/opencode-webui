@@ -474,6 +474,16 @@ function serveEventStream(req: Request): Response {
   });
 }
 
+/**
+ * The upstream stream dropped: events may have been missed, so any in-flight
+ * part's cumulative offset is no longer provable. Forget the numbers and make
+ * the next delta for each such part unanchored (no streamOffset -> client safe
+ * mode) until a fresh `*.started` establishes offset 0 again.
+ */
+function markRecorderLanesUnknown(): void {
+  for (const buf of replayBuffers.values()) buf.offsets.clear();
+}
+
 /** Per-part stream identity for cumulative character offsets. */
 function streamLaneKey(evt: RecordedEvent): string | null {
   const d = evt.data as { assistantMessageID?: unknown; ordinal?: unknown; id?: unknown } | undefined;
@@ -654,7 +664,9 @@ async function startEventRecorder() {
             frameData.push(trimmed.slice("data:".length).trim());
           }
         }
+        markRecorderLanesUnknown();
       } catch (err) {
+        markRecorderLanesUnknown();
         console.warn("[webui] event recorder dropped, reconnecting:", err instanceof Error ? err.message : err);
         // The service may have restarted with a NEW url — re-resolve. Dropping
         // the memo is spawn-free: resolution runs discovery before it can reach

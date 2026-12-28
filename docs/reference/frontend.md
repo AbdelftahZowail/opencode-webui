@@ -84,7 +84,17 @@ lifecycle and keeps an ordered live projection:
     stream order (replay may overlap live or start in the middle); event
     `created` timestamps are engine-clock diagnostics, never used to decide
     containment — the snapshot's position is its character prefix length from
-    offset 0.
+    offset 0. What the engine actually exposes while a part runs (verified
+    against the engine): a stored message contains the running **text**
+    part's partial prefix, while streaming reasoning/tool-input text appears
+    in the stored message only when its `*.ended` arrives; `*.started` /
+    `*.ended` events are durable and carry `durable.seq`, but delta events
+    are ephemeral with no offset/sequence, and
+    `GET /api/experimental/session/{id}/log` only returns the head marker
+    (`log.synced`, no backlog/follow stream on this build). `*.ended` carries
+    the authoritative full text for text, reasoning and tool input. So a
+    recorder that joined a part late cannot prove where captured deltas sit
+    inside the stored prefix without content matching (forbidden).
   - **Exact offsets.** The recorder tracks each part's cumulative character
     length from its `*.started` event (text/reasoning keyed by assistant id +
     ordinal, tool input by assistant id + tool id) and annotates every delta
@@ -92,9 +102,12 @@ lifecycle and keeps an ordered live projection:
     text stream, on both the live SSE fan-out and
     `GET /api/webui/replay?sessionID=X` (`fetchReplay`, on session adopt +
     SSE reconnect). Offsets stay exact after older ring entries are dropped,
-    so a truncated replay still carries true positions. Only a recorder that
-    attached mid-part (no `started` seen) omits the offset; the client then
-    uses the conservative legacy fallback below.
+    so a truncated replay still carries true positions. A recorder that
+    attached mid-part (no `started` seen) omits `streamOffset`; when its
+    upstream subscription drops it forgets every in-flight part's offset
+    (missed deltas would make the old number wrong), so the next delta for
+    that part is unanchored too. Only a fresh `*.started` re-establishes
+    offset 0.
   - **Per-part lane rules** (never text-overlap guessing, which corrupted
     repeated characters like "hel"+"lo" or "1"+"1"):
     1. Skip a delta only when its event id was already applied, or when its
@@ -106,25 +119,31 @@ lifecycle and keeps an ordered live projection:
        appends immediately.
     3. A delta starting beyond the prefix end is a recognised **gap**: queue
        it as pending (never append across a hole, never treat it as duplicate
-       text) and immediately request a stored snapshot. The next snapshot
-       merges by prefix relation: a longer snapshot fills/extending prefix
-       (replace/extend), a shorter one is ignored, conflicting prefixes keep
-       a completed snapshot else the longer prefix (never concatenate).
-       Pending deltas are then drained by the same offset rules — contained
-       skipped, straddling suffix appended, still-beyond left pending and
-       refetched (throttled/bounded). This fills a truncated-ring or
-       reconnect gap without freezing new contiguous text.
+       text) and request a stored snapshot (one request in flight per
+       session, fetch newest page only, backoff from 500 ms toward 5 s while
+       nothing improves, not reset by new deltas). The next snapshot merges
+       by prefix relation: a longer snapshot fills/extends the prefix, a
+       shorter one is ignored, conflicting prefixes keep a completed snapshot
+       else the longer prefix (never concatenate). Pending deltas are then
+       drained by the same offset rules — contained skipped, straddling
+       suffix appended, still-beyond left pending. This fills a truncated-ring
+       or reconnect gap without freezing new contiguous text.
     4. Authoritative `*.ended` payloads replace the part text and freeze its
        lane; stray deltas cannot alter it.
-    5. The legacy/no-offset path (old recorder or synthetic events) skips a
-       delta only when its bytes match the current prefix at the legacy
-       cursor; any mismatch/new text appends rather than being dropped by a
-       raised snapshot seed.
-  - Per-part provenance (applied ids + prefix/cursor + pending gaps) is
+    5. A delta **without** `streamOffset` (old proxy, proxy restart, or a
+       recorder that joined mid-part) has no provable position and is never
+       appended or content-matched. Its lane enters **safe mode**: the client
+       ignores its deltas, keeps the existing exact prefix (never shrinks),
+       shows stored snapshots refreshed about once a second and the
+       authoritative `*.ended` full text. A recorder that joins late does not
+       guess a base offset; the engine gives no exact anchor mid-part, so no
+       offset is handed out until the next `*.started`.
+  - Per-part provenance (applied ids + pending gaps + safe-mode flag) is
     persisted with the reload snapshot and survives `seenEventIDs` clears on
     session switch/commit, so live text stays an exact prefix and equals the
     final text across random splits, replay overlap, reload, session switch,
-    two panes, reasoning/tool lanes and reconnect. `bun run check:swap`
+    two panes, reasoning/tool lanes, proxy restart/start mid-answer and old
+    no-offset proxies. `bun run check:swap`
     tracks whether the engine's durable per-session log can replace the
     recorder. Browsers never open their own engine `/api/event` passthrough:
     every tab attaches to the recorder's single engine subscription (N tabs →

@@ -280,9 +280,11 @@ export type LiveContentPart =
  * Per-part stream provenance for exact delta replay de-duplication.
  * `seen` holds recent delta event ids applied or proven contained;
  * `pending` holds offset-known deltas stranded after a gap until the next
- * stored snapshot fills it; `pos`/`seed` are the legacy no-offset cursor
- * (only used when the recorder provides no `streamOffset`); `ended` marks an
- * authoritative `.ended` payload.
+ * stored snapshot fills it; `safe` means the recorder never proved this
+ * part's position (it missed the part's `*.started` or an old proxy sent no
+ * `streamOffset`), so the client never appends its deltas and only follows
+ * stored snapshots plus the authoritative `.ended` payload; `ended` marks
+ * that authoritative payload.
  */
 export interface PendingStreamDelta {
   offset: number;
@@ -292,10 +294,9 @@ export interface PendingStreamDelta {
 
 export interface LiveStreamLane {
   seen: string[];
-  pos: number;
-  seed: number;
   ended?: boolean;
   pending?: PendingStreamDelta[];
+  safe?: boolean;
 }
 
 export interface LiveAssistant {
@@ -1593,8 +1594,8 @@ function cloneLane(lane: LiveStreamLane): LiveStreamLane {
 }
 
 /** A part seeded from a stored snapshot (history/localStorage/old format). */
-function laneFromSnapshot(text: string, ended = false): LiveStreamLane {
-  return { seen: [], pos: 0, seed: text.length, ...(ended ? { ended: true } : {}) };
+function laneFromSnapshot(_text: string, ended = false): LiveStreamLane {
+  return { seen: [], ...(ended ? { ended: true } : {}) };
 }
 
 function markLaneSeen(lane: LiveStreamLane, eventId: string | undefined): void {
@@ -1613,34 +1614,183 @@ function queuePendingDelta(lane: LiveStreamLane, offset: number, delta: string, 
   }
 }
 
-/** Retry a stored-snapshot fetch when an offset gap cannot be filled from
- *  live/replay events alone (throttled and bounded). */
-const liveSnapshotAt = new BoundedMap<string, number>(256, "liveSnapshotAt");
-const liveSnapshotRetries = new BoundedMap<string, number>(256, "liveSnapshotRetries");
-const liveSnapshotTimers = new Map<string, ReturnType<typeof setTimeout>>();
-function requestLiveSnapshot(sessionID: string, resetRetries = false): void {
-  if (!sessionID || isDraftSession(sessionID)) return;
-  if (resetRetries) liveSnapshotRetries.set(sessionID, 0);
-  const now = Date.now();
-  const last = liveSnapshotAt.get(sessionID) ?? 0;
-  const wait = Math.max(0, 80 - (now - last));
-  if (wait > 0) {
-    if (!liveSnapshotTimers.has(sessionID)) {
-      liveSnapshotTimers.set(
-        sessionID,
-        setTimeout(() => {
-          liveSnapshotTimers.delete(sessionID);
-          requestLiveSnapshot(sessionID);
-        }, wait),
-      );
+// ---- stored-snapshot scheduler ------------------------------------------
+//
+// A missing position (offset gap) or an unanchored part (safe mode) is
+// repaired from the engine's stored message snapshot. One request in flight
+// per session; the next may start only after the previous finished and its
+// backoff elapsed. Backoff starts at 500 ms for offset gaps / 1 s for safe
+// mode, grows to 5 s while a refresh does not improve the live text, and is
+// never reset by new deltas. Only the newest page is fetched (the current
+// assistant message lives at the tail), never a full history walk.
+
+type LiveSnapshotNeed = "gap" | "safe";
+
+interface SnapshotFocus {
+  assistantID: string;
+  key: string;
+  textLen: number;
+  pendingIds: string[];
+}
+
+interface LiveSnapshotState {
+  inFlight: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+  delayMs: number;
+  noImprove: number;
+  nextDueAt: number;
+}
+
+const liveSnapshotStates = new Map<string, LiveSnapshotState>();
+const LIVE_SNAPSHOT_GAP_MS = 500;
+const LIVE_SNAPSHOT_SAFE_MS = 1000;
+const LIVE_SNAPSHOT_MAX_MS = 5000;
+
+function laneTextFor(assistant: LiveAssistant, key: string): string {
+  if (key.startsWith("tool:")) return assistant.tools.get(key.slice("tool:".length))?.inputText ?? "";
+  const sep = key.indexOf(":");
+  if (sep < 0) return "";
+  const kind = key.slice(0, sep) as "text" | "reasoning";
+  const ordinal = Number(key.slice(sep + 1));
+  const part = assistant.content.find((p) => p.type === kind && p.ordinal === ordinal);
+  return part && part.type === kind ? part.text : "";
+}
+
+function sessionSnapshotNeeds(sessionID: string): { gap: boolean; safe: boolean } {
+  let gap = false;
+  let safe = false;
+  for (const assistant of state.live) {
+    if (assistant.sessionID !== sessionID) continue;
+    for (const lane of Object.values(assistant.streams ?? {})) {
+      if (lane.ended) continue;
+      if (lane.pending && lane.pending.length > 0) gap = true;
+      if (lane.safe) safe = true;
     }
+  }
+  return { gap, safe };
+}
+
+function snapshotFocus(sessionID: string): SnapshotFocus[] {
+  const out: SnapshotFocus[] = [];
+  for (const assistant of state.live) {
+    if (assistant.sessionID !== sessionID) continue;
+    for (const [key, lane] of Object.entries(assistant.streams ?? {})) {
+      if (lane.ended) continue;
+      if (!(lane.pending && lane.pending.length > 0) && !lane.safe) continue;
+      out.push({
+        assistantID: assistant.id,
+        key,
+        textLen: laneTextFor(assistant, key).length,
+        pendingIds: (lane.pending ?? []).map((p) => p.id),
+      });
+    }
+  }
+  return out;
+}
+
+function snapshotImproved(focus: SnapshotFocus[]): boolean {
+  for (const before of focus) {
+    const assistant = state.live.find((a) => a.id === before.assistantID);
+    if (!assistant) continue;
+    const lane = assistant.streams?.[before.key];
+    if (!lane) continue;
+    if (laneTextFor(assistant, before.key).length !== before.textLen) return true;
+    if (before.pendingIds.length > 0) {
+      const nowPending = new Set((lane.pending ?? []).map((p) => p.id));
+      if (before.pendingIds.some((id) => !nowPending.has(id))) return true;
+    }
+  }
+  return false;
+}
+
+function clearLiveSnapshotState(sessionID: string, expected?: LiveSnapshotState): void {
+  const st = liveSnapshotStates.get(sessionID);
+  if (!st || (expected && st !== expected)) return;
+  if (st.timer) clearTimeout(st.timer);
+  st.timer = null;
+  liveSnapshotStates.delete(sessionID);
+}
+
+async function fetchNewestStoredSnapshot(sessionID: string): Promise<void> {
+  try {
+    // Newest page only: the live assistant message is the newest row.
+    const res = await api.messages(sessionID, 200);
+    const page = [...(res.data as MessageInfo[])].reverse();
+    applyFetchedMessages(sessionID, page);
+  } catch (err) {
+    console.warn("live snapshot refresh failed:", err);
+  }
+}
+
+function pumpLiveSnapshot(sessionID: string): void {
+  const needs = sessionSnapshotNeeds(sessionID);
+  if (!needs.gap && !needs.safe) {
+    clearLiveSnapshotState(sessionID);
     return;
   }
-  const attempts = liveSnapshotRetries.get(sessionID) ?? 0;
-  if (attempts >= 20 && !resetRetries) return;
-  liveSnapshotRetries.set(sessionID, attempts + 1);
-  liveSnapshotAt.set(sessionID, now);
-  void loadMessages(sessionID, { after: nowTick() });
+  let st = liveSnapshotStates.get(sessionID);
+  if (!st) {
+    st = { inFlight: false, timer: null, delayMs: 0, noImprove: 0, nextDueAt: 0 };
+    liveSnapshotStates.set(sessionID, st);
+  }
+  const baseMs = needs.gap ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS;
+  if (st.delayMs <= 0) st.delayMs = baseMs;
+  if (st.inFlight || st.timer) return;
+  const now = Date.now();
+  const due = st.nextDueAt === 0 ? now : st.nextDueAt;
+  const wait = Math.max(0, due - now);
+  if (wait > 0) {
+    const state = st;
+    state.timer = setTimeout(() => {
+      state.timer = null;
+      pumpLiveSnapshot(sessionID);
+    }, wait);
+    return;
+  }
+  const state = st;
+  state.inFlight = true;
+  const focus = snapshotFocus(sessionID);
+  void fetchNewestStoredSnapshot(sessionID).finally(() => {
+    state.inFlight = false;
+    const after = sessionSnapshotNeeds(sessionID);
+    const remaining = after.gap || after.safe;
+    const baseAfter = after.gap ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS;
+    const improved = remaining ? snapshotImproved(focus) : false;
+    if (improved) {
+      state.noImprove = 0;
+      state.delayMs = baseAfter;
+    } else if (remaining) {
+      state.noImprove += 1;
+      state.delayMs =
+        state.noImprove <= 1
+          ? baseAfter
+          : Math.min(baseAfter * 2 ** Math.min(state.noImprove - 1, 6), LIVE_SNAPSHOT_MAX_MS);
+    }
+    state.nextDueAt = Date.now() + state.delayMs;
+    if (remaining) pumpLiveSnapshot(sessionID);
+    else clearLiveSnapshotState(sessionID, state);
+  });
+}
+
+/** Ask for a stored-snapshot refresh (single flight, throttled, backoff). */
+function requestLiveSnapshot(sessionID: string, need: LiveSnapshotNeed = "gap"): void {
+  if (!sessionID || isDraftSession(sessionID)) return;
+  // The need itself comes from the live lanes (pending gap or safe mode);
+  // `need` only hints which base interval applies when no state exists yet.
+  const existing = liveSnapshotStates.get(sessionID);
+  if (existing) {
+    if (need === "gap" && existing.delayMs > LIVE_SNAPSHOT_GAP_MS) existing.delayMs = LIVE_SNAPSHOT_GAP_MS;
+    pumpLiveSnapshot(sessionID);
+    return;
+  }
+  liveSnapshotStates.set(sessionID, {
+    inFlight: false,
+    timer: null,
+    delayMs: need === "gap" ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS,
+    noImprove: 0,
+    nextDueAt: 0,
+  });
+  pumpLiveSnapshot(sessionID);
 }
 
 /** Drain queued offset-known deltas against authoritative text. */
@@ -1681,8 +1831,6 @@ function drainPendingDeltas(
         } else {
           next += p.delta.slice(overlap);
           markLaneSeen(lane, p.id);
-          lane.pos = next.length;
-          lane.seed = 0;
         }
       } else {
         remaining.push(p);
@@ -1696,12 +1844,16 @@ function drainPendingDeltas(
 }
 
 /**
- * Apply one delta to a part's text using exact provenance. With a recorder
- * `streamOffset`, containment is decided by character position + byte match,
- * gaps queue until the next stored snapshot, and new contiguous deltas append
- * immediately. Without offsets (legacy/synthetic), only an exact match at
- * the legacy cursor is treated as contained; anything new appends, never
- * silently dropped by a raised seed length.
+ * Apply one delta to a part's text using exact provenance.
+ *
+ * Only a delta carrying a finite `streamOffset` may change the text: the
+ * position is compared by character offset and bytes, contained replays are
+ * skipped, straddling overlap appends only the new suffix, gaps queue as
+ * pending until a stored snapshot fills them. A delta WITHOUT `streamOffset`
+ * has no provable position (old proxy, or recorder missed the part start):
+ * it is never appended; the lane enters safe mode and waits for stored
+ * snapshots plus the authoritative `.ended` text. No content matching and
+ * no cursor guessing exist.
  */
 function applyLaneDeltaToText(
   text: string,
@@ -1709,17 +1861,17 @@ function applyLaneDeltaToText(
   delta: string,
   eventId: string | undefined,
   streamOffset: number | undefined,
-): { text: string; lane: LiveStreamLane; needSnapshot: boolean } {
+): { text: string; lane: LiveStreamLane; needSnapshot: LiveSnapshotNeed | null } {
   const lane = cloneLane(baseLane);
   const id = eventId ?? "";
   if (lane.ended) {
     markLaneSeen(lane, id);
-    return { text, lane, needSnapshot: false };
+    return { text, lane, needSnapshot: null };
   }
-  if (id && lane.seen.includes(id)) return { text, lane, needSnapshot: false };
+  if (id && lane.seen.includes(id)) return { text, lane, needSnapshot: null };
   if (!delta) {
     markLaneSeen(lane, id);
-    return { text, lane, needSnapshot: false };
+    return { text, lane, needSnapshot: null };
   }
   if (typeof streamOffset === "number" && Number.isFinite(streamOffset)) {
     const start = Math.max(0, Math.floor(streamOffset));
@@ -1728,55 +1880,30 @@ function applyLaneDeltaToText(
     if (end <= len) {
       if (text.slice(start, end) === delta) {
         markLaneSeen(lane, id);
-        lane.pos = len;
-        lane.seed = 0;
-        return { text, lane, needSnapshot: false };
+        return { text, lane, needSnapshot: null };
       }
       markLaneSeen(lane, id);
-      return { text, lane, needSnapshot: true };
+      return { text, lane, needSnapshot: "gap" };
     }
     if (start > len) {
       queuePendingDelta(lane, start, delta, id);
-      lane.pos = len;
-      lane.seed = 0;
-      return { text, lane, needSnapshot: true };
+      return { text, lane, needSnapshot: "gap" };
     }
     const overlap = len - start;
     if (overlap > 0 && text.slice(start) !== delta.slice(0, overlap)) {
       markLaneSeen(lane, id);
-      return { text, lane, needSnapshot: true };
+      return { text, lane, needSnapshot: "gap" };
     }
     const next = text + delta.slice(overlap);
     markLaneSeen(lane, id);
-    lane.pos = next.length;
-    lane.seed = 0;
     const drained = drainPendingDeltas(next, lane);
-    return { text: drained.text, lane: drained.lane, needSnapshot: drained.needSnapshot };
+    return { text: drained.text, lane: drained.lane, needSnapshot: drained.needSnapshot ? "gap" : null };
   }
-  // Legacy/no-offset path: compare bytes against the legacy cursor to prove
-  // containment; never skip an event just because a snapshot seed is longer.
-  let pos = Math.max(0, Math.min(lane.pos, text.length));
-  const compareLen = Math.min(delta.length, text.length - pos);
-  if (compareLen > 0 && text.slice(pos, pos + compareLen) === delta.slice(0, compareLen)) {
-    if (compareLen === delta.length) {
-      markLaneSeen(lane, id);
-      lane.pos = pos + delta.length;
-      lane.seed = Math.max(0, lane.seed - delta.length);
-      return { text, lane, needSnapshot: false };
-    }
-    const next = text + delta.slice(compareLen);
-    markLaneSeen(lane, id);
-    lane.pos = next.length;
-    lane.seed = 0;
-    const drained = drainPendingDeltas(next, lane);
-    return { text: drained.text, lane: drained.lane, needSnapshot: drained.needSnapshot };
-  }
-  const next = text + delta;
+  // No exact position: safe mode. Never append/guess; stored snapshots will
+  // advance the part and `.ended` supplies the authoritative full text.
+  lane.safe = true;
   markLaneSeen(lane, id);
-  lane.pos = next.length;
-  lane.seed = 0;
-  const drained = drainPendingDeltas(next, lane);
-  return { text: drained.text, lane: drained.lane, needSnapshot: drained.needSnapshot };
+  return { text, lane, needSnapshot: "safe" };
 }
 
 function persistLiveForSession(sessionID: string) {
@@ -1943,24 +2070,14 @@ function tryRestoreLiveFromStorage(sessionID: string): boolean {
             : [];
           streams[key] = {
             seen: seen.slice(-STREAM_SEEN_MAX),
-            pos: typeof v.pos === "number" && Number.isFinite(v.pos) && v.pos >= 0 ? v.pos : 0,
-            seed: typeof v.seed === "number" && Number.isFinite(v.seed) && v.seed >= 0 ? v.seed : 0,
             ...(v.ended === true ? { ended: true } : {}),
+            ...(v.safe === true && v.ended !== true ? { safe: true } : {}),
           };
         }
       }
-      if (rawStreams) {
-        for (const part of content) {
-          const key = livePartKey(part);
-          if (!Object.prototype.hasOwnProperty.call(rawStreams, key)) continue;
-          const existing = streams[key];
-          if (!existing) continue;
-          const text = part.type === "tool" ? part.tool.inputText : part.text;
-          streams[key] = { ...existing, pos: text.length, seed: 0 };
-        }
-      }
       // Old snapshots without tracking metadata: treat their text as a seeded
-      // prefix; replay deltas must byte-match it at the cursor to be skipped.
+      // prefix; exact-offset replay is merged by position, never by guessing.
+      // A no-offset lane enters safe mode on its first offset-less delta.
       for (const part of content) {
         const key = livePartKey(part);
         if (streams[key]) continue;
@@ -1995,6 +2112,12 @@ function tryRestoreLiveFromStorage(sessionID: string): boolean {
     if (restored.length === 0) return false;
     setState({ live: [...state.live, ...restored] });
     log("load", `restored ${restored.length} live assistant(s) for ${sessionID} from localStorage`);
+    for (const a of restored) {
+      if (Object.values(a.streams ?? {}).some((lane) => lane.safe && !lane.ended)) {
+        requestLiveSnapshot(sessionID, "safe");
+        break;
+      }
+    }
     return true;
   } catch {
     return false;
@@ -2093,31 +2216,38 @@ function mergePersistedText(
   currentText: string,
   currentLane: LiveStreamLane,
   ended: boolean,
-): { text: string; lane: LiveStreamLane; needSnapshot: boolean } {
+): { text: string; lane: LiveStreamLane; needSnapshot: LiveSnapshotNeed | null } {
   const lane = cloneLane(currentLane);
   if (lane.ended) {
     delete lane.pending;
-    return { text: currentText, lane, needSnapshot: false };
+    delete lane.safe;
+    return { text: currentText, lane, needSnapshot: null };
   }
   if (ended) lane.ended = true;
   let text: string;
+  let needSnapshot: LiveSnapshotNeed | null = null;
   if (currentText === persistedText || currentText.startsWith(persistedText)) {
     text = currentText;
   } else if (persistedText.startsWith(currentText)) {
     text = persistedText;
   } else {
     // Conflicting prefixes: a completed snapshot is authoritative; otherwise
-    // keep the longer exact prefix (never concatenate).
+    // keep the longer exact prefix (never concatenate) and ask for another
+    // stored snapshot in case the first one raced a stream reset.
     text = ended || persistedText.length >= currentText.length ? persistedText : currentText;
-    lane.pos = text.length;
-    lane.seed = 0;
+    if (!ended) needSnapshot = "gap";
   }
   if (ended) {
     delete lane.pending;
-    return { text, lane, needSnapshot: false };
+    delete lane.safe;
+    return { text, lane, needSnapshot: null };
   }
   const drained = drainPendingDeltas(text, lane);
-  return { text: drained.text, lane: drained.lane, needSnapshot: drained.needSnapshot };
+  return {
+    text: drained.text,
+    lane: drained.lane,
+    needSnapshot: drained.needSnapshot ? "gap" : needSnapshot,
+  };
 }
 
 function mergePersistedIntoLive(live: LiveAssistant, message: AssistantMessage): LiveAssistant {
@@ -2133,7 +2263,7 @@ function mergePersistedIntoLive(live: LiveAssistant, message: AssistantMessage):
     };
   }
 
-  let needSnapshot = false;
+  let needSnapshot: LiveSnapshotNeed | null = null;
   const mergePart = (
     persistedText: string,
     currentText: string,
@@ -2141,7 +2271,9 @@ function mergePersistedIntoLive(live: LiveAssistant, message: AssistantMessage):
     ended: boolean,
   ) => {
     const merged = mergePersistedText(persistedText, currentText, lane, ended);
-    needSnapshot ||= merged.needSnapshot;
+    if (merged.needSnapshot) {
+      needSnapshot = merged.needSnapshot === "gap" ? "gap" : (needSnapshot ?? "safe");
+    }
     return merged;
   };
   const liveStreams = live.streams ?? {};
@@ -2210,7 +2342,10 @@ function mergePersistedIntoLive(live: LiveAssistant, message: AssistantMessage):
     const lane = liveStreams[key];
     if (lane) streams[key] = cloneLane(lane);
   }
-  if (needSnapshot) requestLiveSnapshot(live.sessionID);
+  if (!needSnapshot && Object.values(streams).some((lane) => lane.safe && !lane.ended)) {
+    needSnapshot = "safe";
+  }
+  if (needSnapshot) requestLiveSnapshot(live.sessionID, needSnapshot);
   return withLiveContent(
     {
       ...live,
@@ -2643,7 +2778,7 @@ function appendLiveContentDelta(
     content,
     streams: { ...(assistant.streams ?? {}), [key]: applied.lane },
   });
-  if (applied.needSnapshot) requestLiveSnapshot(assistant.sessionID, streamOffset !== undefined);
+  if (applied.needSnapshot) requestLiveSnapshot(assistant.sessionID, applied.needSnapshot);
 }
 
 /** Authoritative `.ended` payload replaces the text and freezes further deltas. */
@@ -2659,11 +2794,8 @@ function endLiveContentPart(
   const base = assistant.streams?.[key];
   const lane: LiveStreamLane = {
     seen: base ? [...base.seen] : [],
-    pos: text.length,
-    seed: text.length,
     ended: true,
   };
-  delete lane.pending;
   const content = assistant.content.map((part) =>
     part.type === type && part.ordinal === ordinal ? { ...part, text } : part,
   );
@@ -2747,7 +2879,7 @@ function appendLiveToolDelta(
     { inputText: applied.text },
     { streams: { ...(assistant.streams ?? {}), [key]: applied.lane } },
   );
-  if (applied.needSnapshot) requestLiveSnapshot(assistant.sessionID, streamOffset !== undefined);
+  if (applied.needSnapshot) requestLiveSnapshot(assistant.sessionID, applied.needSnapshot);
 }
 
 /** Authoritative `tool.input.ended`: replace input text, parse, freeze lane. */
@@ -2760,11 +2892,8 @@ function endLiveToolInput(assistantID: string, toolID: string, text: string, par
   const base = assistant.streams?.[key];
   const lane: LiveStreamLane = {
     seen: base ? [...base.seen] : [],
-    pos: text.length,
-    seed: text.length,
     ended: true,
   };
-  delete lane.pending;
   patchLiveTool(
     assistantID,
     toolID,
@@ -2785,11 +2914,8 @@ function setLiveToolCalledInput(assistantID: string, toolID: string, input: unkn
   const base = assistant.streams?.[key];
   const lane: LiveStreamLane = {
     seen: base ? [...base.seen] : [],
-    pos: inputText.length,
-    seed: inputText.length,
     ended: true,
   };
-  delete lane.pending;
   patchLiveTool(
     assistantID,
     toolID,
