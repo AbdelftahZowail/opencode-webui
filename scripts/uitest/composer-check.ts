@@ -487,6 +487,72 @@ try {
     await ctx.close();
   }
 
+  // ---- Task 7: phone soft keyboard Enter inserts a newline, button sends ----
+  if (want("task7")) {
+    const sid = await newSession("task7");
+    const ctx = await browser.newContext({
+      viewport: { width: 390, height: 840 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    await ctx.addInitScript(GATE_INIT);
+    const page = await openPage(ctx, `/session/${sid}`);
+    const media = await page.evaluate(`(() => ({
+      coarse: matchMedia("(pointer: coarse)").matches,
+      fine: matchMedia("(pointer: fine)").matches,
+      anyFine: matchMedia("(any-pointer: fine)").matches,
+      hint: document.querySelector("[data-oc-composer-input]").getAttribute("enterkeyhint"),
+    }))()`) as { coarse: boolean; fine: boolean; anyFine: boolean; hint: string | null };
+    await page.fill("[data-oc-composer-input]", "LINE1");
+    await page.locator("[data-oc-composer-input]").focus();
+    await page.evaluate(`(() => {
+      const el = document.querySelector("[data-oc-composer-input]");
+      el.setSelectionRange(el.value.length, el.value.length);
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "", keyCode: 229, bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    await sleep(200);
+    const afterSoftEnter = await page.evaluate(`(() => ({
+      value: document.querySelector("[data-oc-composer-input]").value,
+      prompts: window.__gate.posts.filter((p) => p.url.endsWith("/prompt")).length,
+    }))()`) as { value: string; prompts: number };
+    await page.type("[data-oc-composer-input]", "LINE2");
+    await page.click("[data-oc-composer-send]");
+    await waitFor(async () => {
+      const n = await page.evaluate(`window.__gate.posts.filter((p) => p.url.endsWith("/prompt")).length`) as number;
+      return n >= 1;
+    }, { timeoutMs: 8000, intervalMs: 50, label: "phone send button posted prompt" });
+    const sentBodies = await page.evaluate(`window.__gate.posts.filter((p) => p.url.endsWith("/prompt")).map((p) => p.body)`) as string[];
+    const firstSent = JSON.parse(sentBodies[0]!) as { text: string };
+    // A hardware keyboard (real event.code) sends again on Enter.
+    await page.fill("[data-oc-composer-input]", "HARDWARE_SEND");
+    await page.locator("[data-oc-composer-input]").focus();
+    await page.evaluate(`(() => {
+      const el = document.querySelector("[data-oc-composer-input]");
+      el.setSelectionRange(el.value.length, el.value.length);
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    await waitFor(async () => {
+      const n = await page.evaluate(`window.__gate.posts.filter((p) => p.url.endsWith("/prompt")).length`) as number;
+      return n >= 2;
+    }, { timeoutMs: 8000, intervalMs: 50, label: "hardware Enter on phone sends" });
+    const secondSent = JSON.parse(
+      (await page.evaluate(`window.__gate.posts.filter((p) => p.url.endsWith("/prompt")).map((p) => p.body)`))[1]!,
+    ) as { text: string };
+    await page.screenshot({ path: join(EVIDENCE, "task7-phone.png") }).catch(() => {});
+    await rep.check("task7: phone soft Enter inserts newline, Enter keyhint set, send button sends, hardware Enter sends", async () => {
+      expect(media.coarse, "phone context matches coarse pointer").toBe(true);
+      expect(media.fine || media.anyFine, "phone context has no fine pointer").toBe(false);
+      expect(media.hint, "enterkeyhint").toBe("enter");
+      expect(afterSoftEnter.value, "soft Enter inserted newline").toBe("LINE1\n");
+      expect(afterSoftEnter.prompts, "soft Enter did not send").toBe(0);
+      expect(firstSent.text, "send button sent both lines").toBe("LINE1\nLINE2");
+      expect(secondSent.text, "hardware Enter sent").toBe("HARDWARE_SEND");
+    });
+    await ctx.close();
+  }
+
   await browser.close();
   browser = null;
 } catch (err) {

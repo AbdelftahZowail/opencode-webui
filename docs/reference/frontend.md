@@ -45,6 +45,11 @@ about the shipped frontend and its streaming model.
   (`requestInterrupt`): first press arms (yellow hint, self-reverts after
   2.5s), second press aborts. Esc yields to the focused composer and to
   open overlays.
+- **Phone keyboard**: on a coarse-pointer device without a fine pointer, Enter
+  inserts a newline (`enterkeyhint="enter"`) and the Send button submits; an
+  attached physical keyboard (real `event.code`) restores Enter-to-send, and
+  Ctrl/Cmd+Enter always sends/queues. Slash and `@` menus keep Enter for row
+  selection.
 - **Long pastes and sent messages**: pasted text at/over 8 lines or 800
   characters collapses to a `[Pasted ~N lines]` placeholder (unique `#N`
   suffix for subsequent blocks, chip preview of the first lines); pasting the

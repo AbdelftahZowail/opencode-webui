@@ -70,6 +70,7 @@ import { OPEN_SEARCH_EVENT } from "../lib/uiEvents";
 import { reloadEngineConfig } from "../lib/engineActions";
 import { openSettings } from "./settings/SettingsDialog";
 import { hasCoarsePointer } from "../lib/platform";
+import { isHardwareKeyEvent, isSoftKeyboardDevice } from "../lib/composerKeyboard";
 import { findHome } from "../lib/workspaces";
 import { contractHome, resolveDirectory } from "../lib/dirRecents";
 import {
@@ -311,6 +312,8 @@ export function Composer({
   const inputFocused = useKeyboardOpen();
   const commands = useCatalog(commandsCatalog, EMPTY_COMMANDS, { eager: true });
   const prefs = usePrefs();
+  const softKeyboard = useMemo(() => isSoftKeyboardDevice(), []);
+  const hardwareKeyboardRef = useRef(false);
   // The active-region string present when the menu was last dismissed; the
   // menu stays closed for exactly that region (upstream closes on select and
   // reopens on typing). Keyed on the caret-anchored region rather than the
@@ -1248,6 +1251,23 @@ export function Composer({
     return true;
   }
 
+  function insertNewlineAtCaret() {
+    const el = textareaRef.current;
+    const current = el ? el.value : text;
+    const start = el ? (el.selectionStart ?? current.length) : current.length;
+    const end = el ? (el.selectionEnd ?? start) : current.length;
+    const next = current.slice(0, start) + "\n" + current.slice(end);
+    const caretNext = start + 1;
+    setText(next);
+    setCaret(caretNext);
+    requestAnimationFrame(() => {
+      const t = textareaRef.current;
+      if (!t) return;
+      t.focus();
+      t.setSelectionRange(caretNext, caretNext);
+    });
+  }
+
   /**
    * The one paste executor: direct textarea paste and the paste-anywhere
    * handoff both route here (see lib/composerPaste.ts).
@@ -1727,6 +1747,7 @@ export function Composer({
                   <Textarea
                     id={`composer-input-${paneKey}`}
                     data-oc-composer-input
+                    enterKeyHint={softKeyboard ? "enter" : undefined}
                     ref={textareaRef}
                     value={text}
                     placeholder={placeholder}
@@ -1745,6 +1766,7 @@ export function Composer({
                       if (applyPasteRef.current?.(payload)) e.preventDefault();
                     }}
                     onKeyDown={(e) => {
+                      if (softKeyboard && isHardwareKeyEvent(e)) hardwareKeyboardRef.current = true;
                       if (isSlash) {
                         // While the slash menu is visible the TUI routes
                         // Enter/Tab/Esc to the autocomplete, never to submit.
@@ -1942,6 +1964,10 @@ export function Composer({
                       }
                       if (e.key === "Enter" && !e.shiftKey) {
                         e.preventDefault();
+                        if (softKeyboard && !hardwareKeyboardRef.current) {
+                          insertNewlineAtCaret();
+                          return;
+                        }
                         void submit();
                       }
                     }}
