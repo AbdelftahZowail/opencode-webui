@@ -23,6 +23,7 @@ import {
 import { connectEvents, reconnectEventsNow, sseByteAgeMs, sseStale, type V2Event } from "./api/events";
 import { fireHooks } from "./extensions/hooks";
 import { promptFilesToHistory } from "./lib/attachments";
+import { BoundedMap } from "./lib/boundedMap";
 import { clearDraft, loadDraft, saveDraft } from "./lib/drafts";
 import { log } from "./lib/log";
 import { VCS_DIFF_CONTEXT_LINES, type DiffSource } from "./lib/sessionDiff";
@@ -304,7 +305,10 @@ export interface LiveAssistant {
   finish?: string;
   cost?: number;
   error?: StructuredError;
+  /** Engine event timestamp (engine clock) for ordering against persisted messages. */
   started: number;
+  /** Client wall-clock ms when this projection was created (for local ghost-age checks). */
+  startedWall?: number;
   completed?: number;
 }
 
@@ -334,8 +338,10 @@ export interface PendingSend {
   inboxID?: string;
   /** steer = joins the active run at the next step; queue = after this turn. */
   delivery?: PromptDelivery;
-  /** Client epoch ms when the row was admitted — feeds delivered-detection. */
+  /** Client epoch ms when the row was admitted — UI ordering only. */
   admittedAt?: number;
+  /** Transcript message ids present when this send was admitted (same-clock delivery baseline). */
+  beforeMessageIDs?: string[];
 }
 
 /**
@@ -738,7 +744,7 @@ let stateBatchPending = false;
  * the reason just before the state update that clears `running`; the
  * transition watcher below consumes it (falling back to "idle").
  */
-const runEndReasons = new Map<string, string>();
+const runEndReasons = new BoundedMap<string, string>(256, "runEndReasons");
 
 /** Publish derived run.started / run.ended on `running` slice transitions. */
 function emitRunTransitions(prev: State, next: State) {
@@ -940,8 +946,8 @@ const ACTIVE_READD_SUPPRESS_MS = 30_000;
 const RUNNING_WATCHDOG_MS = 15_000;
 const QUEUED_WATCHDOG_MS = 45_000;
 
-const lastRunEnd = new Map<string, number>();
-const lastLiveSignal = new Map<string, number>();
+const lastRunEnd = new BoundedMap<string, number>(256, "lastRunEnd");
+const lastLiveSignal = new BoundedMap<string, number>(256, "lastLiveSignal");
 
 function noteRunEnd(sessionID: string) {
   if (sessionID) lastRunEnd.set(sessionID, Date.now());
@@ -1432,8 +1438,8 @@ export function retryMessages(sessionID: string): void {
 
 // ---- live message helpers ----------------------------------------------
 
-const messageRequests = new Map<string, number>();
-const loadRequests = new Map<string, number>();
+const messageRequests = new BoundedMap<string, number>(256, "messageRequests");
+const loadRequests = new BoundedMap<string, number>(256, "loadRequests");
 
 function beginMessageRequest(sessionID: string): number {
   const request = (messageRequests.get(sessionID) ?? 0) + 1;
@@ -1614,6 +1620,7 @@ function persistLiveForSession(sessionID: string) {
       agent: a.agent,
       model: a.model,
       started: a.started,
+      startedWall: a.startedWall,
       completed: a.completed,
       finish: a.finish,
       cost: a.cost,
@@ -1784,6 +1791,9 @@ function tryRestoreLiveFromStorage(sessionID: string): boolean {
         cost: entry.cost as number | undefined,
         error: entry.error as StructuredError | undefined,
         started: typeof entry.started === "number" ? (entry.started as number) : Date.now(),
+        ...(typeof entry.startedWall === "number" && Number.isFinite(entry.startedWall)
+          ? { startedWall: entry.startedWall as number }
+          : {}),
         completed: entry.completed as number | undefined,
       };
       restored.push(withLiveContent(base, content));
@@ -1867,6 +1877,7 @@ function liveAssistantFromPersisted(sessionID: string, message: AssistantMessage
     cost: message.cost,
     error: message.error,
     started: message.time.created,
+    startedWall: Date.now(),
     completed: message.time.completed,
   };
   return withLiveContent(assistant, content);
@@ -1923,6 +1934,7 @@ function mergePersistedIntoLive(live: LiveAssistant, message: AssistantMessage):
       ...persisted,
       id: live.id,
       started: live.started,
+      startedWall: live.startedWall ?? persisted.startedWall,
       sessionID: live.sessionID,
       streams: { ...(live.streams ?? {}), ...(persisted.streams ?? {}) },
     };
@@ -2161,7 +2173,7 @@ function applyFetchedMessages(
       own
         .filter((live) => {
           if (live.id === "pending") return false;
-          if (idle && !fetchedByID.has(live.id) && Date.now() - live.started > 30_000) return true;
+          if (idle && !fetchedByID.has(live.id) && Date.now() - (live.startedWall ?? live.started) > 30_000) return true;
           const persisted = fetchedByID.get(live.id);
           return persisted?.type === "assistant" && persisted.time.completed !== undefined;
         })
@@ -2208,7 +2220,7 @@ function applyFetchedMessages(
   const ghosts = new Set(
     idle
       ? own
-          .filter((live) => live.id !== "pending" && !fetchedByID.has(live.id) && Date.now() - live.started > 30_000)
+          .filter((live) => live.id !== "pending" && !fetchedByID.has(live.id) && Date.now() - (live.startedWall ?? live.started) > 30_000)
           .map((live) => live.id)
       : [],
   );
@@ -2273,7 +2285,12 @@ function applyBackfilledMessages(
   }
 }
 
-function ensureLiveAssistant(sessionID: string, id: string, started = Date.now()): LiveAssistant {
+function ensureLiveAssistant(
+  sessionID: string,
+  id: string,
+  started = Date.now(),
+  startedWall = Date.now(),
+): LiveAssistant {
   // Match session too: "pending" placeholders exist one PER session while two
   // panes stream simultaneously; real message ids are globally unique anyway.
   const existing = state.live.find((m) => m.sessionID === sessionID && m.id === id);
@@ -2294,6 +2311,7 @@ function ensureLiveAssistant(sessionID: string, id: string, started = Date.now()
         tools: new Map<string, LiveTool>(),
         streams: {},
         started,
+        startedWall,
       };
   setState({
     live: [...state.live, fresh],
@@ -2340,8 +2358,9 @@ function ensureLiveContentPart(
   assistantID: string,
   type: "text" | "reasoning",
   ordinal: number,
+  started?: number,
 ): LiveContentPart | undefined {
-  const assistant = ensureLiveAssistant(sessionID, assistantID);
+  const assistant = ensureLiveAssistant(sessionID, assistantID, started);
   const existing = assistant.content.find((part) => part.type === type && part.ordinal === ordinal);
   if (existing) return existing;
   const part: LiveContentPart = { type, ordinal, text: "" };
@@ -2414,8 +2433,14 @@ function endLiveContentPart(
   });
 }
 
-function ensureLiveTool(sessionID: string, assistantID: string, toolID: string, name?: string): LiveTool {
-  const assistant = ensureLiveAssistant(sessionID, assistantID);
+function ensureLiveTool(
+  sessionID: string,
+  assistantID: string,
+  toolID: string,
+  name?: string,
+  started?: number,
+): LiveTool {
+  const assistant = ensureLiveAssistant(sessionID, assistantID, started);
   const existing = assistant.tools.get(toolID);
   if (existing) return existing;
   const tool: LiveTool = {
@@ -2574,13 +2599,18 @@ export function liveToolPart(t: LiveTool): ToolPart {
  * id, re-key that session's placeholder to it so we never render a duplicated
  * "thinking…" block plus the real stream.
  */
-function adoptPendingAssistant(sessionID: string, id: string, patch: Pick<LiveAssistant, "agent" | "model">) {
+function adoptPendingAssistant(
+  sessionID: string,
+  id: string,
+  patch: Pick<LiveAssistant, "agent" | "model">,
+  started?: number,
+) {
   const pending = state.live.find(
     (m) =>
       m.sessionID === sessionID && m.id === "pending" && m.text === "" && m.reasoning === "" && m.tools.size === 0,
   );
   if (!pending) {
-    ensureLiveAssistant(sessionID, id);
+    ensureLiveAssistant(sessionID, id, started);
     patchLiveAssistant(id, patch);
     return;
   }
@@ -2612,7 +2642,7 @@ function adoptPendingAssistant(sessionID: string, id: string, patch: Pick<LiveAs
 
 // ---- authoritative session detail & model pinning -----------------------
 
-const detailRequests = new Map<string, number>();
+const detailRequests = new BoundedMap<string, number>(256, "detailRequests");
 
 const detailLoads = new Map<string, InflightRead>();
 
@@ -3166,7 +3196,12 @@ export function handleEvent(event: V2Event) {
 
     case "session.step.started":
       if (forLive(data.sessionID) && data.assistantMessageID) {
-        adoptPendingAssistant(data.sessionID, data.assistantMessageID, { agent: data.agent, model: data.model });
+        adoptPendingAssistant(
+          data.sessionID,
+          data.assistantMessageID,
+          { agent: data.agent, model: data.model },
+          event.created,
+        );
         ensureLiveAssistant(data.sessionID, data.assistantMessageID, event.created);
         hideUnfinishedHistory(data.sessionID, data.assistantMessageID);
         patchLiveAssistant(data.assistantMessageID, {
@@ -3230,19 +3265,19 @@ export function handleEvent(event: V2Event) {
     case "session.text.started":
       if (forLive(data.sessionID) && data.assistantMessageID) {
         promoteRunning(data.sessionID);
-        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0);
+        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0, event.created);
         if (state.queued[data.sessionID]) setState({ queued: { ...state.queued, [data.sessionID]: false } });
       }
       break;
     case "session.text.delta":
       if (forLive(data.sessionID) && data.assistantMessageID) {
-        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0);
+        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0, event.created);
         appendLiveContentDelta(data.assistantMessageID, "text", data.ordinal ?? 0, data.delta ?? "", event.id);
       }
       break;
     case "session.text.ended":
       if (forLive(data.sessionID) && data.assistantMessageID) {
-        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0);
+        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0, event.created);
         endLiveContentPart(data.assistantMessageID, "text", data.ordinal ?? 0, data.text ?? "");
       }
       break;
@@ -3250,18 +3285,18 @@ export function handleEvent(event: V2Event) {
     case "session.reasoning.started":
       if (forLive(data.sessionID) && data.assistantMessageID) {
         promoteRunning(data.sessionID);
-        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0);
+        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0, event.created);
       }
       break;
     case "session.reasoning.delta":
       if (forLive(data.sessionID) && data.assistantMessageID) {
-        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0);
+        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0, event.created);
         appendLiveContentDelta(data.assistantMessageID, "reasoning", data.ordinal ?? 0, data.delta ?? "", event.id);
       }
       break;
     case "session.reasoning.ended":
       if (forLive(data.sessionID) && data.assistantMessageID) {
-        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0);
+        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0, event.created);
         endLiveContentPart(data.assistantMessageID, "reasoning", data.ordinal ?? 0, data.text ?? "");
       }
       break;
@@ -3269,18 +3304,18 @@ export function handleEvent(event: V2Event) {
     case "session.tool.input.started":
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
         promoteRunning(data.sessionID);
-        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id, data.name);
+        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id, data.name, event.created);
       }
       break;
     case "session.tool.input.delta":
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
-        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
+        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id, undefined, event.created);
         appendLiveToolDelta(data.assistantMessageID, data.id, data.delta ?? "", event.id);
       }
       break;
     case "session.tool.input.ended":
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
-        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
+        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id, undefined, event.created);
         let parsed: unknown;
         try {
           parsed = JSON.parse(data.text ?? "");
@@ -3303,7 +3338,7 @@ export function handleEvent(event: V2Event) {
         },
       });
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
-        const tool = ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
+        const tool = ensureLiveTool(data.sessionID, data.assistantMessageID, data.id, undefined, event.created);
         const extraPatch: Partial<LiveTool> = {
           status: tool.status === "streaming" ? "running" : tool.status,
           executed: data.executed,
@@ -3327,7 +3362,7 @@ export function handleEvent(event: V2Event) {
       break;
     case "session.tool.progress":
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
-        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
+        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id, undefined, event.created);
         patchLiveTool(data.assistantMessageID, data.id, { metadata: data.metadata });
       }
       break;
@@ -3497,8 +3532,8 @@ export function handleEvent(event: V2Event) {
 // so replaying an overlap is a no-op and repeated characters cannot be
 // mistaken for duplicates.
 
-const lastReplayID = new Map<string, string>();
-const replayReads = new Map<string, CoalescedRead>();
+const lastReplayID = new BoundedMap<string, string>(256, "lastReplayID");
+const replayReads = new BoundedMap<string, CoalescedRead>(256, "replayReads");
 
 export function fetchReplay(sessionID: string, opts: { after?: number } = {}): Promise<void> {
   if (!sessionID || isDraftSession(sessionID)) return Promise.resolve();
@@ -3644,7 +3679,7 @@ async function sessionWaitLoop(sessionID: string) {
 // the recorder still owns catch-up — we only TRACK the head (cheap, on
 // adopt/reconnect) so swapping to cursor-based catch-up later is a channel
 // change, not a redesign.
-const logHeadSeq = new Map<string, number>();
+const logHeadSeq = new BoundedMap<string, number>(256, "logHeadSeq");
 
 function noteLogHead(sessionID: string) {
   if (!sessionID || isDraftSession(sessionID)) return;
@@ -4045,7 +4080,7 @@ async function pollOnce() {
 }
 
 /** Consecutive message-fetch failures per session (see pollOnce). */
-const pollFailures = new Map<string, { count: number }>();
+const pollFailures = new BoundedMap<string, { count: number }>(256, "pollFailures");
 
 /**
  * A session the engine no longer serves (deleted, or the service lost it):
@@ -5471,6 +5506,7 @@ async function admitWhileBusy(
     text,
     state: "sending",
     admittedAt: Date.now(),
+    beforeMessageIDs: [...beforeIDs],
     ...(delivery ? { delivery } : {}),
   });
   try {
@@ -5579,15 +5615,16 @@ export async function reconcileInbox(sessionID: string, history?: MessageInfo[])
     );
     for (const p of before) {
       if (p.inboxID && persistedUserIDs.has(p.inboxID)) deliveredByTranscript.add(p.key);
-      else if (!p.inboxID && p.admittedAt !== undefined) {
-        // A row that never got its id (hung POST): match by text against
-        // persisted user messages from around its admit time (60s skew).
+      else if (!p.inboxID) {
+        // A row that never got its id (hung POST): match by content against
+        // user messages NEW since admission (no client-vs-engine clock compare).
+        const baseline = new Set(p.beforeMessageIDs ?? []);
         const hit = history.some(
           (m) =>
             m.type === "user" &&
             !m.id.startsWith("msg_local_") &&
-            m.text === p.text &&
-            m.time.created >= p.admittedAt! - 60_000,
+            !baseline.has(m.id) &&
+            m.text === p.text,
         );
         if (hit) deliveredByTranscript.add(p.key);
       }
@@ -5968,7 +6005,7 @@ const unconfirmedSends: UnconfirmedSend[] = [];
 let verifyUnconfirmedInFlight = false;
 let verifyTimer: ReturnType<typeof setTimeout> | null = null;
 /** Last known inbox item ids per session (baseline for "new inbox item" matches). */
-const lastInboxIDs = new Map<string, Set<string>>();
+const lastInboxIDs = new BoundedMap<string, Set<string>>(256, "lastInboxIDs");
 
 interface SessionProbe {
   ok: boolean;
