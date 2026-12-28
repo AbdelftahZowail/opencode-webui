@@ -10,7 +10,7 @@
  * log, webhook payload, state file and stored engine message.
  */
 
-import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { Reporter, expect, start, type TestkitHandle } from "../testkit/harness";
@@ -593,6 +593,183 @@ try {
     );
     expect(timedOut).toContain("Timed out");
     expect(Date.now() - t0 < 15_000, "timeout resolves promptly").toBe(true);
+  });
+
+  await rep.check("lost updates: POST /request and webhook/test reload state after awaits", async () => {
+    const tmpRoot = `/tmp/opencode/ask-user-race-${process.pid}-${Date.now()}`;
+    mkdirSync(tmpRoot, { recursive: true, mode: 0o700 });
+    const savedEnv = {
+      XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+      WEBUI_ENGINE_URL: process.env.WEBUI_ENGINE_URL,
+      WEBUI_ENGINE_PASSWORD: process.env.WEBUI_ENGINE_PASSWORD,
+      WEBUI_SANDBOX: process.env.WEBUI_SANDBOX,
+    };
+    let slowTitleStarted!: () => void;
+    const slowTitlePromise = new Promise<void>((resolve) => {
+      slowTitleStarted = resolve;
+    });
+    let testWebhookStarted!: () => void;
+    const testWebhookPromise = new Promise<void>((resolve) => {
+      testWebhookStarted = resolve;
+    });
+    let requestWebhookStarted!: () => void;
+    const requestWebhookPromise = new Promise<void>((resolve) => {
+      requestWebhookStarted = resolve;
+    });
+    const fakeEngine = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === "/api/session/slow-title") {
+          slowTitleStarted();
+          await new Promise((r) => setTimeout(r, 800));
+          return Response.json({ data: { title: "Slow title" } });
+        }
+        if (u.pathname.startsWith("/api/session/")) {
+          return Response.json({ data: { title: "Fast title" } });
+        }
+        return Response.json({ data: {} });
+      },
+    });
+    const webhook = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const u = new URL(req.url);
+        const payload = (await req.json().catch(() => ({}))) as { title?: string };
+        if (u.pathname === "/hook" && payload.title === "Test notification") {
+          testWebhookStarted();
+          await new Promise((r) => setTimeout(r, 700));
+        } else if (u.pathname === "/slow-request" && payload.title === "Request D") {
+          requestWebhookStarted();
+          await new Promise((r) => setTimeout(r, 700));
+        }
+        return new Response("ok");
+      },
+    });
+    let disposeFn: (() => void) | undefined;
+    try {
+      process.env.XDG_STATE_HOME = tmpRoot;
+      process.env.WEBUI_ENGINE_URL = `http://127.0.0.1:${Number(fakeEngine.port)}`;
+      delete process.env.WEBUI_ENGINE_PASSWORD;
+      delete process.env.WEBUI_SANDBOX;
+      const imported = (await import(join(EXT_DIR, "server.ts"))) as {
+        default: {
+          routes: Array<{
+            method: string;
+            path: string;
+            handler: (req: Request, ctx: { url: URL }) => Response | Promise<Response>;
+          }>;
+          dispose?: () => void;
+        };
+      };
+      const server = imported.default;
+      disposeFn = server.dispose;
+      const stateFile = join(tmpRoot, "opencode-webui", "ask-user", "state.json");
+      const bridge = (): { url: string; token: string } =>
+        JSON.parse(readFileSync(join(tmpRoot, "opencode-webui", "ask-user", "bridge.json"), "utf8")) as {
+          url: string;
+          token: string;
+        };
+      const postBridge = async (path: string, body: unknown): Promise<Response> => {
+        const b = bridge();
+        return fetch(`${b.url}${path}`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${b.token}`, "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      };
+      const callRoute = async (method: string, path: string, body?: unknown): Promise<Response> => {
+        const route = server.routes.find((r) => r.method === method && r.path === path);
+        if (!route) throw new Error(`route ${method} ${path} not found`);
+        const url = new URL(`http://127.0.0.1/api/webui/ext/ask-user/${path}`);
+        const init: RequestInit = { method };
+        if (body !== undefined) {
+          init.headers = { "content-type": "application/json" };
+          init.body = JSON.stringify(body);
+        }
+        return route.handler(new Request(url, init), { url });
+      };
+      const readState = (): {
+        requests: Array<{ id: string; title: string; status: string; answer?: { summary?: string } }>;
+        webhook: { url?: string; last?: unknown };
+      } => JSON.parse(readFileSync(stateFile, "utf8"));
+
+      // 1. /request awaits sessionTitle() before touching state.
+      const reqA = await postBridge("/request", { sessionID: "fast-a", title: "Request A", kind: "info" });
+      expect(reqA.status).toBe(200);
+      const idA = ((await reqA.json()) as { id: string }).id;
+      const slowReqPromise = postBridge("/request", { sessionID: "slow-title", title: "Request B", kind: "info" });
+      await slowTitlePromise;
+      const answerA = await callRoute("POST", "answer", { id: idA, text: "answered during slow title" });
+      expect(answerA.status, `answer A during slow title HTTP ${answerA.status}`).toBe(200);
+      const slowRes = await slowReqPromise;
+      expect(slowRes.status).toBe(200);
+      const idB = ((await slowRes.json()) as { id: string }).id;
+      const listAfterSlow = await callRoute("GET", "requests");
+      const listJson = (await listAfterSlow.json()) as { data: { requests: Array<{ id: string; title: string }> } };
+      expect(listJson.data.requests.some((r) => r.id === idB && r.title === "Request B"), "slow request saved").toBe(true);
+      expect(listJson.data.requests.some((r) => r.id === idA), "answer to A was not erased by slow request").toBe(false);
+      const stateAfterSlow = readState();
+      const recA = stateAfterSlow.requests.find((r) => r.id === idA);
+      expect(recA?.status, "A remains answered after B saved").toBe("answered");
+      expect(recA?.answer?.summary ?? "", "A answer preserved").toContain("answered during slow title");
+      const bNow = bridge();
+      const statusA = await fetch(`${bNow.url}/status?id=${encodeURIComponent(idA)}&waitMs=1`, {
+        headers: { authorization: `Bearer ${bNow.token}` },
+      });
+      expect(((await statusA.json()) as { status?: string }).status, "bridge status sees A answered").toBe("answered");
+
+      // 2. webhook/test re-loads state after postWebhook() instead of saving old state.
+      const cfg = await callRoute("POST", "config", { webhookUrl: `http://127.0.0.1:${Number(webhook.port)}/hook` });
+      expect(cfg.status).toBe(200);
+      const testPromise = callRoute("POST", "webhook/test", {});
+      await testWebhookPromise;
+      const reqC = await postBridge("/request", { sessionID: "fast-c", title: "Request C", kind: "info" });
+      expect(reqC.status).toBe(200);
+      const idC = ((await reqC.json()) as { id: string }).id;
+      const testRes = await testPromise;
+      expect(testRes.status).toBe(200);
+      expect(((await testRes.json()) as { ok?: boolean }).ok).toBe(true);
+      const stateAfterTest = readState();
+      expect(stateAfterTest.requests.some((r) => r.id === idC), "request created during webhook/test survives").toBe(true);
+      expect((stateAfterTest.webhook.last as { ok?: boolean } | null)?.ok, "webhook/test result saved").toBe(true);
+
+      // 3. A request webhook finishing late must not overwrite a newer webhook URL.
+      const cfg2 = await callRoute("POST", "config", {
+        webhookUrl: `http://127.0.0.1:${Number(webhook.port)}/slow-request`,
+      });
+      expect(cfg2.status).toBe(200);
+      const reqD = await postBridge("/request", { sessionID: "fast-d", title: "Request D", kind: "info" });
+      expect(reqD.status).toBe(200);
+      const idD = ((await reqD.json()) as { id: string }).id;
+      await requestWebhookPromise;
+      const cfgNew = await callRoute("POST", "config", {
+        webhookUrl: `http://127.0.0.1:${Number(webhook.port)}/new`,
+      });
+      expect(cfgNew.status).toBe(200);
+      await new Promise((r) => setTimeout(r, 900));
+      const finalState = readState();
+      expect(finalState.requests.some((r) => r.id === idD), "request D retained").toBe(true);
+      expect(
+        finalState.webhook.url,
+        "late request webhook did not clobber the newer configured URL",
+      ).toBe(`http://127.0.0.1:${Number(webhook.port)}/new`);
+    } finally {
+      try {
+        disposeFn?.();
+      } catch {
+        /* already stopped */
+      }
+      fakeEngine.stop(true);
+      webhook.stop(true);
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 
   await rep.check("user_progress tool + settings webhook card", async () => {

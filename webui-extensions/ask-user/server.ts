@@ -353,10 +353,12 @@ async function sendRequestWebhook(rec: RequestRecord): Promise<void> {
   if (!url.ok || !url.url) return;
   const result = await postWebhook(url.url, webhookPayload(rec));
   const next = loadState();
-  next.webhook ??= {};
-  next.webhook.url = url.url;
-  next.webhook.last = result;
-  saveState(next);
+  // Only record the result if the configured URL did not change while the
+  // request was in flight (never resurrect or overwrite a newer setting).
+  if (next.webhook?.url === url.url) {
+    next.webhook.last = result;
+    saveState(next);
+  }
 }
 
 function publicRequest(r: RequestRecord): Record<string, unknown> {
@@ -584,19 +586,24 @@ async function handleBridge(req: Request, url: URL): Promise<Response> {
     const kind: Kind = kindRaw === "secret" || kindRaw === "action" ? kindRaw : "info";
     if (!sessionID || !title) return Response.json({ error: "sessionID and title required" }, { status: 400 });
     if (hasPasswordField(body.fields)) return Response.json({ error: PASSWORD_FIELD_ERROR }, { status: 400 });
-    const now = Date.now();
     const rawMinutes = typeof body.timeoutMinutes === "number" && Number.isFinite(body.timeoutMinutes) ? body.timeoutMinutes : DEFAULT_TIMEOUT_MIN;
     const timeoutMinutes = Math.min(1440, Math.max(0.005, rawMinutes));
+    const details = sanitizeString(body.details, 8000) || undefined;
+    const fields = kind === "info" ? parseFields(body.fields) : undefined;
+    // Resolve the title BEFORE loading state: never hold loaded state across an
+    // await, or answers/requests saved meanwhile would be overwritten.
+    const titleText = await sessionTitle(sessionID);
+    const now = Date.now();
     const state = loadState();
     cleanupState(state, now);
     const record: RequestRecord = {
       id: randomBytes(10).toString("hex"),
       sessionID,
-      sessionTitle: await sessionTitle(sessionID),
+      sessionTitle: titleText,
       kind,
       title,
-      details: sanitizeString(body.details, 8000) || undefined,
-      fields: kind === "info" ? parseFields(body.fields) : undefined,
+      details,
+      fields,
       urgent: body.urgent === true,
       wait: body.wait !== false,
       timeoutMinutes,
@@ -854,16 +861,27 @@ async function handleBrowser(req: Request, url: URL): Promise<Response> {
     const normalized = normalizeWebhookUrl(body?.webhookUrl ?? state.webhook?.url);
     if (!normalized.ok) return Response.json({ ok: false, error: normalized.error }, { status: 400 });
     if (!normalized.url) return Response.json({ ok: false, error: "Set a webhook URL first." }, { status: 400 });
+    const explicitUrl = body?.webhookUrl !== undefined;
     const result = await postWebhook(normalized.url, {
       title: "Test notification",
       kind: "test",
       sessionTitle: "ask-user webhook test",
       link: appBaseUrl(),
     });
-    state.webhook ??= {};
-    state.webhook.url = normalized.url;
-    state.webhook.last = result;
-    saveState(state);
+    // Re-load after the await so requests/answers/config changes made while the
+    // webhook was in flight are preserved.
+    const fresh = loadState();
+    fresh.webhook ??= {};
+    let changed = false;
+    if (explicitUrl) {
+      fresh.webhook.url = normalized.url;
+      changed = true;
+    }
+    if (fresh.webhook.url === normalized.url) {
+      fresh.webhook.last = result;
+      changed = true;
+    }
+    if (changed) saveState(fresh);
     return Response.json({ ok: result.ok, result });
   }
 
