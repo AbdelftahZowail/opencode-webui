@@ -65,6 +65,8 @@ interface Config {
 interface State {
   statuses: Record<string, StatusRecord>;
   config: Config;
+  /** Last time the engine-half plugin reached this proxy bridge. */
+  engineCallAt?: number;
 }
 
 const DEFAULT_CONFIG: Config = { enabled: true, intervalMinutes: 5 };
@@ -163,14 +165,26 @@ function normalizeConfig(raw: unknown): Config {
 
 function loadState(): State {
   try {
-    const parsed = JSON.parse(readFileSync(stateFile(), "utf8")) as { statuses?: unknown; config?: unknown };
+    const parsed = JSON.parse(readFileSync(stateFile(), "utf8")) as {
+      statuses?: unknown;
+      config?: unknown;
+      engineCallAt?: unknown;
+    };
     const statuses: Record<string, StatusRecord> = {};
     if (parsed.statuses && typeof parsed.statuses === "object") {
       for (const [id, rec] of Object.entries(parsed.statuses as Record<string, StatusRecord>)) {
         if (rec && typeof rec === "object" && typeof rec.sessionID === "string") statuses[id] = rec;
       }
     }
-    return { statuses, config: normalizeConfig(parsed.config) };
+    const engineCallAt =
+      typeof parsed.engineCallAt === "number" && Number.isFinite(parsed.engineCallAt)
+        ? parsed.engineCallAt
+        : undefined;
+    return {
+      statuses,
+      config: normalizeConfig(parsed.config),
+      ...(engineCallAt !== undefined ? { engineCallAt } : {}),
+    };
   } catch {
     return { statuses: {}, config: { ...DEFAULT_CONFIG } };
   }
@@ -178,6 +192,15 @@ function loadState(): State {
 
 function saveState(state: State): void {
   writeAtomic(stateFile(), JSON.stringify(state));
+}
+
+/** Record that the engine half reached the bridge (throttled to limit writes). */
+function markEngineCall(): void {
+  const state = loadState();
+  const now = Date.now();
+  if (state.engineCallAt !== undefined && now - state.engineCallAt < 60_000) return;
+  state.engineCallAt = now;
+  saveState(state);
 }
 
 function intervalMs(cfg: Config): number {
@@ -626,6 +649,7 @@ async function readJson(req: Request): Promise<Record<string, unknown> | null> {
 
 async function handleBridge(req: Request, url: URL): Promise<Response> {
   if (!tokenMatches(req)) return Response.json({ error: "forbidden" }, { status: 403 });
+  markEngineCall();
   const path = url.pathname.replace(/\/+$/, "") || "/";
   if (req.method === "POST" && path === "/update") {
     const body = await readJson(req);
@@ -756,7 +780,17 @@ async function handleBrowser(req: Request, url: URL): Promise<Response> {
       .filter((r) => r.milestones.length > 0 || r.longTask)
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .map(publicStatus);
-    return Response.json({ data: { statuses, config: state.config, now: Date.now() } });
+    return Response.json({
+      data: {
+        statuses,
+        config: state.config,
+        now: Date.now(),
+        engine: {
+          connected: state.engineCallAt !== undefined,
+          lastCallAt: state.engineCallAt ?? null,
+        },
+      },
+    });
   }
 
   if (req.method === "POST" && suffix === "config") {

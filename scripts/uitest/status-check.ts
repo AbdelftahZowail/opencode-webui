@@ -228,6 +228,49 @@ try {
     expect(polled.length, "browser starts no polling when proxy health is missing").toBe(0);
   });
 
+  await rep.check("settings shows agent tool connection (bridge calls) and how to add it", async () => {
+    const initial = await proxyJSON<{ data?: { engine?: { connected?: boolean; lastCallAt?: number | null } } }>(
+      "/api/webui/ext/status/statuses",
+    );
+    expect(initial.status).toBe(200);
+    expect(initial.json.data?.engine?.connected, "no bridge call yet").toBe(false);
+
+    await h!.ui.goto("/");
+    await h!.ui.clickText("Settings", { timeoutMs: 15_000 }).catch(async () => {
+      await h!.ui.evaluate(`document.querySelector('button[title="Settings"]')?.click()`);
+    });
+    await h!.ui.waitFor(`document.body.innerText.includes("Status agent tool")`, { timeoutMs: 15_000 });
+    await h!.ui.waitForSelector("[data-status-engine]", { timeoutMs: 10_000 });
+    await h!.ui.waitFor(
+      `document.querySelector("[data-status-engine]")?.getAttribute("data-status-engine-connected") === "false"`,
+      { timeoutMs: 10_000 },
+    );
+    const disconnected = await h!.ui.text("[data-status-engine]");
+    expect(disconnected, "shows not connected").toContain("Agent tool not connected");
+    expect(disconnected, "explains how to add the engine plugin").toContain("opencode.jsonc");
+    expect(disconnected).toContain("plugin");
+    expect(disconnected).toContain("restart");
+
+    const sidConn = await createSession("Status engine connection session");
+    const out = await statusUpdate(
+      { milestones: [{ title: "Connection probe", percent: 1, state: "in_progress" }] },
+      sidConn,
+    );
+    expect(out).toContain("Status updated");
+    await h!.ui.waitFor(
+      `document.querySelector("[data-status-engine]")?.getAttribute("data-status-engine-connected") === "true"`,
+      { timeoutMs: 10_000 },
+    );
+    const connected = await h!.ui.text("[data-status-engine]");
+    expect(connected, "shows connected after bridge call").toContain("Agent tool connected");
+    expect(connected).toContain("engine half has called");
+    const cfg = await proxyJSON<{ data?: { engine?: { connected?: boolean; lastCallAt?: number | null } } }>(
+      "/api/webui/ext/status/statuses",
+    );
+    expect(cfg.json.data?.engine?.connected).toBe(true);
+    expect((cfg.json.data?.engine?.lastCallAt ?? 0) > 0, "last bridge call timestamp recorded").toBe(true);
+  });
+
   await rep.check("milestone strip above composer, click expands all milestones (rendered evidence)", async () => {
     await h!.ui.goto(`/session/${encodeURIComponent(sid)}`);
     await h!.ui.waitForSelector("[data-oc-composer-input]", { timeoutMs: 30_000 });

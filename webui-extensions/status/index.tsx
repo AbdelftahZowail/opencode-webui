@@ -38,11 +38,17 @@ interface StatusMeta {
   updatedAt: number;
 }
 
-interface Snapshot {
-  statuses: StatusMeta[];
+interface EngineInfo {
+  connected: boolean;
+  lastCallAt: number | null;
 }
 
-let snapshot: Snapshot = { statuses: [] };
+interface Snapshot {
+  statuses: StatusMeta[];
+  engine: EngineInfo;
+}
+
+let snapshot: Snapshot = { statuses: [], engine: { connected: false, lastCallAt: null } };
 let lastRaw = "";
 const listeners = new Set<() => void>();
 
@@ -68,12 +74,21 @@ async function refreshStatuses(): Promise<void> {
   try {
     const res = await fetch("/api/webui/ext/status/statuses");
     if (!res.ok) return;
-    const body = (await res.json()) as { data?: { statuses?: StatusMeta[] } };
+    const body = (await res.json()) as {
+      data?: {
+        statuses?: StatusMeta[];
+        engine?: { connected?: boolean; lastCallAt?: number | null };
+      };
+    };
     const statuses = Array.isArray(body.data?.statuses) ? body.data!.statuses! : [];
-    const raw = JSON.stringify(statuses);
+    const engine: EngineInfo = {
+      connected: body.data?.engine?.connected === true,
+      lastCallAt: typeof body.data?.engine?.lastCallAt === "number" ? body.data.engine.lastCallAt : null,
+    };
+    const raw = JSON.stringify({ statuses, engine });
     if (raw !== lastRaw) {
       lastRaw = raw;
-      setSnapshot({ statuses });
+      setSnapshot({ statuses, engine });
     }
   } catch {
     /* proxy not up yet; next tick retries */
@@ -313,6 +328,31 @@ async function proxyHealth(id: string): Promise<boolean> {
   }
 }
 
+function StatusEngineSettings() {
+  const snap = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const engine = snap.engine;
+  return (
+    <div
+      data-status-engine
+      data-status-engine-connected={engine.connected ? "true" : "false"}
+      className="space-y-1 rounded-md border border-border bg-secondary/40 px-2.5 py-2 text-xs"
+    >
+      <div className="font-medium text-[var(--text-strong)]">
+        {engine.connected ? "Agent tool connected" : "Agent tool not connected"}
+      </div>
+      <div className="text-muted-foreground">
+        {engine.connected
+          ? "The engine half has called this extension's bridge."
+          : "The engine half has not called this extension's bridge yet."}
+      </div>
+      <div className="text-muted-foreground">
+        To add it, put this extension's <code>engine</code> folder in the <code>plugin</code> list of your OpenCode
+        config (<code>opencode.jsonc</code>) and restart OpenCode. The webui does not install or restart it for you.
+      </div>
+    </div>
+  );
+}
+
 export async function activate(ctx: {
   register: (entry: Record<string, unknown>) => void;
   poll: (opts: { name: string; minInterval: number; intervals?: Record<string, number>; whenHidden?: boolean; run: () => unknown }) => () => void;
@@ -333,6 +373,16 @@ export async function activate(ctx: {
     collection: "slot:composer.above",
     item: {
       render: ({ sessionID }: { sessionID?: string | null }) => <StatusStrip sessionID={sessionID} />,
+    },
+  });
+  ctx.register({
+    kind: "contribute",
+    id: "status",
+    collection: "settings",
+    item: {
+      title: "Status agent tool",
+      description: "Whether the status_update tool is connected, and how to add it",
+      render: () => <StatusEngineSettings />,
     },
   });
 
@@ -359,6 +409,6 @@ export async function activate(ctx: {
   });
   ctx.onDispose(() => {
     lastRaw = "";
-    setSnapshot({ statuses: [] });
+    setSnapshot({ statuses: [], engine: { connected: false, lastCallAt: null } });
   });
 }
