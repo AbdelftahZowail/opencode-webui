@@ -1364,23 +1364,28 @@ function areTranscriptsEqual(a: TranscriptProps, b: TranscriptProps): boolean {
 /**
  * One mounted row. Memoized on stable props (messages array + index) so a
  * window slide only renders the newly mounted row instead of every row.
+ * Persisted and live rows share this component type so a live assistant that
+ * settles into history reconciles in place (same key, DOM nodes preserved).
  */
 const TranscriptRow = React.memo(function TranscriptRow({
-  messages,
-  index,
+  message,
   sessionID,
   compact,
   isTail,
+  messages,
+  index,
 }: {
-  messages: MessageInfo[];
-  index: number;
+  message: MessageInfo;
   sessionID: string;
   compact: boolean;
   isTail: boolean;
+  messages?: MessageInfo[];
+  index?: number;
 }) {
-  const message = messages[index]!;
   const collected = useMemo(() => {
-    if (!isTail) return { responseText: undefined as string | undefined, turnTokens: undefined as TurnTokenStep[] | undefined };
+    if (!isTail || !messages || index === undefined) {
+      return { responseText: undefined as string | undefined, turnTokens: undefined as TurnTokenStep[] | undefined };
+    }
     const parts: string[] = [];
     const block: AssistantMessage[] = [];
     for (let j = index; j >= 0; j--) {
@@ -1442,6 +1447,7 @@ const TranscriptList = React.memo(function TranscriptList({ sessionID, messages,
       rows.push(
         <TranscriptRow
           key={message.id}
+          message={message}
           messages={messages}
           index={i}
           sessionID={sessionID}
@@ -1478,18 +1484,13 @@ const TranscriptList = React.memo(function TranscriptList({ sessionID, messages,
       const isTail = k === renderable.length - 1;
       const liveMessage = liveAssistantMessage(assistant);
       liveNodes.push(
-        <MessageScrollerItem
+        <TranscriptRow
           key={assistant.id}
-          messageId={assistant.id}
-          id={`msg-${assistant.id}`}
-        >
-          <MessageItem
-            message={liveMessage}
-            compact={compact}
-            sessionID={sessionID}
-            isTail={isTail}
-          />
-        </MessageScrollerItem>,
+          message={liveMessage}
+          sessionID={sessionID}
+          compact={compact}
+          isTail={isTail}
+        />,
       );
     }
     const hasParts = liveAssistants.some((a) => a.content.length > 0);
@@ -1505,42 +1506,43 @@ const TranscriptList = React.memo(function TranscriptList({ sessionID, messages,
     }
   }
 
+  const children: ReactNode[] = [];
+  if (messages.length === 0 && liveAssistants.length === 0 && !running) {
+    children.push(
+      <MessageScrollerItem key="empty-target">
+        <Target id="conversation.empty" sessionID={sessionID} />
+      </MessageScrollerItem>,
+      <Slot key="empty-slot" id="conversation.empty" sessionID={sessionID} />,
+    );
+  }
+  if (total > 0) {
+    if (start > 0) {
+      children.push(
+        <div
+          key="window-spacer-top"
+          aria-hidden
+          data-oc-window-spacer="top"
+          style={{ height: topSpacerHeight, marginBottom: -GAP, flexShrink: 0 }}
+        />,
+      );
+    }
+    children.push(...rows);
+    if (end < total) {
+      children.push(
+        <div
+          key="window-spacer-bottom"
+          aria-hidden
+          data-oc-window-spacer="bottom"
+          style={{ height: bottomSpacerHeight, flexShrink: 0 }}
+        />,
+      );
+    }
+  }
+  if (revertNode) children.push(revertNode);
+  children.push(...liveNodes);
   return (
     <MessageScrollerContent className="mx-auto w-full max-w-3xl px-3 py-4 sm:px-4 sm:py-6" data-oc-transcript>
-      {messages.length === 0 && liveAssistants.length === 0 && !running && (
-        <>
-          {/* The empty state IS the `conversation.empty` target's core default
-              (registered at the bottom of this file) — render it through the
-              Target so wraps/replaces apply, and once only. The Slot of the
-              same id below is the placement point for extensions that add
-              content alongside it. */}
-          <MessageScrollerItem>
-            <Target id="conversation.empty" sessionID={sessionID} />
-          </MessageScrollerItem>
-          <Slot id="conversation.empty" sessionID={sessionID} />
-        </>
-      )}
-      {total > 0 && (
-        <>
-          <div
-            aria-hidden
-            data-oc-window-spacer="top"
-            style={{ height: topSpacerHeight, marginBottom: -GAP, flexShrink: 0 }}
-          />
-          {rows}
-          <div
-            aria-hidden
-            data-oc-window-spacer="bottom"
-            style={{
-              height: bottomSpacerHeight,
-              marginTop: end === total ? -GAP : 0,
-              flexShrink: 0,
-            }}
-          />
-        </>
-      )}
-      {revertNode}
-      {liveNodes}
+      {children}
     </MessageScrollerContent>
   );
 }, areTranscriptsEqual);
