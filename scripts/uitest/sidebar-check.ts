@@ -27,6 +27,7 @@ try {
       chunkDelayMs: 35,
     },
     artifactsDir: EVIDENCE,
+    extensions: [join(import.meta.dir, "fixtures/sidebar-header-ext")],
   });
   rep.onFailure(() => {
     void h?.dumpArtifacts();
@@ -467,6 +468,10 @@ try {
         expect(await h!.ui.count(`[data-oc-more-item="${item}"]`), `more menu has ${item}`).toBe(1);
       }
       expect(await h!.ui.count("[data-oc-more-version]"), "version in More").toBe(1);
+      const morePageNames = await h!.ui.evaluate<string[]>(
+        `Array.from(document.querySelectorAll('[data-oc-more-item^="page-"]')).map((el) => el.textContent.trim())`,
+      );
+      expect(morePageNames.includes("Fixture page"), "fixture page listed in More").toBe(true);
       const geometry = await h!.ui.evaluate<{ menuBottom: number; triggerTop: number; side: string }>(
         `(() => {
           const menu = document.querySelector('[role="menu"]').getBoundingClientRect();
@@ -491,6 +496,130 @@ try {
       await h!.ui.click('[data-oc-more-item="stats"]');
       await h!.ui.waitFor(`location.pathname === '/stats'`, { timeoutMs: 10_000 });
       await h!.ui.goto("/");
+    });
+
+    // --- task 6: header buttons stay visible at narrow widths ----------------
+    await rep.check("narrow sidebar headers fit every button with and without extension actions", async () => {
+      const { chromium } = await import("playwright-core");
+      const base = h!.ui.appUrl;
+      if (!base) throw new Error("app URL unavailable");
+      const browser = await chromium.launch({
+        headless: true,
+        args: ["--no-sandbox", "--disable-dev-shm-usage"],
+        ...(h!.browser.executablePath ? { executablePath: h!.browser.executablePath } : {}),
+      });
+      const measure = async (page: import("playwright-core").Page) =>
+        page.evaluate(() => {
+          const aside = document.querySelector("[data-oc-sidebar]") as HTMLElement;
+          const ar = aside.getBoundingClientRect();
+          const items = Array.from(
+            document.querySelectorAll(
+              '[data-oc-sidebar-header] button, [data-oc-sidebar-header] a[data-oc-new-session], [data-oc-sidebar-header] [data-oc-ext-header]',
+            ),
+          ) as HTMLElement[];
+          const bad: Record<string, unknown>[] = [];
+          for (const el of items) {
+            const r = el.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const hit = document.elementFromPoint(cx, cy);
+            const visible =
+              r.width > 0 &&
+              r.height > 0 &&
+              r.left >= ar.left - 0.5 &&
+              r.right <= ar.right + 0.5 &&
+              r.top >= ar.top - 0.5 &&
+              r.bottom <= ar.bottom + 0.5 &&
+              r.left >= -0.5 &&
+              r.right <= window.innerWidth + 0.5 &&
+              r.top >= -0.5 &&
+              r.bottom <= window.innerHeight + 0.5;
+            const clickable = !!hit && (hit === el || el.contains(hit));
+            if (!visible || !clickable) {
+              bad.push({
+                label: el.getAttribute("title") || el.textContent?.trim() || el.tagName,
+                rect: [r.left, r.top, r.right, r.bottom],
+                aside: [ar.left, ar.top, ar.right, ar.bottom],
+                visible,
+                clickable,
+              });
+            }
+          }
+          return { count: items.length, bad };
+        });
+      const checkHeader = async (page: import("playwright-core").Page, label: string) => {
+        const withExt = await measure(page);
+        expect(withExt.count > 4, `${label}: header buttons found`).toBe(true);
+        expect(JSON.stringify(withExt.bad), `${label} with extension actions`).toBe("[]");
+        const extCount = await page.locator("[data-oc-ext-header]").count();
+        expect(extCount, `${label}: fixture extension buttons present`).toBe(2);
+        await page.locator('[data-oc-ext-header="A"]').click({ timeout: 2_000 });
+        if (extCount > 0) {
+          await page.evaluate(() => {
+            for (const el of Array.from(document.querySelectorAll("[data-oc-ext-header]"))) el.remove();
+          });
+          const withoutExt = await measure(page);
+          expect(JSON.stringify(withoutExt.bad), `${label} without extension actions`).toBe("[]");
+        }
+      };
+      try {
+        for (const target of [240, 260, 288]) {
+          const context = await browser.newContext({ viewport: { width: 1000, height: 900 } });
+          const page = await context.newPage();
+          await page.goto(base);
+          await page.waitForSelector("[data-oc-sidebar]", { timeout: 20_000 });
+          const sep = await page.locator('[role="separator"][aria-label="Resize sidebar"]').boundingBox();
+          if (!sep) throw new Error("resize handle missing");
+          await page.mouse.move(sep.x + sep.width / 2, sep.y + 120);
+          await page.mouse.down();
+          await page.mouse.move(target, sep.y + 120, { steps: 5 });
+          await page.mouse.up();
+          await page.waitForFunction(
+            (w) => { const el = document.querySelector("[data-oc-sidebar]"); return !!el && Math.abs(el.getBoundingClientRect().width - w) < 1.5; },
+            target,
+            { timeout: 5_000 },
+          );
+          await checkHeader(page, `sidebar ${target}px`);
+          await context.close();
+        }
+        // Collapsed 56px rail.
+        {
+          const context = await browser.newContext({ viewport: { width: 1000, height: 900 } });
+          const page = await context.newPage();
+          await page.goto(base);
+          await page.waitForSelector("[data-oc-sidebar]", { timeout: 20_000 });
+          await page.locator('[data-oc-sidebar] button[title="Collapse sidebar"]').click();
+          await page.waitForFunction(
+            () => { const el = document.querySelector("[data-oc-sidebar]"); return !!el && Math.abs(el.getBoundingClientRect().width - 56) < 1.5; },
+            undefined,
+            { timeout: 5_000 },
+          );
+          await checkHeader(page, "collapsed rail 56px");
+          await context.close();
+        }
+        // Phone drawer at 320 and 390 viewport widths.
+        for (const vw of [320, 390]) {
+          const context = await browser.newContext({ viewport: { width: vw, height: 800 } });
+          const page = await context.newPage();
+          await page.goto(base);
+          await page.waitForSelector('button[title="Open sessions"]', { timeout: 20_000 });
+          await page.locator('button[title="Open sessions"]').first().click();
+          await page.waitForFunction(
+            () => {
+              const aside = document.querySelector("[data-oc-sidebar]");
+              if (!aside) return false;
+              const r = aside.getBoundingClientRect();
+              return r.left >= 0 && r.width > 200;
+            },
+            undefined,
+            { timeout: 5_000 },
+          );
+          await checkHeader(page, `phone drawer ${vw}px`);
+          await context.close();
+        }
+      } finally {
+        await browser.close();
+      }
     });
   }
 } finally {

@@ -63,7 +63,7 @@ export function NewSessionMenu({
   }
 
   return (
-    <div className="flex min-w-0 items-center gap-0.5" data-oc-new-session-menu>
+    <div className="flex shrink-0 items-center gap-0.5" data-oc-new-session-menu>
       <Button asChild variant="default" size="sm">
         <a
           href={newSessionHref(workspace)}

@@ -192,28 +192,25 @@ export function Sidebar() {
         style={{ width: sidebarCollapsed ? SIDEBAR_COLLAPSED_WIDTH : sidebarWidth, maxWidth: "85vw" }}
       >
         <div
+          data-oc-sidebar-header
           className={`border-b border-border ${
             sidebarCollapsed
               ? "flex flex-col items-center gap-2 px-2 py-2.5"
-              : "flex items-center justify-between gap-2 px-3 py-2.5"
+              : "flex min-w-0 flex-col gap-2 px-3 py-2.5"
           }`}
         >
-          <div className="flex min-w-0 items-center gap-2">
-            <span
-              className={`size-1.5 shrink-0 rounded-full ${
-                connected ? "bg-[var(--surface-success-strong)]" : "bg-[var(--surface-warning-strong)]"
-              }`}
-            />
-            {sidebarCollapsed ? (
-              <span className="font-mono text-xs font-semibold text-foreground" title="OpenCode">
-                OC
-              </span>
-            ) : (
-              <span className="truncate text-sm font-semibold text-foreground">OpenCode</span>
-            )}
-          </div>
           {sidebarCollapsed ? (
             <>
+              <div className="flex min-w-0 items-center gap-1">
+                <span
+                  className={`size-1.5 shrink-0 rounded-full ${
+                    connected ? "bg-[var(--surface-success-strong)]" : "bg-[var(--surface-warning-strong)]"
+                  }`}
+                />
+                <span className="font-mono text-xs font-semibold text-foreground" title="OpenCode">
+                  OC
+                </span>
+              </div>
               <NewSessionMenu collapsed workspace={newSessionWorkspace} />
               <Button variant="ghost" size="icon" onClick={openSearch} title="Search sessions (Ctrl/Cmd+F)">
                 <Search />
@@ -227,22 +224,38 @@ export function Sidebar() {
               <Slot id="sidebar.header.actions" sessionID={current} />
             </>
           ) : (
-            <div className="flex min-w-0 items-center gap-1">
-              <Button variant="ghost" size="icon" onClick={openSearch} title="Search sessions (Ctrl/Cmd+F)">
-                <Search />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                onClick={openSessionList}
-                title="Session list — search, pin and switch"
-              >
-                <List />
-              </Button>
-              <Button variant="ghost" size="icon" onClick={toggleSidebar} title="Collapse sidebar">
-                <PanelLeftClose />
-              </Button>
-            </div>
+            <>
+              <div className="flex min-w-0 items-center justify-between gap-1">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className={`size-1.5 shrink-0 rounded-full ${
+                      connected ? "bg-[var(--surface-success-strong)]" : "bg-[var(--surface-warning-strong)]"
+                    }`}
+                  />
+                  <span className="truncate text-sm font-semibold text-foreground">OpenCode</span>
+                </div>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <Button variant="ghost" size="icon" onClick={openSearch} title="Search sessions (Ctrl/Cmd+F)">
+                    <Search />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={openSessionList}
+                    title="Session list — search, pin and switch"
+                  >
+                    <List />
+                  </Button>
+                  <Button variant="ghost" size="icon" onClick={toggleSidebar} title="Collapse sidebar">
+                    <PanelLeftClose />
+                  </Button>
+                </div>
+              </div>
+              <div className="flex min-w-0 flex-wrap items-center gap-1">
+                <NewSessionMenu workspace={newSessionWorkspace} />
+                <Slot id="sidebar.header.actions" sessionID={current} />
+              </div>
+            </>
           )}
         </div>
 
@@ -256,21 +269,6 @@ export function Sidebar() {
           </ScrollArea>
         ) : (
           <>
-            {layout === "sessions" ? (
-              <div className="pt-2">
-                <div className="px-3 pb-1">
-                  <NewSessionMenu workspace={newSessionWorkspace} />
-                </div>
-                <div className="flex min-w-0 items-center gap-1 px-3 pb-1">
-                  <Slot id="sidebar.header.actions" sessionID={current} />
-                </div>
-              </div>
-            ) : (
-              <div className="flex min-w-0 items-center gap-1 px-3 py-2">
-                <NewSessionMenu workspace={newSessionWorkspace} />
-                <Slot id="sidebar.header.actions" sessionID={current} />
-              </div>
-            )}
             <Target
               id="sidebar.sessionPins"
               pins={pins}
