@@ -28,6 +28,8 @@ export interface GitRunOptions {
   input?: string | Uint8Array;
   timeoutMs?: number;
   allowFail?: boolean;
+  /** Extra `-c key=value` config overrides placed before the subcommand. */
+  config?: Record<string, string>;
 }
 
 export interface GitRunResult {
@@ -35,6 +37,13 @@ export interface GitRunResult {
   stdout: Uint8Array;
   stderr: string;
 }
+
+const RAW_WORKTREE_CONFIG: Record<string, string> = {
+  "filter.lfs.clean": "cat",
+  "filter.lfs.smudge": "cat",
+  "filter.lfs.required": "false",
+  "filter.lfs.process": "",
+};
 
 const GIT_BASE_ENV: Record<string, string> = {
   GIT_TERMINAL_PROMPT: "0",
@@ -49,8 +58,10 @@ export async function gitRun(args: string[], opts: GitRunOptions = {}): Promise<
     if (v !== undefined) env[k] = v;
   }
   Object.assign(env, GIT_BASE_ENV, opts.env ?? {});
+  const configArgs: string[] = [];
+  for (const [k, v] of Object.entries(opts.config ?? {})) configArgs.push("-c", `${k}=${v}`);
   const proc = Bun.spawn(
-    ["git", "-c", "core.hooksPath=/dev/null", ...args],
+    ["git", "-c", "core.hooksPath=/dev/null", ...configArgs, ...args],
     {
       cwd: opts.cwd,
       env,
@@ -303,6 +314,25 @@ export function relativePosix(base: string, target: string): string {
   return t.slice(b.length + 1).split(/[\\/]/).join("/");
 }
 
+/** Pathspec exclusions for nested repositories, so they are sent as plain files (not gitlinks). */
+async function nestedRepoExclusions(repoRoot: string, signal?: AbortSignal): Promise<string[]> {
+  const ignored = await listIgnoredRoots(repoRoot);
+  const ignoredRels = ignored.map((i) => i.rel);
+  const nested = await findNestedRepoRoots(repoRoot, ignoredRels, signal);
+  const submodules = await listHeadSubmodulePaths(repoRoot);
+  return [...new Set([...nested, ...submodules])].sort();
+}
+
+async function addWorktreeFiles(repoRoot: string, env: Record<string, string>, signal?: AbortSignal): Promise<void> {
+  const excluded = await nestedRepoExclusions(repoRoot, signal);
+  if (excluded.length === 0) {
+    await gitRun(["add", "-A"], { cwd: repoRoot, env, timeoutMs: 120_000, config: RAW_WORKTREE_CONFIG });
+    return;
+  }
+  const args = ["add", "-A", "--", ".", ...excluded.map((rel) => `:(exclude,literal)${rel}`)];
+  await gitRun(args, { cwd: repoRoot, env, timeoutMs: 120_000, config: RAW_WORKTREE_CONFIG });
+}
+
 export interface GitSnapshot {
   sourceHead: string;
   sourceBranch: string | null;
@@ -317,6 +347,8 @@ export interface GitSnapshot {
   workModes: Record<string, number>;
   bundlePath: string;
   bundleBytes: number;
+  /** Untracked .env* paths left out when the link is unencrypted. */
+  excludedEnvPaths?: string[];
 }
 
 function moveEnv(tempObjects: string, sourceObjects: string): Record<string, string> {
@@ -331,10 +363,17 @@ function moveEnv(tempObjects: string, sourceObjects: string): Record<string, str
  * store, then create a bundle with everything the destination needs. The
  * source repo's index, HEAD, refs, stash, and object store stay untouched.
  */
+export interface BuildGitSnapshotOptions {
+  /** When false, untracked/modified .env* content is never committed to the snapshot. */
+  encrypted?: boolean;
+  signal?: AbortSignal;
+}
+
 export async function buildGitSnapshot(
   repoRoot: string,
   tempDir: string,
   destinationKnownShas: string[],
+  opts: BuildGitSnapshotOptions = {},
 ): Promise<GitSnapshot> {
   const sourceHead = await gitHead(repoRoot);
   if (!sourceHead) throw new Error("repository has no commits to move");
@@ -360,7 +399,35 @@ export async function buildGitSnapshot(
   const workIndex = join(tempDir, "work.index");
   const gitBaseEnv = { ...baseEnv, GIT_INDEX_FILE: workIndex };
   await gitRun(["read-tree", "HEAD"], { cwd: repoRoot, env: gitBaseEnv });
-  await gitRun(["add", "-A"], { cwd: repoRoot, env: gitBaseEnv, timeoutMs: 120_000 });
+  await addWorktreeFiles(repoRoot, gitBaseEnv, opts.signal);
+  // An unencrypted link must never carry untracked .env* working-tree content.
+  const excludedEnvPaths: string[] = [];
+  if (opts.encrypted === false) {
+    const headTreeEarly = await gitRun(["ls-tree", "-r", "-z", "HEAD"], { cwd: repoRoot });
+    const headPaths = new Set<string>();
+    for (const rec of text(headTreeEarly).split("\0")) {
+      if (!rec) continue;
+      const tab = rec.indexOf("\t");
+      if (tab >= 0) headPaths.add(rec.slice(tab + 1));
+    }
+    for (const idxPath of [stagedIndex, workIndex]) {
+      const envCfg = { ...baseEnv, GIT_INDEX_FILE: idxPath };
+      const listed = await gitRun(["ls-files", "-z"], { cwd: repoRoot, env: envCfg, allowFail: true });
+      const sensitive = text(listed)
+        .split("\0")
+        .filter((p) => p !== "" && basename(p).startsWith(".env"));
+      for (const rel of sensitive) {
+        if (headPaths.has(rel)) {
+          // Keep only the already-committed HEAD version (never a modified secret).
+          await gitRun(["reset", "-q", "HEAD", "--", rel], { cwd: repoRoot, env: envCfg, allowFail: true });
+        } else {
+          await gitRun(["update-index", "--force-remove", "--", rel], { cwd: repoRoot, env: envCfg, allowFail: true });
+          if (!excludedEnvPaths.includes(rel)) excludedEnvPaths.push(rel);
+        }
+      }
+    }
+    excludedEnvPaths.sort();
+  }
 
   // Submodules are reported as not moved: pin their gitlinks back to HEAD in
   // both snapshots so missing submodule contents are never referenced.
@@ -463,6 +530,7 @@ export async function buildGitSnapshot(
     workModes,
     bundlePath,
     bundleBytes,
+    ...(excludedEnvPaths.length > 0 ? { excludedEnvPaths } : {}),
   };
 }
 
@@ -500,6 +568,63 @@ async function listIgnoredRoots(repoRoot: string): Promise<Array<{ rel: string; 
   return out;
 }
 
+async function reportSkippedTree(
+  repoRoot: string,
+  rel: string,
+  opts: ExtraWalkOptions,
+  reason = "needs an encrypted link",
+): Promise<void> {
+  const rootAbs = resolve(repoRoot, rel);
+  if (!isInside(repoRoot, rootAbs) || rootAbs === repoRoot) {
+    await opts.onSkipped?.({ path: rel, reason: "path escapes repository" });
+    return;
+  }
+  let st;
+  try {
+    st = await lstat(rootAbs);
+  } catch {
+    await opts.onSkipped?.({ path: rel, reason: "unreadable entry" });
+    return;
+  }
+  let seen = 0;
+  const report = async (p: string): Promise<void> => {
+    await opts.onSkipped?.({ path: p, reason });
+    seen++;
+    if (seen % 128 === 0) await yieldEventLoop();
+  };
+  const visit = async (abs: string, curRel: string): Promise<void> => {
+    if (opts.signal?.aborted) throw new Error("aborted");
+    let list;
+    try {
+      list = await readdir(abs, { withFileTypes: true });
+    } catch {
+      await report(curRel);
+      return;
+    }
+    if (list.length === 0) {
+      await report(curRel);
+      return;
+    }
+    list.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of list) {
+      if (opts.signal?.aborted) throw new Error("aborted");
+      const childAbs = join(abs, ent.name);
+      const childRel = `${curRel}/${ent.name}`;
+      let childSt;
+      try {
+        childSt = await lstat(childAbs);
+      } catch {
+        await report(childRel);
+        continue;
+      }
+      if (childSt.isDirectory() && !childSt.isSymbolicLink()) await visit(childAbs, childRel);
+      else await report(childRel);
+    }
+  };
+  if (st.isDirectory() && !st.isSymbolicLink()) await visit(rootAbs, rel);
+  else await report(rel);
+}
+
 async function* walkExtraRoot(
   repoRoot: string,
   rel: string,
@@ -508,7 +633,7 @@ async function* walkExtraRoot(
   skipReason = "needs an encrypted link",
 ): AsyncGenerator<ArchiveEntry> {
   if (!encrypted) {
-    await opts.onSkipped?.({ path: rel, reason: skipReason });
+    await reportSkippedTree(repoRoot, rel, opts, skipReason);
     return;
   }
   const abs = resolve(repoRoot, rel);
@@ -628,6 +753,46 @@ async function listHeadSubmodulePaths(repoRoot: string): Promise<string[]> {
   return [...new Set(paths)];
 }
 
+async function* streamEmptyDirs(
+  repoRoot: string,
+  skipRoots: string[],
+  opts: ExtraWalkOptions,
+): AsyncGenerator<ArchiveEntry> {
+  const root = resolve(repoRoot);
+  const isSkipped = (rel: string): boolean =>
+    skipRoots.some((r) => rel === r || rel.startsWith(r + "/"));
+  const visit = async function* (dir: string, relDir: string): AsyncGenerator<ArchiveEntry> {
+    if (opts.signal?.aborted) throw new Error("aborted");
+    let list;
+    try {
+      list = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    list.sort((a, b) => a.name.localeCompare(b.name));
+    if (list.length === 0 && relDir !== "" && !isSkipped(relDir)) {
+      yield { abs: dir, name: relDir };
+      return;
+    }
+    for (const ent of list) {
+      if (relDir === "" && ent.name === ".git") continue;
+      const childRel = relDir === "" ? ent.name : `${relDir}/${ent.name}`;
+      if (isSkipped(childRel)) continue;
+      const abs = join(dir, ent.name);
+      let st;
+      try {
+        st = await lstat(abs);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      yield* visit(abs, childRel);
+      await yieldEventLoop();
+    }
+  };
+  yield* visit(root, "");
+}
+
 /**
  * Stream extras not represented as regular blobs in the working-tree snapshot:
  * every git-ignored entry (recursively, no size cap or skipped directories),
@@ -651,7 +816,7 @@ export async function* streamGitExtras(
     await yieldEventLoop();
   }
   if (!encrypted) {
-    // Nested repos/submodules also need an encrypted link; scan to report them.
+    // Nested repos/submodules also need an encrypted link; list their contents.
     const nested = await findNestedRepoRoots(root, ignoredRoots, opts.signal);
     const submodules = await listHeadSubmodulePaths(root);
     const roots = [...new Set([...nested, ...submodules])].filter((r) => !yieldedRoots.has(r));
@@ -660,8 +825,9 @@ export async function* streamGitExtras(
       if (underAny(rel, ignoredRoots) || underAny(rel, [...yieldedRoots])) continue;
       yieldedRoots.add(rel);
       await opts.onRoot?.(rel, submodules.includes(rel) ? "submodule" : "nested");
-      await opts.onSkipped?.({ path: rel, reason: "needs an encrypted link" });
+      await reportSkippedTree(root, rel, opts);
     }
+    yield* streamEmptyDirs(root, [...ignoredRoots, ...roots], opts);
     return;
   }
   const nested = await findNestedRepoRoots(root, ignoredRoots, opts.signal);
@@ -684,6 +850,7 @@ export async function* streamGitExtras(
     yield* walkExtraRoot(root, rel, encrypted, opts);
     await yieldEventLoop();
   }
+  yield* streamEmptyDirs(root, [...ignoredRoots, ...roots], opts);
 }
 
 function underAny(rel: string, roots: string[]): boolean {
@@ -752,7 +919,7 @@ export async function fingerprintCheckout(
         const workIndex = join(tempDir, "work.index");
         const workEnv = { ...baseEnv, GIT_INDEX_FILE: workIndex };
         await gitRun(["read-tree", "HEAD"], { cwd: root, env: workEnv });
-        await gitRun(["add", "-A"], { cwd: root, env: workEnv, timeoutMs: 120_000 });
+        await addWorktreeFiles(root, workEnv);
         workTree = trimText(await gitRun(["write-tree"], { cwd: root, env: workEnv }));
       }
     } finally {
@@ -859,9 +1026,10 @@ export async function writeDepartureRecordFile(
   known: { head: string; branch: string | null; stagedTree: string; workTree: string },
   ignoredSentPaths: AsyncIterable<string> | Iterable<string>,
   outPath: string,
-  opts: { signal?: AbortSignal; onBytes?: (n: number) => void } = {},
+  opts: { signal?: AbortSignal; onBytes?: (n: number) => void; excludePaths?: Iterable<string> } = {},
 ): Promise<DepartureFileResult> {
   const root = resolve(repoRoot);
+  const excluded = new Set(opts.excludePaths ?? []);
   const fp = await fingerprintCheckout(root, known);
   const fh = await open(outPath, "w", 0o600);
   const writeLine = async (obj: unknown): Promise<void> => {
@@ -890,6 +1058,7 @@ export async function writeDepartureRecordFile(
     const seen = new Set<string>();
     for (const rel of Object.keys(fp.modes).sort()) {
       if (opts.signal?.aborted) throw new Error("aborted");
+      if (excluded.has(rel)) continue;
       const abs = resolve(root, rel);
       if (!isInside(root, abs) || rel === ".git" || rel.startsWith(".git/")) continue;
       const rec = await sentRecordForPath(abs, rel, false, opts.signal);
@@ -959,10 +1128,11 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
       if (opts.signal?.aborted) throw new Error("aborted");
       const { bytesRead } = await fh.read(chunk, 0, chunk.length, null);
       if (bytesRead > 0) textBuf += decoder.decode(chunk.subarray(0, bytesRead), { stream: true });
+      let start = 0;
       let nl: number;
-      while ((nl = textBuf.indexOf("\n")) >= 0) {
-        const line = textBuf.slice(0, nl).trim();
-        textBuf = textBuf.slice(nl + 1);
+      while ((nl = textBuf.indexOf("\n", start)) >= 0) {
+        const line = textBuf.slice(start, nl).trim();
+        start = nl + 1;
         if (!line) continue;
         let obj: Record<string, unknown>;
         try {
@@ -977,6 +1147,7 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
           sentFiles.push(obj.rec as SentFileRecord);
         }
       }
+      if (start > 0) textBuf = textBuf.slice(start);
       if (bytesRead <= 0) break;
     }
     const tail = textBuf.trim();

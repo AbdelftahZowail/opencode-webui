@@ -485,6 +485,11 @@ function putNumericField(buf: Uint8Array, offset: number, width: number, value: 
   buf[offset] = 0x80 | high;
 }
 
+/** Build one 512-byte tar header (pure; used by the writer and header unit checks). */
+export function makeTarHeader(name: string, size: number, mode: number, type: string, linkname = "", mtime = 0): Uint8Array {
+  return makeHeader(name, size, mode, type, linkname, mtime);
+}
+
 function makeHeader(name: string, size: number, mode: number, type: string, linkname = "", mtime = 0): Uint8Array {
   const buf = new Uint8Array(512);
   const put = (offset: number, str: string, max: number): void => {
@@ -505,11 +510,16 @@ function makeHeader(name: string, size: number, mode: number, type: string, link
   put(157, linkname, 100);
   put(257, "ustar", 6);
   put(263, "00", 2);
+  finalizeHeaderChecksum(buf);
+  return buf;
+}
+
+function finalizeHeaderChecksum(buf: Uint8Array): void {
+  for (let i = 148; i < 156; i++) buf[i] = 0x20;
   let sum = 0;
   for (let i = 0; i < 512; i++) sum += buf[i]!;
   const chk = sum.toString(8).padStart(6, "0") + "\0 ";
-  put(148, chk, 8);
-  return buf;
+  buf.set(UTF8_ENCODER.encode(chk), 148);
 }
 
 function splitUstarName(name: string): { name: string; prefix: string } | null {
@@ -530,6 +540,53 @@ function splitUstarName(name: string): { name: string; prefix: string } | null {
     }
   }
   return null;
+}
+
+interface SparseExtent {
+  offset: number;
+  length: number;
+}
+
+const SPARSE_CHUNK = 1024 * 1024;
+const ZERO_CHUNK = Buffer.alloc(SPARSE_CHUNK);
+const SPARSE_HEADER_ENTRIES = 4;
+const SPARSE_EXT_ENTRIES = 21;
+
+/** Scan a sparse file for its non-zero 1 MB extents (keeps holes as holes). */
+async function scanSparseExtents(
+  fh: Awaited<ReturnType<typeof open>>,
+  fileSize: number,
+  signal?: AbortSignal,
+): Promise<SparseExtent[] | null> {
+  const buf = Buffer.allocUnsafe(SPARSE_CHUNK);
+  const extents: SparseExtent[] = [];
+  let pos = 0;
+  while (pos < fileSize) {
+    throwIfAborted(signal);
+    const want = Math.min(SPARSE_CHUNK, fileSize - pos);
+    let got = 0;
+    while (got < want) {
+      const { bytesRead } = await fh.read(buf, got, want - got, pos + got);
+      if (bytesRead <= 0) break;
+      got += bytesRead;
+    }
+    if (got === 0) return null;
+    const allZero = buf.subarray(0, got).equals(ZERO_CHUNK.subarray(0, got));
+    if (!allZero) {
+      const last = extents[extents.length - 1];
+      if (last && last.offset + last.length === pos) last.length += got;
+      else extents.push({ offset: pos, length: got });
+      if (extents.length > 50000) return null;
+    }
+    pos += got;
+    if (pos < fileSize) await yieldEventLoop();
+  }
+  return pos === fileSize ? extents : null;
+}
+
+function putSparseEntry(buf: Uint8Array, offset: number, extent: SparseExtent | undefined): void {
+  putNumericField(buf, offset, 12, extent?.offset ?? 0);
+  putNumericField(buf, offset + 12, 12, extent?.length ?? 0);
 }
 
 export interface WriteTarOptions {
@@ -586,6 +643,7 @@ export async function writeTarFile(
       let fileSize = 0;
       let openedMtime = 0;
       let openedCtime = 0;
+      let sparseEligible = false;
       if (type === "0") {
         try {
           fh = await open(entry.abs, "r");
@@ -607,6 +665,8 @@ export async function writeTarFile(
         mode = fst.mode & 0o7777;
         openedMtime = fst.mtimeMs;
         openedCtime = fst.ctimeMs;
+        sparseEligible =
+          fileSize >= 64 * 1024 && typeof fst.blocks === "number" && fst.blocks * 512 < fileSize;
       }
       try {
         const split = splitUstarName(name);
@@ -639,26 +699,65 @@ export async function writeTarFile(
           if (pref.byteLength > 155) throw new Error("tar prefix exceeds 155 bytes");
           hdr.set(pref, 345);
         }
-        await write(hdr);
-        if (type === "0") {
-          const buf = new Uint8Array(1024 * 1024);
-          let remaining = fileSize;
-          while (remaining > 0) {
-            throwIfAborted(opts.signal);
-            const { bytesRead } = await fh!.read(buf, 0, Math.min(buf.length, remaining), null);
-            if (bytesRead <= 0) {
-              throw new Error(
-                `source file truncated while archiving: ${entry.name} (expected ${fileSize} bytes, read ${fileSize - remaining})`,
-              );
-            }
-            await write(buf.subarray(0, bytesRead));
-            remaining -= bytesRead;
-            await yieldEventLoop();
+        let sparseExtents: SparseExtent[] | null = null;
+        let sparseStoredSize = 0;
+        if (type === "0" && sparseEligible) {
+          sparseExtents = await scanSparseExtents(fh!, fileSize, opts.signal);
+          if (sparseExtents) {
+            sparseStoredSize = sparseExtents.reduce((sum, e) => sum + e.length, 0);
+            if (sparseStoredSize >= fileSize) sparseExtents = null;
           }
-          const probe = new Uint8Array(1);
-          const extra = await fh!.read(probe, 0, 1, null);
-          if (extra.bytesRead > 0) {
-            throw new Error(`source file changed while archiving: ${entry.name} (grew past ${fileSize} bytes)`);
+        }
+        if (type === "0" && sparseExtents) {
+          // Old GNU sparse header ('S'): map in the header (+ extension blocks).
+          // Its sparse entries overlap the USTAR prefix area, so names that
+          // would need a prefix use a GNU long-name record instead.
+          let sparseHeaderName = split ? split.name : truncateUtf8(name, 100);
+          if (split && split.prefix) {
+            const longName = UTF8_ENCODER.encode(name + "\0");
+            await write(makeHeader("././@LongLink", longName.byteLength, 0o644, "L", "", mtime));
+            await write(longName);
+            const pad = (512 - (longName.byteLength % 512)) % 512;
+            if (pad) await write(new Uint8Array(pad));
+            sparseHeaderName = truncateUtf8(name, 100);
+          }
+          const hsparse = makeHeader(
+            sparseHeaderName,
+            sparseStoredSize,
+            mode,
+            "S",
+            "",
+            mtime,
+          );
+          for (let i = 0; i < SPARSE_HEADER_ENTRIES; i++) {
+            putSparseEntry(hsparse, 386 + i * 24, sparseExtents[i]);
+          }
+          hsparse[482] = sparseExtents.length > SPARSE_HEADER_ENTRIES ? 1 : 0;
+          putNumericField(hsparse, 483, 12, fileSize);
+          finalizeHeaderChecksum(hsparse);
+          await write(hsparse);
+          for (let base = SPARSE_HEADER_ENTRIES; base < sparseExtents.length; base += SPARSE_EXT_ENTRIES) {
+            const block = new Uint8Array(512);
+            for (let i = 0; i < SPARSE_EXT_ENTRIES; i++) {
+              putSparseEntry(block, i * 24, sparseExtents[base + i]);
+            }
+            block[504] = base + SPARSE_EXT_ENTRIES < sparseExtents.length ? 1 : 0;
+            await write(block);
+          }
+          const buf = new Uint8Array(1024 * 1024);
+          for (const extent of sparseExtents) {
+            let extPos = 0;
+            while (extPos < extent.length) {
+              throwIfAborted(opts.signal);
+              const want = Math.min(buf.length, extent.length - extPos);
+              const { bytesRead } = await fh!.read(buf, 0, want, extent.offset + extPos);
+              if (bytesRead <= 0) {
+                throw new Error(`source file truncated while archiving: ${entry.name}`);
+              }
+              await write(buf.subarray(0, bytesRead));
+              extPos += bytesRead;
+              await yieldEventLoop();
+            }
           }
           let after;
           try {
@@ -671,8 +770,46 @@ export async function writeTarFile(
               `source file changed while archiving: ${entry.name} (size ${after.size}, expected ${fileSize})`,
             );
           }
-          const pad = (512 - (fileSize % 512)) % 512;
+          const pad = (512 - (sparseStoredSize % 512)) % 512;
           if (pad) await write(new Uint8Array(pad));
+        } else {
+          await write(hdr);
+          if (type === "0") {
+            const buf = new Uint8Array(1024 * 1024);
+            let remaining = fileSize;
+            let pos = 0;
+            while (remaining > 0) {
+              throwIfAborted(opts.signal);
+              const { bytesRead } = await fh!.read(buf, 0, Math.min(buf.length, remaining), pos);
+              if (bytesRead <= 0) {
+                throw new Error(
+                  `source file truncated while archiving: ${entry.name} (expected ${fileSize} bytes, read ${fileSize - remaining})`,
+                );
+              }
+              await write(buf.subarray(0, bytesRead));
+              pos += bytesRead;
+              remaining -= bytesRead;
+              await yieldEventLoop();
+            }
+            const probe = new Uint8Array(1);
+            const extra = await fh!.read(probe, 0, 1, fileSize);
+            if (extra.bytesRead > 0) {
+              throw new Error(`source file changed while archiving: ${entry.name} (grew past ${fileSize} bytes)`);
+            }
+            let after;
+            try {
+              after = await fh!.stat();
+            } catch {
+              throw new Error(`source file disappeared while archiving: ${entry.name}`);
+            }
+            if (after.size !== fileSize || after.mtimeMs !== openedMtime || after.ctimeMs !== openedCtime) {
+              throw new Error(
+                `source file changed while archiving: ${entry.name} (size ${after.size}, expected ${fileSize})`,
+              );
+            }
+            const pad = (512 - (fileSize % 512)) % 512;
+            if (pad) await write(new Uint8Array(pad));
+          }
         }
       } finally {
         if (fh) await fh.close().catch(() => undefined);
@@ -878,6 +1015,42 @@ export async function extractTarSafely(
       const linknameField = readString(hdr, 157, 100);
       let size = parseOctalOrBase256(hdr, 124, 12);
       const mode = parseOctalOrBase256(hdr, 100, 8);
+      let sparseRealSize = 0;
+      let sparseMap: SparseExtent[] | null = null;
+      if (typeflag === "S") {
+        sparseRealSize = parseOctalOrBase256(hdr, 483, 12);
+        sparseMap = [];
+        let headerFull = false;
+        const readEntry = (buf: Uint8Array, off: number): boolean => {
+          const eOff = parseOctalOrBase256(buf, off, 12);
+          const eLen = parseOctalOrBase256(buf, off + 12, 12);
+          if (eLen <= 0) return false;
+          if (eOff < 0 || eLen < 0 || eOff + eLen > sparseRealSize) throw new Error("invalid sparse tar entry");
+          const last = sparseMap![sparseMap!.length - 1];
+          if (last && eOff < last.offset + last.length) throw new Error("overlapping sparse tar entry");
+          sparseMap!.push({ offset: eOff, length: eLen });
+          return true;
+        };
+        for (let i = 0; i < SPARSE_HEADER_ENTRIES; i++) {
+          if (!readEntry(hdr, 386 + i * 24)) {
+            headerFull = true;
+            break;
+          }
+        }
+        let isext = !headerFull && hdr[482] !== 0;
+        while (isext) {
+          const ext = await readBlock();
+          if (!ext) throw new Error("truncated sparse tar header");
+          let full = false;
+          for (let i = 0; i < SPARSE_EXT_ENTRIES; i++) {
+            if (!readEntry(ext, i * 24)) {
+              full = true;
+              break;
+            }
+          }
+          isext = !full && ext[504] !== 0;
+        }
+      }
       if (typeflag === "L") {
         const data = await readData(size);
         if (data.byteLength > 16 * 1024 * 1024) throw new Error("tar long name too long");
@@ -908,7 +1081,7 @@ export async function extractTarSafely(
       pax = null;
       const rel = safeRelativePath(rawName, { allowEmpty: typeflag === "5" ? true : false });
       if (rel === null) throw new Error(`unsafe path in tar: ${rawName.slice(0, 80)}`);
-      if (typeflag !== "0" && typeflag !== "\0" && typeflag !== "5" && typeflag !== "2") {
+      if (typeflag !== "0" && typeflag !== "\0" && typeflag !== "5" && typeflag !== "2" && typeflag !== "S") {
         throw new Error(`unsupported tar entry type: ${typeflag}`);
       }
       if (rel === "" && typeflag !== "5") throw new Error("empty tar entry path");
@@ -932,6 +1105,7 @@ export async function extractTarSafely(
         chmodSync(dest, (mode & 0o7777) || 0o755);
         created.push(dest);
         entries++;
+        if (entries % 64 === 0) await yieldEventLoop();
         continue;
       }
       if (typeflag === "2") {
@@ -944,6 +1118,7 @@ export async function extractTarSafely(
         symlinkSync(rawLink, dest);
         created.push(dest);
         entries++;
+        if (entries % 64 === 0) await yieldEventLoop();
         continue;
       }
       if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
@@ -952,23 +1127,55 @@ export async function extractTarSafely(
       created.push(dest);
       try {
         const chunk = new Uint8Array(1024 * 1024);
-        let remaining = size;
-        while (remaining > 0) {
-          throwIfAborted(opts.signal);
-          const chunkSize = Math.min(chunk.length, remaining);
-          const { bytesRead } = await handle.read(chunk, 0, chunkSize, position);
-          if (bytesRead <= 0) throw new Error("truncated tar entry data");
-          let written = 0;
-          while (written < bytesRead) {
-            const res = await fh.write(chunk, written, bytesRead - written);
-            if (res.bytesWritten <= 0) throw new Error("could not write extracted file");
-            written += res.bytesWritten;
+        if (typeflag === "S") {
+          const map = sparseMap ?? [];
+          const mapBytes = map.reduce((sum, e) => sum + e.length, 0);
+          if (mapBytes !== size) throw new Error("invalid sparse tar entry size");
+          await fh.truncate(sparseRealSize);
+          let remaining = size;
+          for (const extent of map) {
+            let extRemaining = extent.length;
+            let extPos = extent.offset;
+            while (extRemaining > 0) {
+              throwIfAborted(opts.signal);
+              const chunkSize = Math.min(chunk.length, extRemaining);
+              const { bytesRead } = await handle.read(chunk, 0, chunkSize, position);
+              if (bytesRead <= 0) throw new Error("truncated tar entry data");
+              let written = 0;
+              while (written < bytesRead) {
+                const res = await fh.write(chunk, written, bytesRead - written, extPos + written);
+                if (res.bytesWritten <= 0) throw new Error("could not write extracted file");
+                written += res.bytesWritten;
+              }
+              position += bytesRead;
+              extPos += bytesRead;
+              extRemaining -= bytesRead;
+              remaining -= bytesRead;
+              totalBytes += bytesRead;
+              opts.onBytes?.(totalBytes);
+              await yieldEventLoop();
+            }
           }
-          position += bytesRead;
-          remaining -= bytesRead;
-          totalBytes += bytesRead;
-          opts.onBytes?.(totalBytes);
-          await yieldEventLoop();
+          if (remaining !== 0) throw new Error("truncated tar entry data");
+        } else {
+          let remaining = size;
+          while (remaining > 0) {
+            throwIfAborted(opts.signal);
+            const chunkSize = Math.min(chunk.length, remaining);
+            const { bytesRead } = await handle.read(chunk, 0, chunkSize, position);
+            if (bytesRead <= 0) throw new Error("truncated tar entry data");
+            let written = 0;
+            while (written < bytesRead) {
+              const res = await fh.write(chunk, written, bytesRead - written);
+              if (res.bytesWritten <= 0) throw new Error("could not write extracted file");
+              written += res.bytesWritten;
+            }
+            position += bytesRead;
+            remaining -= bytesRead;
+            totalBytes += bytesRead;
+            opts.onBytes?.(totalBytes);
+            await yieldEventLoop();
+          }
         }
         const pad = (512 - (size % 512)) % 512;
         if (pad) position += pad;
@@ -978,6 +1185,7 @@ export async function extractTarSafely(
       }
       chmodSync(dest, (mode & 0o7777) || 0o644);
       entries++;
+      if (entries % 64 === 0) await yieldEventLoop();
     }
   } catch (err) {
     await handle.close().catch(() => undefined);

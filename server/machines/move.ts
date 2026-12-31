@@ -127,6 +127,7 @@ export interface MoveDeps {
 interface Journal {
   stageDir?: string;
   stagedFiles: string[];
+  stagedBytes?: number;
   createdRoot?: string;
   createdRepo?: { path: string; preexistedEmpty: boolean };
   tempRef?: { repoRoot: string; ref: string };
@@ -232,6 +233,7 @@ interface ActiveMove {
   tempDir?: string | null;
   finished?: boolean;
   uploadedBytes?: number;
+  committedUploaded?: number;
   lastProgressSave?: number;
   lastProgressEmit?: number;
 }
@@ -699,12 +701,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const { bytesRead } = await fh.read(chunk, 0, chunk.length, null);
         if (bytesRead <= 0) break;
         buf += decoder.decode(chunk.subarray(0, bytesRead), { stream: true });
+        let start = 0;
         let nl: number;
-        while ((nl = buf.indexOf("\n")) >= 0) {
-          const line = buf.slice(0, nl);
-          buf = buf.slice(nl + 1);
+        while ((nl = buf.indexOf("\n", start)) >= 0) {
+          const line = buf.slice(start, nl);
+          start = nl + 1;
           if (line.length > 0) yield line;
         }
+        if (start > 0) buf = buf.slice(start);
         await yieldEventLoop();
       }
       buf += decoder.decode();
@@ -1074,7 +1078,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       checkCancel(active);
       const fh = await open(filePath, "r");
       let bytesSent = 0;
-      const baseUploaded = active.uploadedBytes ?? 0;
+      const baseUploaded = active.committedUploaded ?? 0;
       const stream = new ReadableStream<Uint8Array>({
         async pull(controller) {
           try {
@@ -1115,7 +1119,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
         );
         const text = await res.text().catch(() => "");
         await fh.close().catch(() => undefined);
-        if (res.ok) return;
+        if (res.ok) {
+          active.committedUploaded = baseUploaded + bytesSent;
+          active.uploadedBytes = active.committedUploaded;
+          return;
+        }
         let msg = `staging upload failed (${res.status})`;
         try {
           const j = JSON.parse(text) as Record<string, unknown>;
@@ -1313,7 +1321,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       if (gitInfo) {
         setPhase(active, "scanning");
-        const snapshot = await buildGitSnapshot(gitInfo.repoRoot, tempDir, knownShas);
+        const snapshot = await buildGitSnapshot(gitInfo.repoRoot, tempDir, knownShas, { encrypted });
         checkCancel(active);
         const ignoredPresentPath = join(tempDir, "ignored-present.jsonl");
         const ipWriter = await LineWriter.create(ignoredPresentPath);
@@ -1324,6 +1332,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
           await reportWriter.writeLine(`${item.path}: ${item.reason}`);
           await ipWriter.writeLine(JSON.stringify({ path: item.path, reason: item.reason }));
         };
+        for (const rel of snapshot.excludedEnvPaths ?? []) {
+          await onSkipped({ path: rel, reason: "needs an encrypted link" });
+        }
         let extraEntries = 0;
         const extras = streamGitExtras(gitInfo.repoRoot, encrypted, {
           signal: active.abort.signal,
@@ -1382,6 +1393,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           {
             signal: active.abort.signal,
             onBytes: (n) => updateBytes(active, Math.min(n, rec.bytesTotal ?? n), "recording departure"),
+            excludePaths: snapshot.excludedEnvPaths ?? [],
           },
         );
         checkCancel(active);
@@ -1564,14 +1576,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
       saveMoves();
       emitMove(rec);
       if (!noFiles && estimatedBytes > 0) {
-        const checkPaths = [...new Set([tmpdir(), gitInfo ? gitInfo.repoRoot : sourceSessionDir])];
+        const checkPaths = [...new Set([tmpdir(), stateDirPath(), gitInfo ? gitInfo.repoRoot : sourceSessionDir])];
+        let lowestFree: { path: string; bytes: number } | null = null;
         for (const p of checkPaths) {
           const free = await freeBytesAt(p);
-          if (free !== null && free < sourceNeeded) {
+          if (free === null) continue;
+          if (free < sourceNeeded) {
             throw new Error(
-              `source does not have enough disk space: needs ~${sourceNeeded} bytes (staging copy), free ${free} bytes`,
+              `source does not have enough disk space: needs ~${sourceNeeded} bytes (staging copy), free ${free} bytes at ${p}`,
             );
           }
+          if (!lowestFree || free < lowestFree.bytes) lowestFree = { path: p, bytes: free };
         }
       }
       checkCancel(active);
@@ -1791,15 +1806,20 @@ export function createMoves(deps: MoveDeps): MovesManager {
   // ---- Destination side ---------------------------------------------------
 
   async function freeBytesAt(path: string): Promise<number | null> {
-    try {
-      const st = statfsSync(path);
-      const bavail = Number(st.bavail);
-      const bsize = Number(st.bsize);
-      if (Number.isFinite(bavail) && Number.isFinite(bsize)) return bavail * bsize;
-    } catch {
-      /* unsupported */
+    let probe = path;
+    for (;;) {
+      try {
+        const st = statfsSync(probe);
+        const bavail = Number(st.bavail);
+        const bsize = Number(st.bsize);
+        if (Number.isFinite(bavail) && Number.isFinite(bsize)) return bavail * bsize;
+        return null;
+      } catch {
+        const parent = dirname(probe);
+        if (parent === probe) return null;
+        probe = parent;
+      }
     }
-    return null;
   }
 
   async function handleDestPreflight(req: Request): Promise<Response> {
@@ -1831,14 +1851,21 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
 
     const destHome = self.home;
-    const freeBytes = await freeBytesAt(destHome);
     const estimated = typeof body.estimatedBytes === "number" && Number.isFinite(body.estimatedBytes) ? body.estimatedBytes : 0;
+    const freeReadings: number[] = [];
+    for (const p of [...new Set([destHome, stateDirPath()])]) {
+      const free = await freeBytesAt(p);
+      if (free !== null) freeReadings.push(free);
+    }
+    const freeBytes = freeReadings.length > 0 ? Math.min(...freeReadings) : null;
     if (freeBytes !== null) {
       const required = estimated * 2 + 5 * 1024 * 1024;
       if (freeBytes < required) {
         return Response.json(
           {
             error: `destination does not have enough disk space: needs ~${required} bytes (staging copy + reuse backup), free ${freeBytes} bytes`,
+            freeBytes,
+            requiredBytes: required,
           },
           { status: 507 },
         );
@@ -1920,6 +1947,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const by = body.by === "agent" ? "agent" : "user";
     const cont = body.continue === true;
     const instruction = typeof body.instruction === "string" ? body.instruction : undefined;
+    const estimated = typeof body.estimatedBytes === "number" && Number.isFinite(body.estimatedBytes) ? body.estimatedBytes : 0;
 
     // Re-check session conflict rule.
     const sess = await engineJson(`/api/session/${encodeURIComponent(sessionID)}`);
@@ -2164,6 +2192,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
       ...(instruction !== undefined ? { instruction } : {}),
       step: "preflight",
       progress: 10,
+      phase: "preparing",
+      bytesDone: 0,
+      bytesTotal: Math.max(0, Math.floor(estimated)),
       startedAt: Date.now(),
       updatedAt: Date.now(),
       role: "destination",
@@ -2212,7 +2243,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
       return Response.json({ error: "invalid staging path" }, { status: 400 });
     }
     let total = 0;
-    const fh = await open(destPath, "w", 0o600);
+    const baseStaged = incoming.journal.stagedBytes ?? 0;
+    const rec = findMoveRecord(moveID);
+    let lastDestProgress = 0;
+    // Write to a private temp name and rename only on complete success, so an
+    // interrupted attempt can never leave a half-written staged file or race
+    // with a clean retry writing the same name.
+    const tempPath = `${destPath}.part-${randomBytes(6).toString("hex")}`;
+    const fh = await open(tempPath, "wx", 0o600);
     try {
       const reader = req.body?.getReader();
       if (reader) {
@@ -2228,19 +2266,41 @@ export function createMoves(deps: MoveDeps): MovesManager {
             if (res.bytesWritten <= 0) throw new Error("could not write staged upload");
             off += res.bytesWritten;
           }
+          if (rec) {
+            const now = Date.now();
+            if (now - lastDestProgress >= 150) {
+              lastDestProgress = now;
+              const done = baseStaged + total;
+              rec.bytesDone = rec.bytesTotal !== undefined ? Math.min(done, rec.bytesTotal) : done;
+              rec.phase = `receiving ${name}`;
+              rec.updatedAt = now;
+              emitMove(rec);
+            }
+          }
         }
       }
       await fh.close();
+      if (req.signal.aborted) throw new Error("upload cancelled");
+      renameSync(tempPath, destPath);
     } catch (err) {
       await fh.close().catch(() => undefined);
-      rmSync(destPath, { force: true });
+      rmSync(tempPath, { force: true });
       return Response.json(
         { error: err instanceof Error ? err.message : "upload failed" },
         { status: 400 },
       );
     }
     if (!incoming.journal.stagedFiles.includes(name)) incoming.journal.stagedFiles.push(name);
+    // Retried uploads replace an earlier staged file, so count each staged
+    // file's latest size rather than blindly accumulating retries.
+    incoming.journal.stagedBytes = Math.max(baseStaged, 0) + total;
+    if (rec) {
+      rec.bytesDone = rec.bytesTotal !== undefined ? Math.min(incoming.journal.stagedBytes, rec.bytesTotal) : incoming.journal.stagedBytes;
+      rec.phase = `staged ${name}`;
+      rec.updatedAt = Date.now();
+    }
     saveMoves();
+    if (rec) emitMove(rec);
     return Response.json({ ok: true, bytes: total });
   }
 
@@ -3520,7 +3580,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
     const rec = findMoveRecord(moveID);
-    if (rec) updateMove(rec, { step: "files", progress: 30 });
+    if (rec) updateMove(rec, { step: "files", progress: 30, phase: "applying files" });
     try {
       const kind = incoming.plan.fileKind;
       if (kind === "none") {
@@ -3848,6 +3908,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       updateMove(rec, {
         step: "mark",
         progress: 75,
+        phase: "recording transfer",
         transferredSummary: report.transferred,
         notTransferredSummary: report.notTransferred,
         ...(report.notTransferredPath ? { notTransferredPath: report.notTransferredPath } : {}),
@@ -3889,7 +3950,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       saveMoves();
     }
     const rec = findMoveRecord(moveID);
-    if (rec) updateMove(rec, { step: "done", progress: 100 });
+    if (rec) updateMove(rec, { step: "done", progress: 100, phase: "done" });
     return Response.json({ ok: true });
   }
 
