@@ -3595,9 +3595,12 @@ export function loadSessionDetail(
 async function runLoadSessionDetail(sessionID: string) {
   const request = (detailRequests.get(sessionID) ?? 0) + 1;
   detailRequests.set(sessionID, request);
+  const ownerBefore = machineOfSession(sessionID);
   try {
     const res = await api.getSession(sessionID);
     if (detailRequests.get(sessionID) !== request) return;
+    // A successful local detail read proves this machine owns the session.
+    if (ownerBefore === null || ownerBefore === undefined) noteSessionMachine(sessionID, null);
     const detailMachine = machineOfSession(sessionID);
     const detail = detailMachine ? { ...res.data, machine: detailMachine } : res.data;
     // First-sight adoption only: if a revert event or local action already
@@ -3907,8 +3910,8 @@ export function handleEvent(event: V2Event) {
         : undefined;
   const eventSessionID = eventSessionIDOf(type, data);
   const remoteMachine = event.machine ? event.machine : null;
+  if (eventSessionID) noteSessionMachine(eventSessionID, remoteMachine);
   if (remoteMachine) {
-    if (eventSessionID) noteSessionMachine(eventSessionID, remoteMachine);
     if (!isRemoteSessionScoped(type, eventSessionID)) return;
   }
   if (eventSessionID && (LIVE_TYPES.has(type) || type === "session.status")) {
@@ -5365,7 +5368,6 @@ export async function searchSessions(query: string, allProjects: boolean) {
       const { target, res } = item.value;
       for (const raw of res.data ?? []) {
         const row = decorateSession(raw, target.key);
-        if (target.machine) noteSessionMachine(row.id, target.machine);
         const list = grouped.get(row.id);
         if (list) list.push({ key: target.key, row });
         else grouped.set(row.id, [{ key: target.key, row }]);
@@ -5373,7 +5375,12 @@ export async function searchSessions(query: string, allProjects: boolean) {
     }
     if (!anyOk) throw new Error("all machines failed");
     const results = [...grouped.entries()]
-      .map(([id, entries]) => pickSessionRow(id, entries).row)
+      .map(([id, entries]) => {
+        const picked = pickSessionRow(id, entries);
+        // Learned search owner: the winning row's machine (null = local).
+        noteSessionMachine(id, picked.key === "" ? null : picked.key);
+        return picked.row;
+      })
       .sort((a, b) => b.time.updated - a.time.updated);
     setState({ sessionSearch: { ...state.sessionSearch, results, searching: false } });
   } catch (err) {
@@ -7911,7 +7918,7 @@ export async function createRealSession(
     { machine: targetMachine },
   );
   const sid = res.data.id;
-  if (targetMachine) noteSessionMachine(sid, targetMachine);
+  noteSessionMachine(sid, targetMachine);
   if (model) log("model", `new session ${sid} -> ${model.providerID}/${model.id}`);
   await refreshSessions();
   await loadSessionDetail(sid);
@@ -8015,7 +8022,7 @@ export async function prepareDraftSend(text: string): Promise<string> {
         { machine: targetMachine },
       );
       sid = res.data.id;
-      if (targetMachine) noteSessionMachine(sid, targetMachine);
+      noteSessionMachine(sid, targetMachine);
       if (model) log("model", `new session ${sid} -> ${model.providerID}/${model.id}`);
     } catch (err) {
       recordSendFailure(DRAFT_SESSION_ID, text, err, { definite: true });

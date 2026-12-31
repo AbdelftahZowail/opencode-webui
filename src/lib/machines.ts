@@ -211,7 +211,7 @@ function applyWire(body: WireMachines): void {
   }
   const allowedIds = new Set(machines.map((m) => m.id));
   for (const [sid, mid] of [...learnedSessionMachines]) {
-    if (!allowedIds.has(mid)) learnedSessionMachines.delete(sid);
+    if (mid !== null && !allowedIds.has(mid)) learnedSessionMachines.delete(sid);
   }
   for (const [sid, mid] of [...sessionMachines]) {
     if (typeof mid === "string" && !allowedIds.has(mid) && mid !== snapshot.self?.id) {
@@ -315,8 +315,8 @@ export function machineIsRemote(id: string | null | undefined): boolean {
 
 /** Authoritative map for visible sessions (local entries are stored as null). */
 const sessionMachines = new Map<string, string | null>();
-/** Fallback learned from remote events / per-machine listings. */
-const learnedSessionMachines = new Map<string, string>();
+/** Owners learned for sessions outside the current list page (null = local). */
+const learnedSessionMachines = new Map<string, string | null>();
 
 export function machineOfSession(
   sessionID: string | null | undefined,
@@ -344,8 +344,12 @@ export function setSessionMachineMap(entries: Iterable<[string, string | null]>)
     sessionMachines.set(sid, remote);
     learnedSessionMachines.delete(sid);
   }
-  for (const sid of [...sessionMachines.keys()]) {
-    if (!keep.has(sid)) sessionMachines.delete(sid);
+  for (const [sid, owner] of [...sessionMachines.entries()]) {
+    if (keep.has(sid)) continue;
+    sessionMachines.delete(sid);
+    // A row that falls off the current list page keeps its last owner as a
+    // learned fallback instead of turning unknown (old chats, subagents).
+    if (!learnedSessionMachines.has(sid)) learnedSessionMachines.set(sid, owner);
   }
 }
 
@@ -357,10 +361,14 @@ export function noteSessionMachine(sessionID: string, machine: string | null | u
   const remote = remoteMachineId(machine);
   if (remote) {
     learnedSessionMachines.set(sessionID, remote);
-  } else {
-    sessionMachines.set(sessionID, null);
-    learnedSessionMachines.delete(sessionID);
+    return;
   }
+  // Local observations are learned too, and a learned remote owner is never
+  // demoted to local on a guess.
+  if (learnedSessionMachines.has(sessionID) && learnedSessionMachines.get(sessionID) !== null) {
+    return;
+  }
+  learnedSessionMachines.set(sessionID, null);
 }
 
 export function clearSessionMachines(): void {
