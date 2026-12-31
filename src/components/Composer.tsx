@@ -2544,6 +2544,7 @@ export function Composer({
           location={sessionLocation}
           home={home}
           project={sessionLocation}
+          machine={machine}
           currentDirectory={sessionLocation}
           onPick={(dir: string) => {
             setDirPickerOpen(false);
