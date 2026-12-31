@@ -44,6 +44,11 @@ export interface SessionInfo {
    * openapi `Session.Info.metadata` (our hand-copied type lagged behind). */
   metadata?: Record<string, unknown>;
   /**
+   * Owning machine for sessions that live on a paired remote proxy. Absent
+   * means this machine (local sessions keep their exact pre-machines shape).
+   */
+  machine?: string;
+  /**
    * Session-scoped permission ruleset. Evaluated AFTER the agent's rules and
    * the LAST matching rule wins. Mirrors openapi `Session.Info.permissions`
    * (`Permission.Ruleset`) — read back from `GET /api/session/{id}` so the

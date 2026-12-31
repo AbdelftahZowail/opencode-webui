@@ -4,6 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Square } from "lucide-react";
 import "@xterm/xterm/css/xterm.css";
 import { api } from "../api/client";
+import { getFocusedMachine, machineUrl } from "../lib/machines";
 import { Button } from "./ui/button";
 
 const THEME = {
@@ -45,6 +46,9 @@ export function TerminalView({
   const fitRef = useRef<FitAddon | null>(null);
   const ptyIDRef = useRef(ptyID);
   ptyIDRef.current = ptyID;
+  // Capture the owning machine once: the PTY belongs to the session that was
+  // focused when the view opened, even if focus moves while it is open.
+  const machineRef = useRef<string | null>(getFocusedMachine());
   // Brief in-flight flag so the kill button can't double-fire while the
   // DELETE request is round-tripping.
   const [killing, setKilling] = useState(false);
@@ -63,7 +67,7 @@ export function TerminalView({
     if (killing) return;
     setKilling(true);
     try {
-      await api.ptyDelete(ptyID);
+      await api.ptyDelete(ptyID, undefined, machineRef.current);
       wsRef.current?.close();
     } catch (err) {
       setKilling(false);
@@ -102,7 +106,11 @@ export function TerminalView({
         return;
       }
       const dims = term.cols > 0 && term.rows > 0 ? { cols: term.cols, rows: term.rows } : null;
-      if (dims) void api.ptyUpdate(ptyIDRef.current, { size: dims }).catch(() => {});
+      if (dims) {
+        void api
+          .ptyUpdate(ptyIDRef.current, { size: dims }, undefined, machineRef.current)
+          .catch(() => {});
+      }
     };
     const ro = new ResizeObserver(onResize);
     ro.observe(container);
@@ -113,8 +121,12 @@ export function TerminalView({
 
     const start = async () => {
       try {
-        const token = await api.ptyConnectToken(ptyIDRef.current);
-        const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/pty/${ptyIDRef.current}/connect?ticket=${token.data.ticket}`;
+        const token = await api.ptyConnectToken(ptyIDRef.current, undefined, machineRef.current);
+        const wsPath = machineUrl(
+          `/api/pty/${ptyIDRef.current}/connect?ticket=${token.data.ticket}`,
+          machineRef.current,
+        );
+        const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${wsPath}`;
         if (closed) return;
         ws = new WebSocket(url);
         wsRef.current = ws;

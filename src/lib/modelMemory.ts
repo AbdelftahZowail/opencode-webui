@@ -29,8 +29,16 @@
 import { api } from "../api/client";
 import type { ModelInfo, ModelRef } from "../api/types";
 import { ensureModels } from "./modelCatalog";
+import { getFocusedMachine, remoteMachineId, subscribeMachineFocus } from "./machines";
 
 const STORAGE_KEY = "webui.modelMemory";
+
+/** Per-machine storage key (local keeps the historical key). */
+function storageKey(machine?: string | null): string {
+  const key =
+    machine === undefined ? (getFocusedMachine() ?? "") : (remoteMachineId(machine) ?? "");
+  return key === "" ? STORAGE_KEY : `${STORAGE_KEY}.${key}`;
+}
 /** Newest-first recents history cap (the opinion says 3–5). */
 export const MAX_RECENTS = 5;
 const MAX_NOTIFIED = 20;
@@ -68,9 +76,9 @@ function cleanRef(ref: ModelRef): ModelRef {
     : { id: ref.id, providerID: ref.providerID };
 }
 
-function load(): ModelMemoryData {
+function load(machine?: string | null): ModelMemoryData {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(storageKey(machine));
     if (!raw) return { ...EMPTY };
     const parsed = JSON.parse(raw) as Partial<ModelMemoryData>;
     if (!parsed || typeof parsed !== "object") return { ...EMPTY };
@@ -89,9 +97,9 @@ function load(): ModelMemoryData {
   }
 }
 
-function write(data: ModelMemoryData): void {
+function write(machine: string | null | undefined, data: ModelMemoryData): void {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    localStorage.setItem(storageKey(machine), JSON.stringify(data));
   } catch {
     /* storage unavailable (private mode/quota) — memory just doesn't persist */
   }
@@ -117,14 +125,17 @@ export function getMemoryVersion(): number {
   return version;
 }
 
+// A focused-session/machine change switches which machine's memory is shown.
+subscribeMachineFocus(() => emit());
+
 // ---- readers --------------------------------------------------------------
 
-export function getPinnedDefault(): ModelRef | null {
-  return load().pinned;
+export function getPinnedDefault(machine?: string | null): ModelRef | null {
+  return load(machine).pinned;
 }
 
-export function getLastUsed(): ModelRef | null {
-  return load().lastUsed;
+export function getLastUsed(machine?: string | null): ModelRef | null {
+  return load(machine).lastUsed;
 }
 
 /** Canonical ref identity, ignoring variant. */
@@ -137,11 +148,11 @@ export function isRefAvailable(models: ModelInfo[], ref: ModelRef): boolean {
 }
 
 /** Recents that still exist in the enabled catalog, newest first, deduped. */
-export function getAvailableRecents(models: ModelInfo[]): ModelRef[] {
+export function getAvailableRecents(models: ModelInfo[], machine?: string | null): ModelRef[] {
   const enabled = models.filter((m) => m.enabled);
   const seen = new Set<string>();
   const out: ModelRef[] = [];
-  for (const ref of load().recents) {
+  for (const ref of load(machine).recents) {
     const key = refKey(ref);
     if (seen.has(key) || !isRefAvailable(enabled, ref)) continue;
     seen.add(key);
@@ -156,42 +167,43 @@ export function getAvailableRecents(models: ModelInfo[]): ModelRef[] {
  * Set (or clear, with `null`) the explicit default pin. Also drops any notice
  * still on screen — pinning is the notice's remedy, so it is now stale.
  */
-export function setPinnedDefault(ref: ModelRef | null): void {
-  const mem = load();
-  write({ ...mem, pinned: ref ? cleanRef(ref) : null });
-  if (notice) notice = null;
+export function setPinnedDefault(ref: ModelRef | null, machine?: string | null): void {
+  const mem = load(machine);
+  write(machine, { ...mem, pinned: ref ? cleanRef(ref) : null });
+  notices.delete(storageKey(machine));
   emit();
 }
 
 /** Record a COMMITTED send's model: updates `lastUsed` + recents (dedup, cap). */
-export function recordModelUsed(ref: ModelRef): void {
+export function recordModelUsed(ref: ModelRef, machine?: string | null): void {
   const clean = cleanRef(ref);
-  const mem = load();
+  const mem = load(machine);
   const recents = [clean, ...mem.recents.filter((r) => refKey(r) !== refKey(clean))].slice(0, MAX_RECENTS);
-  write({ ...mem, lastUsed: clean, recents });
+  write(machine, { ...mem, lastUsed: clean, recents });
   emit();
 }
 
 // ---- one-time notice ------------------------------------------------------
 
-let notice: ModelNotice | null = null;
+const notices = new Map<string, ModelNotice | null>();
 
-export function getNotice(): ModelNotice | null {
-  return notice;
+export function getNotice(machine?: string | null): ModelNotice | null {
+  return notices.get(storageKey(machine)) ?? null;
 }
 
-export function clearNotice(): void {
-  if (!notice) return;
-  notice = null;
+export function clearNotice(machine?: string | null): void {
+  const storage = storageKey(machine);
+  if (!(storage in notices) || notices.get(storage) === null) return;
+  notices.set(storage, null);
   emit();
 }
 
-function publishNotice(next: ModelNotice): void {
+function publishNotice(next: ModelNotice, machine?: string | null): void {
   const key = `${next.role}:${refKey(next.ref)}`;
-  const mem = load();
+  const mem = load(machine);
   if (mem.notified.includes(key)) return; // already warned once
-  write({ ...mem, notified: [...mem.notified, key].slice(-MAX_NOTIFIED) });
-  notice = next;
+  write(machine, { ...mem, notified: [...mem.notified, key].slice(-MAX_NOTIFIED) });
+  notices.set(storageKey(machine), next);
   emit();
 }
 
@@ -202,37 +214,40 @@ function publishNotice(next: ModelNotice): void {
  * against the enabled catalog; publishes a one-time notice when a remembered
  * ref is unavailable. Pass a warm catalog to skip a fetch.
  */
-export async function resolveNewSessionModel(modelsArg?: ModelInfo[]): Promise<ModelRef | undefined> {
-  const models = modelsArg ?? (await ensureModels());
+export async function resolveNewSessionModel(
+  modelsArg?: ModelInfo[],
+  machine?: string | null,
+): Promise<ModelRef | undefined> {
+  const models = modelsArg ?? (await ensureModels(machine));
   const enabled = models.filter((m) => m.enabled);
 
-  const pinned = getPinnedDefault();
+  const pinned = getPinnedDefault(machine);
   if (pinned && isRefAvailable(enabled, pinned)) return pinned;
 
   const pinnedKey = pinned ? refKey(pinned) : null;
-  const last = getLastUsed();
+  const last = getLastUsed(machine);
   const lastUsable = last && refKey(last) !== pinnedKey && isRefAvailable(enabled, last);
   if (lastUsable) {
-    if (pinned) publishNotice({ role: "pinned", ref: pinned, fallback: last });
+    if (pinned) publishNotice({ role: "pinned", ref: pinned, fallback: last }, machine);
     return last;
   }
 
   let engine: ModelRef | undefined;
   try {
-    const def = await api.modelDefault();
+    const def = await api.modelDefault(machine === undefined ? undefined : machine);
     if (def) engine = { id: def.modelID, providerID: def.providerID };
   } catch {
     /* fall through to the first enabled model */
   }
   if (engine && isRefAvailable(enabled, engine)) {
-    if (pinned) publishNotice({ role: "pinned", ref: pinned, fallback: engine });
-    else if (last) publishNotice({ role: "lastUsed", ref: last, fallback: engine });
+    if (pinned) publishNotice({ role: "pinned", ref: pinned, fallback: engine }, machine);
+    else if (last) publishNotice({ role: "lastUsed", ref: last, fallback: engine }, machine);
     return engine;
   }
 
   const first = enabled[0];
   const fallback = first ? { id: first.modelID, providerID: first.providerID } : undefined;
-  if (pinned) publishNotice({ role: "pinned", ref: pinned, fallback: fallback ?? null });
-  else if (last) publishNotice({ role: "lastUsed", ref: last, fallback: fallback ?? null });
+  if (pinned) publishNotice({ role: "pinned", ref: pinned, fallback: fallback ?? null }, machine);
+  else if (last) publishNotice({ role: "lastUsed", ref: last, fallback: fallback ?? null }, machine);
   return fallback;
 }

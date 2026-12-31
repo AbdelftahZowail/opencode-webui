@@ -1,3 +1,5 @@
+import { machineUrl } from "../../lib/machines";
+
 /**
  * File shelf — browser data layer (no JSX, no components).
  *
@@ -57,14 +59,21 @@ export function encodeShelfPath(path: string): string {
     .join("/");
 }
 
-/** Root-relative URL for a shelf file (the frozen prefix). */
-export function shelfFileUrl(path: string, opts: { download?: boolean } = {}): string {
+/** Root-relative URL for a shelf file (the frozen prefix), optionally remote. */
+export function shelfFileUrl(
+  path: string,
+  opts: { download?: boolean; machine?: string | null } = {},
+): string {
   const url = `${SHELF_FILE_PREFIX}${encodeShelfPath(path)}`;
-  return opts.download ? `${url}?dl=1` : url;
+  const local = opts.download ? `${url}?dl=1` : url;
+  return machineUrl(local, opts.machine);
 }
 
 /** Absolute URL for copying into chat/markdown. */
-export function shelfAbsoluteUrl(path: string, opts: { download?: boolean } = {}): string {
+export function shelfAbsoluteUrl(
+  path: string,
+  opts: { download?: boolean; machine?: string | null } = {},
+): string {
   try {
     return new URL(shelfFileUrl(path, opts), window.location.origin).href;
   } catch {
@@ -84,6 +93,7 @@ export async function fetchShelf(opts: {
   q?: string;
   flat?: boolean;
   signal?: AbortSignal;
+  machine?: string | null;
 }): Promise<ShelfListResponse> {
   const params = new URLSearchParams();
   if (opts.dir) params.set("dir", opts.dir);
@@ -92,7 +102,7 @@ export async function fetchShelf(opts: {
   // than pay for a full-tree walk on every directory listing.
   if (opts.flat !== true) params.set("flat", "0");
   const qs = params.toString();
-  const res = await fetch(`${SHELF_LIST_PATH}${qs ? `?${qs}` : ""}`, {
+  const res = await fetch(machineUrl(`${SHELF_LIST_PATH}${qs ? `?${qs}` : ""}`, opts.machine), {
     headers: { accept: "application/json" },
     signal: opts.signal,
   });

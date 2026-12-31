@@ -13,12 +13,14 @@ import { createPortal } from "react-dom";
 import { api } from "../api/client";
 import type { AgentInfo, ModelInfo, ModelRef } from "../api/types";
 import {
+  isDraftSession,
   loadSessionDetail,
   refreshSessions,
   switchAgent,
   switchModel,
   useStore,
 } from "../store";
+import { machineOfSession, newSessionMachine } from "../lib/machines";
 import { AlertTriangle, RotateCcw, Search, Star, X } from "lucide-react";
 import { formatModelRef } from "../lib/modelLabel";
 import {
@@ -262,9 +264,9 @@ function useMenuKeys({
   return [highlight, setHighlight, onListMouseMove];
 }
 
-async function defaultAgent(): Promise<AgentInfo | undefined> {
+async function defaultAgent(machine?: string | null): Promise<AgentInfo | undefined> {
   try {
-    const agents = await api.agents();
+    const agents = await api.agents(machine);
     return agents.find((a) => a.mode === "primary" && !a.hidden) ?? agents[0];
   } catch {
     return undefined;
@@ -292,15 +294,19 @@ function useModelMemoryVersion(): number {
 }
 
 /** Shared prefetched model catalog, kept in sync with the module cache. */
-function useModelCatalog(): { models: ModelInfo[]; status: CatalogStatus } {
-  const [snap, setSnap] = useState(() => ({ models: getModels(), status: getCatalogStatus() }));
+function pickerMachine(sessionID: string): string | null {
+  return isDraftSession(sessionID) ? newSessionMachine() : machineOfSession(sessionID);
+}
+
+function useModelCatalog(machine?: string | null): { models: ModelInfo[]; status: CatalogStatus } {
+  const [snap, setSnap] = useState(() => ({ models: getModels(machine), status: getCatalogStatus(machine) }));
   useEffect(() => {
-    const sync = () => setSnap({ models: getModels(), status: getCatalogStatus() });
+    const sync = () => setSnap({ models: getModels(machine), status: getCatalogStatus(machine) });
     sync();
     const unsub = subscribeCatalog(sync);
-    void ensureModels();
+    void ensureModels(machine);
     return unsub;
-  }, []);
+  }, [machine]);
   return snap;
 }
 
@@ -321,9 +327,10 @@ export function ModelPicker({
   align?: "left" | "right";
 }) {
   const { session, detail } = useSessionDetail(sessionID);
+  const machine = pickerMachine(sessionID);
   const pendingModel = useStore((s) => s.pendingModels[sessionID] ?? null);
   const memVersion = useModelMemoryVersion();
-  const { models, status } = useModelCatalog();
+  const { models, status } = useModelCatalog(machine);
   const [open, setOpen] = useState(false);
   const [fallback, setFallback] = useState<ModelRef | null>(null);
   const { anchorRef, menuRef, style: menuStyle } = useAnchoredMenu({
@@ -396,7 +403,7 @@ export function ModelPicker({
   // order, or are provider-grouped when the enabled list is long enough.
   const grouped = !q && enabledModels.length > 8;
   const recentModels = useMemo(
-    () => (q ? [] : getAvailableRecents(enabledModels)),
+    () => (q ? [] : getAvailableRecents(enabledModels, machine)),
     [enabledModels, q, memVersion],
   );
   const ordered = useMemo(() => {
@@ -445,13 +452,13 @@ export function ModelPicker({
   useEffect(() => {
     if (current) return;
     let live = true;
-    void resolveNewSessionModel(models.length ? models : undefined).then((m) => {
+    void resolveNewSessionModel(models.length ? models : undefined, machine).then((m) => {
       if (live && m) setFallback(m);
     });
     return () => {
       live = false;
     };
-  }, [current, models]);
+  }, [current, models, machine]);
 
   const pickModel = (index: number) => {
     const m = ordered[index];
@@ -470,8 +477,8 @@ export function ModelPicker({
     onQueryChange: setQuery,
   });
 
-  const pinned = getPinnedDefault();
-  const notice = getNotice();
+  const pinned = getPinnedDefault(machine);
+  const notice = getNotice(machine);
   const noticeFallback = notice?.fallback ?? null;
   const sameModel = (ref: ModelRef, m: ModelInfo) =>
     ref.id === m.modelID && ref.providerID === m.providerID;
@@ -611,7 +618,7 @@ export function ModelPicker({
                   <button
                     type="button"
                     className="shrink-0 font-medium underline underline-offset-2 hover:no-underline"
-                    onClick={() => setPinnedDefault(noticeFallback)}
+                    onClick={() => setPinnedDefault(noticeFallback, machine)}
                   >
                     Pin it
                   </button>
@@ -663,7 +670,7 @@ export function ModelPicker({
                 type="button"
                 data-oc-model-default
                 disabled={!current}
-                onClick={() => current && setPinnedDefault(current)}
+                onClick={() => current && setPinnedDefault(current, machine)}
                 title={current ? `Use ${formatModelRef(current)} for new sessions` : undefined}
                 className="flex w-full items-center gap-2 px-3 py-2 text-left text-[11px] text-[color:var(--text-weak)] transition-colors hover:bg-[color:var(--surface-base-hover)] disabled:cursor-not-allowed disabled:opacity-40"
               >
@@ -679,7 +686,7 @@ export function ModelPicker({
                 type="button"
                 data-oc-model-reset
                 disabled={!pinned}
-                onClick={() => setPinnedDefault(null)}
+                onClick={() => setPinnedDefault(null, machine)}
                 title={
                   pinned
                     ? `Currently pinned to ${formatModelRef(pinned)}`
@@ -708,9 +715,10 @@ export function VariantPicker({
   align?: "left" | "right";
 }) {
   const { session, detail } = useSessionDetail(sessionID);
+  const machine = pickerMachine(sessionID);
   const pendingModel = useStore((s) => s.pendingModels[sessionID] ?? null);
   const [open, setOpen] = useState(false);
-  const { models } = useModelCatalog();
+  const { models } = useModelCatalog(machine);
   const { anchorRef, menuRef, style: menuStyle } = useAnchoredMenu({
     open,
     onClose: () => setOpen(false),
@@ -834,6 +842,7 @@ export function AgentPicker({
   align?: "left" | "right";
 }) {
   const { session, detail } = useSessionDetail(sessionID);
+  const machine = pickerMachine(sessionID);
   const pendingAgent = useStore((s) => s.pendingAgent);
   const [open, setOpen] = useState(false);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
@@ -863,16 +872,16 @@ export function AgentPicker({
   const current: string | undefined = pendingAgent ?? detail?.agent ?? session?.agent ?? fallback ?? undefined;
 
   useEffect(() => {
-    if (open && agents.length === 0) void api.agents().then(setAgents);
-  }, [open, agents.length]);
+    if (open && agents.length === 0) void api.agents(machine).then(setAgents);
+  }, [open, agents.length, machine]);
 
   useEffect(() => {
     if (!session?.agent && fallback === null) {
-      void defaultAgent().then((a) => {
+      void defaultAgent(machine).then((a) => {
         if (a) setFallback(a.id);
       });
     }
-  }, [session?.agent, fallback]);
+  }, [session?.agent, fallback, machine]);
 
   const pickAgent = (index: number) => {
     const a = visibleAgents[index];

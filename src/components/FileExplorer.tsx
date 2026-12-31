@@ -13,6 +13,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { api } from "../api/client";
+import { getFocusedMachine } from "../lib/machines";
 import type { FsEntry } from "../api/client";
 import { isDraftSession, openDiffViewer, useStore } from "../store";
 import {
@@ -241,10 +242,14 @@ export function FileExplorer({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const sessionLocation = useStore(
-    (s) => s.sessions.find((x) => x.id === s.currentSessionID)?.location?.directory,
+  const currentSession = useStore((s) =>
+    s.sessions.find((x) => x.id === s.currentSessionID),
   );
+  const sessionLocation = currentSession?.location?.directory;
   const currentSessionID = useStore((s) => s.currentSessionID);
+  const sessionMachine =
+    currentSession?.machine ??
+    (isDraftSession(currentSessionID) ? getFocusedMachine() : null);
   // `contextMenu.file` contributions (registry-reactive, like MessageItem's).
   const registryVersion = useRegistryVersion();
   const fileMenus = useMemo(
@@ -280,7 +285,7 @@ export function FileExplorer({
       }
       setLocationDir(dir);
       void api
-        .fsList({ location: dir })
+        .fsList({ location: dir, machine: sessionMachine })
         .then((res) => {
           if (!cancelled) {
             setRootEntries(res.data);
@@ -291,7 +296,7 @@ export function FileExplorer({
           if (!cancelled) setRootError(errMsg(e));
         });
       void api
-        .vcsStatus({ directory: dir })
+        .vcsStatus({ directory: dir, machine: sessionMachine })
         .then((res) => {
           if (!cancelled) setChangedCount(res.data.length);
         })
@@ -303,7 +308,7 @@ export function FileExplorer({
       load(sessionLocation);
     } else {
       void api
-        .location()
+        .location(sessionMachine)
         .then((loc) => {
           if (!cancelled) load(loc.directory);
         })
@@ -314,7 +319,7 @@ export function FileExplorer({
     return () => {
       cancelled = true;
     };
-  }, [open, sessionLocation]);
+  }, [open, sessionLocation, sessionMachine]);
 
   useEffect(() => {
     if (!open) {
@@ -342,7 +347,7 @@ export function FileExplorer({
     }));
     if (!existing?.children) {
       void api
-        .fsList({ location: locationDir ?? undefined, path: key })
+        .fsList({ location: locationDir ?? undefined, path: key, machine: sessionMachine })
         .then((res) =>
           setNodes((prev) =>
             prev[key] ? { ...prev, [key]: { ...prev[key], children: res.data, loading: false } } : prev,
@@ -362,7 +367,7 @@ export function FileExplorer({
     setPreview({ loading: true });
     setDiff({ loading: true });
     void api
-      .fsRead(entry.path, locationDir ?? undefined)
+      .fsRead(entry.path, locationDir ?? undefined, sessionMachine)
       .then((content) => {
         if (selectedRef.current?.path !== entry.path) return;
         setPreview({ content, loading: false });
@@ -374,13 +379,13 @@ export function FileExplorer({
     // vcs/base infers the review base (branch creation history); pass its ref
     // to the diff so ambiguous Git history doesn't 400. Null ⇒ engine default.
     void api
-      .vcsBase(locationDir ? { directory: locationDir } : undefined)
+      .vcsBase(locationDir ? { directory: locationDir, machine: sessionMachine } : { machine: sessionMachine })
       .then((r) => r.data)
       .catch(() => null)
       .then((base) =>
         api.vcsDiff(
           "working",
-          locationDir ? { directory: locationDir } : undefined,
+          locationDir ? { directory: locationDir, machine: sessionMachine } : { machine: sessionMachine },
           3,
           base?.ref ?? null,
         ),

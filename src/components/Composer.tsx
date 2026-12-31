@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Archive, ClipboardPaste, ListTree, Paperclip, Pencil, Send, Square, Terminal, X } from "lucide-react";
 import { api } from "../api/client";
+import { machineOfSession, newSessionMachine } from "../lib/machines";
 import type { PromptFile, PtyInfo, ShellInfo } from "../api/client";
 import type { AgentInfo, CommandInfo, ModelInfo, SkillInfo, UserMessage } from "../api/types";
 import {
@@ -101,16 +102,30 @@ import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
 import { Textarea } from "@/components/ui/textarea";
 import { useKeyboardOpen } from "../hooks/useKeyboardOpen";
 
-let modelsCache: Promise<ModelInfo[]> | null = null;
-function loadModels(): Promise<ModelInfo[]> {
-  modelsCache ??= api.models().catch(() => []);
-  return modelsCache;
+const modelsCaches = new Map<string, Promise<ModelInfo[]>>();
+function loadModels(machine?: string | null): Promise<ModelInfo[]> {
+  const key = machine ?? "";
+  let cache = modelsCaches.get(key);
+  if (!cache) {
+    cache = api.models(machine).catch(() => []);
+    modelsCaches.set(key, cache);
+  }
+  return cache;
 }
 
-let agentsCache: Promise<AgentInfo[]> | null = null;
-function loadAgents(): Promise<AgentInfo[]> {
-  agentsCache ??= api.agents().catch(() => []);
-  return agentsCache;
+function composerMachine(sessionID: string): string | null {
+  return isDraftSession(sessionID) ? newSessionMachine() : machineOfSession(sessionID);
+}
+
+const agentsCaches = new Map<string, Promise<AgentInfo[]>>();
+function loadAgents(machine?: string | null): Promise<AgentInfo[]> {
+  const key = machine ?? "";
+  let cache = agentsCaches.get(key);
+  if (!cache) {
+    cache = api.agents(machine).catch(() => []);
+    agentsCaches.set(key, cache);
+  }
+  return cache;
 }
 
 /** TUI /copy — transcript markdown to the clipboard. */
@@ -301,6 +316,7 @@ export function Composer({
   paneKey = "main",
   onNavigate,
 }: ComposerProps) {
+  const machine = composerMachine(sessionID);
   // Navigation inside a split must swap THAT pane, not the whole app.
   const go = (sid: string | null) => (onNavigate ? onNavigate(sid) : void selectSession(sid));
   // The unsent message is a silent per-session draft: seeded from storage,
@@ -454,27 +470,28 @@ export function Composer({
   const runsPanelOpen = useStore((s) => s.runsPanelOpen);
   const [skillsMenu, setSkillsMenu] = useState(false);
   const skillsMenuRef = useDismiss(skillsMenu, () => setSkillsMenu(false));
-  const skillsRequestedRef = useRef(false);
+  const skillsRequestedRef = useRef<string | null>(null);
   /** The skill catalog is ~638 KB: only fetch it on first need (slash menu or skills picker). */
   const ensureSkills = useCallback(() => {
-    if (skillsRequestedRef.current) return;
-    skillsRequestedRef.current = true;
+    const key = machine ?? "";
+    if (skillsRequestedRef.current === key) return;
+    skillsRequestedRef.current = key;
     void api
-      .skills()
+      .skills(machine)
       .then(setSkills)
       .catch(() => {
-        skillsRequestedRef.current = false;
+        if (skillsRequestedRef.current === key) skillsRequestedRef.current = null;
       });
-  }, []);
+  }, [machine]);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
   const pendingEdit = useStore((s) => s.pendingEdit);
   const isEditingThisSession = pendingEdit?.sessionID === sessionID;
 
   useEffect(() => {
-    void api.commands().then(setCommands);
-    void loadModels().then(setModels);
-    void loadAgents().then(setAgents);
-  }, []);
+    void api.commands(machine).then(setCommands);
+    void loadModels(machine).then(setModels);
+    void loadAgents(machine).then(setAgents);
+  }, [machine]);
 
   /** Programmatic refocus: focus plus caret at the buffer's end. */
   function refocusComposer() {

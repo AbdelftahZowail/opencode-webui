@@ -11,6 +11,7 @@
 import type { McpServerConfig, McpServer } from "../api/client";
 import { api } from "../api/client";
 import { registerPoller } from "./scheduler";
+import { getFocusedMachine, remoteMachineId, subscribeMachineFocus } from "./machines";
 
 export interface McpStatusSnapshot {
   servers: McpServer[] | null;
@@ -19,10 +20,20 @@ export interface McpStatusSnapshot {
   updatedAt: number;
 }
 
-let snapshot: McpStatusSnapshot = { servers: null, error: null, updatedAt: 0 };
+const EMPTY_SNAPSHOT: McpStatusSnapshot = { servers: null, error: null, updatedAt: 0 };
+const snapshots = new Map<string, McpStatusSnapshot>();
 const listeners = new Set<() => void>();
-let inFlight: Promise<void> | null = null;
+const inFlightByMachine = new Map<string, Promise<void>>();
 let started = false;
+
+function keyFor(machine?: string | null): string {
+  if (machine !== undefined) return remoteMachineId(machine) ?? "";
+  return getFocusedMachine() ?? "";
+}
+
+function targetFor(key: string): string | null {
+  return key === "" ? null : key;
+}
 
 /** Render-from-cache window; beyond this a remount kicks a background refresh. */
 const STALE_MS = 20_000;
@@ -37,36 +48,47 @@ export function subscribeMcpStatus(fn: () => void): () => void {
 }
 
 /** Stable reference between refreshes (useSyncExternalStore contract). */
-export function getMcpStatus(): McpStatusSnapshot {
-  return snapshot;
+export function getMcpStatus(machine?: string | null): McpStatusSnapshot {
+  return snapshots.get(keyFor(machine)) ?? EMPTY_SNAPSHOT;
 }
 
-/** Fetch once; concurrent callers share the in-flight request. */
-export function refreshMcpStatus(): Promise<void> {
-  if (inFlight) return inFlight;
-  inFlight = (async () => {
+/** Fetch once per machine; concurrent callers share the in-flight request. */
+export function refreshMcpStatus(machine?: string | null): Promise<void> {
+  const key = keyFor(machine);
+  const existing = inFlightByMachine.get(key);
+  if (existing) return existing;
+  const prev = snapshots.get(key) ?? EMPTY_SNAPSHOT;
+  const p = (async () => {
     try {
-      const res = await api.mcpList();
-      snapshot = { servers: res.data, error: null, updatedAt: Date.now() };
+      const res = await api.mcpList({ machine: targetFor(key) });
+      snapshots.set(key, { servers: res.data, error: null, updatedAt: Date.now() });
     } catch (e: unknown) {
       // Keep the last good list; surface the error alongside it.
-      snapshot = {
-        servers: snapshot.servers,
+      snapshots.set(key, {
+        servers: prev.servers,
         error: e instanceof Error ? e.message : String(e),
-        updatedAt: snapshot.updatedAt,
-      };
+        updatedAt: prev.updatedAt,
+      });
     } finally {
-      inFlight = null;
+      inFlightByMachine.delete(key);
       emit();
     }
   })();
-  return inFlight;
+  inFlightByMachine.set(key, p);
+  return p;
 }
 
 /**
  * Idempotent global setup: warms the cache and starts ONE poller for the app
  * lifetime. Safe to call from anywhere (boot + every indicator mount).
  */
+// Focus changes repaint the per-machine snapshot; before the first one, start
+// on the current focused machine.
+subscribeMachineFocus(() => {
+  emit();
+  if (started) void refreshMcpStatus();
+});
+
 export function ensureMcpStatus(): void {
   if (started) return;
   started = true;
@@ -83,7 +105,8 @@ export function ensureMcpStatus(): void {
 
 /** Refetch only when the cache is missing or stale — never on a plain remount. */
 export function ensureMcpStatusFresh(): void {
-  if (snapshot.updatedAt === 0 || Date.now() - snapshot.updatedAt > STALE_MS) {
+  const snap = getMcpStatus();
+  if (snap.updatedAt === 0 || Date.now() - snap.updatedAt > STALE_MS) {
     void refreshMcpStatus();
   }
 }

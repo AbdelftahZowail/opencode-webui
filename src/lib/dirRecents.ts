@@ -17,10 +17,25 @@
  * completion.
  */
 
+import { getFocusedMachine, remoteMachineId } from "./machines";
+
+function recentsMachineKey(): string {
+  return getFocusedMachine() ?? "";
+}
+
 /** v2 shows at most ten directory suggestions in the completion list. */
 export const MAX_DIR_RECENTS = 10;
 
 const STORAGE_KEY = "webui.dirRecents";
+
+function recentsBucket(project: string | undefined, machine?: string | null): string {
+  // Key by machine + project: local buckets keep the historical project key.
+  let machineKey: string;
+  if (machine !== undefined) machineKey = remoteMachineId(machine) ?? "";
+  else machineKey = recentsMachineKey();
+  const p = project ?? "";
+  return machineKey === "" ? p : `m:${machineKey}\u0000${p}`;
+}
 /** Cap the number of projects tracked so throwaway repos can't grow storage. */
 const MAX_PROJECTS = 20;
 
@@ -206,16 +221,20 @@ function write(map: ByProject): void {
   }
 }
 
-/** The recents for a project, newest first (≤ `MAX_DIR_RECENTS`). */
-export function loadDirRecents(project?: string): string[] {
-  return load()[project ?? ""] ?? [];
+/** The recents for a project on a machine, newest first (≤ `MAX_DIR_RECENTS`). */
+export function loadDirRecents(project?: string, machine?: string | null): string[] {
+  return load()[recentsBucket(project, machine)] ?? [];
 }
 
 /** Record a freshly used directory for a project (dedupe + move to front). */
-export function recordDirRecent(project: string | undefined, directory: string): void {
+export function recordDirRecent(
+  project: string | undefined,
+  directory: string,
+  machine?: string | null,
+): void {
   const norm = normalizePath(directory);
   if (!norm) return;
-  const key = project ?? "";
+  const key = recentsBucket(project, machine);
   const map = load();
   const prev = map[key] ?? [];
   const next = [norm, ...prev.filter((d) => d !== norm)].slice(0, MAX_DIR_RECENTS);
@@ -225,8 +244,8 @@ export function recordDirRecent(project: string | undefined, directory: string):
 }
 
 /** Destructive: wipe a project's recents (the `ctrl+d` confirm target). */
-export function clearDirRecents(project?: string): void {
-  const key = project ?? "";
+export function clearDirRecents(project?: string, machine?: string | null): void {
+  const key = recentsBucket(project, machine);
   const map = load();
   if (!(key in map)) return;
   delete map[key];
