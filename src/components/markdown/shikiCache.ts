@@ -61,7 +61,10 @@ function highlight(code: string, lang: string | undefined): Promise<string | nul
     .then((m) => m.highlightCode(code, resolved))
     .catch(() => null)
     .then((html) => {
-      remember(key, html);
+      // Only a real highlight is cached here; chunk/wasm/grammar failures
+      // return null and stay uncached so a remount retries. Unknown languages
+      // are the one intentional null cache (handled above).
+      if (html !== null) remember(key, html);
       return html;
     });
   inflight.set(key, p);
