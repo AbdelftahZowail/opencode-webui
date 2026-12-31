@@ -37,7 +37,7 @@ function focusComposerEnd(paneKey: string) {
   });
 }
 
-export function RunsPanel({ sessionID, paneKey = "main" }: { sessionID: string; paneKey?: string }) {
+export function RunsPanel({ sessionID, paneKey = "main", machine }: { sessionID: string; paneKey?: string; machine: string | null }) {
   const sessions = useStore((s) => s.sessions);
   const runningMap = useStore((s) => s.running);
   const activeIDs = useStore((s) => s.activeIDs);
@@ -122,7 +122,7 @@ export function RunsPanel({ sessionID, paneKey = "main" }: { sessionID: string; 
   // poll — the interval stays as the catch-all reconciler.
   const loadShells = useCallback(async () => {
     try {
-      const loc = location ? { directory: location } : undefined;
+      const loc = { ...(location ? { directory: location } : {}), machine };
       const [shellRes, ptyRes] = await Promise.all([api.shellList(loc), api.ptyList(loc)]);
       setShells([
         ...shellRes.data.map((s) => ({
@@ -141,7 +141,7 @@ export function RunsPanel({ sessionID, paneKey = "main" }: { sessionID: string; 
     } catch {
       /* transient */
     }
-  }, [location]);
+  }, [location, machine]);
 
   useEffect(() => {
     if (!open) {
@@ -164,7 +164,7 @@ export function RunsPanel({ sessionID, paneKey = "main" }: { sessionID: string; 
   // clamp effect pulls `shellIndex` back in bounds once the list shrinks.
   const killShellRow = useCallback(
     async (row: { id: string; kind: "shell" | "pty" }) => {
-      const loc = location ? { directory: location } : undefined;
+      const loc = { ...(location ? { directory: location } : {}), machine };
       try {
         if (row.kind === "shell") await api.shellDelete(row.id, loc);
         else await api.ptyDelete(row.id, loc);
@@ -173,7 +173,7 @@ export function RunsPanel({ sessionID, paneKey = "main" }: { sessionID: string; 
       }
       void loadShells();
     },
-    [location, loadShells],
+    [location, machine, loadShells],
   );
 
   // Capture-phase key owner: while open, the panel owns the arrows/enter/
@@ -239,7 +239,7 @@ export function RunsPanel({ sessionID, paneKey = "main" }: { sessionID: string; 
         void selectSession(subagents[selIdx]!.id);
       } else if (section === "shells" && shells[shellIndex]) {
         closeRunsPanel();
-        requestShellPanel();
+        requestShellPanel(machine);
       }
     };
     window.addEventListener("keydown", onKey, true);
@@ -337,7 +337,7 @@ export function RunsPanel({ sessionID, paneKey = "main" }: { sessionID: string; 
                   onKill={s.running ? () => void killShellRow(s) : undefined}
                   onClick={() => {
                     closeRunsPanel();
-                    requestShellPanel();
+                    requestShellPanel(machine);
                   }}
                 />
               ))

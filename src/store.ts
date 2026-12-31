@@ -85,6 +85,7 @@ import { registerPoller, startScheduler } from "./lib/scheduler";
 import { getPrefs } from "./prefs";
 import {
   ensureMachines,
+  getFocusedMachine,
   getMachinesSnapshot,
   getMovedMarks,
   handleMachineEvent,
@@ -507,6 +508,7 @@ export interface State {
    * prop plumbing. Additive signal only — never read for logic.
    */
   shellPanelTick: number;
+  shellPanelMachine: string | null;
   /**
    * One-shot open requests for surfaces whose open state lives elsewhere
    * (pickers, file explorer, runs dialog, help). Components subscribe to
@@ -748,6 +750,7 @@ const initialState: State = {
   splitPickerOpen: false,
   tabs: loadTabs(),
   shellPanelTick: 0,
+  shellPanelMachine: null,
   uiSignals: { models: 0, agents: 0, themes: 0, explorer: 0, runsDialog: 0, help: 0, variants: 0, mcp: 0, debug: 0, pair: 0, sessionList: 0, openPicker: 0 },
   revertPrompt: null,
   revertFiles: [],
@@ -5041,8 +5044,11 @@ function retireVanishedSession(sessionID: string, reason: string) {
 // ---- actions ------------------------------------------------------------
 
 /** Ask any mounted ShellPanel to open/focus (see State.shellPanelTick). */
-export function requestShellPanel() {
-  setState({ shellPanelTick: state.shellPanelTick + 1 });
+export function requestShellPanel(machine?: string | null) {
+  setState({
+    shellPanelTick: state.shellPanelTick + 1,
+    shellPanelMachine: machine === undefined ? getFocusedMachine() : machine,
+  });
 }
 
 /** Fire a one-shot UI open request (see State.uiSignals). */
@@ -5522,9 +5528,9 @@ function worktreeDirectory(): string | null {
   return state.worktreesDirectory ?? sessionDirectory(state.currentSessionID);
 }
 
-export async function loadWorktrees(directory?: string | null) {
+export async function loadWorktrees(directory?: string | null, explicitMachine?: string | null) {
   const dir = directory ?? worktreeDirectory();
-  const machine = currentActionMachine();
+  const machine = explicitMachine === undefined ? currentActionMachine() : explicitMachine;
   setState({
     worktreesBusy: true,
     worktreesError: null,
@@ -5562,14 +5568,18 @@ export async function loadStats() {
  * Create a worktree. This runs the project's setup script, which can take
  * minutes — the caller shows progress and must not block on it.
  */
-export async function createWorktree(input: WorktreeCreateInput) {
-  const dir = worktreeDirectory();
+export async function createWorktree(
+  input: WorktreeCreateInput,
+  explicitDirectory?: string | null,
+  explicitMachine?: string | null,
+) {
+  const dir = explicitDirectory ?? worktreeDirectory();
+  const machine = explicitMachine === undefined ? currentActionMachine() : explicitMachine;
   setState({ worktreesBusy: true, worktreesError: null });
   try {
-    const machine = currentActionMachine();
     await api.worktreeCreate(input, dir ? { directory: dir, machine } : { machine });
     setState({ worktreesBusy: false });
-    await loadWorktrees(dir);
+    await loadWorktrees(dir, machine);
     // The managed inventory changed — realign the sidebar's workspace groups.
     void refreshSessions();
   } catch (err) {
@@ -5582,27 +5592,31 @@ export async function createWorktree(input: WorktreeCreateInput) {
  * fills defaults from the location's strategy; the caller passes the drilled
  * project directory explicitly.
  */
-export async function createWorktreeForDirectory(directory: string) {
+export async function createWorktreeForDirectory(directory: string, explicitMachine?: string | null) {
+  const machine = explicitMachine === undefined ? currentActionMachine() : explicitMachine;
   setState({ worktreesDirectory: directory, worktreesBusy: true, worktreesError: null });
   try {
-    const machine = currentActionMachine();
     await api.worktreeCreate({}, { directory, machine });
     setState({ worktreesBusy: false });
-    await loadWorktrees(directory);
+    await loadWorktrees(directory, machine);
     void refreshSessions();
   } catch (err) {
     setState({ worktreesBusy: false, worktreesError: parityError(err) });
   }
 }
 
-export async function removeWorktree(input: WorktreeRemoveInput) {
-  const dir = worktreeDirectory();
+export async function removeWorktree(
+  input: WorktreeRemoveInput,
+  explicitDirectory?: string | null,
+  explicitMachine?: string | null,
+) {
+  const dir = explicitDirectory ?? worktreeDirectory();
+  const machine = explicitMachine === undefined ? currentActionMachine() : explicitMachine;
   setState({ worktreesBusy: true, worktreesError: null });
   try {
-    const machine = currentActionMachine();
     await api.worktreeRemove(input, dir ? { directory: dir, machine } : { machine });
     setState({ worktreesBusy: false });
-    await loadWorktrees(dir);
+    await loadWorktrees(dir, machine);
     void refreshSessions();
   } catch (err) {
     setState({ worktreesBusy: false, worktreesError: parityError(err) });
@@ -5610,14 +5624,14 @@ export async function removeWorktree(input: WorktreeRemoveInput) {
 }
 
 /** Rediscover worktrees and reconcile the shared project inventory. */
-export async function refreshWorktrees() {
-  const dir = worktreeDirectory();
+export async function refreshWorktrees(explicitDirectory?: string | null, explicitMachine?: string | null) {
+  const dir = explicitDirectory ?? worktreeDirectory();
+  const machine = explicitMachine === undefined ? currentActionMachine() : explicitMachine;
   setState({ worktreesBusy: true, worktreesError: null });
   try {
-    const machine = currentActionMachine();
     await api.worktreeRefresh(dir ? { directory: dir, machine } : { machine });
     setState({ worktreesBusy: false });
-    await loadWorktrees(dir);
+    await loadWorktrees(dir, machine);
     void refreshSessions();
   } catch (err) {
     setState({ worktreesBusy: false, worktreesError: parityError(err) });

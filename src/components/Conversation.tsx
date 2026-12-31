@@ -467,7 +467,7 @@ export function Conversation({
         // Esc). RunsPanel state survives underneath and returns after.
         <PendingRequestsPanel sessionID={sessionID} />
       ) : isPanelOpen ? (
-        <RunsPanel sessionID={sessionID} paneKey={paneKey} />
+        <RunsPanel sessionID={sessionID} paneKey={paneKey} machine={machineOfSession(sessionID) ?? null} />
       ) : isStashOpen ? (
         // P6: the prompt stash also replaces the composer, and owns Esc while
         // it is up. Only the focused pane renders it (same rule as RunsPanel).

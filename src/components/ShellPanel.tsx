@@ -59,13 +59,18 @@ function shellElapsed(s: ShellInfo): string {
 export function ShellPanel({ trigger }: { trigger?: ReactNode }) {
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState("shell");
+  const shellPanelMachine = useStore((s) => s.shellPanelMachine);
+  const [machine, setMachine] = useState<string | null>(null);
   // Distant surfaces (composer run chips) can ask the panel to open via
   // store.requestShellPanel(); the tick is an additive open signal.
   const shellPanelTick = useStore((s) => s.shellPanelTick);
 
   useEffect(() => {
-    if (shellPanelTick > 0) setOpen(true);
-  }, [shellPanelTick]);
+    if (shellPanelTick > 0) {
+      setMachine(shellPanelMachine);
+      setOpen(true);
+    }
+  }, [shellPanelTick, shellPanelMachine]);
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -97,14 +102,14 @@ export function ShellPanel({ trigger }: { trigger?: ReactNode }) {
             forceMount
             className={cn("min-h-0", tab !== "shell" && "hidden")}
           >
-            <ShellTab active={tab === "shell"} />
+            <ShellTab active={tab === "shell"} machine={machine} />
           </TabsContent>
           <TabsContent
             value="terminals"
             forceMount
             className={cn("min-h-0", tab !== "terminals" && "hidden")}
           >
-            <TerminalsTab active={tab === "terminals"} />
+            <TerminalsTab active={tab === "terminals"} machine={machine} />
           </TabsContent>
         </Tabs>
       </DialogContent>
@@ -112,7 +117,7 @@ export function ShellPanel({ trigger }: { trigger?: ReactNode }) {
   );
 }
 
-function ShellTab({ active }: { active: boolean }) {
+function ShellTab({ active, machine }: { active: boolean; machine: string | null }) {
   const [shells, setShells] = useState<ShellInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -125,7 +130,7 @@ function ShellTab({ active }: { active: boolean }) {
 
   const load = useCallback(async () => {
     try {
-      const res = await api.shellList();
+      const res = await api.shellList({ machine });
       setShells(res.data);
       setError(null);
     } catch (e) {
@@ -133,7 +138,7 @@ function ShellTab({ active }: { active: boolean }) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [machine]);
 
   useEffect(() => {
     if (!active) return;
@@ -148,7 +153,7 @@ function ShellTab({ active }: { active: boolean }) {
 
   const appendOutput = useCallback(async (id: string) => {
     try {
-      const res = await api.shellOutput(id, { cursor: cursors.current[id] });
+      const res = await api.shellOutput(id, { cursor: cursors.current[id] }, { machine });
       const data = res.data;
       const fromScratch = data.truncated || cursors.current[id] === undefined;
       setOutputs((prev) => ({ ...prev, [id]: (fromScratch ? "" : prev[id] ?? "") + data.output }));
@@ -156,7 +161,7 @@ function ShellTab({ active }: { active: boolean }) {
     } catch {
       setOutputs((prev) => ({ ...prev, [id]: (prev[id] ?? "") + "\n[output stream unavailable]" }));
     }
-  }, []);
+  }, [machine]);
 
   useEffect(() => {
     if (!active || !expandedId) return;
@@ -179,10 +184,13 @@ function ShellTab({ active }: { active: boolean }) {
     setError(null);
     try {
       const parsed = Number(timeoutMs);
-      const res = await api.shellCreate({
-        command: command.trim(),
-        timeout: Number.isFinite(parsed) && parsed > 0 ? parsed : SHELL_DEFAULT_TIMEOUT,
-      });
+      const res = await api.shellCreate(
+        {
+          command: command.trim(),
+          timeout: Number.isFinite(parsed) && parsed > 0 ? parsed : SHELL_DEFAULT_TIMEOUT,
+        },
+        { machine },
+      );
       setCommand("");
       await load();
       setExpandedId(res.data.id);
@@ -195,7 +203,7 @@ function ShellTab({ active }: { active: boolean }) {
 
   const kill = async (id: string) => {
     try {
-      await api.shellDelete(id);
+      await api.shellDelete(id, { machine });
       setOutputs((prev) => {
         const next = { ...prev };
         delete next[id];
@@ -347,7 +355,7 @@ type PtyConnection =
   | { kind: "connected"; ticket: string; expiresAt: number }
   | { kind: "error"; message: string };
 
-function TerminalsTab({ active }: { active: boolean }) {
+function TerminalsTab({ active, machine }: { active: boolean; machine: string | null }) {
   const [ptys, setPtys] = useState<PtyInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -361,7 +369,7 @@ function TerminalsTab({ active }: { active: boolean }) {
 
   const load = useCallback(async () => {
     try {
-      const res = await api.ptyList();
+      const res = await api.ptyList({ machine });
       setPtys(res.data);
       setError(null);
     } catch (e) {
@@ -369,7 +377,7 @@ function TerminalsTab({ active }: { active: boolean }) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [machine]);
 
   useEffect(() => {
     if (!active) return;
@@ -389,11 +397,14 @@ function TerminalsTab({ active }: { active: boolean }) {
     setCreating(true);
     setError(null);
     try {
-      await api.ptyCreate({
-        command: command.trim(),
-        cwd: cwd.trim() || undefined,
-        title: title.trim() || undefined,
-      });
+      await api.ptyCreate(
+        {
+          command: command.trim(),
+          cwd: cwd.trim() || undefined,
+          title: title.trim() || undefined,
+        },
+        { machine },
+      );
       setTitle("");
       setCommand("");
       setCwd("");
@@ -407,7 +418,7 @@ function TerminalsTab({ active }: { active: boolean }) {
 
   const remove = async (ptyID: string) => {
     try {
-      await api.ptyDelete(ptyID);
+      await api.ptyDelete(ptyID, { machine });
       setConnections((prev) => {
         const next = { ...prev };
         delete next[ptyID];
@@ -421,7 +432,7 @@ function TerminalsTab({ active }: { active: boolean }) {
 
   const connect = async (ptyID: string) => {
     try {
-      const res = await api.ptyConnectToken(ptyID);
+      const res = await api.ptyConnectToken(ptyID, { machine });
       setConnections((prev) => ({
         ...prev,
         [ptyID]: {
@@ -452,6 +463,7 @@ function TerminalsTab({ active }: { active: boolean }) {
           >
             <TerminalView
               ptyID={activePty}
+              machine={machine}
               onClose={() => setActivePty(null)}
               onError={(m) => setError(m)}
             />

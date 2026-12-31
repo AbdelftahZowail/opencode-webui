@@ -4,7 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Square } from "lucide-react";
 import "@xterm/xterm/css/xterm.css";
 import { api } from "../api/client";
-import { getFocusedMachine, machineUrl } from "../lib/machines";
+import { machineUrl } from "../lib/machines";
 import { Button } from "./ui/button";
 
 const THEME = {
@@ -33,10 +33,12 @@ const THEME = {
 
 export function TerminalView({
   ptyID,
+  machine,
   onClose,
   onError,
 }: {
   ptyID: string;
+  machine: string | null;
   onClose: () => void;
   onError?: (message: string) => void;
 }) {
@@ -46,9 +48,9 @@ export function TerminalView({
   const fitRef = useRef<FitAddon | null>(null);
   const ptyIDRef = useRef(ptyID);
   ptyIDRef.current = ptyID;
-  // Capture the owning machine once: the PTY belongs to the session that was
-  // focused when the view opened, even if focus moves while it is open.
-  const machineRef = useRef<string | null>(getFocusedMachine());
+  // Owned by the machine captured when the ShellPanel opened.
+  const machineRef = useRef<string | null>(machine);
+  machineRef.current = machine;
   // Brief in-flight flag so the kill button can't double-fire while the
   // DELETE request is round-tripping.
   const [killing, setKilling] = useState(false);

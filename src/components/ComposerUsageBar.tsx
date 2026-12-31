@@ -25,16 +25,17 @@
  * Anchor: `data-oc-composer-usage`.
  */
 
-import { useMemo, useSyncExternalStore } from "react";
+import { useMemo } from "react";
 import { autoRegister } from "../extensions/registry";
 import { aggregateTokens, formatTokens, turnSteps, turnTps } from "../lib/grouping";
-import { getModels, subscribeCatalog } from "../lib/modelCatalog";
-import type { AssistantMessage, MessageInfo, ModelRef } from "../api/types";
+import { modelsCatalog } from "../lib/catalogs";
+import { useCatalog } from "../lib/catalog";
+import type { AssistantMessage, MessageInfo, ModelInfo, ModelRef } from "../api/types";
 
 /** Resolve a model's context window from the shared (prefetched) catalog. */
 function contextLimitFor(
   ref: ModelRef | undefined,
-  models: ReturnType<typeof getModels>,
+  models: ModelInfo[],
 ): number | undefined {
   if (!ref) return undefined;
   return models.find(
@@ -46,15 +47,19 @@ export function ComposerUsageBar({
   messages,
   model,
   fallbackCost,
+  machine,
 }: {
   /** The session's full message list (the store's `messages[sessionID]`). */
   messages?: MessageInfo[];
+  /** Owning machine of the session (null = local). */
+  machine?: string | null;
   /** The session's ACTIVE model (the store's `detail.model`) — context source. */
   model?: ModelRef;
   /** Session-cost fallback (the store's `detail.cost`) when no message reports one. */
   fallbackCost?: number;
 }) {
-  const models = useSyncExternalStore(subscribeCatalog, getModels, getModels);
+  const modelsCat = useMemo(() => modelsCatalog(machine), [machine]);
+  const models = useCatalog(modelsCat, []);
   const assistant = useMemo(
     () => (messages ?? []).filter((m): m is AssistantMessage => m.type === "assistant"),
     [messages],
@@ -152,6 +157,7 @@ autoRegister({
       messages={p.messages as MessageInfo[] | undefined}
       model={p.model as ModelRef | undefined}
       fallbackCost={p.fallbackCost as number | undefined}
+      machine={(p.machine as string | null | undefined) ?? null}
     />
   ),
 });

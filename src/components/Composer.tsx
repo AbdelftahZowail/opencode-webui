@@ -266,13 +266,13 @@ function usePrefs(): Prefs {
  * scheduler: ~5s while anything is live, ~15s in a quiet visible tab,
  * nothing while the tab is hidden (the old own-setInterval + hidden check).
  */
-function useRunningRuns(location?: string): { shells: ShellInfo[]; ptys: PtyInfo[] } {
+function useRunningRuns(location: string | undefined, machine: string | null): { shells: ShellInfo[]; ptys: PtyInfo[] } {
   const [runs, setRuns] = useState<{ shells: ShellInfo[]; ptys: PtyInfo[] }>({ shells: [], ptys: [] });
   useEffect(() => {
     let cancelled = false;
     async function load() {
       try {
-        const loc = location ? { directory: location } : undefined;
+        const loc = { ...(location ? { directory: location } : {}), machine };
         const [shells, ptys] = await Promise.all([api.shellList(loc), api.ptyList(loc)]);
         if (cancelled) return;
         setRuns({ shells: shells.data, ptys: ptys.data });
@@ -287,7 +287,7 @@ function useRunningRuns(location?: string): { shells: ShellInfo[]; ptys: PtyInfo
       intervals: { live: 5_000, idle: 15_000 },
       run: () => load(),
     });
-  }, [location]);
+  }, [location, machine]);
   return runs;
 }
 
@@ -432,7 +432,7 @@ export function Composer({
   const children = useStore((s) => childSessionsOf(s.sessions, sessionID));
   const runningMap = useStore((s) => s.running);
   const activeIDs = useStore((s) => s.activeIDs);
-  const runs = useRunningRuns(sessionLocation);
+  const runs = useRunningRuns(sessionLocation, machine);
   const isChildRunning = (id: string) => runningMap[id] || activeIDs.includes(id);
   const runningChildrenCount = children.filter((c) => isChildRunning(c.id)).length;
   const runningShellCount =
@@ -871,7 +871,7 @@ export function Composer({
       {
         name: "terminal",
         description: "New terminal",
-        run: () => requestShellPanel(),
+        run: () => requestShellPanel(machine),
       },
       {
         name: "usage",
@@ -2536,7 +2536,7 @@ export function Composer({
           {hint}
           {cwd && <p className="hidden truncate font-mono sm:block">{cwd}</p>}
         </div>
-        <Target id="composer.usageBar" messages={messages} model={currentModel} fallbackCost={detail?.cost} />
+        <Target id="composer.usageBar" messages={messages} model={currentModel} fallbackCost={detail?.cost} machine={machine} />
       </div>
       {dirPickerOpen && (
         <Target

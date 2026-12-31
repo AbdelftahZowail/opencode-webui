@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Check, Folder } from "lucide-react";
-import { api, type LocationInfo, type ProjectInfo } from "../api/client";
+import { api, type LocationInfo, type ProjectInfo, type WorktreeCreateInput, type WorktreeRemoveInput } from "../api/client";
 import {
   createWorktree,
   loadWorktrees,
@@ -20,6 +20,7 @@ import {
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
 import { Skeleton } from "./ui/skeleton";
+import { machineOfSession } from "../lib/machines";
 
 function baseName(path: string): string {
   const parts = path.split("/").filter(Boolean);
@@ -42,10 +43,11 @@ export function WorkspacePicker({ sessionID }: { sessionID: string }) {
   const [loading, setLoading] = useState(false);
 
   const dir = session?.location.directory ?? location?.directory;
+  const machine = session?.machine ?? machineOfSession(sessionID) ?? null;
 
   function refresh() {
     setLoading(true);
-    void Promise.all([api.locationInfo(), api.projectCurrent(), api.projectList()])
+    void Promise.all([api.locationInfo(machine), api.projectCurrent(machine), api.projectList(machine)])
       .then(([loc, cur, list]) => {
         setLocation(loc);
         setCurrent(cur);
@@ -55,7 +57,7 @@ export function WorkspacePicker({ sessionID }: { sessionID: string }) {
       .finally(() => setLoading(false));
     // Worktrees are project-scoped, but the project is resolved from THIS
     // session's directory — never the engine's ambient location.
-    void loadWorktrees(dir ?? null);
+    void loadWorktrees(dir ?? null, machine);
   }
 
   return (
@@ -119,9 +121,9 @@ export function WorkspacePicker({ sessionID }: { sessionID: string }) {
             worktrees={worktrees}
             busy={worktreesBusy}
             error={worktreesError}
-            onCreate={createWorktree}
-            onRemove={removeWorktree}
-            onRefresh={refreshWorktrees}
+            onCreate={(input: WorktreeCreateInput) => createWorktree(input, dir ?? null, machine)}
+            onRemove={(input: WorktreeRemoveInput) => removeWorktree(input, dir ?? null, machine)}
+            onRefresh={() => refreshWorktrees(dir ?? null, machine)}
             onUse={dir ? (target: string) => void moveSessionToDirectory(sessionID, target) : undefined}
           />
         </div>
