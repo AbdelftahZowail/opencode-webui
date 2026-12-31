@@ -156,7 +156,7 @@ let bProxyPid: number | null = null;
 
 const B_SCRIPT: MockModelScript = {
   chunkSize: 4,
-  chunkDelayMs: 18,
+  chunkDelayMs: 35,
   title: "Remote scripted session",
   turns: [
     [{ text: "REMOTE_STREAM_OK streaming across the link" }],
@@ -191,7 +191,7 @@ function spawnProxy(h: TestkitHandle, extraEnv: Record<string, string>): ReturnT
   delete env.WEBUI_PASSWORD;
   return Bun.spawn(["bun", "run", "server/index.ts"], {
     cwd: join(import.meta.dir, "..", ".."),
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", "ignore", "ignore"],
     env,
   });
 }
@@ -410,10 +410,11 @@ try {
         return /REMOTE_STREAM_OK streaming across the link/.test(text) ? text : false;
       }, 20_000, 100);
       await page.screenshot({ path: join(EVIDENCE_DIR, "remote-stream.png") }).catch(() => undefined);
+      const midStream = !!partial && !String(partial).includes("streaming across the link");
       check(
         "remote: prompt sent to the remote session streams back into the transcript",
-        !!partial && !!final && !/ALPHA_LOCAL_OK/.test(String(final)),
-        partial ? String(partial).replace(/\s+/g, " ").slice(-120) : "no partial text",
+        !!partial && midStream && !!final && !/ALPHA_LOCAL_OK/.test(String(final)),
+        `${partial ? String(partial).replace(/\s+/g, " ").slice(-80) : "no partial text"} mid=${midStream}`,
       );
     }
 
