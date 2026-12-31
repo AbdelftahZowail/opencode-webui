@@ -527,6 +527,14 @@ try {
       const el = document.querySelector("[data-oc-composer-input]");
       el.setSelectionRange(el.value.length, el.value.length);
       el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "", keyCode: 229, bubbles: true, cancelable: true }));
+      // Android-style 229 is ignored as composition/soft Enter (no send, no synthetic newline).
+      return true;
+    })()`);
+    await sleep(150);
+    await page.evaluate(`(() => {
+      const el = document.querySelector("[data-oc-composer-input]");
+      el.setSelectionRange(el.value.length, el.value.length);
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true }));
       return true;
     })()`);
     await sleep(200);

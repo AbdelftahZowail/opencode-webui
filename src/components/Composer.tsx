@@ -81,6 +81,7 @@ import { findHome } from "../lib/workspaces";
 import { contractHome, resolveDirectory } from "../lib/dirRecents";
 import {
   expandAllPastes,
+  findBlockPlaceholders,
   findPlaceholder,
   makePasteBlock,
   pasteLabel,
@@ -149,6 +150,17 @@ const EMPTY_COMMANDS: CommandInfo[] = [];
 const EMPTY_SKILLS: SkillInfo[] = [];
 const EMPTY_MODELS: ModelInfo[] = [];
 const EMPTY_AGENTS: AgentInfo[] = [];
+
+type PasteUndoEntry =
+  | { kind: "insert"; blockId: string; label: string }
+  | {
+      kind: "remove";
+      blockId: string;
+      block: PasteBlock;
+      blockIndex: number;
+      start: number;
+      removedText: string;
+    };
 
 // ---- slash menu (v2 TUI autocomplete parity) -----------------------------
 //
@@ -345,7 +357,7 @@ export function Composer({
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [shellMode, setShellMode] = useState(false);
   const applyPasteRef = useRef<((payload: ComposerPastePayload) => boolean) | null>(null);
-  const pasteUndoRef = useRef<Array<{ blockId: string; label: string }>>([]);
+  const pasteUndoRef = useRef<PasteUndoEntry[]>([]);
   const [btw, setBtw] = useState<BtwState | null>(null);
   const btwSeqRef = useRef(0);
   const models = useCatalog(modelsCatalog, EMPTY_MODELS, { eager: true });
@@ -1329,33 +1341,116 @@ export function Composer({
     pasteUndoRef.current = pasteUndoRef.current.filter((entry) => entry.blockId !== blockId);
   }
 
-  /** Ctrl/Cmd+Z after a collapsed paste removes its placeholder and block. */
-  function undoCollapsedPaste(): boolean {
+  function pushPasteUndo(entry: PasteUndoEntry) {
+    pasteUndoRef.current = [
+      ...pasteUndoRef.current.filter((existing) => existing.blockId !== entry.blockId),
+      entry,
+    ].slice(-50);
+  }
+
+  /** Ctrl/Cmd+Z over the paste undo stack: inserted pastes are removed,
+   *  unit-deleted labels are put back with their block and chip. */
+  function undoPasteChange(): boolean {
     const stack = pasteUndoRef.current;
     while (stack.length > 0) {
       const entry = stack[stack.length - 1]!;
       const fresh = getDraft(sessionID);
-      if (!fresh.pasteBlocks.some((b) => b.id === entry.blockId)) {
+      if (entry.kind === "insert") {
+        if (!fresh.pasteBlocks.some((b) => b.id === entry.blockId)) {
+          stack.pop();
+          continue;
+        }
+        const reserved = fresh.pasteBlocks.filter((b) => b.id !== entry.blockId).map((b) => pasteLabel(b));
+        const range = findPlaceholder(fresh.text, entry.label, { reserved });
+        if (!range) return false;
+        stack.pop();
+        const next = fresh.text.slice(0, range.start) + fresh.text.slice(range.end);
+        setText(next);
+        setCaret(range.start);
+        setPasteBlocks((prev) => prev.filter((b) => b.id !== entry.blockId));
+        requestAnimationFrame(() => {
+          const t = textareaRef.current;
+          if (!t) return;
+          t.focus();
+          t.setSelectionRange(range.start, range.start);
+        });
+        return true;
+      }
+      if (fresh.pasteBlocks.some((b) => b.id === entry.blockId)) {
         stack.pop();
         continue;
       }
-      const reserved = fresh.pasteBlocks.filter((b) => b.id !== entry.blockId).map((b) => pasteLabel(b));
-      const range = findPlaceholder(fresh.text, entry.label, { reserved });
-      if (!range) return false;
       stack.pop();
-      const next = fresh.text.slice(0, range.start) + fresh.text.slice(range.end);
+      const pos = Math.max(0, Math.min(entry.start, fresh.text.length));
+      const next = fresh.text.slice(0, pos) + entry.removedText + fresh.text.slice(pos);
+      const caretNext = pos + entry.removedText.length;
       setText(next);
-      setCaret(range.start);
-      setPasteBlocks((prev) => prev.filter((b) => b.id !== entry.blockId));
+      setCaret(caretNext);
+      setPasteBlocks((prev) => {
+        if (prev.some((b) => b.id === entry.blockId)) return prev;
+        const copy = [...prev];
+        const index = Math.max(0, Math.min(entry.blockIndex, copy.length));
+        copy.splice(index, 0, entry.block);
+        return copy;
+      });
       requestAnimationFrame(() => {
         const t = textareaRef.current;
         if (!t) return;
         t.focus();
-        t.setSelectionRange(range.start, range.start);
+        t.setSelectionRange(caretNext, caretNext);
       });
       return true;
     }
     return false;
+  }
+
+  /** Backspace/Delete at or inside a label removes it with its block as one unit. */
+  function deletePasteLabelAtCaret(el: HTMLTextAreaElement, backspace: boolean): boolean {
+    if (el.selectionStart !== el.selectionEnd) return false;
+    const caretAt = el.selectionStart ?? 0;
+    const fresh = getDraft(sessionID);
+    if (fresh.pasteBlocks.length === 0) return false;
+    const match = findBlockPlaceholders(fresh.text, fresh.pasteBlocks).find(({ range }) =>
+      backspace ? caretAt > range.start && caretAt <= range.end : caretAt >= range.start && caretAt < range.end,
+    );
+    if (!match) return false;
+    const block = fresh.pasteBlocks[match.index]!;
+    const removedText = fresh.text.slice(match.range.start, match.range.end);
+    const next = fresh.text.slice(0, match.range.start) + fresh.text.slice(match.range.end);
+    setHistIdx(null);
+    setText(next);
+    setCaret(match.range.start);
+    setPasteBlocks((prev) => prev.filter((b) => b.id !== block.id));
+    pushPasteUndo({
+      kind: "remove",
+      blockId: block.id,
+      block,
+      blockIndex: match.index,
+      start: match.range.start,
+      removedText,
+    });
+    requestAnimationFrame(() => {
+      const t = textareaRef.current;
+      if (!t) return;
+      t.focus();
+      t.setSelectionRange(match.range.start, match.range.start);
+    });
+    return true;
+  }
+
+  /** After a real user edit, drop blocks whose label is gone or unrecognisable
+   *  so the chip and the buffer always agree. Only called from onChange —
+   *  programmatic restores/loads never trigger it. */
+  function reconcilePasteLabelsAfterEdit(nextText: string) {
+    const fresh = getDraft(sessionID);
+    const blocks = fresh.pasteBlocks;
+    if (blocks.length === 0) return;
+    const matches = findBlockPlaceholders(nextText, blocks);
+    if (matches.length === blocks.length) return;
+    const alive = new Set(matches.map((m) => m.index));
+    const dropped = new Set(blocks.filter((_, i) => !alive.has(i)).map((b) => b.id));
+    setPasteBlocks((prev) => prev.filter((b) => !dropped.has(b.id)));
+    pasteUndoRef.current = pasteUndoRef.current.filter((entry) => !dropped.has(entry.blockId));
   }
 
   /** R8: expand a collapsed `[Pasted ~N lines]` block back into the buffer. */
@@ -1451,10 +1546,7 @@ export function Composer({
     }
     const placeholder = pasteLabel(block);
     setPasteBlocks((prev) => [...prev, block]);
-    pasteUndoRef.current = [
-      ...pasteUndoRef.current.filter((entry) => entry.blockId !== block.id),
-      { blockId: block.id, label: placeholder },
-    ].slice(-50);
+    pushPasteUndo({ kind: "insert", blockId: block.id, label: placeholder });
     const next = current.slice(0, start) + placeholder + current.slice(end);
     setText(next);
     const caretNext = start + placeholder.length;
@@ -1731,6 +1823,7 @@ export function Composer({
         await sendPromptTo(sid, outgoing, sendOpts);
         confirmSentDraft(stagedSend);
       }
+      pasteUndoRef.current = [];
       if (preparedSid) {
         commitPreparedDraft(preparedSid);
         preparedSid = null;
@@ -1985,6 +2078,7 @@ export function Composer({
                     className={`max-h-40 min-h-0 flex-1 resize-none border-0 bg-transparent px-1.5 py-1 text-sm placeholder:text-[color:var(--text-weaker)] focus-visible:ring-0 ${shellMode ? "font-mono" : ""}`}
                     onChange={(e) => {
                       setHistIdx(null);
+                      reconcilePasteLabelsAfterEdit(e.target.value);
                       setText(e.target.value);
                       syncCaret(e.currentTarget);
                     }}
@@ -2013,7 +2107,17 @@ export function Composer({
                         !e.shiftKey &&
                         !e.altKey &&
                         e.key.toLowerCase() === "z" &&
-                        undoCollapsedPaste()
+                        undoPasteChange()
+                      ) {
+                        e.preventDefault();
+                        return;
+                      }
+                      if (
+                        (e.key === "Backspace" || e.key === "Delete") &&
+                        !e.ctrlKey &&
+                        !e.metaKey &&
+                        !e.altKey &&
+                        deletePasteLabelAtCaret(e.currentTarget, e.key === "Backspace")
                       ) {
                         e.preventDefault();
                         return;

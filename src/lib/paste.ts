@@ -154,6 +154,61 @@ export function findPlaceholder(
   return best ? { start: best.start, end: best.end } : null;
 }
 
+export interface BlockPlaceholderMatch {
+  index: number;
+  range: PlaceholderRange;
+  exact: boolean;
+}
+
+/** Locate every block's placeholder: exact labels first, then globally closest
+ *  fuzzy bracket tokens. Unmatched blocks are simply absent from the result. */
+export function findBlockPlaceholders(draft: string, blocks: PasteBlock[]): BlockPlaceholderMatch[] {
+  const labels = blocks.map((b) => pasteLabel(b));
+  const claimed: PlaceholderRange[] = [];
+  const matched = new Map<number, BlockPlaceholderMatch>();
+  for (let i = 0; i < blocks.length; i++) {
+    const range = findExactPlaceholder(draft, labels[i]!, claimed);
+    if (range) {
+      claimed.push(range);
+      matched.set(i, { index: i, range, exact: true });
+    }
+  }
+  const unmatched: number[] = [];
+  for (let i = 0; i < blocks.length; i++) {
+    if (!matched.has(i)) unmatched.push(i);
+  }
+  if (unmatched.length > 0) {
+    const tokens: Array<{ start: number; end: number; text: string }> = [];
+    BRACKET_TOKEN.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = BRACKET_TOKEN.exec(draft))) {
+      const range = { start: match.index, end: match.index + match[0].length };
+      if (!overlaps(range, claimed)) tokens.push({ ...range, text: match[0] });
+    }
+    const candidates: Array<{ i: number; range: PlaceholderRange; distance: number }> = [];
+    for (const i of unmatched) {
+      const label = labels[i]!;
+      const reserved = new Set(labels.filter((_, j) => j !== i));
+      reserved.delete(label);
+      const maxDistance = Math.max(3, Math.floor(label.length * 0.35));
+      for (const token of tokens) {
+        if (reserved.has(token.text)) continue;
+        const distance = editDistance(token.text, label);
+        if (distance > maxDistance) continue;
+        candidates.push({ i, range: { start: token.start, end: token.end }, distance });
+      }
+    }
+    candidates.sort((a, b) => a.distance - b.distance || a.range.start - b.range.start);
+    for (const candidate of candidates) {
+      if (matched.has(candidate.i)) continue;
+      if (overlaps(candidate.range, claimed)) continue;
+      claimed.push(candidate.range);
+      matched.set(candidate.i, { index: candidate.i, range: candidate.range, exact: false });
+    }
+  }
+  return [...matched.values()].sort((a, b) => a.range.start - b.range.start);
+}
+
 /** Replace the FIRST occurrence of a placeholder with its text. No-op when
  *  the token is absent (already expanded / removed). A lightly edited
  *  placeholder still expands so pasted content is never lost. */
@@ -179,49 +234,20 @@ export function removePlaceholder(
   return draft.slice(0, range.start) + draft.slice(range.end);
 }
 
-/** Expand every remembered placeholder back to its full text (send-time). */
+/** Expand every remembered placeholder back to its full text (send-time).
+ *  What the box shows is what is sent: blocks whose label is gone are ignored,
+ *  never appended. */
 export function expandAllPastes(draft: string, blocks: PasteBlock[]): string {
   if (blocks.length === 0) return draft;
-  const labels = blocks.map((b) => pasteLabel(b));
-  const claimed: PlaceholderRange[] = [];
-  const assigned: Array<{ index: number; range: PlaceholderRange }> = [];
-  const unmatched: number[] = [];
-  // Exact labels first so an intact label is never guessed at by another
-  // block's fuzzy match.
-  for (let i = 0; i < blocks.length; i++) {
-    const range = findExactPlaceholder(draft, labels[i]!, claimed);
-    if (range) {
-      claimed.push(range);
-      assigned.push({ index: i, range });
-    } else {
-      unmatched.push(i);
-    }
-  }
-  for (const i of unmatched) {
-    const range = findPlaceholder(draft, labels[i]!, {
-      reserved: labels.filter((_, j) => j !== i),
-      claimed,
-    });
-    if (!range) continue;
-    claimed.push(range);
-    assigned.push({ index: i, range });
-  }
-  assigned.sort((a, b) => a.range.start - b.range.start);
+  const matches = findBlockPlaceholders(draft, blocks);
   let out = "";
   let cursor = 0;
-  const placed = new Set<number>();
-  for (const item of assigned) {
-    if (item.range.start < cursor) continue;
-    out += draft.slice(cursor, item.range.start) + blocks[item.index]!.text;
-    cursor = item.range.end;
-    placed.add(item.index);
+  for (const match of matches) {
+    if (match.range.start < cursor) continue;
+    out += draft.slice(cursor, match.range.start) + blocks[match.index]!.text;
+    cursor = match.range.end;
   }
   out += draft.slice(cursor);
-  // A block whose label was damaged beyond recognition still sends its bytes
-  // rather than silently dropping pasted content.
-  for (let i = 0; i < blocks.length; i++) {
-    if (!placed.has(i)) out += blocks[i]!.text;
-  }
   return out;
 }
 
