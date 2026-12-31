@@ -50,11 +50,8 @@ import { WorkspacePicker } from "./WorkspacePicker";
 import { copyText } from "./markdown/clipboard";
 import {
   addRowMeasurer,
-  isScrollIdle,
-  noteScrollActivity,
-  scrollDirection,
-  setTouchActive,
-  whenScrollIdle,
+  createScrollActivity,
+  ScrollActivityContext,
 } from "./markdown/scrollIdle";
 import { renderMermaidCached, warmMermaidChunk } from "./markdown/mermaidRuntime";
 import { highlightCached, warmShikiChunk } from "./markdown/shikiCache";
@@ -826,6 +823,9 @@ function TranscriptScroller({
     initialWindow(sessionID, messages, width, estimateViewportHeight()),
   );
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const scrollActivityRef = useRef<ReturnType<typeof createScrollActivity> | null>(null);
+  if (!scrollActivityRef.current) scrollActivityRef.current = createScrollActivity();
+  const scrollActivity = scrollActivityRef.current;
   const vpElRef = useRef<HTMLElement | null>(null);
   const contentElRef = useRef<HTMLElement | null>(null);
   const winTargetRef = useRef<ScrollWin>(win);
@@ -1072,7 +1072,7 @@ function TranscriptScroller({
     const { diagrams, codes } = scanChatAssets(messagesRef.current);
     if (diagrams.length === 0 && codes.length === 0) return;
     let cancelled = false;
-    const cancelIdle = whenScrollIdle(() => {
+    const cancelIdle = scrollActivity.whenScrollIdle(() => {
       if (cancelled) return;
       if (diagrams.length > 0) void warmMermaidChunk();
       if (codes.length > 0) warmShikiChunk();
@@ -1084,17 +1084,17 @@ function TranscriptScroller({
             if (cancelled || ci >= codes.length) return;
             const item = codes[ci++]!;
             void highlightCached(item.code, item.lang).then(() => {
-              if (!cancelled) whenScrollIdle(nextCode, 400);
+              if (!cancelled) scrollActivity.whenScrollIdle(nextCode, 400);
             });
           };
-          if (codes.length > 0) whenScrollIdle(nextCode, 400);
+          if (codes.length > 0) scrollActivity.whenScrollIdle(nextCode, 400);
           return;
         }
         const source = diagrams[di++]!;
         void renderMermaidCached(source)
           .catch(() => {})
           .then(() => {
-            if (!cancelled) whenScrollIdle(nextDiagram, 400);
+            if (!cancelled) scrollActivity.whenScrollIdle(nextDiagram, 400);
           });
       };
       if (diagrams.length > 0) nextDiagram();
@@ -1104,10 +1104,10 @@ function TranscriptScroller({
           if (cancelled || ci >= codes.length) return;
           const item = codes[ci++]!;
           void highlightCached(item.code, item.lang).then(() => {
-            if (!cancelled) whenScrollIdle(nextCode, 400);
+            if (!cancelled) scrollActivity.whenScrollIdle(nextCode, 400);
           });
         };
-        whenScrollIdle(nextCode, 400);
+        scrollActivity.whenScrollIdle(nextCode, 400);
       }
     }, 150);
     return () => {
@@ -1274,6 +1274,10 @@ function TranscriptScroller({
     [],
   );
 
+  // Per-pane scroll-idle state must not leak past this transcript (a finger
+  // down during unmount must not block deferred rendering in the next pane).
+  useEffect(() => () => scrollActivity.reset(), [scrollActivity]);
+
   // A live entry retiring into history must not leave a frame without its
   // persisted row when the window reaches the tail: extend the window when it
   // already ended at the previous total; otherwise the new persisted row lives
@@ -1393,8 +1397,8 @@ function TranscriptScroller({
         prependRafRef.current = 0;
       }
     };
-    const onTouchStart = () => setTouchActive(true);
-    const onTouchEnd = () => setTouchActive(false);
+    const onTouchStart = () => scrollActivity.setTouchActive(true);
+    const onTouchEnd = () => scrollActivity.setTouchActive(false);
     host.addEventListener("wheel", cancelPrepend, { passive: true });
     host.addEventListener("touchmove", cancelPrepend, { passive: true });
     host.addEventListener("keydown", cancelPrepend);
@@ -1422,7 +1426,7 @@ function TranscriptScroller({
     const list = messagesRef.current;
     const m = modelRef.current;
     if (!m || m.total !== list.length) return;
-    const dir = scrollDirection();
+    const dir = scrollActivity.scrollDirection();
     if (dir === 0) return;
     const prev = winTargetRef.current;
     const indexes = dir < 0 ? [prev.start - 1, prev.start - 2] : [prev.end, prev.end + 1];
@@ -1439,7 +1443,7 @@ function TranscriptScroller({
     const m = modelRef.current;
     const n = list.length;
     if (!m || m.total !== n || n === 0 || mountAllRows(m)) return false;
-    const dir = scrollDirection();
+    const dir = scrollActivity.scrollDirection();
     if (dir === 0) return false;
     const win = winTargetRef.current;
     const candidates =
@@ -1498,7 +1502,7 @@ function TranscriptScroller({
     const burstStart = performance.now();
     const step = () => {
       prefetchCancelRef.current = null;
-      if (prefetchAbortRef.current || !isScrollIdle(90)) return;
+      if (prefetchAbortRef.current || !scrollActivity.isScrollIdle(90)) return;
       if (performance.now() - burstStart > 70) return;
       if (prefetchBusyRef.current || prefetchSpecRef.current) return;
       if (!prefetchNext()) {
@@ -1521,9 +1525,9 @@ function TranscriptScroller({
   const scheduleIdlePrefetch = useCallback(() => {
     if (prefetchIdleCancelRef.current || prefetchCancelRef.current || prefetchBusyRef.current) return;
     if (runningRef.current || backfillPendingRef.current) return;
-    prefetchIdleCancelRef.current = whenScrollIdle(() => {
+    prefetchIdleCancelRef.current = scrollActivity.whenScrollIdle(() => {
       prefetchIdleCancelRef.current = null;
-      if (!isScrollIdle(90)) return;
+      if (!scrollActivity.isScrollIdle(90)) return;
       startPrefetchBurst();
     }, 90);
   }, [startPrefetchBurst]);
@@ -1601,7 +1605,7 @@ function TranscriptScroller({
 
   const onScroll = useCallback(
     (vp: HTMLElement) => {
-      noteScrollActivity(vp.scrollTop);
+      scrollActivity.noteScrollActivity(vp.scrollTop);
       // Scrolling started: abort any idle prefetch burst so it can never mount
       // hidden rows inside a gesture; re-arm the quiet waiter for after it.
       prefetchAbortRef.current = true;
@@ -1791,6 +1795,7 @@ function TranscriptScroller({
   };
 
   return (
+    <ScrollActivityContext.Provider value={scrollActivity}>
     <div ref={wrapperRef} className="relative flex flex-1 flex-col overflow-hidden">
       <MessageScroller className="flex-1">
         <MessageScrollerViewport
@@ -1836,6 +1841,7 @@ function TranscriptScroller({
       </MessageScroller>
       <UserMessageRail messages={messages} onReveal={reveal} activeRef={railUpdateRef} />
     </div>
+    </ScrollActivityContext.Provider>
   );
 }
 

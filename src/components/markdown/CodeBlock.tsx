@@ -17,7 +17,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "rea
 import { Check, Copy } from "lucide-react";
 import { copyText } from "./clipboard";
 import { hasCachedHighlight, highlightCached, getCachedHighlight } from "./shikiCache";
-import { remeasureRow, whenScrollIdle } from "./scrollIdle";
+import { remeasureRow, useScrollActivity } from "./scrollIdle";
 import { resolveLanguage } from "../../lib/markdown/languages";
 
 const PLAIN_PRE =
@@ -26,6 +26,7 @@ const PLAIN_PRE =
 const DEBOUNCE_MS = 80;
 
 function useHighlightedHtml(code: string, lang: string | undefined): string | null {
+  const scrollActivity = useScrollActivity();
   const key = `${lang ?? ""}\u0000${code}`;
   const hit = hasCachedHighlight(code, lang);
   const cached = hit ? getCachedHighlight(code, lang) : null;
@@ -42,7 +43,7 @@ function useHighlightedHtml(code: string, lang: string | undefined): string | nu
     let alive = true;
     let cancelIdle: (() => void) | null = null;
     const timer = window.setTimeout(() => {
-      cancelIdle = whenScrollIdle(() => {
+      cancelIdle = scrollActivity.whenScrollIdle(() => {
         void highlightCached(code, lang).then((out) => {
           if (alive) setState({ key, html: out });
         });
@@ -54,7 +55,7 @@ function useHighlightedHtml(code: string, lang: string | undefined): string | nu
       cancelIdle?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [code, lang]);
+  }, [code, lang, scrollActivity]);
   return hit ? cached : state.key === key ? state.html : null;
 }
 

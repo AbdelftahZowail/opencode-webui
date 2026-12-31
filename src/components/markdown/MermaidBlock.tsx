@@ -14,13 +14,14 @@ import { useFenceClosed } from "../../lib/markdown/fenceStream";
 import { registerCodeBlockRenderer } from "../../lib/markdown/codeBlockRenderers";
 import { FenceFallback } from "./BlockBoundary";
 import { getCachedMermaid, renderMermaidCached } from "./mermaidRuntime";
-import { remeasureRow, whenScrollIdle } from "./scrollIdle";
+import { remeasureRow, useScrollActivity } from "./scrollIdle";
 import { subscribeThemeSignature, themeSignature } from "./themeKey";
 
 const DEBOUNCE_MS = 220;
 
 export const MermaidBlock = memo(function MermaidBlock({ source }: { source: string }) {
   const closed = useFenceClosed();
+  const scrollActivity = useScrollActivity();
   // Theme changes invalidate the cache key for this diagram.
   const [, bumpTheme] = useState(0);
   useEffect(() => subscribeThemeSignature(() => bumpTheme((v) => v + 1)), []);
@@ -55,7 +56,7 @@ export const MermaidBlock = memo(function MermaidBlock({ source }: { source: str
     setState((prev) => (prev.failed ? { ...prev, failed: false } : prev));
     let cancelIdle: (() => void) | null = null;
     const timer = window.setTimeout(() => {
-      cancelIdle = whenScrollIdle(() => {
+      cancelIdle = scrollActivity.whenScrollIdle(() => {
         void renderMermaidCached(source)
           .then((svg) => {
             if (alive) setState({ key, svg, failed: false });
@@ -70,7 +71,7 @@ export const MermaidBlock = memo(function MermaidBlock({ source }: { source: str
       window.clearTimeout(timer);
       cancelIdle?.();
     };
-  }, [source, closed, theme]);
+  }, [source, closed, theme, scrollActivity]);
 
   const cachedNow = getCachedMermaid(source);
   const currentKey = `${theme}\u0000${source}`;
