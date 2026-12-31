@@ -1158,6 +1158,44 @@ function pickSessionRow(id: string, entries: Array<{ key: string; row: SessionIn
   return best;
 }
 
+const SESSION_CACHE_KEY = "webui.machines.sessionCache";
+
+function saveMachineSessionCache(): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    const rows: Record<string, SessionInfo[]> = {};
+    for (const [key, list] of sessionsByMachine) if (key) rows[key] = list;
+    const cursors: Record<string, string | null> = {};
+    for (const [key, cur] of sessionCursorsByMachine) if (key) cursors[key] = cur;
+    localStorage.setItem(SESSION_CACHE_KEY, JSON.stringify({ rows, cursors }));
+  } catch {
+    /* private mode / quota */
+  }
+}
+
+function loadMachineSessionCache(): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    const raw = localStorage.getItem(SESSION_CACHE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as {
+      rows?: Record<string, SessionInfo[]>;
+      cursors?: Record<string, string | null>;
+    };
+    const allowed = new Set(getMachinesSnapshot().machines.map((m) => m.id));
+    for (const [key, list] of Object.entries(parsed.rows ?? {})) {
+      if (!allowed.has(key) || !Array.isArray(list)) continue;
+      if (!sessionsByMachine.has(key)) sessionsByMachine.set(key, list);
+    }
+    for (const [key, cur] of Object.entries(parsed.cursors ?? {})) {
+      if (!allowed.has(key)) continue;
+      if (!sessionCursorsByMachine.has(key)) sessionCursorsByMachine.set(key, cur);
+    }
+  } catch {
+    /* corrupt/unavailable cache */
+  }
+}
+
 function mergedCursor(): string | null {
   const local = sessionCursorsByMachine.get("");
   if (local) return local;
@@ -1182,6 +1220,7 @@ function applyMergedSessions(): void {
     chosen.push(winner.row);
     machineEntries.push([id, winner.key === "" ? null : winner.key]);
   }
+  const prevCurrentMachine = state.currentSessionID ? machineOfSession(state.currentSessionID) : null;
   setSessionMachineMap(machineEntries);
   const sessions = chosen.sort((a, b) => b.time.updated - a.time.updated);
   const cursor = mergedCursor();
@@ -1209,18 +1248,20 @@ function applyMergedSessions(): void {
       )
     : state.tabs;
   const tabsChanged = tabsPruned !== state.tabs;
-  if (!sessionsChanged && !cursorChanged && !tabsChanged) return;
-  const prevCurrentMachine = state.currentSessionID ? machineOfSession(state.currentSessionID) : null;
-  setState({
-    ...(sessionsChanged ? { sessions } : {}),
-    ...(cursorChanged ? { sessionsCursor: cursor } : {}),
-    ...(tabsChanged ? { tabs: tabsPruned } : {}),
-  });
-  if (tabsChanged) saveTabs();
   const nextCurrentMachine = state.currentSessionID ? machineOfSession(state.currentSessionID) : null;
-  if (prevCurrentMachine !== nextCurrentMachine) notifyFocusedMachineChanged();
+  const machineChanged = prevCurrentMachine !== nextCurrentMachine;
+  if (!sessionsChanged && !cursorChanged && !tabsChanged && !machineChanged) return;
+  if (sessionsChanged || cursorChanged || tabsChanged) {
+    setState({
+      ...(sessionsChanged ? { sessions } : {}),
+      ...(cursorChanged ? { sessionsCursor: cursor } : {}),
+      ...(tabsChanged ? { tabs: tabsPruned } : {}),
+    });
+    if (tabsChanged) saveTabs();
+  }
+  if (machineChanged) notifyFocusedMachineChanged();
   if (
-    prevCurrentMachine !== nextCurrentMachine &&
+    machineChanged &&
     state.currentSessionID &&
     !isDraftSession(state.currentSessionID)
   ) {
@@ -1332,6 +1373,7 @@ async function refreshMachineSessions(key: string): Promise<void> {
   } else {
     console.warn(`refreshSessions(${key || "local"}) active failed:`, active.reason);
   }
+  if (gotList) saveMachineSessionCache();
   if (!gotList && !gotActive) return;
   batchState(() => {
     if (gotList) applyMergedSessions();
@@ -1361,14 +1403,6 @@ function onlineRemoteMachineIds(): string[] {
     ids.push(m.id);
   }
   return ids;
-}
-
-/** Fetch local + every online machine once (used at boot before deep-link sync). */
-async function refreshAllSessionLists(): Promise<void> {
-  await ensureMachines();
-  pruneMachineSessionCaches();
-  const keys = ["", ...onlineRemoteMachineIds()];
-  await Promise.allSettled(keys.map((key) => refreshMachineSessionsGuarded(key)));
 }
 
 async function doRefreshSessions() {
@@ -1401,6 +1435,7 @@ export async function loadMoreSessions() {
         for (const s of res.data ?? []) merged.set(s.id, decorateSession(s, key));
         sessionsByMachine.set(key, [...merged.values()]);
         sessionCursorsByMachine.set(key, res.cursor?.next ?? null);
+        saveMachineSessionCache();
         applyMergedSessions();
       } catch (err) {
         console.warn(`loadMoreSessions(${key || "local"}) failed:`, err);
@@ -1456,7 +1491,46 @@ subscribeMoved(() => {
 
 const refreshQueuesRead = new CoalescedRead(() => doRefreshQueues());
 
+function mergeQueueRows<T extends { id: string }>(
+  current: (T & { seq: number })[],
+  listed: T[],
+): (T & { seq: number })[] {
+  const merged = new Map(stampSeq(current, listed).map((r) => [r.id, r]));
+  for (const r of current) if (!merged.has(r.id)) merged.set(r.id, r);
+  return [...merged.values()];
+}
+
+/** Remote machines' queues are fetched independently and never delay local ones. */
+async function refreshRemoteQueues(): Promise<void> {
+  const snap = getMachinesSnapshot();
+  if (!snap.paired) return;
+  await Promise.allSettled(
+    onlineRemoteMachineIds().map(async (id) => {
+      const [perms, forms] = await Promise.allSettled([
+        withTimeout(api.pendingPermissions(id), 5_000),
+        withTimeout(api.pendingForms(id), 5_000),
+      ]);
+      let permsList: PermissionRequest[] | null = null;
+      if (perms.status === "fulfilled") {
+        permsList = perms.value.data ?? [];
+        for (const row of permsList) if (row.sessionID) noteSessionMachine(row.sessionID, id);
+      }
+      let formsList: FormInfo[] | null = null;
+      if (forms.status === "fulfilled") {
+        formsList = forms.value.data ?? [];
+        for (const row of formsList) if (row.sessionID) noteSessionMachine(row.sessionID, id);
+      }
+      if (!permsList && !formsList) return;
+      setState({
+        ...(permsList ? { permissions: mergeQueueRows(state.permissions, permsList) } : {}),
+        ...(formsList ? { forms: mergeQueueRows(state.forms, formsList) } : {}),
+      });
+    }),
+  );
+}
+
 function refreshQueues(opts: { after?: number } = {}): Promise<void> {
+  if (getMachinesSnapshot().paired) void refreshRemoteQueues();
   return refreshQueuesRead.call(opts.after ?? 0);
 }
 
@@ -1469,24 +1543,21 @@ async function doRefreshQueues() {
     state.panes.map((p) => p.sessionID).filter((sid): sid is string => !!sid),
   );
   await ensureMachines();
-  const targets: Array<{ key: string; machine: string | null }> = [
-    { key: "", machine: null },
-    ...onlineRemoteMachineIds().map((id) => ({ key: id, machine: id })),
-  ];
+  const targets: Array<{ key: string; machine: string | null }> = [{ key: "", machine: null }];
   const [permsByTarget, formsByTarget, ...perSession] = await Promise.allSettled([
     Promise.allSettled(
       targets.map(async (t) => ({
         target: t,
-        res: await api.pendingPermissions(t.machine),
+        res: await withTimeout(api.pendingPermissions(t.machine), 10_000),
       })),
     ),
     Promise.allSettled(
       targets.map(async (t) => ({
         target: t,
-        res: await api.pendingForms(t.machine),
+        res: await withTimeout(api.pendingForms(t.machine), 10_000),
       })),
     ),
-    ...[...mounted].map((sid) => api.sessionForms(sid)),
+    ...[...mounted].map((sid) => withTimeout(api.sessionForms(sid), 10_000)),
   ]);
 
   function collectMachineListings<T extends { sessionID?: string }>(
@@ -4800,8 +4871,14 @@ export function startStore() {
     // the exact same local session refresh as before.
     void (async () => {
       await ensureMachines();
+      loadMachineSessionCache();
+      pruneMachineSessionCaches();
+      applyMergedSessions();
       if (getMachinesSnapshot().paired) await refreshMoved();
-      await refreshAllSessionLists();
+      // Await only the local list; each online machine refreshes in the
+      // background so a slow peer never holds up opening a deep link.
+      await refreshMachineSessionsGuarded("");
+      for (const key of onlineRemoteMachineIds()) void refreshMachineSessionsGuarded(key);
       sessionsBootComplete = true;
       applyMergedSessions();
       bootReady = true;
@@ -5841,6 +5918,21 @@ function commitRevertOptimistically(sessionID: string) {
   setState({ messages: { ...state.messages, [sessionID]: truncated } });
 }
 
+/** Find which online paired machine owns an unknown session id (deep link). */
+async function probeSessionOwner(sessionID: string): Promise<string | null> {
+  if (!getMachinesSnapshot().paired) return null;
+  for (const m of getMachinesSnapshot().machines) {
+    if (!m.online) continue;
+    try {
+      const res = await withTimeout(api.getSession(sessionID, m.id), 4_000);
+      if (res?.data?.id === sessionID) return m.id;
+    } catch {
+      /* not on this machine or unreachable */
+    }
+  }
+  return null;
+}
+
 export async function selectSession(
   sessionID: string | null,
   options: { history?: "push" | "replace" | "none" } = {},
@@ -5902,7 +5994,15 @@ export async function selectSession(
     // Navigating to a real session discards the pending draft — the draft
     // only exists while it IS the current surface.
     if (state.draftWorkspace !== null) setState({ draftWorkspace: null });
-    if (!state.sessions.some((s) => s.id === sessionID) && !state.sessionDetails[sessionID]) {
+    const knownLocally =
+      state.sessions.some((s) => s.id === sessionID) || !!state.sessionDetails[sessionID];
+    if (!knownLocally && machineOfSession(sessionID) === null) {
+      const owner = await probeSessionOwner(sessionID);
+      if (owner) noteSessionMachine(sessionID, owner);
+    }
+    if (!knownLocally && machineOfSession(sessionID) === null) {
+      void loadSessionDetail(sessionID);
+    } else if (!knownLocally) {
       void loadSessionDetail(sessionID);
     }
     await loadMessages(sessionID);

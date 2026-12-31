@@ -959,8 +959,12 @@ const apiRaw = {
       },
       target,
     ),
-  getSession: (sessionID: string) =>
-    request<{ data: SessionInfo }>(`/api/session/${sessionID}`),
+  getSession: (sessionID: string, machine?: string | null) =>
+    request<{ data: SessionInfo }>(
+      `/api/session/${sessionID}`,
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    ),
   /**
    * Rename a session. The engine moved this onto the session resource itself:
    * `POST .../rename` is gone and `PATCH /api/session/{id}` now carries
