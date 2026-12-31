@@ -10,7 +10,6 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { api } from "../api/client";
 import type { AgentInfo, ModelInfo, ModelRef } from "../api/types";
 import {
   loadSessionDetail,
@@ -259,7 +258,7 @@ function useMenuKeys({
 
 async function defaultAgent(): Promise<AgentInfo | undefined> {
   try {
-    const agents = await api.agents();
+    const agents = (await agentsCatalog.ensure()) ?? [];
     return agents.find((a) => a.mode === "primary" && !a.hidden) ?? agents[0];
   } catch {
     return undefined;

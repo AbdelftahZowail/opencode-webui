@@ -24,7 +24,9 @@ export const agentsCatalog = catalogFor<AgentInfo[]>(
 
 export const modelsCatalog = catalogFor<ModelInfo[]>(
   "models",
-  () => api.models().catch(() => [] as ModelInfo[]),
+  // No catch: a failed load surfaces as `error` (so the model picker can
+  // offer Retry and a later call retries) and leaves any cached rows intact.
+  () => api.models(),
   { events: ["model.updated", "provider.updated", "config.updated"] },
 );
 
@@ -52,4 +54,13 @@ export function mcpResourcesCatalog(location?: string) {
       ],
     },
   );
+}
+
+/**
+ * Make sure the lazy skills catalog has loaded (the submit path needs it to
+ * tell a typed `/skill text` from a literal message). Resolves with the
+ * cached list when already loaded; shares the single in-flight fetch.
+ */
+export function ensureSkillsLoaded(): Promise<SkillInfo[]> {
+  return skillsCatalog.ensure().then((list) => list ?? []);
 }

@@ -2,10 +2,16 @@
  * Shared stale-while-revalidate catalog cache.
  *
  * One module-level entry per catalog key. Renderers subscribe to the cached
- * snapshot (shown at once); refreshes are requested when a menu opens (at most
- * once per 5 s), on window focus, and when the engine emits a catalog/config
- * change event. A refresh keeps the previous value visible while it runs, and
- * a failed refresh leaves the cached rows untouched.
+ * snapshot (shown at once); refreshes are requested when a menu opens, on
+ * window focus, and when the engine emits a catalog/config change event. A
+ * refresh keeps the previous value visible while it runs, and a failed refresh
+ * leaves the cached rows untouched.
+ *
+ * Focus and engine events are wired ONCE per catalog entry (shared by every
+ * subscriber), coalesce a burst of events into one refresh, and obey the same
+ * 5 s throttle as menu-open refreshes — an idle page asks for each list at
+ * most once inside the window. Explicit user actions may still pass
+ * `refresh(true)` to skip the throttle.
  */
 import { useEffect, useState } from "react";
 import { subscribeEvents } from "./eventBus";
@@ -28,6 +34,8 @@ export interface Catalog<T> {
   subscribe(listener: () => void): () => void;
   /** Refresh unless throttled; `force` skips the 5 s window. */
   refresh(force?: boolean): Promise<T | undefined>;
+  /** Fetch only if nothing is cached yet (share the single in-flight load). */
+  ensure(): Promise<T | undefined>;
 }
 
 interface Entry<T> {
@@ -39,14 +47,93 @@ interface Entry<T> {
   inflight: Promise<T | undefined> | null;
   listeners: Set<() => void>;
   events: Set<string>;
+  eventOffs: Map<string, () => void>;
+  attached: boolean;
+  onFocus: (() => void) | null;
+  scheduled: ReturnType<typeof setTimeout> | null;
   load: () => Promise<T>;
 }
 
 const MIN_REFRESH_MS = 5_000;
+/** Coalesce a burst of invalidation events into one refresh. */
+const EVENT_SETTLE_MS = 50;
 const entries = new Map<string, Entry<unknown>>();
 
 function emit<T>(entry: Entry<T>) {
   for (const fn of [...entry.listeners]) fn();
+}
+
+function refreshEntry<T>(entry: Entry<T>, force = false): Promise<T | undefined> {
+  if (!force && entry.has && Date.now() - entry.lastFetch < MIN_REFRESH_MS) {
+    return Promise.resolve(entry.value);
+  }
+  if (entry.inflight) return entry.inflight;
+  entry.state = "loading";
+  emit(entry);
+  entry.inflight = entry.load()
+    .then((value) => {
+      entry.value = value;
+      entry.has = true;
+      entry.state = "ready";
+      entry.lastFetch = Date.now();
+      emit(entry);
+      return value;
+    })
+    .catch(() => {
+      // Keep any cached rows; report error only when nothing is cached.
+      entry.state = entry.has ? "ready" : "error";
+      entry.lastFetch = Date.now();
+      emit(entry);
+      return entry.value;
+    })
+    .finally(() => {
+      entry.inflight = null;
+    });
+  return entry.inflight;
+}
+
+function scheduleEventRefresh<T>(entry: Entry<T>) {
+  if (entry.scheduled !== null) clearTimeout(entry.scheduled);
+  entry.scheduled = setTimeout(() => {
+    entry.scheduled = null;
+    // Lazy catalogs with no cached rows stay idle until something asks.
+    if (!entry.has) return;
+    void refreshEntry(entry, false);
+  }, EVENT_SETTLE_MS);
+}
+
+function attach<T>(entry: Entry<T>) {
+  if (entry.attached) return;
+  entry.attached = true;
+  if (typeof window !== "undefined") {
+    const onFocus = () => {
+      if (entry.has) void refreshEntry(entry, false);
+    };
+    entry.onFocus = onFocus;
+    window.addEventListener("focus", onFocus);
+  }
+  for (const ev of entry.events) subscribeEntryEvent(entry, ev);
+}
+
+function subscribeEntryEvent<T>(entry: Entry<T>, ev: string) {
+  if (entry.eventOffs.has(ev)) return;
+  const off = subscribeEvents(ev, () => scheduleEventRefresh(entry));
+  entry.eventOffs.set(ev, off);
+}
+
+function detach<T>(entry: Entry<T>) {
+  if (!entry.attached) return;
+  entry.attached = false;
+  if (entry.onFocus && typeof window !== "undefined") {
+    window.removeEventListener("focus", entry.onFocus);
+  }
+  entry.onFocus = null;
+  for (const off of entry.eventOffs.values()) off();
+  entry.eventOffs.clear();
+  if (entry.scheduled !== null) {
+    clearTimeout(entry.scheduled);
+    entry.scheduled = null;
+  }
 }
 
 export function catalogFor<T>(
@@ -65,11 +152,19 @@ export function catalogFor<T>(
       inflight: null,
       listeners: new Set(),
       events: new Set(opts.events ?? []),
+      eventOffs: new Map(),
+      attached: false,
+      onFocus: null,
+      scheduled: null,
       load,
     };
     entries.set(key, entry as Entry<unknown>);
   } else {
-    for (const ev of opts.events ?? []) entry.events.add(ev);
+    for (const ev of opts.events ?? []) {
+      if (entry.events.has(ev)) continue;
+      entry.events.add(ev);
+      if (entry.attached) subscribeEntryEvent(entry, ev);
+    }
   }
   const owned = entry;
   return {
@@ -82,35 +177,18 @@ export function catalogFor<T>(
     status: () => owned.state,
     subscribe(listener) {
       owned.listeners.add(listener);
-      return () => owned.listeners.delete(listener);
+      if (owned.listeners.size === 1) attach(owned);
+      return () => {
+        if (!owned.listeners.delete(listener)) return;
+        if (owned.listeners.size === 0) detach(owned);
+      };
     },
     refresh(force = false) {
-      if (!force && owned.has && Date.now() - owned.lastFetch < MIN_REFRESH_MS) {
-        return Promise.resolve(owned.value);
-      }
-      if (owned.inflight) return owned.inflight;
-      owned.state = "loading";
-      emit(owned);
-      owned.inflight = owned.load()
-        .then((value) => {
-          owned.value = value;
-          owned.has = true;
-          owned.state = "ready";
-          owned.lastFetch = Date.now();
-          emit(owned);
-          return value;
-        })
-        .catch(() => {
-          // Keep any cached rows; report error only when nothing is cached.
-          owned.state = owned.has ? "ready" : "error";
-          owned.lastFetch = Date.now();
-          emit(owned);
-          return owned.value;
-        })
-        .finally(() => {
-          owned.inflight = null;
-        });
-      return owned.inflight;
+      return refreshEntry(owned, force);
+    },
+    ensure() {
+      if (owned.has) return Promise.resolve(owned.value);
+      return refreshEntry(owned, false);
     },
   };
 }
@@ -135,20 +213,9 @@ export function useCatalogState<T>(
     const sync = () => setSnap({ value: catalog.get() ?? fallback, status: catalog.status() });
     sync();
     const off = catalog.subscribe(sync);
-    const onFocus = () => {
-      if (catalog.hasValue() || opts.eager) void catalog.refresh(true);
-    };
-    window.addEventListener("focus", onFocus);
-    const eventOffs = catalog.events.map((ev) =>
-      subscribeEvents(ev, () => {
-        if (catalog.hasValue() || opts.eager) void catalog.refresh(true);
-      }),
-    );
     if (opts.eager) void catalog.refresh(false);
     return () => {
       off();
-      window.removeEventListener("focus", onFocus);
-      for (const offEvent of eventOffs) offEvent();
     };
     // catalog identity is stable per key; fallback callers pass a constant.
     // eslint-disable-next-line react-hooks/exhaustive-deps

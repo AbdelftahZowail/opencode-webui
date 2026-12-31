@@ -185,7 +185,8 @@ try {
     });
     const commandAfterReopen = await getCount("/api/command");
     await page.fill("[data-oc-composer-input]", "");
-    await sleep(100);
+    // Focus/event refreshes obey the same 5 s throttle as menu opens.
+    await sleep(5100);
     await page.evaluate(`(() => { window.__gate.delayCommandGet = 900; window.dispatchEvent(new Event("focus")); return true; })()`);
     await page.fill("[data-oc-composer-input]", "/");
     await page.waitForSelector('[data-slot="command-item"]', { timeout: 3000 });
@@ -196,6 +197,7 @@ try {
     await sleep(1000);
     const commandAfterFocus = await getCount("/api/command");
     await page.evaluate(`(() => { window.__gate.delayCommandGet = 0; return true; })()`);
+    await sleep(5100);
     await page.evaluate(`(async () => {
       const m = await import("/src/store.ts");
       m.handleEvent({ id: "evt_catalog_check_" + Date.now(), created: Date.now(), type: "command.updated", data: {} });
