@@ -542,12 +542,28 @@ try {
     }, { timeoutMs: 8000, intervalMs: 50, label: "phone send button posted prompt" });
     const sentBodies = await page.evaluate(`window.__gate.posts.filter((p) => p.url.endsWith("/prompt")).map((p) => p.body)`) as string[];
     const firstSent = JSON.parse(sentBodies[0]!) as { text: string };
-    // A hardware keyboard (real event.code) sends again on Enter.
+    // iOS-style soft Enter carries a real code but is still not hardware proof.
+    await page.fill("[data-oc-composer-input]", "IOS_SOFT_ENTER");
+    await page.locator("[data-oc-composer-input]").focus();
+    await page.evaluate(`(() => {
+      const el = document.querySelector("[data-oc-composer-input]");
+      el.setSelectionRange(el.value.length, el.value.length);
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    await sleep(200);
+    const afterIosSoftEnter = await page.evaluate(`(() => ({
+      value: document.querySelector("[data-oc-composer-input]").value,
+      prompts: window.__gate.posts.filter((p) => p.url.endsWith("/prompt")).length,
+    }))()`) as { value: string; prompts: number };
+    // A key soft keyboards never send (arrow) proves a hardware keyboard;
+    // Enter then sends again on the phone.
     await page.fill("[data-oc-composer-input]", "HARDWARE_SEND");
     await page.locator("[data-oc-composer-input]").focus();
     await page.evaluate(`(() => {
       const el = document.querySelector("[data-oc-composer-input]");
       el.setSelectionRange(el.value.length, el.value.length);
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37, bubbles: true, cancelable: true }));
       el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true }));
       return true;
     })()`);
@@ -559,14 +575,16 @@ try {
       (await page.evaluate(`window.__gate.posts.filter((p) => p.url.endsWith("/prompt")).map((p) => p.body)`))[1]!,
     ) as { text: string };
     await page.screenshot({ path: join(EVIDENCE, "task7-phone.png") }).catch(() => {});
-    await rep.check("task7: phone soft Enter inserts newline, Enter keyhint set, send button sends, hardware Enter sends", async () => {
+    await rep.check("task7: phone soft Enter inserts newline, Enter keyhint set, send button sends, hardware proof then Enter sends", async () => {
       expect(media.coarse, "phone context matches coarse pointer").toBe(true);
       expect(media.fine || media.anyFine, "phone context has no fine pointer").toBe(false);
       expect(media.hint, "enterkeyhint").toBe("enter");
       expect(afterSoftEnter.value, "soft Enter inserted newline").toBe("LINE1\n");
       expect(afterSoftEnter.prompts, "soft Enter did not send").toBe(0);
       expect(firstSent.text, "send button sent both lines").toBe("LINE1\nLINE2");
-      expect(secondSent.text, "hardware Enter sent").toBe("HARDWARE_SEND");
+      expect(afterIosSoftEnter.value, "iOS-code Enter inserted newline").toBe("IOS_SOFT_ENTER\n");
+      expect(afterIosSoftEnter.prompts, "iOS-code Enter did not send").toBe(1);
+      expect(secondSent.text, "hardware proof then Enter sent").toBe("HARDWARE_SEND");
     });
     await ctx.close();
   }

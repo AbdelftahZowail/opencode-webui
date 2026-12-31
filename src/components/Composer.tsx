@@ -1914,6 +1914,16 @@ export function Composer({
                       if (applyPasteRef.current?.(payload)) e.preventDefault();
                     }}
                     onKeyDown={(e) => {
+                      // IME composition owns every key (including Enter/Tab
+                      // picks and submit): confirming a candidate must never
+                      // run a menu action or send the half-composed buffer.
+                      if (
+                        e.nativeEvent.isComposing ||
+                        e.nativeEvent.keyCode === 229 ||
+                        e.keyCode === 229
+                      ) {
+                        return;
+                      }
                       if (softKeyboard && isHardwareKeyEvent(e)) hardwareKeyboardRef.current = true;
                       if (isSlash) {
                         // While the slash menu is visible the TUI routes
