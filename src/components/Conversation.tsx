@@ -21,7 +21,7 @@ import {
   type LiveAssistant,
 } from "../store";
 import type { AssistantMessage, MessageInfo } from "../api/types";
-import { Target, autoRegister } from "../extensions/registry";
+import { Target, autoRegister, getContributions, getHooks, getTargetChain } from "../extensions/registry";
 import { Slot } from "../extensions/slots";
 import {
   MessageScroller,
@@ -493,6 +493,110 @@ function ScrollToEndOnUserSend({
 
 /** Matches MessageScrollerContent's `gap-6` (1.5rem). */
 const GAP = 24;
+
+/**
+ * Hidden-row prefetch must never execute extension render paths or media for
+ * a row nobody asked to see. Skip component measurement when a message-render
+ * hook or wrap/replace target in the row is registered, when extension
+ * decoration/part contributions exist, or when the row carries fenced
+ * code/preview renderers, images, attachments, iframes or embedded media;
+ * those rows only prewarm their markdown tree and use the normal estimate.
+ */
+function textHasPrefetchMedia(text: string): boolean {
+  if (!text) return false;
+  if (text.includes("```") || text.includes("~~~")) return true;
+  if (/!\[[^\]]*\]\(/.test(text)) return true;
+  if (/<(?:img|iframe|svg|video|picture|canvas|object|embed)\b/i.test(text)) return true;
+  if (/data:image\//i.test(text)) return true;
+  return false;
+}
+
+function messageHasPrefetchMedia(message: MessageInfo): boolean {
+  if (message.type === "user") {
+    if (Array.isArray(message.files) && message.files.length > 0) return true;
+    return textHasPrefetchMedia(message.text ?? "");
+  }
+  if (message.type === "assistant") {
+    const content = message.content;
+    if (!Array.isArray(content)) return false;
+    for (const part of content) {
+      if (!part) continue;
+      const p = part as { type?: string; text?: string; state?: { content?: unknown } };
+      if ((p.type === "text" || p.type === "reasoning") && textHasPrefetchMedia(String(p.text ?? ""))) {
+        return true;
+      }
+      if (p.type === "tool") {
+        const items = p.state?.content;
+        if (!Array.isArray(items)) continue;
+        for (const item of items) {
+          const c = item as { type?: string; mime?: string; url?: string };
+          if (c.type === "file" && typeof c.mime === "string" && c.mime.startsWith("image/")) return true;
+          if (typeof c.url === "string" && (c.url.startsWith("data:image/") || /\.(png|jpe?g|gif|webp|svg)(\?|$)/i.test(c.url))) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function messagePrefetchUnsafe(message: MessageInfo): boolean {
+  if (getHooks("message.render").length > 0) return true;
+  if (
+    getContributions("message.decoration").length > 0 ||
+    getContributions("message.part").length > 0 ||
+    getContributions("contextMenu.message").length > 0
+  ) {
+    return true;
+  }
+  const ids = new Set<string>([
+    `message:${message.type}`,
+    "message:*",
+    "message.markdown",
+    "message.timestamp",
+    "message.tokens",
+    "message.cost",
+    "message.copyButton",
+    "turn.tokens",
+    "tool.card",
+    "tool.edit",
+    "tool.write",
+    "tool.patch",
+    "tool.question",
+    "tool.skill",
+    "tool.shell",
+    "tool.subagent",
+    "tool.execute",
+    "tool.read",
+    "tool.generic",
+  ]);
+  if (message.type === "assistant" && Array.isArray(message.content)) {
+    for (const part of message.content) {
+      if (part && (part as { type?: string }).type === "tool") {
+        const name = (part as { name?: string }).name;
+        if (name) ids.add(`tool:${name}`);
+      }
+    }
+  }
+  for (const id of ids) {
+    const chain = getTargetChain(id);
+    if (chain.wraps.length > 0 || chain.replaces.length > 0) return true;
+  }
+  return messageHasPrefetchMedia(message);
+}
+
+function prewarmMessageMarkdown(message: MessageInfo): void {
+  if (message.type === "user") {
+    prewarmMarkdown(message.text ?? "");
+  } else if (message.type === "assistant") {
+    const content = message.content;
+    if (!Array.isArray(content)) return;
+    for (const p of content) {
+      if (p && p.type === "text" && typeof p.text === "string") prewarmMarkdown(p.text);
+    }
+  }
+}
 
 /** Extract mermaid diagrams + a bounded set of code blocks from loaded chat. */
 function scanChatAssets(messages: MessageInfo[]): {
@@ -1324,16 +1428,7 @@ function TranscriptScroller({
     const indexes = dir < 0 ? [prev.start - 1, prev.start - 2] : [prev.end, prev.end + 1];
     for (const idx of indexes) {
       const msg = list[idx];
-      if (!msg) continue;
-      if (msg.type === "user") {
-        prewarmMarkdown((msg as { text?: string }).text ?? "");
-      } else if (msg.type === "assistant") {
-        const content = (msg as AssistantMessage).content;
-        if (!Array.isArray(content)) continue;
-        for (const p of content) {
-          if (p && p.type === "text" && typeof p.text === "string") prewarmMarkdown(p.text);
-        }
-      }
+      if (msg) prewarmMessageMarkdown(msg);
     }
   }, []);
   const prefetchNext = useCallback((): boolean => {
@@ -1363,19 +1458,11 @@ function TranscriptScroller({
       const next = list[idx + 1];
       const isTail = isAssistant && next?.type !== "assistant";
       const weight = messageWeight(message as HeightMessage);
-      if (weight > 150) {
-        // Heavy tool rows are too expensive to mount twice in an idle gap;
-        // parse their markdown ahead instead (measurement happens on mount).
-        if (message.type === "user") {
-          prewarmMarkdown((message as { text?: string }).text ?? "");
-        } else if (isAssistant) {
-          const content = (message as AssistantMessage).content;
-          if (Array.isArray(content)) {
-            for (const p of content) {
-              if (p && p.type === "text" && typeof p.text === "string") prewarmMarkdown(p.text);
-            }
-          }
-        }
+      if (weight > 150 || messagePrefetchUnsafe(message)) {
+        // Heavy tool rows, extension-rendered rows and rows with media are too
+        // expensive/unsafe to mount twice in an idle gap; only parse their
+        // markdown ahead and let the normal mount measure them.
+        prewarmMessageMarkdown(message);
         continue;
       }
       const collected = collectRowTail(isTail, list, idx);
