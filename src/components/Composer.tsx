@@ -81,11 +81,10 @@ import { findHome } from "../lib/workspaces";
 import { contractHome, resolveDirectory } from "../lib/dirRecents";
 import {
   expandAllPastes,
-  expandPlaceholder,
+  findPlaceholder,
   makePasteBlock,
   pasteLabel,
   pastePreview,
-  removePlaceholder,
   shouldCollapsePaste,
   type PasteBlock,
 } from "../lib/paste";
@@ -346,6 +345,7 @@ export function Composer({
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [shellMode, setShellMode] = useState(false);
   const applyPasteRef = useRef<((payload: ComposerPastePayload) => boolean) | null>(null);
+  const pasteUndoRef = useRef<Array<{ blockId: string; label: string }>>([]);
   const [btw, setBtw] = useState<BtwState | null>(null);
   const btwSeqRef = useRef(0);
   const models = useCatalog(modelsCatalog, EMPTY_MODELS, { eager: true });
@@ -400,6 +400,7 @@ export function Composer({
 
   useEffect(() => {
     setHistIdx(null);
+    pasteUndoRef.current = [];
     btwSeqRef.current += 1;
     setBtw(null);
   }, [sessionID]);
@@ -1316,19 +1317,64 @@ export function Composer({
     refocusComposer();
   }
 
+  function forgetPasteUndo(blockId: string) {
+    pasteUndoRef.current = pasteUndoRef.current.filter((entry) => entry.blockId !== blockId);
+  }
+
+  /** Ctrl/Cmd+Z after a collapsed paste removes its placeholder and block. */
+  function undoCollapsedPaste(): boolean {
+    const stack = pasteUndoRef.current;
+    while (stack.length > 0) {
+      const entry = stack[stack.length - 1]!;
+      const fresh = getDraft(sessionID);
+      if (!fresh.pasteBlocks.some((b) => b.id === entry.blockId)) {
+        stack.pop();
+        continue;
+      }
+      const reserved = fresh.pasteBlocks.filter((b) => b.id !== entry.blockId).map((b) => pasteLabel(b));
+      const range = findPlaceholder(fresh.text, entry.label, { reserved });
+      if (!range) return false;
+      stack.pop();
+      const next = fresh.text.slice(0, range.start) + fresh.text.slice(range.end);
+      setText(next);
+      setCaret(range.start);
+      setPasteBlocks((prev) => prev.filter((b) => b.id !== entry.blockId));
+      requestAnimationFrame(() => {
+        const t = textareaRef.current;
+        if (!t) return;
+        t.focus();
+        t.setSelectionRange(range.start, range.start);
+      });
+      return true;
+    }
+    return false;
+  }
+
   /** R8: expand a collapsed `[Pasted ~N lines]` block back into the buffer. */
   function expandPaste(block: PasteBlock) {
-    const next = expandPlaceholder(text, pasteLabel(block), block.text);
+    const fresh = getDraft(sessionID);
+    const reserved = fresh.pasteBlocks.filter((b) => b.id !== block.id).map((b) => pasteLabel(b));
+    const range = findPlaceholder(fresh.text, pasteLabel(block), { reserved });
+    // A chip whose label was deleted entirely still keeps its text: append it
+    // rather than dropping the pasted bytes.
+    const next = range
+      ? fresh.text.slice(0, range.start) + block.text + fresh.text.slice(range.end)
+      : fresh.text + block.text;
     setText(next);
     setCaret(next.length);
     setPasteBlocks((prev) => prev.filter((b) => b.id !== block.id));
+    forgetPasteUndo(block.id);
     requestAnimationFrame(() => refocusComposer());
   }
 
   /** Drop a collapsed block and its placeholder without expanding it. */
   function removePaste(block: PasteBlock) {
-    setText(removePlaceholder(text, pasteLabel(block)));
+    const fresh = getDraft(sessionID);
+    const reserved = fresh.pasteBlocks.filter((b) => b.id !== block.id).map((b) => pasteLabel(b));
+    const range = findPlaceholder(fresh.text, pasteLabel(block), { reserved });
+    setText(range ? fresh.text.slice(0, range.start) + fresh.text.slice(range.end) : fresh.text);
     setPasteBlocks((prev) => prev.filter((b) => b.id !== block.id));
+    forgetPasteUndo(block.id);
   }
 
   function nextPasteOrdinal(blocks: PasteBlock[]): number {
@@ -1352,20 +1398,26 @@ export function Composer({
   ): boolean {
     if (!pasted) return false;
     const el = opts.textarea ?? textareaRef.current;
-    const current = el ? el.value : text;
+    const fresh = getDraft(sessionID);
+    const freshBlocks = fresh.pasteBlocks;
     const atEnd = opts.atEnd === true;
-    const start = el ? (atEnd ? current.length : (el.selectionStart ?? current.length)) : current.length;
-    const end = el ? (atEnd ? current.length : (el.selectionEnd ?? start)) : current.length;
-    const existing = pasteBlocks.find((b) => b.text === pasted);
+    // Sequential file drops/pastes await each read; read the live draft rather
+    // than the render closure so the second block sees the first one's label.
+    const current = atEnd ? fresh.text : el ? el.value : fresh.text;
+    const start = !atEnd && el ? (el.selectionStart ?? current.length) : current.length;
+    const end = !atEnd && el ? (el.selectionEnd ?? start) : current.length;
+    const existing = freshBlocks.find((b) => b.text === pasted);
     if (existing) {
       const placeholder = pasteLabel(existing);
-      const idx = current.indexOf(placeholder);
-      if (idx !== -1) {
-        const next = current.slice(0, idx) + existing.text + current.slice(idx + placeholder.length);
-        const caretNext = idx + existing.text.length;
+      const reserved = freshBlocks.filter((b) => b.id !== existing.id).map((b) => pasteLabel(b));
+      const range = findPlaceholder(current, placeholder, { reserved });
+      if (range) {
+        const next = current.slice(0, range.start) + existing.text + current.slice(range.end);
+        const caretNext = range.start + existing.text.length;
         setText(next);
         setCaret(caretNext);
         setPasteBlocks((prev) => prev.filter((b) => b.id !== existing.id));
+        forgetPasteUndo(existing.id);
         requestAnimationFrame(() => {
           const t = textareaRef.current;
           if (!t) return;
@@ -1376,12 +1428,25 @@ export function Composer({
       }
     }
     if (!opts.force && !shouldCollapsePaste(pasted)) return false;
-    const block = makePasteBlock(pasted, {
+    const usedLabels = new Set(freshBlocks.map((b) => pasteLabel(b)));
+    let ordinal = nextPasteOrdinal(freshBlocks);
+    let block = makePasteBlock(pasted, {
       ...(opts.name ? { name: opts.name } : {}),
-      ordinal: nextPasteOrdinal(pasteBlocks),
+      ordinal,
     });
+    while (usedLabels.has(pasteLabel(block))) {
+      ordinal += 1;
+      block = makePasteBlock(pasted, {
+        ...(opts.name ? { name: opts.name } : {}),
+        ordinal,
+      });
+    }
     const placeholder = pasteLabel(block);
     setPasteBlocks((prev) => [...prev, block]);
+    pasteUndoRef.current = [
+      ...pasteUndoRef.current.filter((entry) => entry.blockId !== block.id),
+      { blockId: block.id, label: placeholder },
+    ].slice(-50);
     const next = current.slice(0, start) + placeholder + current.slice(end);
     setText(next);
     const caretNext = start + placeholder.length;
@@ -1494,10 +1559,12 @@ export function Composer({
     // files} and a bare attachment prompt is meaningful.
     if ((!value && attachments.length === 0) || busy) return;
     // R8: expand collapsed pastes back to their full text before anything goes
-    // out. Classification above stays on the compact `value`; the wire payload
-    // (and mention offsets) use the expanded text.
-    const outgoing = expandAllPastes(value, pasteBlocks);
-    const isShellPath = shellMode || outgoing.startsWith("!");
+    // out. Expand the RAW draft (not `value`) so collapsed and directly typed
+    // pastes send identical bytes, including outer whitespace. Classification
+    // uses the trimmed form; the wire payload uses the raw expanded text.
+    const outgoing = expandAllPastes(submittedRaw, pasteBlocks);
+    const outgoingTrimmed = outgoing.trim();
+    const isShellPath = shellMode || outgoingTrimmed.startsWith("!");
     setBusy(true);
     setHistIdx(null);
     let preparedSid: string | null = null;
@@ -1510,7 +1577,7 @@ export function Composer({
       // "/r/some-url", a lone "/"). That keeps "Missing key"/"Command not
       // found" errors scoped to commands the user really invoked instead of
       // erroring on any text that happens to start with a slash.
-      const slashParts = outgoing.startsWith("/") ? outgoing.slice(1).split(" ") : null;
+      const slashParts = outgoingTrimmed.startsWith("/") ? outgoingTrimmed.slice(1).split(" ") : null;
       const slashName = slashParts?.[0] ?? "";
       const slashArgs = slashParts ? slashParts.slice(1).join(" ") : "";
       const matchedSkill =
@@ -1597,11 +1664,11 @@ export function Composer({
         stBefore.sessionDetails[sid]?.model ??
         stBefore.sessions.find((s) => s.id === sid)?.model;
       if (shellMode) {
-        await sendShell(outgoing.startsWith("!") ? outgoing.slice(1) : outgoing, sid);
+        await sendShell(outgoingTrimmed.startsWith("!") ? outgoingTrimmed.slice(1) : outgoingTrimmed, sid);
         stagedHandedOff = true;
         confirmSentDraft(stagedSend);
-      } else if (outgoing.startsWith("!")) {
-        await sendShell(outgoing.slice(1), sid);
+      } else if (outgoingTrimmed.startsWith("!")) {
+        await sendShell(outgoingTrimmed.slice(1), sid);
         stagedHandedOff = true;
         confirmSentDraft(stagedSend);
       } else if (isEngineCommand) {
@@ -1925,6 +1992,16 @@ export function Composer({
                         return;
                       }
                       if (softKeyboard && isHardwareKeyEvent(e)) hardwareKeyboardRef.current = true;
+                      if (
+                        (e.ctrlKey || e.metaKey) &&
+                        !e.shiftKey &&
+                        !e.altKey &&
+                        e.key.toLowerCase() === "z" &&
+                        undoCollapsedPaste()
+                      ) {
+                        e.preventDefault();
+                        return;
+                      }
                       if (isSlash) {
                         // While the slash menu is visible the TUI routes
                         // Enter/Tab/Esc to the autocomplete, never to submit.

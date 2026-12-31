@@ -71,25 +71,157 @@ export function makePasteBlock(text: string, opts: { ordinal?: number; name?: st
   };
 }
 
+export interface PlaceholderRange {
+  start: number;
+  end: number;
+}
+
+function editDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  const prev = new Array<number>(b.length + 1);
+  const next = new Array<number>(b.length + 1);
+  for (let j = 0; j <= b.length; j++) prev[j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    next[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      next[j] = Math.min(prev[j]! + 1, next[j - 1]! + 1, prev[j - 1]! + cost);
+    }
+    for (let j = 0; j <= b.length; j++) prev[j] = next[j]!;
+  }
+  return prev[b.length]!;
+}
+
+const BRACKET_TOKEN = /\[[^\[\]\r\n]{1,500}\]/g;
+
+function overlaps(range: PlaceholderRange, claimed: Iterable<PlaceholderRange>): boolean {
+  for (const other of claimed) {
+    if (range.start < other.end && other.start < range.end) return true;
+  }
+  return false;
+}
+
+function findExactPlaceholder(
+  draft: string,
+  placeholder: string,
+  claimed: Iterable<PlaceholderRange>,
+): PlaceholderRange | null {
+  if (!placeholder) return null;
+  let from = 0;
+  while (from <= draft.length) {
+    const idx = draft.indexOf(placeholder, from);
+    if (idx === -1) return null;
+    const range = { start: idx, end: idx + placeholder.length };
+    if (!overlaps(range, claimed)) return range;
+    from = idx + 1;
+  }
+  return null;
+}
+
+/**
+ * Locate a block's placeholder in the draft: exact match first, then the
+ * closest single-line bracketed token that differs only slightly — an edit
+ * inside `[Pasted ~10 lines]` must still restore the pasted text instead of
+ * losing it. `reserved` lists other intact labels that must not be consumed;
+ * `claimed` ranges (from other blocks already matched) are skipped too.
+ */
+export function findPlaceholder(
+  draft: string,
+  placeholder: string,
+  opts: { reserved?: Iterable<string>; claimed?: Iterable<PlaceholderRange> } = {},
+): PlaceholderRange | null {
+  const claimed = opts.claimed ?? [];
+  const exact = findExactPlaceholder(draft, placeholder, claimed);
+  if (exact) return exact;
+  if (!placeholder) return null;
+  const reserved = new Set(opts.reserved ?? []);
+  reserved.delete(placeholder);
+  const maxDistance = Math.max(3, Math.floor(placeholder.length * 0.35));
+  let best: (PlaceholderRange & { distance: number }) | null = null;
+  BRACKET_TOKEN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = BRACKET_TOKEN.exec(draft))) {
+    const token = match[0];
+    if (reserved.has(token)) continue;
+    const range = { start: match.index, end: match.index + token.length };
+    if (overlaps(range, claimed)) continue;
+    const distance = editDistance(token, placeholder);
+    if (distance > maxDistance) continue;
+    if (!best || distance < best.distance) {
+      best = { ...range, distance };
+    }
+  }
+  return best ? { start: best.start, end: best.end } : null;
+}
+
 /** Replace the FIRST occurrence of a placeholder with its text. No-op when
- *  the token is absent (already expanded / removed). */
-export function expandPlaceholder(draft: string, placeholder: string, text: string): string {
-  const idx = draft.indexOf(placeholder);
-  if (idx === -1) return draft;
-  return draft.slice(0, idx) + text + draft.slice(idx + placeholder.length);
+ *  the token is absent (already expanded / removed). A lightly edited
+ *  placeholder still expands so pasted content is never lost. */
+export function expandPlaceholder(
+  draft: string,
+  placeholder: string,
+  text: string,
+  opts: { reserved?: Iterable<string> } = {},
+): string {
+  const range = findPlaceholder(draft, placeholder, opts);
+  if (!range) return draft;
+  return draft.slice(0, range.start) + text + draft.slice(range.end);
 }
 
 /** Remove the FIRST occurrence of a placeholder (drop without expanding). */
-export function removePlaceholder(draft: string, placeholder: string): string {
-  const idx = draft.indexOf(placeholder);
-  if (idx === -1) return draft;
-  return draft.slice(0, idx) + draft.slice(idx + placeholder.length);
+export function removePlaceholder(
+  draft: string,
+  placeholder: string,
+  opts: { reserved?: Iterable<string> } = {},
+): string {
+  const range = findPlaceholder(draft, placeholder, opts);
+  if (!range) return draft;
+  return draft.slice(0, range.start) + draft.slice(range.end);
 }
 
 /** Expand every remembered placeholder back to its full text (send-time). */
 export function expandAllPastes(draft: string, blocks: PasteBlock[]): string {
-  let out = draft;
-  for (const block of blocks) out = expandPlaceholder(out, pasteLabel(block), block.text);
+  if (blocks.length === 0) return draft;
+  const labels = blocks.map((b) => pasteLabel(b));
+  const claimed: PlaceholderRange[] = [];
+  const assigned: Array<{ index: number; range: PlaceholderRange }> = [];
+  const unmatched: number[] = [];
+  // Exact labels first so an intact label is never guessed at by another
+  // block's fuzzy match.
+  for (let i = 0; i < blocks.length; i++) {
+    const range = findExactPlaceholder(draft, labels[i]!, claimed);
+    if (range) {
+      claimed.push(range);
+      assigned.push({ index: i, range });
+    } else {
+      unmatched.push(i);
+    }
+  }
+  for (const i of unmatched) {
+    const range = findPlaceholder(draft, labels[i]!, {
+      reserved: labels.filter((_, j) => j !== i),
+      claimed,
+    });
+    if (!range) continue;
+    claimed.push(range);
+    assigned.push({ index: i, range });
+  }
+  assigned.sort((a, b) => a.range.start - b.range.start);
+  let out = "";
+  let cursor = 0;
+  const placed = new Set<number>();
+  for (const item of assigned) {
+    if (item.range.start < cursor) continue;
+    out += draft.slice(cursor, item.range.start) + blocks[item.index]!.text;
+    cursor = item.range.end;
+    placed.add(item.index);
+  }
+  out += draft.slice(cursor);
+  // A block whose label was damaged beyond recognition still sends its bytes
+  // rather than silently dropping pasted content.
+  for (let i = 0; i < blocks.length; i++) {
+    if (!placed.has(i)) out += blocks[i]!.text;
+  }
   return out;
 }
 
