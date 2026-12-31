@@ -22,7 +22,12 @@ import {
 } from "./api/client";
 import { connectEvents, reconnectEventsNow, sseByteAgeMs, sseStale, type V2Event } from "./api/events";
 import { fireHooks } from "./extensions/hooks";
-import { promptFilesToHistory } from "./lib/attachments";
+import {
+  engineImageMimeFromName,
+  isEngineImageMime,
+  normalizeImageMime,
+  promptFilesToHistory,
+} from "./lib/attachments";
 import { BoundedMap } from "./lib/boundedMap";
 import {
   confirmSentDraft,
@@ -33,10 +38,15 @@ import {
   moveDraftSession,
   releaseDraftMemory,
   releasePreparedSentDraft,
+  setDraftPickedFilesFor,
   setDraftText,
+  setDraftTextFor,
+  setDraftUploadsFor,
+  type PickedDraftFile,
   type SentDraftRecord,
 } from "./lib/draftStore";
 import { log } from "./lib/log";
+import { savePasteBlocks } from "./lib/paste";
 import { VCS_DIFF_CONTEXT_LINES, type DiffSource } from "./lib/sessionDiff";
 import { getDismissedUpdateVersion } from "./lib/updateNotice";
 import { listStash, pushStash, removeStash, type StashEntry } from "./lib/stash";
@@ -3511,6 +3521,7 @@ export function handleEvent(event: V2Event) {
         } else {
           setRevertMarker(eventSessionID, null);
         }
+        undoRestores.delete(eventSessionID);
       }
       debouncedRefreshSessions();
       if (eventSessionID) {
@@ -4611,6 +4622,7 @@ function retireVanishedSession(sessionID: string, reason: string) {
   pollFailures.delete(sessionID);
   clearLiveSnapshotState(sessionID);
   forgetDraftSession(sessionID);
+  undoRestores.delete(sessionID);
 }
 
 // ---- actions ------------------------------------------------------------
@@ -5524,6 +5536,7 @@ export function moveSessionTab(from: number, to: number) {
 export function removeSessionTab(sessionID: string) {
   const next = closeTab(state.tabs, sessionID);
   forgetDraftSession(sessionID);
+  undoRestores.delete(sessionID);
   if (next !== state.tabs) setTabs(next);
 }
 
@@ -7526,6 +7539,162 @@ export async function compactSession(sessionID: string, delivery: CompactDeliver
   await refreshSessions();
 }
 
+interface UndoRestoreRecord {
+  restoredText: string;
+  baselineText: string;
+  baselinePicked: PickedDraftFile[];
+  baselineAttachments: ReturnType<typeof getDraft>["attachments"];
+  baselinePasteBlocks: ReturnType<typeof getDraft>["pasteBlocks"];
+  baselineUploads: ReturnType<typeof getDraft>["uploads"];
+  expectedText: string;
+  expectedPickedPaths: string[];
+  expectedAttachmentKeys: string[];
+  expectedPasteBlockIDs: string[];
+  expectedUploadIDs: string[];
+}
+
+/** Per-session record of what /undo staged, so /redo can clear an untouched restore. */
+const undoRestores = new Map<string, UndoRestoreRecord>();
+
+function attachmentKey(a: { name?: string; uri: string }): string {
+  return `${a.name ?? ""}|${a.uri}`;
+}
+
+function undoFileShape(files: FileAttachment[]): {
+  pickedPaths: string[];
+  attachmentKeys: string[];
+} {
+  const pickedPaths: string[] = [];
+  const attachmentKeys: string[] = [];
+  for (const file of files) {
+    const mime =
+      engineImageMimeFromName(file.name) ??
+      (isEngineImageMime(file.mime) ? normalizeImageMime(file.mime) : undefined);
+    if (mime) {
+      let uri = "";
+      if (file.data) uri = `data:${mime};base64,${file.data}`;
+      else if (file.source?.type === "uri") uri = file.source.uri;
+      if (!uri) continue;
+      attachmentKeys.push(attachmentKey({ name: file.name || "image", uri }));
+      continue;
+    }
+    let path = file.name ?? "";
+    if (!path && file.source?.type === "uri") {
+      const uri = file.source.uri;
+      if (uri.startsWith("file://")) {
+        try {
+          path = decodeURIComponent(new URL(uri).pathname);
+        } catch {
+          /* no display name either */
+        }
+      } else if (uri.startsWith("/")) {
+        path = uri;
+      }
+    }
+    if (path) pickedPaths.push(path);
+  }
+  return { pickedPaths, attachmentKeys };
+}
+
+function matchesUndoExpectation(
+  record: UndoRestoreRecord,
+  draft: ReturnType<typeof getDraft>,
+  allowEmptyText: boolean,
+): boolean {
+  // The /redo slash action clears the typed command from the box before
+  // calling redoSession; an empty box there is not an edited restore.
+  const sameText = draft.text === record.expectedText || (allowEmptyText && draft.text === "");
+  if (!sameText) return false;
+  if (draft.pickedFiles.length !== record.expectedPickedPaths.length) return false;
+  if (!draft.pickedFiles.every((f, i) => f.path === record.expectedPickedPaths[i])) return false;
+  if (draft.attachments.length !== record.expectedAttachmentKeys.length) return false;
+  if (!draft.attachments.every((a, i) => attachmentKey(a) === record.expectedAttachmentKeys[i])) return false;
+  if (draft.pasteBlocks.length !== record.expectedPasteBlockIDs.length) return false;
+  if (!draft.pasteBlocks.every((b, i) => b.id === record.expectedPasteBlockIDs[i])) return false;
+  if (draft.uploads.length !== record.expectedUploadIDs.length) return false;
+  if (!draft.uploads.every((u, i) => u.id === record.expectedUploadIDs[i])) return false;
+  return true;
+}
+
+function rememberUndoRestore(sessionID: string, text: string, files: FileAttachment[]): void {
+  const draft = getDraft(sessionID);
+  const prev = undoRestores.get(sessionID);
+  // Consecutive undos belong to the same chain: keep the draft that existed
+  // before the first undo as the baseline to restore on redo.
+  const base = prev && matchesUndoExpectation(prev, draft, false) ? prev : undefined;
+  const restored = undoFileShape(files);
+  const currentPickedPaths = draft.pickedFiles.map((f) => f.path);
+  const expectedPickedPaths = [
+    ...currentPickedPaths,
+    ...restored.pickedPaths.filter((p) => !currentPickedPaths.includes(p)),
+  ];
+  const currentAttachmentKeys = draft.attachments.map(attachmentKey);
+  const expectedAttachmentKeys = [
+    ...currentAttachmentKeys,
+    ...restored.attachmentKeys.filter((k) => !currentAttachmentKeys.includes(k)),
+  ];
+  undoRestores.set(sessionID, {
+    restoredText: text,
+    baselineText: base ? base.baselineText : draft.text,
+    baselinePicked: base
+      ? base.baselinePicked.map((f) => ({ ...f }))
+      : draft.pickedFiles.map((f) => ({ ...f })),
+    baselineAttachments: base
+      ? base.baselineAttachments.map((a) => ({ ...a }))
+      : draft.attachments.map((a) => ({ ...a })),
+    baselinePasteBlocks: base ? [...base.baselinePasteBlocks] : [...draft.pasteBlocks],
+    baselineUploads: base ? [...base.baselineUploads] : [...draft.uploads],
+    expectedText: text,
+    expectedPickedPaths,
+    expectedAttachmentKeys,
+    expectedPasteBlockIDs: draft.pasteBlocks.map((b) => b.id),
+    expectedUploadIDs: draft.uploads.map((u) => u.id),
+  });
+}
+
+/** /redo clears the composer content its /undo restored, unless the user changed it. */
+function clearUndoRestore(sessionID: string): void {
+  const record = undoRestores.get(sessionID);
+  if (!record) return;
+  undoRestores.delete(sessionID);
+  // Redo before the composer consumed the one-shot restore: drop it so it
+  // cannot land in the box after the redone message.
+  if (state.revertPrompt === record.restoredText) {
+    setState({ revertPrompt: null, revertFiles: [] });
+  }
+  const draft = getDraft(sessionID);
+  if (!matchesUndoExpectation(record, draft, true)) return;
+  const baselineAttachmentKeys = new Set(record.baselineAttachments.map(attachmentKey));
+  const restoredAnAttachment = record.expectedAttachmentKeys.some(
+    (k) => !baselineAttachmentKeys.has(k),
+  );
+  if (!restoredAnAttachment) {
+    // Only text (and plain picked files) were restored: clear those, keep the rest.
+    setDraftTextFor(sessionID, record.baselineText);
+    setDraftPickedFilesFor(sessionID, record.baselinePicked);
+    return;
+  }
+  // Restored images live in the draft store and only the full-reset path can
+  // remove them; replay the pre-undo draft afterwards.
+  forgetDraftSession(sessionID);
+  if (record.baselinePasteBlocks.length > 0) savePasteBlocks(sessionID, record.baselinePasteBlocks);
+  setDraftTextFor(sessionID, record.baselineText);
+  setDraftPickedFilesFor(sessionID, record.baselinePicked);
+  setDraftUploadsFor(sessionID, record.baselineUploads);
+  if (record.baselineAttachments.length > 0) {
+    // Re-stage pre-existing images through the composer's restore channel.
+    setState({
+      revertPrompt: record.baselineText,
+      revertFiles: record.baselineAttachments.map((a) => ({
+        data: "",
+        mime: a.mime,
+        source: { type: "uri" as const, uri: a.uri },
+        name: a.name,
+      })),
+    });
+  }
+}
+
 /**
  * TUI session.undo: abort a running engine run, stage a revert at the last
  * user message, and hand its text back to the composer (via `revertPrompt`).
@@ -7551,6 +7720,7 @@ export async function undoSession(sessionID: string) {
   }
   const files =
     lastUser.type === "user" ? (lastUser as { files?: FileAttachment[] }).files ?? [] : [];
+  rememberUndoRestore(sessionID, lastUser.text ?? "", files);
   setState({ revertPrompt: lastUser.text ?? null, revertFiles: files });
 }
 
@@ -7572,6 +7742,7 @@ export async function redoSession(sessionID: string) {
       await api.revertStage(sessionID, nextUser.id);
       setRevertMarker(sessionID, nextUser.id);
     }
+    clearUndoRestore(sessionID);
   } finally {
     void loadSessionDetail(sessionID, { after: nowTick() });
     void loadMessages(sessionID, { after: nowTick() });
