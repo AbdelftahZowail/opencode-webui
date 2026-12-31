@@ -1218,7 +1218,7 @@ export function Composer({
     const uploadFiles: File[] = [];
     for (const file of list) {
       if (isEngineImageFile(file)) imageFiles.push(file);
-      else if (isTextFile(file) && file.size <= TEXT_FILE_MAX_BYTES) textFiles.push(file);
+      else if (isTextFile(file) && file.size > 0 && file.size <= TEXT_FILE_MAX_BYTES) textFiles.push(file);
       else uploadFiles.push(file);
     }
     if (imageFiles.length > 0) {
@@ -1231,6 +1231,12 @@ export function Composer({
     for (const file of textFiles) {
       try {
         const content = await file.text();
+        if (!content) {
+          // An empty text file has no paste content to collapse — upload it
+          // like any other file so its chip and mention still appear.
+          startUploadEntry(file);
+          continue;
+        }
         insertPasteBlock(content, {
           name: file.name || "file",
           force: true,
