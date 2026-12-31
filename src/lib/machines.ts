@@ -209,6 +209,15 @@ function applyWire(body: WireMachines): void {
     void refreshMoves();
     void refreshMoved();
   }
+  const allowedIds = new Set(machines.map((m) => m.id));
+  for (const [sid, mid] of [...learnedSessionMachines]) {
+    if (!allowedIds.has(mid)) learnedSessionMachines.delete(sid);
+  }
+  for (const [sid, mid] of [...sessionMachines]) {
+    if (typeof mid === "string" && !allowedIds.has(mid) && mid !== snapshot.self?.id) {
+      sessionMachines.delete(sid);
+    }
+  }
   if (snapshot.self) {
     // A stored new-session machine that is no longer paired falls back local.
     const picked = readStoredNewSessionMachine();
@@ -304,15 +313,15 @@ export function machineIsRemote(id: string | null | undefined): boolean {
 
 // ---- session → machine map ------------------------------------------------
 
-/** Authoritative map for visible sessions (set by the store's merged list). */
-const sessionMachines = new Map<string, string>();
+/** Authoritative map for visible sessions (local entries are stored as null). */
+const sessionMachines = new Map<string, string | null>();
 /** Fallback learned from remote events / per-machine listings. */
 const learnedSessionMachines = new Map<string, string>();
 
 export function machineOfSession(sessionID: string | null | undefined): string | null {
   if (!sessionID || sessionID === "__draft__") return null;
-  const id = sessionMachines.get(sessionID) ?? learnedSessionMachines.get(sessionID);
-  return id ? remoteMachineId(id) : null;
+  if (sessionMachines.has(sessionID)) return remoteMachineId(sessionMachines.get(sessionID));
+  return remoteMachineId(learnedSessionMachines.get(sessionID));
 }
 
 /**
@@ -325,25 +334,26 @@ export function setSessionMachineMap(entries: Iterable<[string, string | null]>)
   for (const [sid, machine] of entries) {
     keep.add(sid);
     const remote = remoteMachineId(machine);
-    if (remote) {
-      sessionMachines.set(sid, remote);
-      learnedSessionMachines.delete(sid);
-    } else {
-      sessionMachines.delete(sid);
-      learnedSessionMachines.delete(sid);
-    }
+    sessionMachines.set(sid, remote);
+    learnedSessionMachines.delete(sid);
   }
   for (const sid of [...sessionMachines.keys()]) {
     if (!keep.has(sid)) sessionMachines.delete(sid);
   }
 }
 
-/** Record a remote machine for a session not (yet) in the authoritative list. */
+/** Record a machine for a session not in the authoritative list. An
+ * authoritative entry (local or remote) is never overridden. */
 export function noteSessionMachine(sessionID: string, machine: string | null | undefined): void {
-  if (!sessionID || !machine) return;
+  if (!sessionID || machine === undefined) return;
+  if (sessionMachines.has(sessionID)) return;
   const remote = remoteMachineId(machine);
-  if (!remote) return;
-  if (!sessionMachines.has(sessionID)) learnedSessionMachines.set(sessionID, remote);
+  if (remote) {
+    learnedSessionMachines.set(sessionID, remote);
+  } else {
+    sessionMachines.set(sessionID, null);
+    learnedSessionMachines.delete(sessionID);
+  }
 }
 
 export function clearSessionMachines(): void {
