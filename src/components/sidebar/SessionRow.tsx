@@ -90,7 +90,7 @@ export function SessionRow({
     [version],
   );
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const { self, paired } = useMachines();
+  const { self } = useMachines();
   const offline = isSessionOffline(id);
   const machineID = machine ?? self?.id;
   const live = useStore((s) => sessionOrSubagentsLive(s, id));
@@ -147,7 +147,7 @@ export function SessionRow({
                     {quickSlot}
                   </span>
                 )}
-                {paired && machineID ? <Target id="machine.badge" machineID={machineID} /> : null}
+                {machineID ? <Target id="machine.badge" machineID={machineID} /> : null}
                 {unseen && <SessionUnseenBadge updated={updated} />}
                 {waiting ? (
                   <Badge

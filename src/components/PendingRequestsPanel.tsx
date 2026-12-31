@@ -91,8 +91,8 @@ function RequestPanel({ item, behind }: { item: PendingRequest; behind: number }
   const accent = ACCENT[item.kind];
   const boxRef = useRef<HTMLDivElement>(null);
   const label = useStore((s) => sessionLabel(s, item.req.sessionID));
-  const { self, paired } = useMachines();
-  const machineID = paired ? (machineOfSession(item.req.sessionID) ?? self?.id ?? null) : null;
+  const { self } = useMachines();
+  const machineID = machineOfSession(item.req.sessionID) ?? self?.id ?? null;
 
   // R12: a permission prompt may render full-screen (v2
   // `permission.prompt.fullscreen`). The state is seeded from the persisted

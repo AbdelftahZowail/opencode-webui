@@ -2433,7 +2433,7 @@ function Header({
   // instead of a title/id pair.
   const isDraft = isDraftSession(sessionID);
   const draftWorkspace = useStore((s) => s.draftWorkspace);
-  const { self, paired } = useMachines();
+  const { self } = useMachines();
   const machineID = isDraft
     ? (newSessionMachine() ?? self?.id ?? null)
     : (machineOfSession(sessionID) ?? self?.id ?? null);
@@ -2478,7 +2478,7 @@ function Header({
         <span className="truncate text-[var(--font-size-base)] font-medium text-[var(--text-strong)]">
           {isDraft ? "New session" : (title ?? "Untitled session")}
         </span>
-        {paired && machineID && <Target id="machine.badge" machineID={machineID} />}
+        {machineID && <Target id="machine.badge" machineID={machineID} />}
         {isDraft ? (
           // Sidebar groups by workspace with the same "~" collapse; mirror it
           // so the draft's target reads exactly like the sidebar entry.
