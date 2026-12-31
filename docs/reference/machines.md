@@ -394,3 +394,24 @@ URLs), and fetching the `bundle.js` / `dom.js` URL through the same route
 returns that machine's built bundles — the same routes a local browser uses.
 Loading or syncing those bundles into another machine's page is UI work left
 to a later change.
+
+## Browser UI
+
+- **Settings › Machines** (`settings.machines` target): rename this machine,
+  list paired machines (online, direct/`via` relay, encrypted or not, last
+  seen, unpair with confirmation), create an invite (copy + QR + 10-minute
+  countdown) or join with one. It states plainly that a paired machine gets
+  full control.
+- **Machine badge** (`machine.badge` target, prop `machineID`): a quiet label
+  with a stable chart-token colour, shown on session rows, the conversation
+  header, search results and permission/question notices only while at least
+  one machine is paired.
+- **Session list**: a machine filter when paired; offline machines keep their
+  last known rows greyed out, and their conversation shows disabled composer
+  with a "Machine is offline" line.
+- **New session**: when paired, pick the machine (remembered for next time)
+  and then its folder.
+- **Move**: the session menu lists "Move to <machine>" (dialog with optional
+  "Continue there" and instruction), active moves show progress notices,
+  agent-made moves show a visible notice, and a moved-away session shows a
+  "Moved to <machine>" banner with "Open there" and "Take back".
