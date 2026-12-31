@@ -46,7 +46,10 @@ export function SessionMenu({ sessionID }: { sessionID: string }) {
   const [dialog, setDialog] = useState<SessionDialog>(null);
   const [moveTarget, setMoveTarget] = useState<string | null>(null);
   const sourceMachineID = machineOfSession(sessionID) ?? self?.id;
-  const moveTargets = machines.filter((m) => m.id !== sourceMachineID);
+  const moveTargets = [
+    ...(self && self.id !== sourceMachineID ? [{ id: self.id, name: self.name, online: true }] : []),
+    ...machines.filter((m) => m.id !== sourceMachineID),
+  ];
 
   return (
     <>

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, ArrowRightLeft, RefreshCw } from "lucide-react";
 import { autoRegister } from "../../extensions/registry";
-import { startMove, useMachines } from "../../lib/machines";
+import { machineOfSession, startMove, useMachines } from "../../lib/machines";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../ui/dialog";
 import { Textarea } from "../ui/textarea";
@@ -30,12 +30,18 @@ export function MoveDialog({ sessionID, targetID, onClose }: MoveDialogProps) {
     if (!to && targetID) setTo(targetID);
   }, [targetID, to]);
 
-  const targets = machines.filter((m) => m.id !== self?.id);
+  const sourceID = machineOfSession(sessionID) ?? self?.id ?? null;
+  const targets = [
+    ...(self && self.id !== sourceID
+      ? [{ id: self.id, name: self.name, online: true, via: null as string | null }]
+      : []),
+    ...machines.filter((m) => m.id !== sourceID),
+  ];
   const selected = targets.find((m) => m.id === to) ?? null;
 
   async function submit() {
     if (!to || busy) return;
-    if (to === self?.id) return;
+    if (to === sourceID) return;
     setBusy(true);
     setError(null);
     try {
