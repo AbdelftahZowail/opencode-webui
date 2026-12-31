@@ -152,6 +152,36 @@ keeps working). The collection id, the item shape, the built-in ids, and the
 `ctx` shape are contract. The sections above remain the historical decision
 record; this is an append.
 
+### 5.6 Addendum — composer targets and anchors (R3, 2026-12-31)
+
+Additive contract extension for the composer round-3 work (no registry shape or
+`EXT_API_VERSION` change; existing ids and semantics are untouched):
+
+- **Targets** (self-registered; props in the authoring guide inventory):
+  - `composer.uploads` — `uploads: UploadEntry[]`, `onRetry(id)`,
+    `onRemove(id)`. Core default is the staged upload-chips strip; removing an
+    upload deletes only a file in the session that uploaded it.
+  - `composer.btwCard` — `btw: BtwState | null`, `onAsk(question)`,
+    `onDismiss()`. Core default is the dismissible `/btw` side-question card
+    above the composer; its answer never enters the transcript.
+  - `message.userText` — `text: string`. Core default renders the user-message
+    body and collapses long pastes with Show more/less.
+- **DOM anchors** (all listed in `webui-extensions/README.md`):
+  - composer upload chips (`data-oc-composer-uploads`, `data-oc-composer-upload`,
+    `data-oc-upload-*`), collapsed paste chips (`data-oc-composer-pastes`,
+    `data-oc-composer-paste`, `data-oc-composer-paste-preview`), picked-file
+    chips (`data-oc-composer-picked`, `data-oc-composer-picked-item`), and
+    slash skill/argument markers (`data-oc-composer-skills`,
+    `data-oc-composer-skill`, `data-oc-slash-text`);
+  - `/btw` card family (`data-oc-btw-card`, `data-oc-btw-copy`,
+    `data-oc-btw-close`, `data-oc-btw-input`, `data-oc-btw-ask`,
+    `data-oc-btw-error`, `data-oc-btw-answer`);
+  - collapsed user message family (`data-oc-collapsible-message` with
+    `data-expanded`, `data-oc-message-full-text`,
+    `data-oc-message-collapse-toggle`, and `data-oc-message-preview` on the
+    same single text node while it is clamped — the full text appears in the
+    DOM once, never as a hidden duplicate).
+
 ## 6. Hot paths — no refreshes, no restarts
 
 - **Browser extensions (external dirs):** the proxy watches all three sources, rebuilds
