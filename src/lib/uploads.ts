@@ -83,6 +83,16 @@ function ownerSession(sessionID: string | undefined): string {
   return trimmed;
 }
 
+/** Recover the owning session folder from a landed upload path (either separator). */
+function sessionFromUploadPath(path: string): string | undefined {
+  const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  if (cut <= 0) return undefined;
+  const dir = path.slice(0, cut);
+  const parentCut = Math.max(dir.lastIndexOf("/"), dir.lastIndexOf("\\"));
+  const session = dir.slice(parentCut + 1).trim();
+  return session || undefined;
+}
+
 export function startUpload(
   file: File,
   sessionID: string | undefined,
@@ -139,7 +149,7 @@ export function startUpload(
 }
 
 export async function deleteUpload(path: string, sessionID?: string): Promise<void> {
-  const session = sessionID ?? uploadSessions.get(path);
+  const session = sessionID ?? uploadSessions.get(path) ?? sessionFromUploadPath(path);
   if (!session) throw new Error("upload session is unknown");
   const params = new URLSearchParams({ path, session });
   const res = await fetch(`/api/webui/uploads?${params.toString()}`, {
