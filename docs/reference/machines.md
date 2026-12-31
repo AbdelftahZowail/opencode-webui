@@ -397,21 +397,62 @@ to a later change.
 
 ## Browser UI
 
-- **Settings › Machines** (`settings.machines` target): rename this machine,
-  list paired machines (online, direct/`via` relay, encrypted or not, last
-  seen, unpair with confirmation), create an invite (copy + QR + 10-minute
-  countdown) or join with one. It states plainly that a paired machine gets
-  full control.
-- **Machine badge** (`machine.badge` target, prop `machineID`): a quiet label
-  with a stable chart-token colour, shown on session rows, the conversation
-  header, search results and permission/question notices only while at least
-  one machine is paired.
-- **Session list**: a machine filter when paired; offline machines keep their
-  last known rows greyed out, and their conversation shows disabled composer
-  with a "Machine is offline" line.
-- **New session**: when paired, pick the machine (remembered for next time)
-  and then its folder.
-- **Move**: the session menu lists "Move to <machine>" (dialog with optional
-  "Continue there" and instruction), active moves show progress notices,
-  agent-made moves show a visible notice, and a moved-away session shows a
-  "Moved to <machine>" banner with "Open there" and "Take back".
+### Targets and props
+
+- `settings.machines` — no props. Settings › Machines section: rename this
+  machine, list paired machines (online, direct/`via` relay, encrypted or not,
+  last seen, unpair with confirmation), create an invite (copy + QR +
+  10-minute countdown) or join with one. It states plainly that a paired
+  machine gets full control.
+- `machine.badge` — `machineID: string`. A quiet label with a stable
+  chart-token colour, shown on session rows, the conversation header, search
+  results and permission/question notices only while at least one machine is
+  paired.
+- `session.moveDialog` — `sessionID: string`, `targetID?: string | null`,
+  `onClose: () => void`. Move to another paired machine (optional "Continue
+  there" + instruction) or take back a session this machine moved away
+  (reclaim route; warns that newer changes on the other machine are not
+  transferred).
+- `session.moveBanner` — `sessionID: string`. Truthful moved-copy banner:
+  local source shows "Moved to <machine>" with Open there; destination copy
+  shows "Moved from <machine> — showing <machine>'s copy"; Take back carries
+  the reclaim warning.
+- `move.notices` — no props. Active move progress cards (phase, percent,
+  bytes, cancel) and a dismissible notice for agent-made moves.
+- `message.markdown` also takes `machine: string | null` so shelf links in
+  remote transcripts resolve through `/api/webui/m/<id>/api/shelf/file/...`.
+
+### Anchors
+
+- Machine badge: `data-oc-machine-badge` (`= machineID`),
+  `data-oc-machine-name`, `data-oc-machine-offline`.
+- Settings › Machines: `data-oc-machines-section`, `data-oc-machine-self`,
+  `data-oc-machine-self-name`, `data-oc-machine-self-id`,
+  `data-oc-machine-self-save`, `data-oc-machine-list`, `data-oc-machines-empty`,
+  `data-oc-machine-row` (`= id`), `data-oc-machine-name`,
+  `data-oc-machine-status`, `data-oc-machine-online`, `data-oc-machine-via`,
+  `data-oc-machine-encrypted`, `data-oc-machine-lastseen`,
+  `data-oc-machine-unpair`, `data-oc-machine-unpair-confirm`,
+  `data-oc-machine-unpair-cancel`, `data-oc-machine-add`,
+  `data-oc-create-invite`, `data-oc-invite`, `data-oc-invite-qr`,
+  `data-oc-invite-text`, `data-oc-invite-expiry`, `data-oc-copy-invite`,
+  `data-oc-invite-input`, `data-oc-join-machine`, `data-oc-join-error`,
+  `data-oc-join-success`.
+- Sidebar/session list: `data-oc-machine-filter`,
+  `data-oc-machine-filter-select`, `data-oc-machine-filter-option` (`= id`),
+  `data-oc-session-machine` (`= id`), `data-oc-session-offline`,
+  `data-oc-new-session-machine` (`= id | self`),
+  `data-oc-new-session-no-folders`,
+  `data-oc-workspace-machine` (`= id`).
+- Offline composer: `data-oc-machine-offline` (container),
+  `data-oc-machine-offline-line`, `data-oc-composer-input[disabled]`,
+  `data-oc-composer-send[disabled]`.
+- Move UI: `data-oc-move-menu`, `data-oc-move-to` (`= target machine id`),
+  `data-oc-move-dialog`, `data-oc-move-target`, `data-oc-move-continue`,
+  `data-oc-move-instruction`, `data-oc-move-start`, `data-oc-move-error`,
+  `data-oc-move-notices`, `data-oc-move-progress` (`= moveID`),
+  `data-oc-move-step`, `data-oc-move-phase`, `data-oc-move-cancel`,
+  `data-oc-move-agent-notice`, `data-oc-move-notice-dismiss`,
+  `data-oc-move-notice-open`, `data-oc-moved-banner`,
+  `data-oc-moved-from-banner`, `data-oc-moved-warning`,
+  `data-oc-move-open-there`, `data-oc-move-take-back`.

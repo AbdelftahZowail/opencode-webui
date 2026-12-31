@@ -114,7 +114,7 @@ with rich props, so wraps and value-overrides stay surgical.
 | `conversation.header` | full `HeaderProps` |
 | `conversation.empty` | — |
 | `composer` | full `ComposerProps` |
-| `composer.usageBar` | `messages`, `model?`, `fallbackCost?` (R9 session usage bar — under the composer) |
+| `composer.usageBar` | `messages`, `model?`, `fallbackCost?`, `machine?` (R9 session usage bar — under the composer) |
 | `composer.sendActions` | `sessionID`, `appendDraft(text)` — space-joins onto the draft + refocuses; prefer over writing drafts directly |
 | `composer.uploads` | `uploads: UploadEntry[]`, `onRetry(id)`, `onRemove(id)` — staged upload chips (progress, error + retry, remove, landed path; `UploadEntry.status` is `uploading` / `done` / `error`) |
 | `composer.btwCard` | `btw: BtwState \| null`, `onAsk(question)`, `onDismiss()` — the `/btw` side-question card above the composer; its answer never enters the transcript |
@@ -134,7 +134,7 @@ with rich props, so wraps and value-overrides stay surgical.
 | `session.tabs` | `tabs`, `current`, `tabsEnabled`, orientation/compact, callbacks (R3) |
 | `sidebar.sessionPins` | `pins`, `tabsEnabled`, `selected`, `onSelectSlot`, `onUnpin`, `onToggleTabs` (R3) |
 | `form.review` | `fields`, `values`, `acked?`, `onClose?` (R13) |
-| `directory.picker` | directory completion + recents (R8) |
+| `directory.picker` | `location?`, `home?`, `project?`, `machine?`, `currentDirectory?`, `onPick`, `onClose` — directory completion + per-machine recents (R8) |
 | `permission.reject` | `open`, `action?`, `onOpenChange`, `onReject` (R8) |
 | `errorDetails.dialog` | `open`, `message`, `source?`, `reference?`, `onCopy?`, `onInvestigate?`, `onClose` (R11) |
 | `reconnect.overlay` | `connected`, `serviceOK`, `onRetry?` (R11) |
@@ -143,7 +143,11 @@ with rich props, so wraps and value-overrides stay surgical.
 | `pair.dialog` | `open`, `info` (URLs + masked password + QR URL), `onCopy?`, `onClose` (R11) |
 | `sessionList.dialog` | `open`, `sessions`, `currentSessionID?`, `live?`, `searchResults?`, `searching?`, `pinned?`, `allProjects?`, `onSearch?`, `onTogglePin?`, `onToggleAllProjects?`, `onSelect`, `onRename?`, `onDelete?`, `onClose` (R11 — mounted by `SessionListHost`; server search is **global**, "this project" scopes client-side) |
 | `open.picker` | `open`, `sessions`, `projects`, `currentSessionID?`, `currentDirectory?`, `live?`, `worktrees?`, `worktreesLoading?`, `onOpenSession`, `onOpenDirectory`, `onDrillProject?`, `onCreateWorktree?`, `onClose` (R11 — mounted by `OpenPickerHost`) |
-| `settings.appearance` / `settings.shell` / `settings.telemetry` | — (R12; `settings.telemetry` = the anonymous-usage opt-out, now the "Usage data" block of Settings › About; it also takes `heading` — pass `heading={false}` when the host supplies the header) |
+| `settings.appearance` / `settings.shell` / `settings.telemetry` / `settings.machines` | — (R12; `settings.telemetry` = the anonymous-usage opt-out, now the "Usage data" block of Settings › About; it also takes `heading` — pass `heading={false}` when the host supplies the header; `settings.machines` = Settings › Machines) |
+| `machine.badge` | `machineID` — small per-machine label (shown only while paired) |
+| `session.moveBanner` | `sessionID` — moved-away/moved-from notice with take-back |
+| `session.moveDialog` | `sessionID`, `targetID?`, `onClose` — move / take-back dialog |
+| `move.notices` | — active move progress + agent-move notices |
 | `settings.about` / `settings.about.release` / `settings.about.announcement` | — (Settings › About page host); `settings.about.release` gets `release: WebuiRelease` (one What's New changelog row); `settings.about.announcement` gets `announcement: WebuiAnnouncement` (one hub announcement row) |
 
 Persisted-vs-live guarantee (streaming authors depend on this): persisted
