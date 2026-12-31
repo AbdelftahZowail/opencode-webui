@@ -169,7 +169,11 @@ export function Conversation({
   const allMessages = useStore((s) => s.messages[sessionID] ?? []);
   const messageLoad = useStore((s) => s.messageLoad[sessionID]);
   const initialMessagesLoading =
-    !isDraftSession(sessionID) && !messageLoad?.loaded && allMessages.length === 0;
+    !isDraftSession(sessionID) &&
+    !messageLoad?.loaded &&
+    (messageLoad?.status === "loading" ||
+      messageLoad?.status === "error" ||
+      allMessages.length === 0);
   // Per-pane isolation: this pane renders ONLY its own session's live
   // projection, never another pane's streaming entries.
   const live = useStore((s) => s.live.filter((a) => a.sessionID === sessionID));
@@ -1807,11 +1811,8 @@ function SubagentGate({
   );
 
   const isRunning = (id: string) => runningMap[id] || activeIDs.includes(id);
-  // Id order — identical to App.cycleChild's, so the highlight visibly
-  // walks the strip left/right as the arrows are pressed.
-  const siblings = [...childSessionsOf(sessions, parentID)].sort((a, b) =>
-    a.id < b.id ? -1 : 1,
-  );
+  // Same order as App.cycleChild, so the highlight walks the strip with the arrows.
+  const siblings = childSessionsOf(sessions, parentID);
 
   return (
     <div className="border-t border-[var(--border-base)] px-2.5 py-1.5 sm:px-4">

@@ -284,19 +284,67 @@ export function lastAssistantResponseText(messages: MessageInfo[]): string {
 // ---------------------------------------------------------------------------
 
 const messageFingerprintCache = new WeakMap<object, string>();
+/**
+ * Per-part / nested-object fingerprint cache. Message objects (and nested
+ * JSON-shaped part objects/arrays) are replaced on change, never mutated in
+ * place, so a cached canonical form is exact and avoids re-walking a stable
+ * multi-megabyte tool output on every streamed text delta.
+ */
+const canonicalObjectCache = new WeakMap<object, string>();
+/**
+ * Very large strings (e.g. tool output) are represented by an exact-content
+ * token in the fingerprint instead of copying their JSON encoding into every
+ * new message wrapper. Tokens are unique per distinct string value and never
+ * reused; bounded so streaming text cannot retain memory without limit.
+ */
+const LARGE_STRING_MIN = 8 * 1024;
+const LARGE_STRING_MAX_ENTRIES = 8;
+const LARGE_STRING_MAX_BYTES = 32 * 1024 * 1024;
+const largeStringTokens = new Map<string, { token: string; bytes: number }>();
+let largeStringSeq = 0;
+let largeStringBytes = 0;
+
+function canonicalString(value: string): string {
+  if (value.length < LARGE_STRING_MIN) return JSON.stringify(value);
+  const hit = largeStringTokens.get(value);
+  if (hit) return hit.token;
+  const token = `@s${++largeStringSeq}:${value.length}`;
+  largeStringTokens.set(value, { token, bytes: value.length });
+  largeStringBytes += value.length;
+  while (
+    largeStringTokens.size > LARGE_STRING_MAX_ENTRIES ||
+    (largeStringBytes > LARGE_STRING_MAX_BYTES && largeStringTokens.size > 1)
+  ) {
+    const oldest = largeStringTokens.keys().next().value;
+    if (oldest === undefined) break;
+    const rec = largeStringTokens.get(oldest);
+    largeStringTokens.delete(oldest);
+    if (rec) largeStringBytes -= rec.bytes;
+  }
+  return token;
+}
 
 /** Exact, key-order-independent serialization of JSON-shaped message data. */
 function canonical(value: unknown): string {
   if (value === null) return "null";
   const t = typeof value;
-  if (t === "string") return JSON.stringify(value);
+  if (t === "string") return canonicalString(value as string);
   if (t === "number" || t === "boolean") return String(value);
   if (t === "undefined") return "undefined";
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   if (t === "object") {
-    const obj = value as Record<string, unknown>;
-    const keys = Object.keys(obj).sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonical(obj[k])}`).join(",")}}`;
+    const object = value as object;
+    const cached = canonicalObjectCache.get(object);
+    if (cached !== undefined) return cached;
+    let fp: string;
+    if (Array.isArray(value)) {
+      fp = `[${value.map(canonical).join(",")}]`;
+    } else {
+      const obj = value as Record<string, unknown>;
+      const keys = Object.keys(obj).sort();
+      fp = `{${keys.map((k) => `${JSON.stringify(k)}:${canonical(obj[k])}`).join(",")}}`;
+    }
+    canonicalObjectCache.set(object, fp);
+    return fp;
   }
   return JSON.stringify(String(value));
 }

@@ -61,10 +61,38 @@ about the shipped frontend and its streaming model.
   stay native). The New session route creates a session and replaces
   itself with the new session's canonical URL; new sessions inherit the
   open session's workspace (`startDraftSession`).
-- **Sidebar**: workspaces grouped by directory, three newest sessions
-  shown, collapsible per header; sidebar collapses to a 56px rail and
-  resizes 240–480px. Subagent sessions (parentID set) are managed inside
-  their parent conversation (SubagentStrip).
+- **Sidebar**: the default layout is Sessions — Pinned (existing pins),
+  Active (newest user activity first, stable while a run streams) and
+  Settled (collapsed by default, 20 rows then Show more). Rows show title,
+  folder, relative time, unread badge and run state; running subagents sit
+  indented under their parent and finished ones expand from a count. Settle
+  is available on hover, the context menu and the command palette, with a
+  5s Undo toast. Explicit settle/keep flags are shared through
+  `GET/POST /api/webui/session-flags` (pushed as `webui.sessionFlags`);
+  settlement is derived client-side (`settledAt >= session.time.updated`,
+  or idle for the auto-settle window unless kept), never while running,
+  queued or waiting on a permission/question. Settings › Appearance switches
+  back to the Workspaces layout and picks the 7/14/30-day or Never
+  auto-settle window. New session keeps the current folder and has a menu
+  for known folders or the directory picker. The footer shows Settings,
+  Files and Shelf plus a More menu (Stats, Debug, Pair, version, extension
+  pages, update dot). Header actions wrap so every button stays visible on
+  narrow, collapsed and phone widths. Collapsed rail shows Active sessions.
+  Subagent sessions (parentID set) are also managed inside their parent
+  conversation (SubagentStrip).
+
+- **Search**: `SearchPanel` shows every matching session progressively and
+  20 message hits per session with Show more (+20). A while-open "This
+  session" toggle searches only the focused session and reads its whole
+  transcript. `lib/searchIndex.ts` invalidates a cached transcript when the
+  session's `time.updated` changes and reports when older messages were not
+  indexed past `MAX_MESSAGE_PAGES`.
+- **Settings › Extensions**: a compact index (name, one-line description,
+  origin, switch, chevron) opens a separate page per extension with back
+  button, details, contract info and settings; paused and settings-less
+  extensions keep a page. Esc on a page returns to the index first;
+  `openSettings("extensions", id)` (or `extensions:<id>`) deep-links to a
+  page.
 
 ## Live streaming (robustness model)
 
@@ -72,26 +100,84 @@ The service emits one assistant message per step and often no
 `session.execution.*` events, so the store treats step events as the run
 lifecycle and keeps an ordered live projection:
 
-- **Proxy-side event recorder** (`server/index.ts`): the proxy keeps one
-  always-on service-side subscription and a bounded per-session ring
-  buffer. The engine serves no mid-stream text over REST and does not
-  replay a fresh `/api/event` subscription — a browser that attaches,
-  reloads or reconnects mid-run pulls the gap from
-  `GET /api/webui/replay?sessionID=X` (`fetchReplay`, on session adopt +
-  SSE reconnect) and feeds it through the normal event path, with exact
-  id-based dedupe and per-part delta provenance (applied event ids plus the
-  seeded-prefix position from a restored snapshot) — never text-overlap
-  guessing, which corrupted repeated characters like "hel"+"lo" or "1"+"1".
-  Per-part provenance is persisted with the reload snapshot and survives
-  `seenEventIDs` clears on session switch/commit, so live text stays an exact
-  prefix and equals the final text across random splits, replay overlap,
-  reload, session switch and reconnect. `bun run check:swap` tracks
-  whether the engine's durable per-session log can replace the recorder.
-  Browsers never open their own engine `/api/event` passthrough: every tab
-  attaches to the recorder's single engine subscription (N tabs → 1 engine
-  subscriber), served with 15s comment heartbeats; when the recorder
-  reconnects, attached clients are released so each reconnects and pulls
-  replay (id-deduped) for the gap.
+- **Proxy-side event recorder + stream combination rule** (`server/index.ts`,
+  `src/store.ts`):
+  - **What each source provides.** The proxy keeps one always-on engine
+    subscription and a bounded per-session ring (last 400 events / 512 KB).
+    The engine does not replay a fresh `/api/event` subscription, but its
+    stored assistant message (`GET /api/session/{id}/message`) contains each
+    streaming part's persisted content as an authoritative text prefix that
+    grows during the run (a stored snapshot may be ahead of or behind the
+    live/replayed event stream). Event `id`s are unique and delivered in
+    stream order (replay may overlap live or start in the middle); event
+    `created` timestamps are engine-clock diagnostics, never used to decide
+    containment — the snapshot's position is its character prefix length from
+    offset 0. What the engine actually exposes while a part runs (verified
+    against the engine): a stored message contains the running **text**
+    part's partial prefix, while streaming reasoning/tool-input text appears
+    in the stored message only when its `*.ended` arrives; `*.started` /
+    `*.ended` events are durable and carry `durable.seq`, but delta events
+    are ephemeral with no offset/sequence, and
+    `GET /api/experimental/session/{id}/log` only returns the head marker
+    (`log.synced`, no backlog/follow stream on this build). `*.ended` carries
+    the authoritative full text for text, reasoning and tool input. So a
+    recorder that joined a part late cannot prove where captured deltas sit
+    inside the stored prefix without content matching (forbidden).
+  - **Exact offsets.** The recorder tracks each part's cumulative character
+    length from its `*.started` event (text/reasoning keyed by assistant id +
+    ordinal, tool input by assistant id + tool id) and annotates every delta
+    with `streamOffset`: the delta's character offset in that part's full
+    text stream, on both the live SSE fan-out and
+    `GET /api/webui/replay?sessionID=X` (`fetchReplay`, on session adopt +
+    SSE reconnect). Offsets stay exact after older ring entries are dropped,
+    so a truncated replay still carries true positions. A recorder that
+    attached mid-part (no `started` seen) omits `streamOffset`; when its
+    upstream subscription drops it forgets every in-flight part's offset
+    (missed deltas would make the old number wrong), so the next delta for
+    that part is unanchored too. Only a fresh `*.started` re-establishes
+    offset 0.
+  - **Per-part lane rules** (never text-overlap guessing, which corrupted
+    repeated characters like "hel"+"lo" or "1"+"1"):
+    1. Skip a delta only when its event id was already applied, or when its
+       offset interval `[streamOffset, streamOffset+len)` is fully inside the
+       current known prefix and the bytes at that interval match — it is
+       then known contained.
+    2. A delta straddling the known prefix appends only the suffix after the
+       prefix (exact bytes, no double). A contiguous delta at the prefix end
+       appends immediately.
+    3. A delta starting beyond the prefix end is a recognised **gap**: queue
+       it as pending (never append across a hole, never treat it as duplicate
+       text) and request a stored snapshot (one request in flight per
+       session, fetch newest page only, backoff from 500 ms toward 5 s while
+       nothing improves, not reset by new deltas). The next snapshot merges
+       by prefix relation: a longer snapshot fills/extends the prefix, a
+       shorter one is ignored, conflicting prefixes keep a completed snapshot
+       else the longer prefix (never concatenate). Pending deltas are then
+       drained by the same offset rules — contained skipped, straddling
+       suffix appended, still-beyond left pending. This fills a truncated-ring
+       or reconnect gap without freezing new contiguous text.
+    4. Authoritative `*.ended` payloads replace the part text and freeze its
+       lane; stray deltas cannot alter it.
+    5. A delta **without** `streamOffset` (old proxy, proxy restart, or a
+       recorder that joined mid-part) has no provable position and is never
+       appended or content-matched. Its lane enters **safe mode**: the client
+       ignores its deltas, keeps the existing exact prefix (never shrinks),
+       shows stored snapshots refreshed about once a second and the
+       authoritative `*.ended` full text. A recorder that joins late does not
+       guess a base offset; the engine gives no exact anchor mid-part, so no
+       offset is handed out until the next `*.started`.
+  - Per-part provenance (applied ids + pending gaps + safe-mode flag) is
+    persisted with the reload snapshot and survives `seenEventIDs` clears on
+    session switch/commit, so live text stays an exact prefix and equals the
+    final text across random splits, replay overlap, reload, session switch,
+    two panes, reasoning/tool lanes, proxy restart/start mid-answer and old
+    no-offset proxies. `bun run check:swap`
+    tracks whether the engine's durable per-session log can replace the
+    recorder. Browsers never open their own engine `/api/event` passthrough:
+    every tab attaches to the recorder's single engine subscription (N tabs →
+    1 engine subscriber), served with 15s comment heartbeats; when the
+    recorder reconnects, attached clients are released so each reconnects
+    and pulls replay (id-deduped) for the gap.
 - **`store.queued`**: set optimistically on send and
   `session.inbox.enqueued`; cleared on the first live event. Covers the
   provider cold-start gap and messages queued behind an active run.
@@ -158,7 +244,10 @@ lifecycle and keeps an ordered live projection:
 - **Fresh open / reload loading**: until the current messages arrive the
   transcript area shows a loading state (including the composer, whose
   draft stays editable and persisted); a restored local live snapshot is
-  never presented as current history. A failed load shows the error and a
+  never presented as current history. The loading gate stays up until the
+  full history load reports `loaded` even if a live poll wrote newer rows
+  meanwhile, and a restored live snapshot whose id is absent from the loaded
+  history for an inactive session is retired. A failed load shows the error and a
   Retry button instead of old content. The newest message page publishes
   first (leaving the loading state as soon as it lands); older cursor pages
   merge in add-only, with the mounted transcript window shifted and its
@@ -211,10 +300,12 @@ lifecycle and keeps an ordered live projection:
   `showReasoning` preference resets it (other preference changes do not).
 - **Render cost**: transcript fingerprints cache a per-message fingerprint in a
   `WeakMap` keyed by the message object (the store replaces objects, never
-  mutates them), and `MessageItem` is memoized on that fingerprint plus its
-  other props, so finished rows do not re-render while a live row streams.
-  The mounted row window includes a newly persisted row in the same commit
-  that retires its live entry.
+  mutates them), with nested per-part/array canonical caches and exact tokens
+  for very large strings, so a live delta around an unchanged multi-megabyte
+  tool output does not reserialize it. `MessageItem` is memoized on that
+  fingerprint plus its other props, so finished rows do not re-render while a
+  live row streams. The mounted row window includes a newly persisted row in
+  the same commit that retires its live entry.
 - **Transcript scroll window**: `MessageScrollerItem` has no
   `content-visibility`; `Conversation` mounts a bounded window around the
   visible rows (one lead row each side, at most 32 rows and weight 1200, with a

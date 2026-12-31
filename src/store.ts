@@ -23,6 +23,7 @@ import {
 import { connectEvents, reconnectEventsNow, sseByteAgeMs, sseStale, type V2Event } from "./api/events";
 import { fireHooks } from "./extensions/hooks";
 import { promptFilesToHistory } from "./lib/attachments";
+import { BoundedMap } from "./lib/boundedMap";
 import { clearDraft, loadDraft, saveDraft } from "./lib/drafts";
 import { log } from "./lib/log";
 import { VCS_DIFF_CONTEXT_LINES, type DiffSource } from "./lib/sessionDiff";
@@ -277,16 +278,25 @@ export type LiveContentPart =
 
 /**
  * Per-part stream provenance for exact delta replay de-duplication.
- * `seen` holds recent delta event ids applied (or skipped as part of a seed);
- * `pos` is cumulative delta characters processed from the stream start;
- * `seed` is the prefix length already present in a restored snapshot before
- * any events were known; `ended` marks an authoritative `.ended` payload.
+ * `seen` holds recent delta event ids applied or proven contained;
+ * `pending` holds offset-known deltas stranded after a gap until the next
+ * stored snapshot fills it; `safe` means the recorder never proved this
+ * part's position (it missed the part's `*.started` or an old proxy sent no
+ * `streamOffset`), so the client never appends its deltas and only follows
+ * stored snapshots plus the authoritative `.ended` payload; `ended` marks
+ * that authoritative payload.
  */
+export interface PendingStreamDelta {
+  offset: number;
+  delta: string;
+  id: string;
+}
+
 export interface LiveStreamLane {
   seen: string[];
-  pos: number;
-  seed: number;
   ended?: boolean;
+  pending?: PendingStreamDelta[];
+  safe?: boolean;
 }
 
 export interface LiveAssistant {
@@ -304,7 +314,12 @@ export interface LiveAssistant {
   finish?: string;
   cost?: number;
   error?: StructuredError;
+  /** Engine event timestamp (engine clock) for ordering against persisted messages. */
   started: number;
+  /** Client wall-clock ms when this projection was created (for local ghost-age checks). */
+  startedWall?: number;
+  /** Restored from localStorage on this page before any history/event confirmed it. */
+  restored?: boolean;
   completed?: number;
 }
 
@@ -334,8 +349,10 @@ export interface PendingSend {
   inboxID?: string;
   /** steer = joins the active run at the next step; queue = after this turn. */
   delivery?: PromptDelivery;
-  /** Client epoch ms when the row was admitted — feeds delivered-detection. */
+  /** Client epoch ms when the row was admitted — UI ordering only. */
   admittedAt?: number;
+  /** Transcript message ids present when this send was admitted (same-clock delivery baseline). */
+  beforeMessageIDs?: string[];
 }
 
 /**
@@ -738,7 +755,7 @@ let stateBatchPending = false;
  * the reason just before the state update that clears `running`; the
  * transition watcher below consumes it (falling back to "idle").
  */
-const runEndReasons = new Map<string, string>();
+const runEndReasons = new BoundedMap<string, string>(256, "runEndReasons", sessionInUse);
 
 /** Publish derived run.started / run.ended on `running` slice transitions. */
 function emitRunTransitions(prev: State, next: State) {
@@ -940,8 +957,8 @@ const ACTIVE_READD_SUPPRESS_MS = 30_000;
 const RUNNING_WATCHDOG_MS = 15_000;
 const QUEUED_WATCHDOG_MS = 45_000;
 
-const lastRunEnd = new Map<string, number>();
-const lastLiveSignal = new Map<string, number>();
+const lastRunEnd = new BoundedMap<string, number>(256, "lastRunEnd", sessionInUse);
+const lastLiveSignal = new BoundedMap<string, number>(256, "lastLiveSignal", sessionInUse);
 
 function noteRunEnd(sessionID: string) {
   if (sessionID) lastRunEnd.set(sessionID, Date.now());
@@ -966,6 +983,11 @@ class CoalescedRead {
   private queued: Promise<void> | null = null;
   private queuedAfter = 0;
   constructor(private readonly run: () => Promise<void>) {}
+
+  /** True while a read (or queued follow-up) is in flight — entry is in use. */
+  get busy(): boolean {
+    return this.inflight !== null || this.queued !== null;
+  }
 
   call(after = 0): Promise<void> {
     if (this.inflight && this.inflight.startedAt >= after) return this.inflight.promise;
@@ -1303,11 +1325,13 @@ export function loadMessages(sessionID: string, opts: { after?: number } = {}): 
   const existing = messageLoads.get(sessionID);
   if (existing && existing.startedAt >= (opts.after ?? 0)) return existing.promise;
   const entry: InflightRead = { promise: Promise.resolve(), startedAt: nowTick() };
+  // Register in-flight before the async load runs its synchronous prefix so
+  // protected BoundedMaps see this session as in use from its first write.
+  messageLoads.set(sessionID, entry);
   const promise = runLoadMessages(sessionID).finally(() => {
     if (messageLoads.get(sessionID) === entry) messageLoads.delete(sessionID);
   });
   entry.promise = promise;
-  messageLoads.set(sessionID, entry);
   return promise;
 }
 
@@ -1368,9 +1392,10 @@ async function runLoadMessages(sessionID: string) {
       // poll (a newer, smaller 50-message read) raced us, don't overwrite its
       // fresher rows — add only what the transcript is missing.
       if (messageRequests.get(sessionID) === request) {
-        applyFetchedMessages(sessionID, [...firstChunk].reverse(), { onAdded });
+        applyFetchedMessages(sessionID, [...firstChunk].reverse(), { onAdded, fullHistory: true });
       } else {
         applyBackfilledMessages(sessionID, [...firstChunk].reverse(), { onAdded });
+        retireRestoredLiveOrphans(sessionID, firstChunk as MessageInfo[]);
       }
       if (!loadIsCurrent(sessionID, request)) return;
       published = true;
@@ -1432,8 +1457,8 @@ export function retryMessages(sessionID: string): void {
 
 // ---- live message helpers ----------------------------------------------
 
-const messageRequests = new Map<string, number>();
-const loadRequests = new Map<string, number>();
+const messageRequests = new BoundedMap<string, number>(256, "messageRequests", (sid) => sessionInUse(sid) || messageLoads.has(sid));
+const loadRequests = new BoundedMap<string, number>(256, "loadRequests", (sid) => sessionInUse(sid) || messageLoads.has(sid));
 
 function beginMessageRequest(sessionID: string): number {
   const request = (messageRequests.get(sessionID) ?? 0) + 1;
@@ -1498,6 +1523,20 @@ function liveForSession(sessionID: string): LiveAssistant[] {
 function isWatched(sid: string): boolean {
   if (!sid) return false;
   return isPaneSession(sid) || sid === state.currentSessionID;
+}
+
+/**
+ * Sessions whose lazy-map entries are live state: mounted in a pane/focused,
+ * running/queued/engine-active, projecting live content, holding pending
+ * sends, or with an in-flight request. Bounded maps must never evict these.
+ */
+function sessionInUse(sid: string): boolean {
+  if (!sid) return false;
+  if (sid === state.currentSessionID || isPaneSession(sid)) return true;
+  if (state.running[sid] || state.queued[sid] || state.activeIDs.includes(sid)) return true;
+  if (liveForSession(sid).length > 0) return true;
+  if ((state.pending[sid]?.length ?? 0) > 0) return true;
+  return false;
 }
 
 /** Unique session ids this tab currently shows (panes + focused session). */
@@ -1565,33 +1604,328 @@ function liveStorageKey(sessionID: string): string {
   return `${LIVE_STORAGE_PREFIX}${sessionID}`;
 }
 
+const STREAM_PENDING_MAX = 256;
+
 function cloneLane(lane: LiveStreamLane): LiveStreamLane {
-  return { ...lane, seen: [...lane.seen] };
+  return {
+    ...lane,
+    seen: [...lane.seen],
+    ...(lane.pending ? { pending: lane.pending.map((p) => ({ ...p })) } : {}),
+  };
 }
 
 /** A part seeded from a stored snapshot (history/localStorage/old format). */
-function laneFromSnapshot(text: string, ended = false): LiveStreamLane {
-  return { seen: [], pos: 0, seed: text.length, ...(ended ? { ended: true } : {}) };
+function laneFromSnapshot(_text: string, ended = false): LiveStreamLane {
+  return { seen: [], ...(ended ? { ended: true } : {}) };
+}
+
+function markLaneSeen(lane: LiveStreamLane, eventId: string | undefined): void {
+  if (!eventId || lane.seen.includes(eventId)) return;
+  lane.seen.push(eventId);
+  if (lane.seen.length > STREAM_SEEN_MAX) lane.seen.splice(0, lane.seen.length - STREAM_SEEN_MAX);
+}
+
+function queuePendingDelta(lane: LiveStreamLane, offset: number, delta: string, eventId: string): void {
+  lane.pending ??= [];
+  if (eventId && lane.pending.some((p) => p.id === eventId)) return;
+  lane.pending.push({ offset, delta, id: eventId });
+  lane.pending.sort((a, b) => a.offset - b.offset || a.id.localeCompare(b.id));
+  if (lane.pending.length > STREAM_PENDING_MAX) {
+    lane.pending = lane.pending.slice(-STREAM_PENDING_MAX);
+  }
+}
+
+// ---- stored-snapshot scheduler ------------------------------------------
+//
+// A missing position (offset gap) or an unanchored part (safe mode) is
+// repaired from the engine's stored message snapshot. One request in flight
+// per session; the next may start only after the previous finished and its
+// backoff elapsed. Backoff starts at 500 ms for offset gaps / 1 s for safe
+// mode, grows to 5 s while a refresh does not improve the live text, and is
+// never reset by new deltas. Only the newest page is fetched (the current
+// assistant message lives at the tail), never a full history walk.
+
+type LiveSnapshotNeed = "gap" | "safe";
+
+interface SnapshotFocus {
+  assistantID: string;
+  key: string;
+  textLen: number;
+  pendingIds: string[];
+}
+
+interface LiveSnapshotState {
+  inFlight: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+  delayMs: number;
+  noImprove: number;
+  nextDueAt: number;
+}
+
+const liveSnapshotStates = new Map<string, LiveSnapshotState>();
+const LIVE_SNAPSHOT_GAP_MS = 500;
+const LIVE_SNAPSHOT_SAFE_MS = 1000;
+const LIVE_SNAPSHOT_MAX_MS = 5000;
+
+function laneTextFor(assistant: LiveAssistant, key: string): string {
+  if (key.startsWith("tool:")) return assistant.tools.get(key.slice("tool:".length))?.inputText ?? "";
+  const sep = key.indexOf(":");
+  if (sep < 0) return "";
+  const kind = key.slice(0, sep) as "text" | "reasoning";
+  const ordinal = Number(key.slice(sep + 1));
+  const part = assistant.content.find((p) => p.type === kind && p.ordinal === ordinal);
+  return part && part.type === kind ? part.text : "";
+}
+
+function sessionSnapshotNeeds(sessionID: string): { gap: boolean; safe: boolean } {
+  let gap = false;
+  let safe = false;
+  for (const assistant of state.live) {
+    if (assistant.sessionID !== sessionID) continue;
+    for (const lane of Object.values(assistant.streams ?? {})) {
+      if (lane.ended) continue;
+      if (lane.pending && lane.pending.length > 0) gap = true;
+      if (lane.safe) safe = true;
+    }
+  }
+  return { gap, safe };
+}
+
+function snapshotFocus(sessionID: string): SnapshotFocus[] {
+  const out: SnapshotFocus[] = [];
+  for (const assistant of state.live) {
+    if (assistant.sessionID !== sessionID) continue;
+    for (const [key, lane] of Object.entries(assistant.streams ?? {})) {
+      if (lane.ended) continue;
+      if (!(lane.pending && lane.pending.length > 0) && !lane.safe) continue;
+      out.push({
+        assistantID: assistant.id,
+        key,
+        textLen: laneTextFor(assistant, key).length,
+        pendingIds: (lane.pending ?? []).map((p) => p.id),
+      });
+    }
+  }
+  return out;
+}
+
+function snapshotImproved(focus: SnapshotFocus[]): boolean {
+  for (const before of focus) {
+    const assistant = state.live.find((a) => a.id === before.assistantID);
+    if (!assistant) continue;
+    const lane = assistant.streams?.[before.key];
+    if (!lane) continue;
+    if (laneTextFor(assistant, before.key).length !== before.textLen) return true;
+    if (before.pendingIds.length > 0) {
+      const nowPending = new Set((lane.pending ?? []).map((p) => p.id));
+      if (before.pendingIds.some((id) => !nowPending.has(id))) return true;
+    }
+  }
+  return false;
+}
+
+function clearLiveSnapshotState(sessionID: string, expected?: LiveSnapshotState): void {
+  const st = liveSnapshotStates.get(sessionID);
+  if (!st || (expected && st !== expected)) return;
+  if (st.timer) clearTimeout(st.timer);
+  st.timer = null;
+  liveSnapshotStates.delete(sessionID);
+}
+
+async function fetchNewestStoredSnapshot(sessionID: string): Promise<void> {
+  try {
+    // Newest page only: the live assistant message is the newest row.
+    const res = await api.messages(sessionID, 200);
+    const page = [...(res.data as MessageInfo[])].reverse();
+    applyFetchedMessages(sessionID, page);
+  } catch (err) {
+    console.warn("live snapshot refresh failed:", err);
+  }
+}
+
+function pumpLiveSnapshot(sessionID: string): void {
+  const needs = sessionSnapshotNeeds(sessionID);
+  if (!needs.gap && !needs.safe) {
+    clearLiveSnapshotState(sessionID);
+    return;
+  }
+  let st = liveSnapshotStates.get(sessionID);
+  if (!st) {
+    st = { inFlight: false, timer: null, delayMs: 0, noImprove: 0, nextDueAt: 0 };
+    liveSnapshotStates.set(sessionID, st);
+  }
+  const baseMs = needs.gap ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS;
+  if (st.delayMs <= 0) st.delayMs = baseMs;
+  if (st.inFlight || st.timer) return;
+  const now = Date.now();
+  const due = st.nextDueAt === 0 ? now : st.nextDueAt;
+  const wait = Math.max(0, due - now);
+  if (wait > 0) {
+    const state = st;
+    state.timer = setTimeout(() => {
+      state.timer = null;
+      pumpLiveSnapshot(sessionID);
+    }, wait);
+    return;
+  }
+  const state = st;
+  state.inFlight = true;
+  const focus = snapshotFocus(sessionID);
+  void fetchNewestStoredSnapshot(sessionID).finally(() => {
+    state.inFlight = false;
+    const after = sessionSnapshotNeeds(sessionID);
+    const remaining = after.gap || after.safe;
+    const baseAfter = after.gap ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS;
+    const improved = remaining ? snapshotImproved(focus) : false;
+    if (improved) {
+      state.noImprove = 0;
+      state.delayMs = baseAfter;
+    } else if (remaining) {
+      state.noImprove += 1;
+      state.delayMs =
+        state.noImprove <= 1
+          ? baseAfter
+          : Math.min(baseAfter * 2 ** Math.min(state.noImprove - 1, 6), LIVE_SNAPSHOT_MAX_MS);
+    }
+    state.nextDueAt = Date.now() + state.delayMs;
+    if (remaining) pumpLiveSnapshot(sessionID);
+    else clearLiveSnapshotState(sessionID, state);
+  });
+}
+
+/** Ask for a stored-snapshot refresh (single flight, throttled, backoff). */
+function requestLiveSnapshot(sessionID: string, need: LiveSnapshotNeed = "gap"): void {
+  if (!sessionID || isDraftSession(sessionID)) return;
+  // The need itself comes from the live lanes (pending gap or safe mode);
+  // `need` only hints which base interval applies when no state exists yet.
+  const existing = liveSnapshotStates.get(sessionID);
+  if (existing) {
+    // New deltas only mark that a refresh is still needed; they never reset
+    // the in-flight guard, the next-due time or the backoff growth.
+    pumpLiveSnapshot(sessionID);
+    return;
+  }
+  liveSnapshotStates.set(sessionID, {
+    inFlight: false,
+    timer: null,
+    delayMs: need === "gap" ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS,
+    noImprove: 0,
+    nextDueAt: 0,
+  });
+  pumpLiveSnapshot(sessionID);
+}
+
+/** Drain queued offset-known deltas against authoritative text. */
+function drainPendingDeltas(
+  text: string,
+  lane: LiveStreamLane,
+): { text: string; lane: LiveStreamLane; needSnapshot: boolean } {
+  if (!lane.pending?.length) {
+    delete lane.pending;
+    return { text, lane, needSnapshot: false };
+  }
+  let next = text;
+  let needSnapshot = false;
+  const remaining: PendingStreamDelta[] = [];
+  for (const p of lane.pending) {
+    if (!p.id || !lane.seen.includes(p.id)) {
+      if (p.delta.length === 0) {
+        markLaneSeen(lane, p.id);
+        continue;
+      }
+      const start = p.offset;
+      const end = start + p.delta.length;
+      const len = next.length;
+      if (end <= len) {
+        if (next.slice(start, end) === p.delta) {
+          markLaneSeen(lane, p.id);
+        } else {
+          // The snapshot disagrees at this offset; discard the event and
+          // ask for another stored snapshot rather than concatenating.
+          markLaneSeen(lane, p.id);
+          needSnapshot = true;
+        }
+      } else if (start <= len) {
+        const overlap = len - start;
+        if (overlap > 0 && next.slice(start) !== p.delta.slice(0, overlap)) {
+          markLaneSeen(lane, p.id);
+          needSnapshot = true;
+        } else {
+          next += p.delta.slice(overlap);
+          markLaneSeen(lane, p.id);
+        }
+      } else {
+        remaining.push(p);
+      }
+    }
+  }
+  if (remaining.length > 0) lane.pending = remaining;
+  else delete lane.pending;
+  if (remaining.some((p) => p.offset > next.length)) needSnapshot = true;
+  return { text: next, lane, needSnapshot };
 }
 
 /**
- * Apply one delta's provenance to a lane and return how many leading chars of
- * `delta` are already represented by the seeded snapshot (to drop).
- * Exact duplicate event ids are dropped whole; positional overlap only applies
- * while replaying into a snapshot's un-attributed prefix.
+ * Apply one delta to a part's text using exact provenance.
+ *
+ * Only a delta carrying a finite `streamOffset` may change the text: the
+ * position is compared by character offset and bytes, contained replays are
+ * skipped, straddling overlap appends only the new suffix, gaps queue as
+ * pending until a stored snapshot fills them. A delta WITHOUT `streamOffset`
+ * has no provable position (old proxy, or recorder missed the part start):
+ * it is never appended; the lane enters safe mode and waits for stored
+ * snapshots plus the authoritative `.ended` text. No content matching and
+ * no cursor guessing exist.
  */
-function advanceLane(lane: LiveStreamLane, deltaLength: number, eventId: string | undefined): number {
-  if (lane.ended) return deltaLength;
+function applyLaneDeltaToText(
+  text: string,
+  baseLane: LiveStreamLane,
+  delta: string,
+  eventId: string | undefined,
+  streamOffset: number | undefined,
+): { text: string; lane: LiveStreamLane; needSnapshot: LiveSnapshotNeed | null } {
+  const lane = cloneLane(baseLane);
   const id = eventId ?? "";
-  if (id && lane.seen.includes(id)) return deltaLength;
-  if (id) {
-    lane.seen.push(id);
-    if (lane.seen.length > STREAM_SEEN_MAX) lane.seen.splice(0, lane.seen.length - STREAM_SEEN_MAX);
+  if (lane.ended) {
+    markLaneSeen(lane, id);
+    return { text, lane, needSnapshot: null };
   }
-  const start = lane.pos;
-  lane.pos = start + deltaLength;
-  if (lane.seed > start) return Math.min(deltaLength, lane.seed - start);
-  return 0;
+  if (id && lane.seen.includes(id)) return { text, lane, needSnapshot: null };
+  if (!delta) {
+    markLaneSeen(lane, id);
+    return { text, lane, needSnapshot: null };
+  }
+  if (typeof streamOffset === "number" && Number.isFinite(streamOffset)) {
+    const start = Math.max(0, Math.floor(streamOffset));
+    const end = start + delta.length;
+    const len = text.length;
+    if (end <= len) {
+      if (text.slice(start, end) === delta) {
+        markLaneSeen(lane, id);
+        return { text, lane, needSnapshot: null };
+      }
+      markLaneSeen(lane, id);
+      return { text, lane, needSnapshot: "gap" };
+    }
+    if (start > len) {
+      queuePendingDelta(lane, start, delta, id);
+      return { text, lane, needSnapshot: "gap" };
+    }
+    const overlap = len - start;
+    if (overlap > 0 && text.slice(start) !== delta.slice(0, overlap)) {
+      markLaneSeen(lane, id);
+      return { text, lane, needSnapshot: "gap" };
+    }
+    const next = text + delta.slice(overlap);
+    markLaneSeen(lane, id);
+    const drained = drainPendingDeltas(next, lane);
+    return { text: drained.text, lane: drained.lane, needSnapshot: drained.needSnapshot ? "gap" : null };
+  }
+  // No exact position: safe mode. Never append/guess; stored snapshots will
+  // advance the part and `.ended` supplies the authoritative full text.
+  lane.safe = true;
+  markLaneSeen(lane, id);
+  return { text, lane, needSnapshot: "safe" };
 }
 
 function persistLiveForSession(sessionID: string) {
@@ -1614,6 +1948,7 @@ function persistLiveForSession(sessionID: string) {
       agent: a.agent,
       model: a.model,
       started: a.started,
+      startedWall: a.startedWall,
       completed: a.completed,
       finish: a.finish,
       cost: a.cost,
@@ -1642,7 +1977,11 @@ function persistLiveForSession(sessionID: string) {
       streams: Object.fromEntries(
         Object.entries(a.streams ?? {})
           .filter(([key]) => a.content.some((p) => livePartKey(p) === key))
-          .map(([key, lane]) => [key, cloneLane(lane)]),
+          .map(([key, lane]) => {
+            const persistedLane = cloneLane(lane);
+            delete persistedLane.pending;
+            return [key, persistedLane];
+          }),
       ),
     }));
     localStorage.setItem(liveStorageKey(sessionID), JSON.stringify(serialized));
@@ -1753,14 +2092,14 @@ function tryRestoreLiveFromStorage(sessionID: string): boolean {
             : [];
           streams[key] = {
             seen: seen.slice(-STREAM_SEEN_MAX),
-            pos: typeof v.pos === "number" && Number.isFinite(v.pos) && v.pos >= 0 ? v.pos : 0,
-            seed: typeof v.seed === "number" && Number.isFinite(v.seed) && v.seed >= 0 ? v.seed : 0,
             ...(v.ended === true ? { ended: true } : {}),
+            ...(v.safe === true && v.ended !== true ? { safe: true } : {}),
           };
         }
       }
       // Old snapshots without tracking metadata: treat their text as a seeded
-      // prefix and let replay deltas skip the already-present characters.
+      // prefix; exact-offset replay is merged by position, never by guessing.
+      // A no-offset lane enters safe mode on its first offset-less delta.
       for (const part of content) {
         const key = livePartKey(part);
         if (streams[key]) continue;
@@ -1784,6 +2123,10 @@ function tryRestoreLiveFromStorage(sessionID: string): boolean {
         cost: entry.cost as number | undefined,
         error: entry.error as StructuredError | undefined,
         started: typeof entry.started === "number" ? (entry.started as number) : Date.now(),
+        ...(typeof entry.startedWall === "number" && Number.isFinite(entry.startedWall)
+          ? { startedWall: entry.startedWall as number }
+          : {}),
+        restored: true,
         completed: entry.completed as number | undefined,
       };
       restored.push(withLiveContent(base, content));
@@ -1791,6 +2134,12 @@ function tryRestoreLiveFromStorage(sessionID: string): boolean {
     if (restored.length === 0) return false;
     setState({ live: [...state.live, ...restored] });
     log("load", `restored ${restored.length} live assistant(s) for ${sessionID} from localStorage`);
+    for (const a of restored) {
+      if (Object.values(a.streams ?? {}).some((lane) => lane.safe && !lane.ended)) {
+        requestLiveSnapshot(sessionID, "safe");
+        break;
+      }
+    }
     return true;
   } catch {
     return false;
@@ -1867,6 +2216,7 @@ function liveAssistantFromPersisted(sessionID: string, message: AssistantMessage
     cost: message.cost,
     error: message.error,
     started: message.time.created,
+    startedWall: Date.now(),
     completed: message.time.completed,
   };
   return withLiveContent(assistant, content);
@@ -1877,43 +2227,49 @@ function livePartKey(part: LiveContentPart): string {
 }
 
 /**
- * Merge a persisted snapshot part with its live twin WITHOUT text guessing.
- * Both are prefixes of the same stream: keep the longer one when it strictly
- * extends the other; keep live provenance when the texts agree. A persisted
- * longer prefix becomes a positional seed for replay deltas.
+ * Merge a stored snapshot part with its live twin WITHOUT text guessing.
+ * Both are prefixes of the same stream: a longer snapshot extends/fills the
+ * gap, a shorter one is ignored, and pending offset-known deltas are drained
+ * against the chosen prefix (contained skipped / straddling suffix appended /
+ * still-behind left pending for the next snapshot).
  */
 function mergePersistedText(
   persistedText: string,
   currentText: string,
   currentLane: LiveStreamLane,
   ended: boolean,
-): { text: string; lane: LiveStreamLane } {
-  const finishLane = (lane: LiveStreamLane): LiveStreamLane =>
-    ended && !lane.ended ? { ...lane, ended: true } : lane;
+): { text: string; lane: LiveStreamLane; needSnapshot: LiveSnapshotNeed | null } {
+  const lane = cloneLane(currentLane);
+  if (lane.ended) {
+    delete lane.pending;
+    delete lane.safe;
+    return { text: currentText, lane, needSnapshot: null };
+  }
+  if (ended) lane.ended = true;
+  let text: string;
+  let needSnapshot: LiveSnapshotNeed | null = null;
   if (currentText === persistedText || currentText.startsWith(persistedText)) {
-    return { text: currentText, lane: finishLane(cloneLane(currentLane)) };
+    text = currentText;
+  } else if (persistedText.startsWith(currentText)) {
+    text = persistedText;
+  } else {
+    // Conflicting prefixes: a completed snapshot is authoritative; otherwise
+    // keep the longer exact prefix (never concatenate) and ask for another
+    // stored snapshot in case the first one raced a stream reset.
+    text = ended || persistedText.length >= currentText.length ? persistedText : currentText;
+    if (!ended) needSnapshot = "gap";
   }
-  if (persistedText.startsWith(currentText)) {
-    // Keep the live event cursor/ids: the longer persisted prefix only raises
-    // the seed length, so overlapping replay/next deltas skip what it already
-    // contains without resetting stream position or provenance.
-    const lane: LiveStreamLane = {
-      ...cloneLane(currentLane),
-      seed: Math.max(currentLane.seed, persistedText.length),
-      ...(ended && !currentLane.ended ? { ended: true } : currentLane.ended ? { ended: true } : {}),
-    };
-    return { text: persistedText, lane };
+  if (ended) {
+    delete lane.pending;
+    delete lane.safe;
+    return { text, lane, needSnapshot: null };
   }
-  // Conflicting snapshots: keep the longer exact snapshot (never concatenate).
-  if (currentText.length >= persistedText.length) {
-    return { text: currentText, lane: finishLane(cloneLane(currentLane)) };
-  }
-  const lane: LiveStreamLane = {
-    ...cloneLane(currentLane),
-    seed: Math.max(currentLane.seed, persistedText.length),
-    ...(ended && !currentLane.ended ? { ended: true } : currentLane.ended ? { ended: true } : {}),
+  const drained = drainPendingDeltas(text, lane);
+  return {
+    text: drained.text,
+    lane: drained.lane,
+    needSnapshot: drained.needSnapshot ? "gap" : needSnapshot,
   };
-  return { text: persistedText, lane };
 }
 
 function mergePersistedIntoLive(live: LiveAssistant, message: AssistantMessage): LiveAssistant {
@@ -1923,11 +2279,25 @@ function mergePersistedIntoLive(live: LiveAssistant, message: AssistantMessage):
       ...persisted,
       id: live.id,
       started: live.started,
+      startedWall: live.startedWall ?? persisted.startedWall,
       sessionID: live.sessionID,
       streams: { ...(live.streams ?? {}), ...(persisted.streams ?? {}) },
     };
   }
 
+  let needSnapshot: LiveSnapshotNeed | null = null;
+  const mergePart = (
+    persistedText: string,
+    currentText: string,
+    lane: LiveStreamLane,
+    ended: boolean,
+  ) => {
+    const merged = mergePersistedText(persistedText, currentText, lane, ended);
+    if (merged.needSnapshot) {
+      needSnapshot = merged.needSnapshot === "gap" ? "gap" : (needSnapshot ?? "safe");
+    }
+    return merged;
+  };
   const liveStreams = live.streams ?? {};
   const persistedStreams = persisted.streams ?? {};
   const streams: Record<string, LiveStreamLane> = {};
@@ -1947,7 +2317,7 @@ function mergePersistedIntoLive(live: LiveAssistant, message: AssistantMessage):
         currentTool.status === "streaming" && persistedTool.status !== "streaming"
           ? persistedTool.status
           : currentTool.status;
-      const merged = mergePersistedText(
+      const merged = mergePart(
         persistedTool.inputText,
         currentTool.inputText,
         liveStreams[key] ?? laneFromSnapshot(currentTool.inputText),
@@ -1973,7 +2343,7 @@ function mergePersistedIntoLive(live: LiveAssistant, message: AssistantMessage):
       };
     }
     if (part.type !== "tool" && current.type !== "tool") {
-      const merged = mergePersistedText(
+      const merged = mergePart(
         part.text,
         current.text,
         liveStreams[key] ?? laneFromSnapshot(current.text),
@@ -1994,6 +2364,10 @@ function mergePersistedIntoLive(live: LiveAssistant, message: AssistantMessage):
     const lane = liveStreams[key];
     if (lane) streams[key] = cloneLane(lane);
   }
+  if (!needSnapshot && Object.values(streams).some((lane) => lane.safe && !lane.ended)) {
+    needSnapshot = "safe";
+  }
+  if (needSnapshot) requestLiveSnapshot(live.sessionID, needSnapshot);
   return withLiveContent(
     {
       ...live,
@@ -2132,12 +2506,33 @@ function mergeFetchedMessages(sessionID: string, history: MessageInfo[]): Messag
   );
 }
 
+/** A restored local snapshot is only a reload buffer; once a full history
+ *  page proves the live id is absent while the session is inactive, retire it. */
+function retireRestoredLiveOrphans(sessionID: string, history: MessageInfo[]) {
+  const fetchedIDs = new Set(history.map((m) => m.id));
+  const idle = !state.running[sessionID] && !state.queued[sessionID];
+  if (!idle || state.activeIDs.includes(sessionID) || history.length === 0) return;
+  const own = liveForSession(sessionID);
+  const retired = new Set(
+    own
+      .filter((live) => live.restored === true && live.id !== "pending" && !fetchedIDs.has(live.id))
+      .map((live) => live.id),
+  );
+  if (retired.size === 0) return;
+  const nextLive = state.live.filter(
+    (live) => !(live.sessionID === sessionID && retired.has(live.id)),
+  );
+  setState({ live: nextLive });
+  if (!nextLive.some((live) => live.sessionID === sessionID)) clearPersistedLive(sessionID);
+}
+
 function applyFetchedMessages(
   sessionID: string,
   history: MessageInfo[],
-  opts: { onAdded?: (m: MessageInfo) => void } = {},
+  opts: { onAdded?: (m: MessageInfo) => void; fullHistory?: boolean } = {},
 ) {
   hydrateLiveFromHistory(sessionID, history);
+  const fullHistoryLoaded = opts.fullHistory === true || state.messageLoad[sessionID]?.loaded === true;
   const prevIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
   const merged = mergeFetchedMessages(sessionID, history);
   // Derived lifecycle (roadmap 3): every message that first becomes visible in
@@ -2156,12 +2551,22 @@ function applyFetchedMessages(
     // ActivityStrip ("active" while actually stopped).
     const fetchedByID = new Map(history.map((message) => [message.id, message]));
     const idle = !state.running[sessionID] && !state.queued[sessionID];
+    const inactive = idle && !state.activeIDs.includes(sessionID);
     const own = liveForSession(sessionID);
     const retired = new Set(
       own
         .filter((live) => {
           if (live.id === "pending") return false;
-          if (idle && !fetchedByID.has(live.id) && Date.now() - live.started > 30_000) return true;
+          if (
+            live.restored &&
+            fullHistoryLoaded &&
+            inactive &&
+            history.length > 0 &&
+            !fetchedByID.has(live.id)
+          ) {
+            return true;
+          }
+          if (idle && !fetchedByID.has(live.id) && Date.now() - (live.startedWall ?? live.started) > 30_000) return true;
           const persisted = fetchedByID.get(live.id);
           return persisted?.type === "assistant" && persisted.time.completed !== undefined;
         })
@@ -2205,12 +2610,15 @@ function applyFetchedMessages(
   // bug. Once the session is idle and the entry had a fair chance (~30s) to
   // show up in history, retire it.
   const idle = !state.running[sessionID] && !state.queued[sessionID];
+  const inactive = idle && !state.activeIDs.includes(sessionID);
   const ghosts = new Set(
-    idle
-      ? own
-          .filter((live) => live.id !== "pending" && !fetchedByID.has(live.id) && Date.now() - live.started > 30_000)
-          .map((live) => live.id)
-      : [],
+    own
+      .filter((live) => {
+        if (live.id === "pending" || fetchedByID.has(live.id)) return false;
+        if (live.restored && fullHistoryLoaded && inactive && history.length > 0) return true;
+        return idle && Date.now() - (live.startedWall ?? live.started) > 30_000;
+      })
+      .map((live) => live.id),
   );
   const running = { ...state.running };
   if (pendingSettled) {
@@ -2273,7 +2681,12 @@ function applyBackfilledMessages(
   }
 }
 
-function ensureLiveAssistant(sessionID: string, id: string, started = Date.now()): LiveAssistant {
+function ensureLiveAssistant(
+  sessionID: string,
+  id: string,
+  started = Date.now(),
+  startedWall = Date.now(),
+): LiveAssistant {
   // Match session too: "pending" placeholders exist one PER session while two
   // panes stream simultaneously; real message ids are globally unique anyway.
   const existing = state.live.find((m) => m.sessionID === sessionID && m.id === id);
@@ -2294,6 +2707,7 @@ function ensureLiveAssistant(sessionID: string, id: string, started = Date.now()
         tools: new Map<string, LiveTool>(),
         streams: {},
         started,
+        startedWall,
       };
   setState({
     live: [...state.live, fresh],
@@ -2340,8 +2754,9 @@ function ensureLiveContentPart(
   assistantID: string,
   type: "text" | "reasoning",
   ordinal: number,
+  started?: number,
 ): LiveContentPart | undefined {
-  const assistant = ensureLiveAssistant(sessionID, assistantID);
+  const assistant = ensureLiveAssistant(sessionID, assistantID, started);
   const existing = assistant.content.find((part) => part.type === type && part.ordinal === ordinal);
   if (existing) return existing;
   const part: LiveContentPart = { type, ordinal, text: "" };
@@ -2353,13 +2768,14 @@ function ensureLiveContentPart(
   return part;
 }
 
-/** Append one text/reasoning delta using exact event-id + seed-position dedupe. */
+/** Append one text/reasoning delta using exact event-id/offset provenance. */
 function appendLiveContentDelta(
   assistantID: string,
   type: "text" | "reasoning",
   ordinal: number,
   delta: string,
   eventId: string | undefined,
+  streamOffset?: number,
 ) {
   const assistant = state.live.find((m) => m.id === assistantID);
   if (!assistant) return;
@@ -2374,18 +2790,17 @@ function appendLiveContentDelta(
     return part;
   });
   const baseLane = assistant.streams?.[key] ?? laneFromSnapshot(currentText);
-  const lane = cloneLane(baseLane);
-  const skip = advanceLane(lane, delta.length, eventId);
-  const add = skip >= delta.length ? "" : delta.slice(skip);
+  const applied = applyLaneDeltaToText(currentText, baseLane, delta, eventId, streamOffset);
   const content: LiveContentPart[] = found
     ? currentContent.map((part) =>
-        part.type === type && part.ordinal === ordinal ? { ...part, text: currentText + add } : part,
+        part.type === type && part.ordinal === ordinal ? { ...part, text: applied.text } : part,
       )
-    : [...assistant.content, { type, ordinal, text: add }];
+    : [...assistant.content, { type, ordinal, text: applied.text }];
   patchLiveAssistant(assistantID, {
     content,
-    streams: { ...(assistant.streams ?? {}), [key]: lane },
+    streams: { ...(assistant.streams ?? {}), [key]: applied.lane },
   });
+  if (applied.needSnapshot) requestLiveSnapshot(assistant.sessionID, applied.needSnapshot);
 }
 
 /** Authoritative `.ended` payload replaces the text and freezes further deltas. */
@@ -2401,8 +2816,6 @@ function endLiveContentPart(
   const base = assistant.streams?.[key];
   const lane: LiveStreamLane = {
     seen: base ? [...base.seen] : [],
-    pos: text.length,
-    seed: text.length,
     ended: true,
   };
   const content = assistant.content.map((part) =>
@@ -2414,8 +2827,14 @@ function endLiveContentPart(
   });
 }
 
-function ensureLiveTool(sessionID: string, assistantID: string, toolID: string, name?: string): LiveTool {
-  const assistant = ensureLiveAssistant(sessionID, assistantID);
+function ensureLiveTool(
+  sessionID: string,
+  assistantID: string,
+  toolID: string,
+  name?: string,
+  started?: number,
+): LiveTool {
+  const assistant = ensureLiveAssistant(sessionID, assistantID, started);
   const existing = assistant.tools.get(toolID);
   if (existing) return existing;
   const tool: LiveTool = {
@@ -2467,6 +2886,7 @@ function appendLiveToolDelta(
   toolID: string,
   delta: string,
   eventId: string | undefined,
+  streamOffset?: number,
 ) {
   const assistant = state.live.find((m) => m.id === assistantID);
   if (!assistant || !delta) return;
@@ -2474,15 +2894,14 @@ function appendLiveToolDelta(
   if (!tool) return;
   const key = `tool:${toolID}`;
   const baseLane = assistant.streams?.[key] ?? laneFromSnapshot(tool.inputText);
-  const lane = cloneLane(baseLane);
-  const skip = advanceLane(lane, delta.length, eventId);
-  const add = skip >= delta.length ? "" : delta.slice(skip);
+  const applied = applyLaneDeltaToText(tool.inputText, baseLane, delta, eventId, streamOffset);
   patchLiveTool(
     assistantID,
     toolID,
-    { inputText: tool.inputText + add },
-    { streams: { ...(assistant.streams ?? {}), [key]: lane } },
+    { inputText: applied.text },
+    { streams: { ...(assistant.streams ?? {}), [key]: applied.lane } },
   );
+  if (applied.needSnapshot) requestLiveSnapshot(assistant.sessionID, applied.needSnapshot);
 }
 
 /** Authoritative `tool.input.ended`: replace input text, parse, freeze lane. */
@@ -2495,8 +2914,6 @@ function endLiveToolInput(assistantID: string, toolID: string, text: string, par
   const base = assistant.streams?.[key];
   const lane: LiveStreamLane = {
     seen: base ? [...base.seen] : [],
-    pos: text.length,
-    seed: text.length,
     ended: true,
   };
   patchLiveTool(
@@ -2519,8 +2936,6 @@ function setLiveToolCalledInput(assistantID: string, toolID: string, input: unkn
   const base = assistant.streams?.[key];
   const lane: LiveStreamLane = {
     seen: base ? [...base.seen] : [],
-    pos: inputText.length,
-    seed: inputText.length,
     ended: true,
   };
   patchLiveTool(
@@ -2574,13 +2989,18 @@ export function liveToolPart(t: LiveTool): ToolPart {
  * id, re-key that session's placeholder to it so we never render a duplicated
  * "thinking…" block plus the real stream.
  */
-function adoptPendingAssistant(sessionID: string, id: string, patch: Pick<LiveAssistant, "agent" | "model">) {
+function adoptPendingAssistant(
+  sessionID: string,
+  id: string,
+  patch: Pick<LiveAssistant, "agent" | "model">,
+  started?: number,
+) {
   const pending = state.live.find(
     (m) =>
       m.sessionID === sessionID && m.id === "pending" && m.text === "" && m.reasoning === "" && m.tools.size === 0,
   );
   if (!pending) {
-    ensureLiveAssistant(sessionID, id);
+    ensureLiveAssistant(sessionID, id, started);
     patchLiveAssistant(id, patch);
     return;
   }
@@ -2612,7 +3032,7 @@ function adoptPendingAssistant(sessionID: string, id: string, patch: Pick<LiveAs
 
 // ---- authoritative session detail & model pinning -----------------------
 
-const detailRequests = new Map<string, number>();
+const detailRequests = new BoundedMap<string, number>(256, "detailRequests", (sid) => sessionInUse(sid) || detailLoads.has(sid));
 
 const detailLoads = new Map<string, InflightRead>();
 
@@ -2626,11 +3046,11 @@ export function loadSessionDetail(
   const existing = detailLoads.get(sessionID);
   if (!opts.fresh && existing && existing.startedAt >= (opts.after ?? 0)) return existing.promise;
   const entry: InflightRead = { promise: Promise.resolve(), startedAt: nowTick() };
+  detailLoads.set(sessionID, entry);
   const promise = runLoadSessionDetail(sessionID).finally(() => {
     if (detailLoads.get(sessionID) === entry) detailLoads.delete(sessionID);
   });
   entry.promise = promise;
-  detailLoads.set(sessionID, entry);
   return promise;
 }
 
@@ -2904,6 +3324,13 @@ function finishRun(sessionID: string, type: string, error?: StructuredError) {
 
 export function handleEvent(event: V2Event) {
   const { type, data } = event;
+  const dataOffset = (data as { streamOffset?: unknown }).streamOffset;
+  const streamOffset =
+    typeof event.streamOffset === "number" && Number.isFinite(event.streamOffset)
+      ? event.streamOffset
+      : typeof dataOffset === "number" && Number.isFinite(dataOffset)
+        ? dataOffset
+        : undefined;
   const eventSessionID = (data as { sessionID?: string }).sessionID;
   if (eventSessionID && (LIVE_TYPES.has(type) || type === "session.status")) {
     // Freshest possible liveness signal — the active-map watchdog compares
@@ -3057,6 +3484,20 @@ export function handleEvent(event: V2Event) {
           delivery: ev.delivery,
         });
       }
+      // A new user message is new activity: bump the session's updated time
+      // locally so the list (and Active ordering) lifts it to the top right
+      // away, instead of waiting for the 10s sweep or the run-end refresh.
+      if (ev.sessionID && !isDraftSession(ev.sessionID)) {
+        const at = typeof event.created === "number" ? event.created : Date.now();
+        const idx = state.sessions.findIndex((s) => s.id === ev.sessionID && s.time.updated < at);
+        if (idx !== -1) {
+          const sessions = state.sessions.map((s, i) =>
+            i === idx ? { ...s, time: { ...s.time, updated: at } } : s,
+          );
+          sessions.sort((a, b) => b.time.updated - a.time.updated);
+          setState({ sessions });
+        }
+      }
       if (forPane(data.sessionID)) {
         log("run", `queued ${data.sessionID}`);
         setState({ queued: { ...state.queued, [data.sessionID]: true } });
@@ -3166,7 +3607,12 @@ export function handleEvent(event: V2Event) {
 
     case "session.step.started":
       if (forLive(data.sessionID) && data.assistantMessageID) {
-        adoptPendingAssistant(data.sessionID, data.assistantMessageID, { agent: data.agent, model: data.model });
+        adoptPendingAssistant(
+          data.sessionID,
+          data.assistantMessageID,
+          { agent: data.agent, model: data.model },
+          event.created,
+        );
         ensureLiveAssistant(data.sessionID, data.assistantMessageID, event.created);
         hideUnfinishedHistory(data.sessionID, data.assistantMessageID);
         patchLiveAssistant(data.assistantMessageID, {
@@ -3230,19 +3676,19 @@ export function handleEvent(event: V2Event) {
     case "session.text.started":
       if (forLive(data.sessionID) && data.assistantMessageID) {
         promoteRunning(data.sessionID);
-        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0);
+        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0, event.created);
         if (state.queued[data.sessionID]) setState({ queued: { ...state.queued, [data.sessionID]: false } });
       }
       break;
     case "session.text.delta":
       if (forLive(data.sessionID) && data.assistantMessageID) {
-        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0);
-        appendLiveContentDelta(data.assistantMessageID, "text", data.ordinal ?? 0, data.delta ?? "", event.id);
+        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0, event.created);
+        appendLiveContentDelta(data.assistantMessageID, "text", data.ordinal ?? 0, data.delta ?? "", event.id, streamOffset);
       }
       break;
     case "session.text.ended":
       if (forLive(data.sessionID) && data.assistantMessageID) {
-        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0);
+        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "text", data.ordinal ?? 0, event.created);
         endLiveContentPart(data.assistantMessageID, "text", data.ordinal ?? 0, data.text ?? "");
       }
       break;
@@ -3250,18 +3696,18 @@ export function handleEvent(event: V2Event) {
     case "session.reasoning.started":
       if (forLive(data.sessionID) && data.assistantMessageID) {
         promoteRunning(data.sessionID);
-        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0);
+        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0, event.created);
       }
       break;
     case "session.reasoning.delta":
       if (forLive(data.sessionID) && data.assistantMessageID) {
-        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0);
-        appendLiveContentDelta(data.assistantMessageID, "reasoning", data.ordinal ?? 0, data.delta ?? "", event.id);
+        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0, event.created);
+        appendLiveContentDelta(data.assistantMessageID, "reasoning", data.ordinal ?? 0, data.delta ?? "", event.id, streamOffset);
       }
       break;
     case "session.reasoning.ended":
       if (forLive(data.sessionID) && data.assistantMessageID) {
-        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0);
+        ensureLiveContentPart(data.sessionID, data.assistantMessageID, "reasoning", data.ordinal ?? 0, event.created);
         endLiveContentPart(data.assistantMessageID, "reasoning", data.ordinal ?? 0, data.text ?? "");
       }
       break;
@@ -3269,18 +3715,18 @@ export function handleEvent(event: V2Event) {
     case "session.tool.input.started":
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
         promoteRunning(data.sessionID);
-        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id, data.name);
+        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id, data.name, event.created);
       }
       break;
     case "session.tool.input.delta":
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
-        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
-        appendLiveToolDelta(data.assistantMessageID, data.id, data.delta ?? "", event.id);
+        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id, undefined, event.created);
+        appendLiveToolDelta(data.assistantMessageID, data.id, data.delta ?? "", event.id, streamOffset);
       }
       break;
     case "session.tool.input.ended":
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
-        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
+        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id, undefined, event.created);
         let parsed: unknown;
         try {
           parsed = JSON.parse(data.text ?? "");
@@ -3303,7 +3749,7 @@ export function handleEvent(event: V2Event) {
         },
       });
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
-        const tool = ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
+        const tool = ensureLiveTool(data.sessionID, data.assistantMessageID, data.id, undefined, event.created);
         const extraPatch: Partial<LiveTool> = {
           status: tool.status === "streaming" ? "running" : tool.status,
           executed: data.executed,
@@ -3327,7 +3773,7 @@ export function handleEvent(event: V2Event) {
       break;
     case "session.tool.progress":
       if (forLive(data.sessionID) && data.assistantMessageID && data.id) {
-        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id);
+        ensureLiveTool(data.sessionID, data.assistantMessageID, data.id, undefined, event.created);
         patchLiveTool(data.assistantMessageID, data.id, { metadata: data.metadata });
       }
       break;
@@ -3487,18 +3933,19 @@ export function handleEvent(event: V2Event) {
 
 // ---- SSE-replay catch-up ---------------------------------------------------
 //
-// The engine does not replay history for a FRESH /api/event subscription, and
-// serves no mid-stream text over REST — so a browser that attached, reloaded
-// or reconnected mid-run missed everything before that moment (the "stream
-// starts seconds late" bug). The proxy records session events for us; pull
-// the ones we have not seen and feed them through the normal event path:
-// seenEventIDs drops already-processed non-delta events; delta events go
-// through exact per-part lane tracking (event ids + seeded-prefix position),
-// so replaying an overlap is a no-op and repeated characters cannot be
-// mistaken for duplicates.
+// The engine does not replay history for a FRESH /api/event subscription, so
+// a browser that attached, reloaded or reconnected mid-run missed everything
+// before that moment (the "stream starts seconds late" bug). The proxy
+// records session events for us; pull the ones we have not seen and feed them
+// through the normal event path: seenEventIDs drops already-processed
+// non-delta events; delta events carry the recorder's exact per-part
+// `streamOffset`, combined with the stored snapshot's prefix position so
+// overlap is a no-op, gaps wait for the next snapshot, and repeated
+// characters cannot be mistaken for duplicates.
 
-const lastReplayID = new Map<string, string>();
-const replayReads = new Map<string, CoalescedRead>();
+const lastReplayID = new BoundedMap<string, string>(256, "lastReplayID", sessionInUse);
+let replayReads!: BoundedMap<string, CoalescedRead>;
+replayReads = new BoundedMap<string, CoalescedRead>(256, "replayReads", (sid) => sessionInUse(sid) || replayReads.get(sid)?.busy === true);
 
 export function fetchReplay(sessionID: string, opts: { after?: number } = {}): Promise<void> {
   if (!sessionID || isDraftSession(sessionID)) return Promise.resolve();
@@ -3523,6 +3970,9 @@ async function doFetchReplay(sessionID: string) {
         created: evt.created,
         type: evt.type,
         data: evt.data as V2Event["data"],
+        ...(typeof evt.streamOffset === "number" && Number.isFinite(evt.streamOffset)
+          ? { streamOffset: evt.streamOffset }
+          : {}),
       };
       enqueueEvent(v2);
     }
@@ -3644,7 +4094,7 @@ async function sessionWaitLoop(sessionID: string) {
 // the recorder still owns catch-up — we only TRACK the head (cheap, on
 // adopt/reconnect) so swapping to cursor-based catch-up later is a channel
 // change, not a redesign.
-const logHeadSeq = new Map<string, number>();
+const logHeadSeq = new BoundedMap<string, number>(256, "logHeadSeq", sessionInUse);
 
 function noteLogHead(sessionID: string) {
   if (!sessionID || isDraftSession(sessionID)) return;
@@ -3835,6 +4285,7 @@ export function startStore() {
   if (started) return;
   started = true;
   log("boot", "start");
+  restoreDraftCleanups();
   log("boot", `build pending-panel-v6`);
   if (typeof window !== "undefined") {
     const syncLocation = () => {
@@ -4044,7 +4495,7 @@ async function pollOnce() {
 }
 
 /** Consecutive message-fetch failures per session (see pollOnce). */
-const pollFailures = new Map<string, { count: number }>();
+const pollFailures = new BoundedMap<string, { count: number }>(256, "pollFailures", sessionInUse);
 
 /**
  * A session the engine no longer serves (deleted, or the service lost it):
@@ -4745,11 +5196,11 @@ export function consumeRevertPrompt(): string | null {
   return value;
 }
 
-/** Child/subagent sessions of the given parent, newest first. */
+/** Child/subagent sessions of the given parent, oldest first (id breaks ties). */
 export function childSessionsOf(sessions: SessionInfo[], parentID: string): SessionInfo[] {
   return sessions
     .filter((s) => s.parentID === parentID)
-    .sort((a, b) => b.time.updated - a.time.updated);
+    .sort((a, b) => a.time.created - b.time.created || a.id.localeCompare(b.id));
 }
 
 /**
@@ -5365,6 +5816,7 @@ export async function sendPromptTo(
   }
   commitRevertOptimistically(sessionID);
   const beforeIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
+  const sendInboxBaseline = knownInboxBaseline(sessionID);
   const optimisticID = appendOptimisticUserMessage(sessionID, text, files);
   markPending(sessionID);
   try {
@@ -5376,18 +5828,25 @@ export async function sendPromptTo(
     // Scoped to shown sessions like every other wait arm — an unshown target
     // relies on the active-map watchdog instead of pinning a socket.
     if (isWatched(sessionID)) ensureSessionWait(sessionID);
-    if (sessionID === DRAFT_SESSION_ID || (state.messages[DRAFT_SESSION_ID]?.length ?? 0) === 0) {
+    // A prepared draft commit owns the draft entry: it compares the text the
+    // user typed while this send was in flight and carries it to the new
+    // session. Clearing it here would erase that edit before the compare.
+    if (
+      !preparedDrafts.has(sessionID) &&
+      (sessionID === DRAFT_SESSION_ID || materializedDraftSessions.has(sessionID))
+    ) {
       try {
         const { clearDraft } = await import("./lib/drafts");
         clearDraft(DRAFT_SESSION_ID);
       } catch {}
     }
+    materializedDraftSessions.delete(sessionID);
   } catch (err) {
     clearPending(sessionID);
     removeOptimisticUserMessage(sessionID, optimisticID);
     recordSendFailure(sessionID, text, err, {
       beforeIDs,
-      beforeInboxIDs: knownInboxBaseline(sessionID),
+      beforeInboxIDs: sendInboxBaseline,
       kind: "prompt",
     });
     throw err;
@@ -5458,11 +5917,13 @@ async function admitWhileBusy(
 ) {
   const key = `pend_${Date.now().toString(36)}_${++pendingSendSeq}`;
   const beforeIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
+  const sendInboxBaseline = knownInboxBaseline(sessionID);
   pushPendingSend(sessionID, {
     key,
     text,
     state: "sending",
     admittedAt: Date.now(),
+    beforeMessageIDs: [...beforeIDs],
     ...(delivery ? { delivery } : {}),
   });
   try {
@@ -5494,7 +5955,7 @@ async function admitWhileBusy(
     removePendingSend(sessionID, key);
     recordSendFailure(sessionID, text, err, {
       beforeIDs,
-      beforeInboxIDs: knownInboxBaseline(sessionID),
+      beforeInboxIDs: sendInboxBaseline,
       kind: "prompt",
     });
     throw err;
@@ -5571,15 +6032,16 @@ export async function reconcileInbox(sessionID: string, history?: MessageInfo[])
     );
     for (const p of before) {
       if (p.inboxID && persistedUserIDs.has(p.inboxID)) deliveredByTranscript.add(p.key);
-      else if (!p.inboxID && p.admittedAt !== undefined) {
-        // A row that never got its id (hung POST): match by text against
-        // persisted user messages from around its admit time (60s skew).
+      else if (!p.inboxID) {
+        // A row that never got its id (hung POST): match by content against
+        // user messages NEW since admission (no client-vs-engine clock compare).
+        const baseline = new Set(p.beforeMessageIDs ?? []);
         const hit = history.some(
           (m) =>
             m.type === "user" &&
             !m.id.startsWith("msg_local_") &&
-            m.text === p.text &&
-            m.time.created >= p.admittedAt! - 60_000,
+            !baseline.has(m.id) &&
+            m.text === p.text,
         );
         if (hit) deliveredByTranscript.add(p.key);
       }
@@ -5697,6 +6159,7 @@ export async function sendCommand(name: string, args?: string, targetSessionID?:
   commitRevertOptimistically(sid);
   const sentText = args ? `/${name} ${args}` : `/${name}`;
   const beforeIDs = new Set((state.messages[sid] ?? []).map((m) => m.id));
+  const sendInboxBaseline = knownInboxBaseline(sid);
   const optimisticID = appendOptimisticUserMessage(sid, sentText);
   markPending(sid);
   try {
@@ -5706,7 +6169,7 @@ export async function sendCommand(name: string, args?: string, targetSessionID?:
     removeOptimisticUserMessage(sid, optimisticID);
     recordSendFailure(sid, sentText, err, {
       beforeIDs,
-      beforeInboxIDs: knownInboxBaseline(sid),
+      beforeInboxIDs: sendInboxBaseline,
       kind: "command",
       commandName: name,
       commandArgs: args ?? "",
@@ -5724,6 +6187,7 @@ export async function sendShell(command: string, targetSessionID?: string) {
   commitRevertOptimistically(sid);
   const sentText = `!${command}`;
   const beforeIDs = new Set((state.messages[sid] ?? []).map((m) => m.id));
+  const sendInboxBaseline = knownInboxBaseline(sid);
   const optimisticID = appendOptimisticUserMessage(sid, sentText);
   markPending(sid);
   try {
@@ -5733,7 +6197,7 @@ export async function sendShell(command: string, targetSessionID?: string) {
     removeOptimisticUserMessage(sid, optimisticID);
     recordSendFailure(sid, sentText, err, {
       beforeIDs,
-      beforeInboxIDs: knownInboxBaseline(sid),
+      beforeInboxIDs: sendInboxBaseline,
       kind: "shell",
       shellCommand: command,
     });
@@ -5960,7 +6424,7 @@ const unconfirmedSends: UnconfirmedSend[] = [];
 let verifyUnconfirmedInFlight = false;
 let verifyTimer: ReturnType<typeof setTimeout> | null = null;
 /** Last known inbox item ids per session (baseline for "new inbox item" matches). */
-const lastInboxIDs = new Map<string, Set<string>>();
+const lastInboxIDs = new BoundedMap<string, Set<string>>(256, "lastInboxIDs", (sid) => sessionInUse(sid) || unconfirmedSends.some((c) => c.sessionID === sid));
 
 interface SessionProbe {
   ok: boolean;
@@ -6004,6 +6468,12 @@ function knownInboxBaseline(sessionID: string): Set<string> {
   for (const row of state.pending[sessionID] ?? []) {
     if (row.inboxID) ids.add(row.inboxID);
   }
+  // A delivered inbox item keeps the same id as its transcript message, so
+  // already-loaded messages are also an exact baseline even if the bounded
+  // lastInboxIDs map evicted this session while it was idle.
+  for (const m of state.messages[sessionID] ?? []) {
+    if (m.type === "user" && !m.id.startsWith("msg_local_")) ids.add(m.id);
+  }
   return ids;
 }
 
@@ -6043,7 +6513,8 @@ function matchesSendDelivery(check: UnconfirmedSend, probe: SessionProbe): "yes"
     (i) =>
       i.type === "user" &&
       inboxItemText(i) === check.text &&
-      !check.beforeInboxIDs.has(i.id),
+      !check.beforeInboxIDs.has(i.id) &&
+      !check.beforeIDs.has(i.id),
   );
   if (inboxHit) return "yes";
   return "no";
@@ -6061,6 +6532,7 @@ function cancelDraftCleanup(sid: string): void {
   const entry = draftCleanups.get(sid);
   if (entry?.timer) clearTimeout(entry.timer);
   draftCleanups.delete(sid);
+  persistDraftCleanups();
 }
 
 function finishUnconfirmed(check: UnconfirmedSend, outcome: "delivered" | "not-sent" | "cannot-confirm"): void {
@@ -6161,6 +6633,55 @@ interface DraftCleanup {
 }
 
 const draftCleanups = new Map<string, DraftCleanup>();
+const DRAFT_CLEANUPS_KEY = "webui.draftCleanups";
+const DRAFT_CLEANUPS_MAX = 64;
+
+/** Persist pending safe-delete bookkeeping so a reload cannot orphan it. */
+function persistDraftCleanups(): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    const out: Record<string, { notBefore: number; firstEmptyAt: number | null }> = {};
+    for (const [sid, entry] of draftCleanups) {
+      out[sid] = { notBefore: entry.notBefore, firstEmptyAt: entry.firstEmptyAt };
+    }
+    if (Object.keys(out).length === 0) localStorage.removeItem(DRAFT_CLEANUPS_KEY);
+    else localStorage.setItem(DRAFT_CLEANUPS_KEY, JSON.stringify(out));
+  } catch {
+    /* private mode / quota */
+  }
+}
+
+let draftCleanupsRestored = false;
+function restoreDraftCleanups(): void {
+  if (draftCleanupsRestored || typeof localStorage === "undefined") return;
+  draftCleanupsRestored = true;
+  try {
+    const raw = localStorage.getItem(DRAFT_CLEANUPS_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const now = Date.now();
+    const entries = Object.entries(parsed as Record<string, unknown>).slice(0, DRAFT_CLEANUPS_MAX);
+    for (const [sid, value] of entries) {
+      if (!sid || isDraftSession(sid) || !value || typeof value !== "object") continue;
+      const v = value as { notBefore?: unknown; firstEmptyAt?: unknown };
+      const notBefore =
+        typeof v.notBefore === "number" && Number.isFinite(v.notBefore) ? v.notBefore : 0;
+      const firstEmptyAt =
+        typeof v.firstEmptyAt === "number" &&
+        Number.isFinite(v.firstEmptyAt) &&
+        v.firstEmptyAt > 0 &&
+        v.firstEmptyAt <= now + 60_000
+          ? v.firstEmptyAt
+          : null;
+      draftCleanups.set(sid, { firstEmptyAt, notBefore, timer: null, inFlight: false });
+    }
+    persistDraftCleanups();
+    for (const sid of [...draftCleanups.keys()]) void checkDraftSessionCleanup(sid);
+  } catch {
+    /* ignore malformed bookkeeping */
+  }
+}
 
 function scheduleDraftCleanup(sid: string, delay: number): void {
   const entry = draftCleanups.get(sid);
@@ -6186,6 +6707,7 @@ async function checkDraftSessionCleanup(sid: string): Promise<void> {
     if (!probe.ok) {
       if (probe.gone) {
         draftCleanups.delete(sid);
+        persistDraftCleanups();
         return;
       }
       scheduleDraftCleanup(sid, 1_000); // inconclusive: keep, retry
@@ -6195,11 +6717,15 @@ async function checkDraftSessionCleanup(sid: string): Promise<void> {
     const empty = probe.messages.length === 0 && probe.inbox.length === 0 && !probe.active;
     if (!empty) {
       draftCleanups.delete(sid);
+      persistDraftCleanups();
       void refreshSessions(); // kept: user may have a delivered message here
       return;
     }
     const now = Date.now();
-    if (entry.firstEmptyAt === null) entry.firstEmptyAt = now;
+    if (entry.firstEmptyAt === null) {
+      entry.firstEmptyAt = now;
+      persistDraftCleanups();
+    }
     const secondReadAt = Math.max(entry.firstEmptyAt + DRAFT_DELETE_RECHECK_MS, entry.notBefore);
     if (now < secondReadAt) {
       scheduleDraftCleanup(sid, secondReadAt - now);
@@ -6208,11 +6734,13 @@ async function checkDraftSessionCleanup(sid: string): Promise<void> {
     try {
       await api.deleteSession(sid);
       draftCleanups.delete(sid);
+      persistDraftCleanups();
       void refreshSessions();
     } catch (err) {
       const status = (err as { status?: number } | null)?.status;
       if (status === 404) {
         draftCleanups.delete(sid);
+        persistDraftCleanups();
         return;
       }
       // Deletion failed (e.g. proxy/network blip): keep verifying before any retry.
@@ -6228,8 +6756,19 @@ function requestDraftSessionCleanup(sid: string, opts: { notBefore?: number } = 
   const existing = draftCleanups.get(sid);
   if (existing) {
     if (opts.notBefore !== undefined) existing.notBefore = Math.max(existing.notBefore, opts.notBefore);
+    persistDraftCleanups();
     if (!existing.inFlight && !existing.timer) scheduleDraftCleanup(sid, 0);
     return;
+  }
+  if (draftCleanups.size >= DRAFT_CLEANUPS_MAX) {
+    // Bounded: drop the oldest pending notification rather than growing
+    // localStorage/memory without limit (the session itself stays intact).
+    const oldest = draftCleanups.keys().next().value;
+    if (oldest) {
+      const old = draftCleanups.get(oldest);
+      if (old?.timer) clearTimeout(old.timer);
+      draftCleanups.delete(oldest);
+    }
   }
   draftCleanups.set(sid, {
     firstEmptyAt: null,
@@ -6237,6 +6776,7 @@ function requestDraftSessionCleanup(sid: string, opts: { notBefore?: number } = 
     timer: null,
     inFlight: false,
   });
+  persistDraftCleanups();
   void checkDraftSessionCleanup(sid);
 }
 
@@ -6600,6 +7140,9 @@ export async function createRealSession(directory: string | null): Promise<strin
   return sid;
 }
 
+/** Sessions created by the legacy materializeDraft path that still own the draft entry. */
+const materializedDraftSessions = new Set<string>();
+
 export async function materializeDraft(text: string): Promise<string> {
   if (!isDraftSession(state.currentSessionID) && state.draftWorkspace === null) {
     throw new Error("no draft session");
@@ -6616,6 +7159,7 @@ export async function materializeDraft(text: string): Promise<string> {
       recordSendFailure(DRAFT_SESSION_ID, text, err, { definite: true });
       throw err;
     }
+    materializedDraftSessions.add(sid);
     // Carry any optimistic user copy across so the transcript never blanks
     // between the draft surface and the real session.
     const draftMessages = state.messages[DRAFT_SESSION_ID] ?? [];
@@ -6752,20 +7296,29 @@ function abandonPreparedDraft(sid: string, opts: { notBefore?: number } = {}): v
  * switch if the user is still on that exact draft with unchanged text; never
  * clear text that changed meanwhile.
  */
-export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}): void {
+export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}): boolean {
   const d = preparedDrafts.get(sid);
-  if (!d) return;
-  const sameDraft =
+  if (!d) return false;
+  const stillOnDraft =
     state.currentSessionID === DRAFT_SESSION_ID &&
     state.draftWorkspace === d.workspace &&
-    latestPreparedSid === sid &&
-    draftTextMatches(d);
-  if (opts.late && !sameDraft) {
+    latestPreparedSid === sid;
+  const sameDraft = stillOnDraft && draftTextMatches(d);
+  // A late confirmation only switches back while the user is still on this
+  // exact unchanged draft. A normal successful send switches when still on
+  // the same draft (carrying text edited in flight), but never yanks the user
+  // away from a conversation they navigated to while the prompt was in flight.
+  if (!stillOnDraft || (opts.late && !sameDraft)) {
+    const otherDraftActive =
+      state.currentSessionID === DRAFT_SESSION_ID &&
+      latestPreparedSid !== null &&
+      latestPreparedSid !== sid;
     preparedDrafts.delete(sid);
     if (latestPreparedSid === sid) latestPreparedSid = null;
-    clearDraftIfUnchanged(d);
+    if (!otherDraftActive) clearDraftIfUnchanged(d);
+    if (!opts.late) void loadSessionDetail(sid);
     void refreshSessions();
-    return;
+    return false;
   }
   // If the user edited the draft while this send was in flight, carry that
   // buffer onto the target session so the composer's session-change restore
@@ -6813,6 +7366,7 @@ export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}):
   void loadSessionDetail(sid);
   void fetchReplay(sid);
   ensureSessionWait(sid);
+  return true;
 }
 
 /** Composer catch for a failed first send: safe cleanup unless unconfirmed check owns it. */

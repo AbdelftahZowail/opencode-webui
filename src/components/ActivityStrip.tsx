@@ -139,7 +139,7 @@ function SessionRow({ session, assistants, running, queued, onOpen }: { session:
         ? "bg-amber-500 animate-pulse"
         : "bg-[var(--border-base)]";
   return (
-    <div className="group flex min-w-0 flex-col gap-1 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-base)] px-2 py-1.5 hover:border-[var(--border-base)]">
+    <div data-oc-activity-row={session.id} className="group flex min-w-0 flex-col gap-1 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-base)] px-2 py-1.5 hover:border-[var(--border-base)]">
       <div className="flex min-w-0 items-center gap-1.5">
         <span className={`size-1.5 shrink-0 rounded-full ${dotClass}`} aria-hidden />
         <span className="min-w-0 flex-1 truncate text-xs font-medium text-[var(--text-strong)]" title={session.title ?? session.id}>
@@ -221,13 +221,9 @@ function ActivityStripInner({ onOpen }: { onOpen: (id: string) => void }) {
       if (existing) continue;
       result.push({ parent: parentInfo, parentLive: false, children: [o] });
     }
-    // Also standalone live top-level sessions with no children already covered — sort running first
-    result.sort((a, b) => {
-      const aRun = a.parentLive && !!running[a.parent.id] ? 1 : a.children.some((c) => !!running[c.id]) ? 1 : 0;
-      const bRun = b.parentLive && !!running[b.parent.id] ? 1 : b.children.some((c) => !!running[c.id]) ? 1 : 0;
-      if (aRun !== bRun) return bRun - aRun;
-      return (b.parent.time?.updated ?? 0) - (a.parent.time?.updated ?? 0);
-    });
+    // Creation time never moves while a run streams, so ordering by it keeps
+    // every running row in place instead of following latest-activity updates.
+    result.sort((a, b) => (b.parent.time?.created ?? 0) - (a.parent.time?.created ?? 0) || a.parent.id.localeCompare(b.parent.id));
     return result;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- isLive closes over the slices above
   }, [sessions, running, queued, activeIDs, live, liveBySession]);
@@ -235,9 +231,9 @@ function ActivityStripInner({ onOpen }: { onOpen: (id: string) => void }) {
   if (groups.length === 0) return <div className="px-3 py-2 text-xs text-[var(--text-weaker)]">No active agents.</div>;
 
   return (
-    <div className="flex flex-col gap-2">
+    <div data-oc-activity-strip className="flex flex-col gap-2">
       {groups.map((g) => (
-        <div key={g.parent.id} className="flex flex-col gap-1">
+        <div key={g.parent.id} data-oc-activity-group={g.parent.id} className="flex flex-col gap-1">
           {g.parentLive ? (
             <SessionRow session={g.parent} assistants={liveBySession.get(g.parent.id) ?? []} running={!!running[g.parent.id]} queued={!!queued[g.parent.id]} onOpen={onOpen} />
           ) : (
