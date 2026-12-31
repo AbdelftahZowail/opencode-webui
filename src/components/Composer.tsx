@@ -1571,6 +1571,14 @@ export function Composer({
     let stagedSend: ReturnType<typeof recordSentDraft> | null = null;
     let stagedHandedOff = false;
     try {
+      // The skills catalog is lazy; a directly typed `/skill text` must wait
+      // for it (or reuse the already-loaded list) before being classified.
+      let loadedSkills = skills;
+      if (outgoingTrimmed.startsWith("/") && !shellMode) {
+        loadedSkills = skillsCatalog.hasValue()
+          ? (skillsCatalog.get() ?? [])
+          : ((await skillsCatalog.refresh(false)) ?? []);
+      }
       // Classify a leading slash ONCE. A "/" only reaches the engine as a
       // slash command when its first token is an actual command in the loaded
       // catalog — otherwise the whole buffer is a normal message ("/tmp/foo",
@@ -1582,7 +1590,7 @@ export function Composer({
       const slashArgs = slashParts ? slashParts.slice(1).join(" ") : "";
       const matchedSkill =
         slashParts !== null && !shellMode
-          ? skills.find(
+          ? loadedSkills.find(
               (s) =>
                 s.name.toLowerCase() === slashName.toLowerCase() ||
                 s.id.toLowerCase() === slashName.toLowerCase(),
