@@ -131,8 +131,8 @@ async function machines(proxyUrl: string): Promise<MachineList> {
   return r.body;
 }
 
-async function pairAndWait(idB: string, inviter: TestkitHandle, joiner: TestkitHandle): Promise<boolean> {
-  const joined = await postJson(`${joiner.proxy.url}/api/webui/machines/join`, { invite: idB });
+async function pairAndWait(invite: string, inviter: TestkitHandle, joiner: TestkitHandle): Promise<boolean> {
+  const joined = await postJson(`${joiner.proxy.url}/api/webui/machines/join`, { invite });
   if (joined.status !== 200) throw new Error(`join failed: ${joined.status} ${joined.text.slice(0, 200)}`);
   const ok = await pollUntil(async () => {
     const a = await machines(inviter.proxy.url);
@@ -443,7 +443,6 @@ try {
     }
 
     if (want("file")) {
-      await page.keyboard.press("Escape");
       await page.locator('[data-oc-footer-action="files"]').click();
       const file = page.getByText("beta-note.txt", { exact: true }).first();
       await file.waitFor({ timeout: 15_000 });
@@ -490,13 +489,15 @@ try {
         !!shellOut && !!ptyReady && !!wsRemote,
         `shell=${!!shellOut} pty=${!!ptyReady} ws=${JSON.stringify(wsUrls.slice(-3).map((u) => u.slice(0, 120)))}`,
       );
-      await page.keyboard.press("Escape");
+      const shellDialog = page.getByRole("dialog").first();
+      const closeBtn = shellDialog.locator('[data-slot="dialog-close"]');
+      if (await closeBtn.count()) await closeBtn.first().click();
+      else await page.keyboard.press("Escape");
       await page.waitForFunction(() => !document.querySelector('[role="dialog"]'), undefined, { timeout: 6_000 }).catch(() => {});
     }
 
     if (want("offline")) {
       // Make sure the remote session is the one on screen.
-      await page.keyboard.press("Escape");
       await page.locator(`[data-oc-session-row][data-oc-session-id="${sidB}"] a`).click();
       await page.waitForSelector("[data-oc-composer-input]", { timeout: 10_000 });
       bProxyPid = hB.proxy.pid;

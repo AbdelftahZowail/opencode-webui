@@ -209,7 +209,7 @@ export function MachinesSection() {
           {nameError && <div className="mt-2"><ErrorNote message={nameError} /></div>}
           <p className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-[var(--text-weaker)]">
             <span data-oc-machine-self-id>{self.id}</span>
-            <span>v{self.version}</span>
+            {self.version && <span>v{self.version}</span>}
             {self.platform && <span>{self.platform}</span>}
           </p>
           {self.home && (
