@@ -5511,6 +5511,12 @@ export function stashDeleteEntry(entry: StashEntry) {
   setState({ stashEntries: index === -1 ? listStash() : removeStash(index) });
 }
 
+/** Machine for a location-less action on the current session or draft. */
+function currentActionMachine(): string | null {
+  const sid = state.currentSessionID;
+  return sid && isDraftSession(sid) ? rememberedNewSessionMachine() : machineOfSession(sid);
+}
+
 /** P3 — the directory worktree actions target (explicit, else the focused session). */
 function worktreeDirectory(): string | null {
   return state.worktreesDirectory ?? sessionDirectory(state.currentSessionID);
@@ -5518,7 +5524,7 @@ function worktreeDirectory(): string | null {
 
 export async function loadWorktrees(directory?: string | null) {
   const dir = directory ?? worktreeDirectory();
-  const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
+  const machine = currentActionMachine();
   setState({
     worktreesBusy: true,
     worktreesError: null,
@@ -5560,7 +5566,7 @@ export async function createWorktree(input: WorktreeCreateInput) {
   const dir = worktreeDirectory();
   setState({ worktreesBusy: true, worktreesError: null });
   try {
-    const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
+    const machine = currentActionMachine();
     await api.worktreeCreate(input, dir ? { directory: dir, machine } : { machine });
     setState({ worktreesBusy: false });
     await loadWorktrees(dir);
@@ -5579,7 +5585,7 @@ export async function createWorktree(input: WorktreeCreateInput) {
 export async function createWorktreeForDirectory(directory: string) {
   setState({ worktreesDirectory: directory, worktreesBusy: true, worktreesError: null });
   try {
-    const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
+    const machine = currentActionMachine();
     await api.worktreeCreate({}, { directory, machine });
     setState({ worktreesBusy: false });
     await loadWorktrees(directory);
@@ -5593,7 +5599,7 @@ export async function removeWorktree(input: WorktreeRemoveInput) {
   const dir = worktreeDirectory();
   setState({ worktreesBusy: true, worktreesError: null });
   try {
-    const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
+    const machine = currentActionMachine();
     await api.worktreeRemove(input, dir ? { directory: dir, machine } : { machine });
     setState({ worktreesBusy: false });
     await loadWorktrees(dir);
@@ -5608,7 +5614,7 @@ export async function refreshWorktrees() {
   const dir = worktreeDirectory();
   setState({ worktreesBusy: true, worktreesError: null });
   try {
-    const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
+    const machine = currentActionMachine();
     await api.worktreeRefresh(dir ? { directory: dir, machine } : { machine });
     setState({ worktreesBusy: false });
     await loadWorktrees(dir);
@@ -5632,7 +5638,7 @@ export async function moveSessionToDirectory(sessionID: string, directory: strin
 
 export async function loadPlugins() {
   const dir = sessionDirectory(state.currentSessionID);
-  const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
+  const machine = currentActionMachine();
   setState({ pluginsBusy: "load", pluginsError: null });
   try {
     const res = await api.pluginList(dir ? { directory: dir, machine } : { machine });
@@ -5645,7 +5651,7 @@ export async function loadPlugins() {
 /** Check one package (by target) or every package plugin for updates. */
 export async function checkPlugins(target?: string | null) {
   const dir = sessionDirectory(state.currentSessionID);
-  const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
+  const machine = currentActionMachine();
   // Encode the target in the busy key so the row that started the action owns
   // the spinner (``check:<target>``); a whole-catalog check stays bare.
   setState({ pluginsBusy: target ? `check:${target}` : "check", pluginsError: null });
@@ -5667,7 +5673,7 @@ export async function checkPlugins(target?: string | null) {
  */
 export async function updatePlugins(targets: string[]) {
   const dir = sessionDirectory(state.currentSessionID);
-  const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
+  const machine = currentActionMachine();
   const location = dir ? { directory: dir, machine } : { machine };
   // A single target names its row; a batch is a whole-catalog action.
   setState({
