@@ -148,6 +148,7 @@ export function MoveDialog({ sessionID, targetID, onClose }: MoveDialogProps) {
               {continueThere && (
                 <Textarea
                   data-oc-move-instruction
+                  aria-label="Continuation instruction"
                   value={instruction}
                   disabled={busy}
                   onChange={(e) => setInstruction(e.target.value)}

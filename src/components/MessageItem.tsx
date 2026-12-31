@@ -16,6 +16,7 @@ import { notify } from "../lib/notify";
 import { historyFilePath, historyImageSrc, isImageMime } from "../lib/attachments";
 import { openImage } from "./ImageViewer";
 import { Markdown } from "./markdown";
+import { machineOfSession } from "../lib/machines";
 import { formatModelRef } from "../lib/modelLabel";
 import {
   compactionDetail,
@@ -403,6 +404,7 @@ export const MessageItem = memo(function MessageItem({ message, compact = false,
 
 /** The per-type body exactly as MessageItem always rendered it. */
 function renderMessageBody(message: MessageInfo, compact: boolean, sessionID?: string, isTail?: boolean, responseText?: string, turnTokens?: TurnTokenStep[]): ReactNode {
+  const machine = sessionID ? machineOfSession(sessionID) : null;
   switch (message.type) {
     case "user": {
       const canAct = !!sessionID && !message.id.startsWith("msg_local_") && !message.id.startsWith("__draft__");
@@ -450,7 +452,16 @@ function renderMessageBody(message: MessageInfo, compact: boolean, sessionID?: s
       const fallback = showCopy ? assistantCopyText(message as AssistantMessage) : "";
       const copyText = showCopy ? (responseText ?? fallback) : "";
       const hasText = copyText.trim().length > 0;
-      return <AssistantView message={message} compact={compact} showCopy={showCopy && hasText} copyText={copyText} turnTokens={turnTokens} />;
+      return (
+        <AssistantView
+          message={message}
+          compact={compact}
+          showCopy={showCopy && hasText}
+          copyText={copyText}
+          turnTokens={turnTokens}
+          sessionID={sessionID}
+        />
+      );
     }
     case "system":
     case "synthetic": {
@@ -563,6 +574,7 @@ function renderMessageBody(message: MessageInfo, compact: boolean, sessionID?: s
               recent={recent}
               running={isRunning}
               tokens={detail.tokens}
+              machine={machine}
             />
           </div>
         </Row>
@@ -821,6 +833,7 @@ function CompactionCard({
   recent,
   running,
   tokens,
+  machine,
 }: {
   label: string;
   reason: string;
@@ -828,6 +841,7 @@ function CompactionCard({
   recent?: string;
   running: boolean;
   tokens?: { input: number; output: number };
+  machine?: string | null;
 }) {
   const [expanded, setExpanded] = useState(false);
   const shouldCollapse = !!summary && summary.length > 400;
@@ -860,7 +874,7 @@ function CompactionCard({
       </button>
       {showSummary && (
         <div className="border-t border-[var(--border-weak-base)] px-2.5 py-2 text-xs leading-relaxed text-[var(--text-base)]">
-          <Markdown text={showSummary} />
+          <Markdown text={showSummary} machine={machine} />
           {shouldCollapse && !expanded && (
             <button type="button" onClick={() => setExpanded(true)} className="ml-1 cursor-pointer text-[var(--text-interactive-base)] hover:underline">
               show more
@@ -888,7 +902,21 @@ function groupedParts(message: AssistantMessage): ReturnType<typeof groupParts> 
   return groups;
 }
 
-function AssistantView({ message, compact, showCopy, copyText, turnTokens }: { message: AssistantMessage; compact: boolean; showCopy?: boolean; copyText?: string; turnTokens?: TurnTokenStep[] }) {
+function AssistantView({
+  message,
+  compact,
+  showCopy,
+  copyText,
+  turnTokens,
+  sessionID,
+}: {
+  message: AssistantMessage;
+  compact: boolean;
+  showCopy?: boolean;
+  copyText?: string;
+  turnTokens?: TurnTokenStep[];
+  sessionID?: string;
+}) {
   const showTimestamps = useTimestamps();
   return (
     <Row align="left">
@@ -930,7 +958,14 @@ function AssistantView({ message, compact, showCopy, copyText, turnTokens }: { m
             }
             return (
               <Fragment key={group.key}>
-                <MessagePart stateKey={group.key} part={group.part} messageID={message.id} partIndex={group.index} message={message} />
+                <MessagePart
+                  stateKey={group.key}
+                  part={group.part}
+                  messageID={message.id}
+                  partIndex={group.index}
+                  message={message}
+                  sessionID={sessionID}
+                />
                 <PartDecorations message={message} part={group.part as unknown as ToolPart} partIndex={group.index} />
               </Fragment>
             );
@@ -953,12 +988,14 @@ export function MessagePart({
   messageID,
   partIndex,
   message,
+  sessionID,
 }: {
   part: ToolPart | { type: "text"; text: string } | { type: "reasoning"; text: string };
   stateKey?: string;
   messageID?: string;
   partIndex?: number;
   message?: MessageInfo;
+  sessionID?: string;
 }) {
   if (part.type === "reasoning") return <ReasoningBlock text={part.text} stateKey={stateKey} />;
   if (part.type === "tool") return <FastTarget id="tool.card" part={part} stateKey={stateKey} />;
@@ -968,7 +1005,8 @@ export function MessagePart({
   // when unwrapped — TargetErrorBoundary adds no DOM. Extra props
   // (messageID/partIndex/message) are for extensions only; core ignores them.
   // DOM remains the last resort for portals/iframes outside the React tree.
-  return <FastTarget id="message.markdown" text={part.text} messageID={messageID} partIndex={partIndex} message={message} />;
+  const machine = sessionID ? machineOfSession(sessionID) : null;
+  return <FastTarget id="message.markdown" text={part.text} messageID={messageID} partIndex={partIndex} message={message} machine={machine} />;
 }
 
 interface ReasoningDisclosure {
@@ -1160,7 +1198,9 @@ function Row({ align = "left", children }: { align?: "left" | "right"; children:
 // header, the token readout, and the cost badge around it.
 // ---------------------------------------------------------------------------
 autoRegister({
-  "message.markdown": (p) => <Markdown text={p.text as string} />,
+  "message.markdown": (p) => (
+    <Markdown text={p.text as string} machine={(p.machine as string | null | undefined) ?? null} />
+  ),
   "message.timestamp": (p) => <TimestampIfWanted time={p.time as number} />,
   "message.tokens": (p) => (
     <Tokens tokens={p.tokens as NonNullable<AssistantMessage["tokens"]>} />

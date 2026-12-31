@@ -127,15 +127,15 @@ export function prewarmMarkdown(text: string): void {
  * per-render context-free prop instead of a module variable (streaming may
  * render several bodies concurrently).
  */
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
+export const Markdown = memo(function Markdown({ text, machine }: { text: string; machine?: string | null }) {
   const enabled = useMarkdownRendering();
   // A code-block renderer can register/swap at runtime (extension hot-load),
   // so the render context carries the registry version; PreOrPreview re-reads
   // it without changing component identity (stable types keep DOM mounted).
   const registryVersion = useExtensionVersion();
   const renderContext = useMemo(
-    () => ({ text, renderingEnabled: enabled, registryVersion }),
-    [text, enabled, registryVersion],
+    () => ({ text, renderingEnabled: enabled, registryVersion, machine: machine ?? null }),
+    [text, enabled, registryVersion, machine],
   );
   const tree = useMemo(() => getMarkdownTree(text), [text]);
   return (
@@ -162,12 +162,14 @@ interface MarkdownRenderValue {
   text: string;
   renderingEnabled: boolean;
   registryVersion: number;
+  machine: string | null;
 }
 
 const MarkdownRenderContext = createContext<MarkdownRenderValue>({
   text: "",
   renderingEnabled: true,
   registryVersion: 0,
+  machine: null,
 });
 
 type Components = NonNullable<React.ComponentProps<typeof ReactMarkdown>["components"]>;
@@ -299,8 +301,13 @@ function Code({ className, children, node, ...rest }: ComponentPropsWithoutRef<"
  * keep finding an `<a>`.
  */
 function ShelfLink({ href, children, node, ...rest }: ComponentPropsWithoutRef<"a"> & { node?: unknown }) {
+  const { machine } = useContext(MarkdownRenderContext);
   if (typeof href === "string" && href.startsWith("/api/shelf/file/")) {
-    return <ShelfChip href={href}>{children}</ShelfChip>;
+    return (
+      <ShelfChip href={href} machine={machine}>
+        {children}
+      </ShelfChip>
+    );
   }
   return (
     <a {...rest} href={href}>

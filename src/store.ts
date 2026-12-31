@@ -7690,24 +7690,33 @@ export async function replyPermission(
   return true;
 }
 
-export async function replyForm(formID: string, answer: Record<string, string | number | boolean | string[]>) {
+export async function replyForm(
+  formID: string,
+  answer: Record<string, string | number | boolean | string[]>,
+): Promise<boolean> {
   const form = state.forms.find((f) => f.id === formID);
-  if (!form) return;
+  if (!form) return false;
   try {
     await api.replyForm(form.sessionID, formID, answer);
-  } finally {
-    setState({ forms: state.forms.filter((f) => f.id !== formID) });
+  } catch (err) {
+    log("panel", `form reply FAILED ${formID}:`, err instanceof Error ? err.message : String(err));
+    return false;
   }
+  setState({ forms: state.forms.filter((f) => f.id !== formID) });
+  return true;
 }
 
-export async function cancelForm(formID: string) {
+export async function cancelForm(formID: string): Promise<boolean> {
   const form = state.forms.find((f) => f.id === formID);
-  if (!form) return;
+  if (!form) return false;
   try {
     await api.cancelForm(form.sessionID, formID);
-  } finally {
-    setState({ forms: state.forms.filter((f) => f.id !== formID) });
+  } catch (err) {
+    log("panel", `form cancel FAILED ${formID}:`, err instanceof Error ? err.message : String(err));
+    return false;
   }
+  setState({ forms: state.forms.filter((f) => f.id !== formID) });
+  return true;
 }
 
 export async function replyQuestion(requestID: string, answers: QuestionAnswer[]): Promise<boolean> {
@@ -7753,9 +7762,11 @@ export async function rejectQuestion(requestID: string) {
   if (req) {
     try {
       await api.sessionQuestionReject(req.sessionID, requestID);
-    } finally {
-      setState({ questions: state.questions.filter((q) => q.id !== requestID) });
+    } catch (err) {
+      log("panel", `question reject FAILED ${requestID}:`, err instanceof Error ? err.message : String(err));
+      return;
     }
+    setState({ questions: state.questions.filter((q) => q.id !== requestID) });
     return;
   }
   const form = state.forms.find((f) => f.id === requestID && isQuestionForm(f));

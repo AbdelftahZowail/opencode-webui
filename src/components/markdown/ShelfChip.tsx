@@ -11,6 +11,7 @@
  */
 import { FileText, FileType2, Film, Image as ImageIcon, Music, Paperclip, type LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
+import { machineUrl } from "../../lib/machines";
 
 /** The one frozen prefix this chip owns. */
 const SHELF_PREFIX = "/api/shelf/file/";
@@ -58,8 +59,9 @@ function kindLabelFor(name: string): string {
   return "File";
 }
 
-export function ShelfChip({ href, children }: { href: string; children?: ReactNode }) {
+export function ShelfChip({ href, machine, children }: { href: string; machine?: string | null; children?: ReactNode }) {
   const path = decodePath(href);
+  const target = machine ? machineUrl(href, machine) : href;
   const name = path.split("/").pop() || path || "file";
   const Icon = iconFor(name);
   const kind = kindLabelFor(name);
@@ -67,7 +69,7 @@ export function ShelfChip({ href, children }: { href: string; children?: ReactNo
   const label = name;
   return (
     <a
-      href={href}
+      href={target}
       target="_blank"
       rel="noreferrer noopener"
       data-oc-shelf-chip

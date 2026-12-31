@@ -133,6 +133,8 @@ export function MoveNotices() {
         return (
           <div
             key={m.moveID}
+            role="status"
+            aria-live="polite"
             data-oc-move-progress={m.moveID}
             data-oc-move-step={m.step}
             className="pointer-events-auto rounded-lg border border-[var(--border-weak-base)] bg-[var(--surface-float-base)] p-2.5 text-xs text-[var(--text-base)] shadow-md"
