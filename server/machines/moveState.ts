@@ -38,6 +38,12 @@ export interface MoveRecord {
   importStarted?: boolean;
   role?: "source" | "destination";
   backupPath?: string;
+  bytesDone?: number;
+  bytesTotal?: number;
+  phase?: string;
+  notTransferredPath?: string;
+  notTransferredSummary?: string[];
+  transferredSummary?: string[];
 }
 
 export interface MoveMark {
@@ -71,6 +77,8 @@ export interface DepartureRecord extends CheckoutFingerprint {
   sessionRelInRepo: string;
   createdAt: number;
   sentFiles: SentFileRecord[];
+  /** Optional NDJSON file backing modes/sentFiles for very large checkouts. */
+  filesPath?: string;
 }
 
 export interface MovesFile {
@@ -185,6 +193,7 @@ function validDeparture(raw: unknown): DepartureRecord | null {
   ) {
     return null;
   }
+  const filesPath = typeof d.filesPath === "string" && d.filesPath.length > 0 ? d.filesPath : undefined;
   const modes: Record<string, number> = {};
   if (d.modes && typeof d.modes === "object" && !Array.isArray(d.modes)) {
     for (const [k, v] of Object.entries(d.modes as Record<string, unknown>)) {
@@ -227,6 +236,7 @@ function validDeparture(raw: unknown): DepartureRecord | null {
     modes,
     sentFiles,
     createdAt: typeof d.createdAt === "number" ? d.createdAt : Date.now(),
+    ...(filesPath ? { filesPath } : {}),
   };
 }
 
@@ -259,6 +269,12 @@ function validMoveRecord(raw: unknown): MoveRecord | null {
     ...(m.importStarted === true ? { importStarted: true } : {}),
     ...(m.role === "source" || m.role === "destination" ? { role: m.role } : {}),
     ...(typeof m.backupPath === "string" ? { backupPath: m.backupPath } : {}),
+    ...(typeof m.bytesDone === "number" && Number.isFinite(m.bytesDone) ? { bytesDone: m.bytesDone } : {}),
+    ...(typeof m.bytesTotal === "number" && Number.isFinite(m.bytesTotal) ? { bytesTotal: m.bytesTotal } : {}),
+    ...(typeof m.phase === "string" ? { phase: m.phase } : {}),
+    ...(typeof m.notTransferredPath === "string" ? { notTransferredPath: m.notTransferredPath } : {}),
+    ...(Array.isArray(m.notTransferredSummary) ? { notTransferredSummary: m.notTransferredSummary.map(String) } : {}),
+    ...(Array.isArray(m.transferredSummary) ? { transferredSummary: m.transferredSummary.map(String) } : {}),
   };
 }
 

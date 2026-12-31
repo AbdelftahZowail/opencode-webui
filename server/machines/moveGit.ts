@@ -4,18 +4,19 @@
  * destination restore primitives (fast-forward or worktree).
  */
 
-import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, copyFileSync, rmSync, statSync } from "node:fs";
-import { open, rm } from "node:fs/promises";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, copyFileSync, rmSync, statSync, chmodSync } from "node:fs";
+import { open, readdir, lstat, rm, readlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
-  MAX_IGNORED_FILE_BYTES,
-  MAX_IGNORED_TOTAL_BYTES,
-  SKIP_DIRS,
+  hashFile,
+  isSafeSymlinkTarget,
   isEnvName,
   isInside,
-  walkDirectoryForArchive,
+  pathExists,
+  safeRelativePath,
+  streamDirectoryForArchive,
+  yieldEventLoop,
   type ArchiveEntry,
   type SkippedItem,
 } from "./moveFiles";
@@ -472,117 +473,247 @@ export interface IgnoredCollection {
   totalBytes: number;
 }
 
-function hasSkippedSegment(rel: string): string | null {
-  for (const seg of rel.split("/")) {
-    if (SKIP_DIRS.has(seg)) return seg;
+export interface ExtraWalkOptions {
+  signal?: AbortSignal;
+  onSkipped?: (item: SkippedItem) => void | Promise<void>;
+  onBytes?: (bytes: number) => void | Promise<void>;
+  /** Called for each present ignored/nested/submodule root (used for reuse safety). */
+  onRoot?: (rel: string, kind: "ignored" | "nested" | "submodule") => void | Promise<void>;
+}
+
+async function listIgnoredRoots(repoRoot: string): Promise<Array<{ rel: string; dir: boolean }>> {
+  const r = await gitRun(
+    ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
+    { cwd: repoRoot },
+  );
+  const out: Array<{ rel: string; dir: boolean }> = [];
+  const seen = new Set<string>();
+  for (const raw of text(r).split("\0")) {
+    if (!raw) continue;
+    const norm = raw.replace(/\\/g, "/");
+    const dir = norm.endsWith("/");
+    const rel = safeRelativePath(dir ? norm.slice(0, -1) : norm);
+    if (!rel || seen.has(rel)) continue;
+    seen.add(rel);
+    out.push({ rel, dir });
   }
-  return null;
+  return out;
+}
+
+async function* walkExtraRoot(
+  repoRoot: string,
+  rel: string,
+  encrypted: boolean,
+  opts: ExtraWalkOptions,
+  skipReason = "needs an encrypted link",
+): AsyncGenerator<ArchiveEntry> {
+  if (!encrypted) {
+    await opts.onSkipped?.({ path: rel, reason: skipReason });
+    return;
+  }
+  const abs = resolve(repoRoot, rel);
+  if (!isInside(repoRoot, abs) || abs === repoRoot) {
+    await opts.onSkipped?.({ path: rel, reason: "path escapes repository" });
+    return;
+  }
+  let st;
+  try {
+    st = await lstat(abs);
+  } catch {
+    await opts.onSkipped?.({ path: rel, reason: "unreadable entry" });
+    return;
+  }
+  if (st.isSymbolicLink()) {
+    let target: string;
+    try {
+      target = await readlink(abs);
+    } catch {
+      await opts.onSkipped?.({ path: rel, reason: "unreadable symlink" });
+      return;
+    }
+    if (!isSafeSymlinkTarget(repoRoot, abs, target)) {
+      await opts.onSkipped?.({ path: rel, reason: "symlink escapes the repository" });
+      return;
+    }
+    yield { abs, name: rel };
+    return;
+  }
+  if (!st.isDirectory()) {
+    if (!st.isFile()) {
+      await opts.onSkipped?.({ path: rel, reason: "not a regular file" });
+      return;
+    }
+    if (!encrypted && isEnvName(basename(rel))) {
+      await opts.onSkipped?.({ path: rel, reason: "needs an encrypted link" });
+      return;
+    }
+    yield { abs, name: rel };
+    return;
+  }
+  // Directory root itself (including empty dirs), then everything inside it.
+  yield { abs, name: rel };
+  const walked = streamDirectoryForArchive({
+    root: abs,
+    linkRoot: repoRoot,
+    includeEnv: true,
+    signal: opts.signal,
+    onSkipped: async (child) => {
+      await opts.onSkipped?.({
+        path: child.path === "." ? rel : `${rel}/${child.path}`,
+        reason: child.reason,
+      });
+    },
+    onBytes: opts.onBytes,
+  });
+  for await (const child of walked) {
+    yield { abs: child.abs, name: child.name === "" ? rel : `${rel}/${child.name}` };
+  }
+}
+
+/** Find nested git repositories (not ignored roots) under a repository. */
+async function findNestedRepoRoots(repoRoot: string, ignoredRoots: string[], signal?: AbortSignal): Promise<string[]> {
+  const found: string[] = [];
+  const ignored = new Set(ignoredRoots);
+  const underIgnored = (rel: string): boolean => {
+    for (const ig of ignored) {
+      if (rel === ig || rel.startsWith(ig + "/")) return true;
+    }
+    return false;
+  };
+  const visit = async (dir: string, rel: string): Promise<void> => {
+    if (signal?.aborted) throw new Error("aborted");
+    let list;
+    try {
+      list = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    list.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of list) {
+      const childRel = rel === "" ? ent.name : `${rel}/${ent.name}`;
+      if (rel === "" && ent.name === ".git") continue;
+      if (underIgnored(childRel)) continue;
+      const abs = join(dir, ent.name);
+      let st;
+      try {
+        st = await lstat(abs);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (ent.name === ".git" && (st.isDirectory() || st.isFile())) {
+        if (rel !== "") found.push(rel);
+        continue;
+      }
+      if (st.isDirectory()) await visit(abs, childRel);
+    }
+  };
+  await visit(repoRoot, "");
+  return found;
+}
+
+async function listHeadSubmodulePaths(repoRoot: string): Promise<string[]> {
+  const r = await gitRun(["ls-tree", "-r", "-z", "HEAD"], { cwd: repoRoot, allowFail: true });
+  if (r.code !== 0) return [];
+  const paths: string[] = [];
+  for (const rec of text(r).split("\0")) {
+    if (!rec) continue;
+    const tab = rec.indexOf("\t");
+    if (tab < 0) continue;
+    const meta = rec.slice(0, tab).split(" ");
+    if (meta[0] !== "160000") continue;
+    const rel = safeRelativePath(rec.slice(tab + 1));
+    if (rel) paths.push(rel);
+  }
+  return [...new Set(paths)];
+}
+
+/**
+ * Stream extras not represented as regular blobs in the working-tree snapshot:
+ * every git-ignored entry (recursively, no size cap or skipped directories),
+ * nested git repositories (including .git as plain files), and submodule
+ * working-tree contents. All of these require an encrypted link; on an
+ * unencrypted link each root is reported as not sent.
+ */
+export async function* streamGitExtras(
+  repoRoot: string,
+  encrypted: boolean,
+  opts: ExtraWalkOptions = {},
+): AsyncGenerator<ArchiveEntry> {
+  const root = resolve(repoRoot);
+  const ignored = await listIgnoredRoots(root);
+  const ignoredRoots = ignored.map((i) => i.rel);
+  const yieldedRoots = new Set<string>();
+  for (const item of ignored) {
+    yieldedRoots.add(item.rel);
+    if (!encrypted) await opts.onRoot?.(item.rel, "ignored");
+    yield* walkExtraRoot(root, item.rel, encrypted, opts);
+    await yieldEventLoop();
+  }
+  if (!encrypted) {
+    // Nested repos/submodules also need an encrypted link; scan to report them.
+    const nested = await findNestedRepoRoots(root, ignoredRoots, opts.signal);
+    const submodules = await listHeadSubmodulePaths(root);
+    const roots = [...new Set([...nested, ...submodules])].filter((r) => !yieldedRoots.has(r));
+    roots.sort((a, b) => a.localeCompare(b));
+    for (const rel of roots) {
+      if (underAny(rel, ignoredRoots) || underAny(rel, [...yieldedRoots])) continue;
+      yieldedRoots.add(rel);
+      await opts.onRoot?.(rel, submodules.includes(rel) ? "submodule" : "nested");
+      await opts.onSkipped?.({ path: rel, reason: "needs an encrypted link" });
+    }
+    return;
+  }
+  const nested = await findNestedRepoRoots(root, ignoredRoots, opts.signal);
+  const submodules = await listHeadSubmodulePaths(root);
+  const candidates = [...new Set([...nested, ...submodules])]
+    .filter((r) => !underAny(r, ignoredRoots))
+    .sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
+  const roots: string[] = [];
+  for (const rel of candidates) {
+    if (underAny(rel, roots)) continue;
+    roots.push(rel);
+  }
+  for (const rel of roots) {
+    const abs = resolve(root, rel);
+    if (!pathExists(abs)) {
+      await opts.onSkipped?.({ path: rel, reason: "submodule has no working-tree contents" });
+      continue;
+    }
+    yieldedRoots.add(rel);
+    yield* walkExtraRoot(root, rel, encrypted, opts);
+    await yieldEventLoop();
+  }
+}
+
+function underAny(rel: string, roots: string[]): boolean {
+  for (const r of roots) {
+    if (rel === r || rel.startsWith(r + "/")) return true;
+  }
+  return false;
 }
 
 export async function collectIgnoredFiles(
   repoRoot: string,
   encrypted: boolean,
 ): Promise<IgnoredCollection> {
-  const r = await gitRun(
-    ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
-    { cwd: repoRoot },
-  );
-  const rawList = text(r).split("\0").filter(Boolean);
   const entries: ArchiveEntry[] = [];
   const sentPaths: string[] = [];
   const skipped: SkippedItem[] = [];
   let totalBytes = 0;
-  const skippedDepSeen = new Set<string>();
-
-  const noteSkipped = (path: string, reason: string): void => {
-    if (skipped.length >= 500) return;
-    skipped.push({ path, reason });
-  };
-
-  const considerFile = (abs: string, rel: string): void => {
-    let st;
+  for await (const entry of streamGitExtras(repoRoot, encrypted, {
+    onSkipped: (s) => {
+      skipped.push(s);
+    },
+  })) {
+    entries.push(entry);
+    sentPaths.push(entry.name);
     try {
-      st = lstatSync(abs);
+      const st = lstatSync(entry.abs);
+      if (st.isFile()) totalBytes += st.size;
     } catch {
-      noteSkipped(rel, "unreadable");
-      return;
+      /* report handles unreadable */
     }
-    if (!st.isFile()) {
-      noteSkipped(rel, "not a regular file");
-      return;
-    }
-    if (!encrypted) {
-      noteSkipped(rel, "needs an encrypted link");
-      return;
-    }
-    if (st.size > MAX_IGNORED_FILE_BYTES) {
-      noteSkipped(rel, "larger than 1 MB");
-      return;
-    }
-    if (totalBytes + st.size > MAX_IGNORED_TOTAL_BYTES) {
-      noteSkipped(rel, "over the 20 MB total limit");
-      return;
-    }
-    entries.push({ abs, name: rel });
-    sentPaths.push(rel);
-    totalBytes += st.size;
-  };
-
-  for (const raw of rawList) {
-    let rel = raw.replace(/\\/g, "/");
-    const isDirEntry = rel.endsWith("/");
-    if (isDirEntry) rel = rel.slice(0, -1);
-    if (!rel) continue;
-    const skippedSeg = hasSkippedSegment(rel);
-    if (skippedSeg) {
-      const label = `${skippedSeg}/`;
-      if (!skippedDepSeen.has(label)) {
-        skippedDepSeen.add(label);
-        noteSkipped(label, "dependency/build/cache directory");
-      }
-      continue;
-    }
-    const abs = join(repoRoot, rel);
-    if (isDirEntry) {
-      const walked = walkDirectoryForArchive({
-        root: abs,
-        includeEnv: encrypted,
-        skipDirs: SKIP_DIRS,
-      });
-      for (const item of walked.skipped) {
-        noteSkipped(`${rel}/${item.path}`, item.reason);
-      }
-      for (const entry of walked.entries) {
-        const st = lstatSync(entry.abs);
-        if (st.isDirectory()) continue;
-        const entryRel = `${rel}/${entry.name}`;
-        if (!encrypted && isEnvName(basename(entryRel))) {
-          noteSkipped(entryRel, "needs an encrypted link");
-          continue;
-        }
-        if (st.isFile()) {
-          if (!encrypted) {
-            noteSkipped(entryRel, "needs an encrypted link");
-            continue;
-          }
-          if (st.size > MAX_IGNORED_FILE_BYTES) {
-            noteSkipped(entryRel, "larger than 1 MB");
-            continue;
-          }
-          if (totalBytes + st.size > MAX_IGNORED_TOTAL_BYTES) {
-            noteSkipped(entryRel, "over the 20 MB total limit");
-            continue;
-          }
-          entries.push({ abs: entry.abs, name: entryRel });
-          sentPaths.push(entryRel);
-          totalBytes += st.size;
-        } else if (st.isSymbolicLink()) {
-          noteSkipped(entryRel, "not a regular file");
-        }
-      }
-      continue;
-    }
-    considerFile(abs, rel);
   }
   return { entries, sentPaths, skipped, totalBytes };
 }
@@ -644,11 +775,7 @@ export async function fingerprintCheckout(
   return { head, branch, stagedTree: stagedTree!, workTree: workTree!, modes };
 }
 
-function sha256File(abs: string): string {
-  return createHash("sha256").update(readFileSync(abs)).digest("hex");
-}
-
-function sentRecordForPath(abs: string, relPath: string, ignored: boolean): SentFileRecord | null {
+async function sentRecordForPath(abs: string, relPath: string, ignored: boolean, signal?: AbortSignal): Promise<SentFileRecord | null> {
   let st;
   try {
     st = lstatSync(abs);
@@ -657,7 +784,8 @@ function sentRecordForPath(abs: string, relPath: string, ignored: boolean): Sent
   }
   const mode = st.mode & 0o7777;
   if (st.isFile()) {
-    return { path: relPath, kind: "file", mode, size: st.size, sha256: sha256File(abs), ignored };
+    const sha256 = await hashFile(abs, { signal });
+    return { path: relPath, kind: "file", mode, size: st.size, sha256, ignored };
   }
   if (st.isSymbolicLink()) {
     return { path: relPath, kind: "symlink", mode, link: readlinkSync(abs), ignored };
@@ -670,7 +798,8 @@ export async function buildDepartureRecord(
   sessionID: string,
   sessionRelInRepo: string,
   known: { head: string; branch: string | null; stagedTree: string; workTree: string },
-  ignoredSentEntries: ArchiveEntry[],
+  ignoredSentEntries: Iterable<ArchiveEntry> | AsyncIterable<ArchiveEntry>,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<DepartureRecord> {
   const root = resolve(repoRoot);
   const fp = await fingerprintCheckout(root, known);
@@ -678,17 +807,29 @@ export async function buildDepartureRecord(
   for (const rel of Object.keys(fp.modes)) {
     const abs = resolve(root, rel);
     if (!isInside(root, abs) || rel === ".git" || rel.startsWith(".git/")) continue;
-    const rec = sentRecordForPath(abs, rel, false);
+    const rec = await sentRecordForPath(abs, rel, false, opts.signal);
     if (rec) byPath.set(rec.path, rec);
+    await yieldEventLoop();
   }
-  for (const entry of ignoredSentEntries) {
+  for await (const entry of ignoredSentEntries) {
     const rel = entry.name.replace(/\\/g, "/");
     if (!rel || rel === ".git" || rel.startsWith(".git/")) continue;
     const abs = resolve(root, rel);
     if (!isInside(root, abs)) continue;
-    const rec = sentRecordForPath(abs, rel, true);
+    let st;
+    try {
+      st = lstatSync(abs);
+    } catch {
+      continue;
+    }
+    if (st.isDirectory()) continue;
+    const rec = await sentRecordForPath(abs, rel, true, opts.signal);
     if (rec) byPath.set(rec.path, rec);
+    await yieldEventLoop();
   }
+  const sentFiles = [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
+  const modes: Record<string, number> = {};
+  for (const rec of sentFiles) if (!rec.ignored) modes[rec.path] = rec.mode;
   return {
     version: 1,
     sessionID,
@@ -696,7 +837,170 @@ export async function buildDepartureRecord(
     sessionRelInRepo,
     createdAt: Date.now(),
     ...fp,
-    sentFiles: [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path)),
+    modes,
+    sentFiles,
+  };
+}
+
+export interface DepartureFileResult {
+  record: DepartureRecord;
+  bytes: number;
+  fileCount: number;
+}
+
+/**
+ * Write a departure record to an NDJSON file (bounded memory for huge repos).
+ * Each line is one JSON object: meta, mode, or sent (with streamed file hash).
+ */
+export async function writeDepartureRecordFile(
+  repoRoot: string,
+  sessionID: string,
+  sessionRelInRepo: string,
+  known: { head: string; branch: string | null; stagedTree: string; workTree: string },
+  ignoredSentPaths: AsyncIterable<string> | Iterable<string>,
+  outPath: string,
+  opts: { signal?: AbortSignal; onBytes?: (n: number) => void } = {},
+): Promise<DepartureFileResult> {
+  const root = resolve(repoRoot);
+  const fp = await fingerprintCheckout(root, known);
+  const fh = await open(outPath, "w", 0o600);
+  const writeLine = async (obj: unknown): Promise<void> => {
+    const data = new TextEncoder().encode(JSON.stringify(obj) + "\n");
+    let off = 0;
+    while (off < data.byteLength) {
+      const res = await fh.write(data, off, data.byteLength - off);
+      if (res.bytesWritten <= 0) throw new Error("could not write departure record");
+      off += res.bytesWritten;
+    }
+  };
+  let lineBytes = 0;
+  let fileCount = 0;
+  try {
+    await writeLine({
+      kind: "meta",
+      version: 1,
+      sessionID,
+      repoRoot: root,
+      sessionRelInRepo,
+      head: fp.head,
+      branch: fp.branch,
+      stagedTree: fp.stagedTree,
+      workTree: fp.workTree,
+    });
+    const seen = new Set<string>();
+    for (const rel of Object.keys(fp.modes).sort()) {
+      if (opts.signal?.aborted) throw new Error("aborted");
+      const abs = resolve(root, rel);
+      if (!isInside(root, abs) || rel === ".git" || rel.startsWith(".git/")) continue;
+      const rec = await sentRecordForPath(abs, rel, false, opts.signal);
+      if (!rec) continue;
+      seen.add(rec.path);
+      await writeLine({ kind: "mode", path: rec.path, mode: rec.mode });
+      await writeLine({ kind: "sent", rec });
+      fileCount++;
+      lineBytes += rec.size ?? 0;
+      opts.onBytes?.(lineBytes);
+      if (fileCount % 50 === 0) await yieldEventLoop();
+    }
+    for await (const rawRel of ignoredSentPaths) {
+      if (opts.signal?.aborted) throw new Error("aborted");
+      const rel = rawRel.replace(/\\/g, "/");
+      if (!rel || rel === ".git" || rel.startsWith(".git/")) continue;
+      if (seen.has(rel)) continue;
+      const abs = resolve(root, rel);
+      if (!isInside(root, abs)) continue;
+      let st;
+      try {
+        st = lstatSync(abs);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) continue;
+      const rec = await sentRecordForPath(abs, rel, true, opts.signal);
+      if (!rec) continue;
+      seen.add(rec.path);
+      await writeLine({ kind: "sent", rec });
+      fileCount++;
+      lineBytes += rec.size ?? 0;
+      opts.onBytes?.(lineBytes);
+      if (fileCount % 50 === 0) await yieldEventLoop();
+    }
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+  const base: DepartureRecord = {
+    version: 1,
+    sessionID,
+    repoRoot: root,
+    sessionRelInRepo,
+    createdAt: Date.now(),
+    head: fp.head,
+    branch: fp.branch,
+    stagedTree: fp.stagedTree,
+    workTree: fp.workTree,
+    modes: {},
+    sentFiles: [],
+    filesPath: outPath,
+  };
+  return { record: base, bytes: lineBytes, fileCount };
+}
+
+export async function loadDepartureRecord(departure: DepartureRecord, opts: { signal?: AbortSignal } = {}): Promise<DepartureRecord> {
+  if (!departure.filesPath) return departure;
+  const fh = await open(departure.filesPath, "r");
+  const modes: Record<string, number> = {};
+  const sentFiles: SentFileRecord[] = [];
+  let textBuf = "";
+  const decoder = new TextDecoder();
+  let meta: Partial<DepartureRecord> = {};
+  try {
+    const chunk = new Uint8Array(1024 * 1024);
+    for (;;) {
+      if (opts.signal?.aborted) throw new Error("aborted");
+      const { bytesRead } = await fh.read(chunk, 0, chunk.length, null);
+      if (bytesRead > 0) textBuf += decoder.decode(chunk.subarray(0, bytesRead), { stream: true });
+      let nl: number;
+      while ((nl = textBuf.indexOf("\n")) >= 0) {
+        const line = textBuf.slice(0, nl).trim();
+        textBuf = textBuf.slice(nl + 1);
+        if (!line) continue;
+        let obj: Record<string, unknown>;
+        try {
+          obj = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (obj.kind === "meta") meta = obj as Partial<DepartureRecord>;
+        else if (obj.kind === "mode" && typeof obj.path === "string" && typeof obj.mode === "number") {
+          modes[obj.path] = obj.mode;
+        } else if (obj.kind === "sent" && obj.rec && typeof obj.rec === "object") {
+          sentFiles.push(obj.rec as SentFileRecord);
+        }
+      }
+      if (bytesRead <= 0) break;
+    }
+    const tail = textBuf.trim();
+    if (tail) {
+      try {
+        const obj = JSON.parse(tail) as Record<string, unknown>;
+        if (obj.kind === "mode" && typeof obj.path === "string" && typeof obj.mode === "number") modes[obj.path] = obj.mode;
+        else if (obj.kind === "sent" && obj.rec && typeof obj.rec === "object") sentFiles.push(obj.rec as SentFileRecord);
+      } catch {
+        /* ignore incomplete tail */
+      }
+    }
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+  const { filesPath: _filesPath, ...rest } = departure;
+  return {
+    ...rest,
+    head: typeof meta.head === "string" ? meta.head : departure.head,
+    branch: meta.branch === null || typeof meta.branch === "string" ? (meta.branch as string | null) : departure.branch,
+    stagedTree: typeof meta.stagedTree === "string" ? meta.stagedTree : departure.stagedTree,
+    workTree: typeof meta.workTree === "string" ? meta.workTree : departure.workTree,
+    modes: Object.keys(modes).length > 0 ? modes : departure.modes ?? {},
+    sentFiles: sentFiles.length > 0 ? sentFiles : departure.sentFiles ?? [],
   };
 }
 
@@ -713,7 +1017,11 @@ export function checkoutFingerprintsEqual(a: CheckoutFingerprint, b: CheckoutFin
   return true;
 }
 
-export function verifySentFileRecord(repoRoot: string, rec: SentFileRecord): boolean {
+export async function verifySentFileRecord(
+  repoRoot: string,
+  rec: SentFileRecord,
+  opts: { signal?: AbortSignal } = {},
+): Promise<boolean> {
   const root = resolve(repoRoot);
   const abs = resolve(root, rec.path);
   if (!isInside(root, abs) || abs === root) return false;
@@ -729,7 +1037,7 @@ export function verifySentFileRecord(repoRoot: string, rec: SentFileRecord): boo
     if (typeof rec.size !== "number" || st.size !== rec.size) return false;
     if (typeof rec.sha256 !== "string") return false;
     try {
-      return sha256File(abs) === rec.sha256;
+      return (await hashFile(abs, { signal: opts.signal })) === rec.sha256;
     } catch {
       return false;
     }
@@ -745,13 +1053,16 @@ export function verifySentFileRecord(repoRoot: string, rec: SentFileRecord): boo
 export async function checkoutMatchesDeparture(
   repoRoot: string,
   departure: DepartureRecord,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<boolean> {
   if (resolve(departure.repoRoot) !== resolve(repoRoot)) return false;
   try {
+    const dep = await loadDepartureRecord(departure, opts);
     const fp = await fingerprintCheckout(repoRoot);
-    if (!checkoutFingerprintsEqual(fp, departure)) return false;
-    for (const rec of departure.sentFiles) {
-      if (!verifySentFileRecord(repoRoot, rec)) return false;
+    if (!checkoutFingerprintsEqual(fp, dep)) return false;
+    for (const rec of dep.sentFiles) {
+      if (!(await verifySentFileRecord(repoRoot, rec, opts))) return false;
+      await yieldEventLoop();
     }
     return true;
   } catch {
@@ -817,6 +1128,51 @@ export async function gitListTreeEntries(repoRoot: string, treeish: string): Pro
 export async function gitReadBlob(repoRoot: string, sha: string): Promise<Uint8Array> {
   const r = await gitRun(["cat-file", "blob", sha], { cwd: repoRoot });
   return r.stdout;
+}
+
+/** Stream a git blob directly to a file (constant memory, for large files). */
+export async function gitStreamBlobToFile(
+  repoRoot: string,
+  sha: string,
+  destAbs: string,
+  mode: number,
+  opts: { signal?: AbortSignal } = {},
+): Promise<number> {
+  const proc = Bun.spawn(["git", "-c", "core.hooksPath=/dev/null", "cat-file", "blob", sha], {
+    cwd: repoRoot,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const fh = await open(destAbs, "w", mode);
+  let total = 0;
+  try {
+    const reader = proc.stdout.getReader();
+    for (;;) {
+      if (opts.signal?.aborted) {
+        try { proc.kill(); } catch { /* ignore */ }
+        throw new Error("aborted");
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      let off = 0;
+      while (off < value.byteLength) {
+        const res = await fh.write(value, off, value.byteLength - off);
+        if (res.bytesWritten <= 0) throw new Error("could not write git blob");
+        off += res.bytesWritten;
+      }
+      total += value.byteLength;
+      await yieldEventLoop();
+    }
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+  const [code, err] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+  if (code !== 0) throw new Error(`git cat-file blob failed (${code}): ${err.trim().slice(0, 200)}`);
+  chmodSync(destAbs, mode);
+  return total;
 }
 
 export interface RepoInspection {
