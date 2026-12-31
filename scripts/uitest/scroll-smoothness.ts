@@ -244,7 +244,7 @@ try {
       return r;
     } as any;
     const rows: HTMLElement[] = [];
-    let rowVersion = -1;
+    let rowSignature = "";
     const refreshRows = () => {
       rows.length = 0;
       for (const el of transcript.querySelectorAll<HTMLElement>("[data-message-id]")) rows.push(el);
@@ -319,9 +319,12 @@ try {
           if (hit > 0) m.blankFrames++;
         }
         if (tick % 8 === 0) {
-          const rv = transcript.childElementCount + rows.length;
-          if (rv !== rowVersion) {
-            rowVersion = rv;
+          const ids = transcript.querySelectorAll<HTMLElement>("[data-message-id]");
+          const first = ids[0]?.getAttribute("data-message-id") ?? "";
+          const last = ids[ids.length - 1]?.getAttribute("data-message-id") ?? "";
+          const rv = `${ids.length}:${first}:${last}`;
+          if (rv !== rowSignature) {
+            rowSignature = rv;
             refreshRows();
             m.maxRows = Math.max(m.maxRows, rows.length);
             m.maxTranscriptEls = Math.max(m.maxTranscriptEls, transcript.querySelectorAll("*").length);

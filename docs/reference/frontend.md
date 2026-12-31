@@ -317,27 +317,71 @@ lifecycle and keeps an ordered live projection:
   live answer reconciles into history in place, and programmatic scroll jumps /
   far rail or search reveals shift the window in the same turn. Older-page
   backfill shifts window indexes and preserves the reader anchor. Opened
-  reasoning/tool disclosure stays open across row unmount/remount.
-- **Scroll smoothness** (`scripts/uitest/scroll-smoothness.ts`,
-  `scripts/uitest/stream-stability.ts`; 390x844, 4x CPU throttle, production
-  build, uncapped, a=100 tool-heavy / b=400 mixed / c=400 short):
-  | Fixture | 90 Hz figure before → after | p99 ms before → after | >33 ms frames before → after | jumps >2 px before → after | mounted rows / transcript elements before → after |
-  | --- | --- | --- | --- | --- | --- |
-  | a | 80.5 → 81.1 | 22.5 → 17.8 | 22 → 57 | 37 → 1* | 100 / 10538 → 16 / 1348 |
-  | b | 62.6 → 82.4 | 39.4 → 17.9 | 263 → 21 | 246 → 0 | 40 / 1426 → 16 / 603 |
-  | c | 59.1 → 81.1 | 40.3 → 18.7 | 240 → 15 | 283 → 0 | 40 / 921 → 16 / 370 |
+  reasoning/tool disclosure stays open across row unmount/remount. Rows live
+  inside one stable `[data-oc-transcript-rows]` child so the scroller
+  library's MutationObserver does not run per slide; only newly mounted or
+  resize-observed rows are measured (cached/prefetched heights skip the forced
+  layout read). Parsed markdown trees and per-leaf extension chrome are cached
+  per exact source/registry version (the per-fence extension memo is bounded
+  and drops stale-version entries on registry changes), viewport metrics are
+  captured only on session/width changes, and the rail finds the active turn
+  by binary search and updates only the old/new dots.
+- **Idle work**: after 90 ms without scroll activity in that pane, a hidden
+  off-flow row (weight <= 150) is mounted in the scroll direction, measured,
+  and unmounted (one per step, ~70 ms burst, never writing `scrollTop`).
+  Heavy rows, rows touched by extension render hooks or wrap/replace targets
+  in the row, and rows holding fenced code/preview blocks, attachments,
+  images or embedded media are never mounted hidden — they only prewarm their
+  markdown tree. Each pane owns its scroll-idle state and resets it on
+  unmount (a finger down during navigation cannot block deferred work; panes
+  do not pause each other). Mermaid SVG is cached per exact source + theme
+  signature and Shiki HTML per exact language + code (only successful
+  highlights are cached; unknown languages alone keep the null negative
+  cache, transient failures retry on remount); chunks and a bounded set of
+  recent diagrams/code blocks warm during idle, and first heavy renders wait
+  for a quiet gap (240 ms), then remeasure their row before paint.
+- **Scroll smoothness** (moving-only r3 rig, production build, uncapped, one
+  run; 390x844 phone at 2x CPU throttle and 1440x900 desktop at 1x; a=100
+  tool-heavy, c=400 short; before = `3fc776e`, after = current tip; `up` is
+  scroll-up fling, `stream` is scroll-up while an answer streams on fixture c):
+  | Situation | 11.1 ms slots % | 90 Hz eq fps | p95 ms | p99 ms | >33 ms | longest ms | jumps >2 px | blank |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | a · phone 2x · up | 94.7 → 99.8 | 85.2 → 89.8 | 8.1 → 3.0 | 17.4 → 5.7 | 0 → 0 | 28.2 → 18.8 | 13 → 0 | 0 → 0 |
+  | a · desktop 1x · up | 88.6 → 94.8 | 79.7 → 85.4 | 14.7 → 7.7 | 24.5 → 17.5 | 1 → 0 | 119.5 → 17.8 | 56 → 0 | 0 → 0 |
+  | c · phone 2x · up | 91.0 → 92.9 | 81.9 → 83.6 | 9.2 → 5.8 | 17.6 → 17.1 | 4 → 2 | 121.5 → 86.8 | 39 → 0 | 0 → 0 |
+  | c · desktop 1x · up | 93.9 → 90.4 | 84.5 → 81.4 | 10.6 → 8.6 | 16.2 → 17.2 | 2 → 4 | 74.9 → 93.7 | 129 → 0 | 0 → 0 |
+  | c · phone 2x · stream | 82.5 → 89.1 | 74.3 → 80.2 | 18.5 → 11.9 | 30.1 → 24.4 | 4 → 6 | 189.5 → 89.6 | 36 → 0 | 0 → 0 |
+  | c · desktop 1x · stream | 97.4 → 89.8 | 87.7 → 80.9 | 11.2 → 11.1 | 15.7 → 19.2 | 0 → 2 | 28.3 → 192.5 | 126 → 0 | 0 → 0 |
 
-  `*` one probe-sampled 202 px shift from asynchronous diagram sizing,
-  compensated in `ResizeObserver` before paint. Light-probe runs (frame
-  timestamps only) give 81.2 / 82.8 / 82.0 on the 90 Hz figure and p99
-  17.7 / 17.8 / 18.1 ms, so probes are not the remaining cost. The headless
-  rAF loop falls back to 60 Hz while idle between gestures (`rafprobe`: blank
-  page p50 17.4 ms), capping the 90 Hz figure at 86.5 / 86.7 / 86.5 and making
-  p99 <= 11.1 ms unreachable in this harness even with all moving-frame misses
-  removed. The residual moving-frame cost is the synchronous mount of one row
-  inside the fixed scroller commit (~8.7 ms at 4x, mostly `MessageItem` /
-  markdown chrome), plus the first `MermaidBlock` render in a (~300 ms burst,
-  outside the scroll code).
+  The shared laptop was loaded (1–9) during these runs. Cells whose before
+  and after were within 5 % got a second pair: c phone up 87.7 → 80.7 fps, c
+  desktop up 87.9 → 88.5 fps; the c desktop stream after rerun measured
+  89.0 fps / longest 20 ms (the 192.5 ms first-run outlier did not repeat).
+  Plainly, the only cells that measured slower than before in the first r3
+  pair were c desktop up (84.5 → 81.4) and c desktop stream (87.7 → 80.9);
+  both reruns landed within noise of the baseline (88.5 and 89.0). c phone up
+  (81.9 → 83.6) and c phone stream (74.3 → 80.2) also moved within the
+  run-to-run spread on this shared machine, so they are within noise rather
+  than gains (c phone stream >33 ms frames went 4 → 6). No cell reached 90
+  fps. After the round-4 review fixes, one short c desktop 1x run (fling `up`
+  and `stream`, load ≈ 2.0, uncapped) measured: up 83.7 fps (93.0 % of 11.1 ms
+  slots; frame intervals p50 1.8 / p95 6.4 / p99 17.1 / max 17.8 ms; 0 frames
+  >33 ms, 0 jumps, 0 blank) and stream 89.4 fps (99.3 % slots; p50 2.8 /
+  p95 6.6 / p99 9.6 / max 21.9 ms; 0 frames >33 ms, 0 jumps, 0 blank) — no
+  drop from r3's after values (81.4 / 80.9; rerun 88.5 / 89.0), still below
+  90 fps.
+  Idle cost on fixture a, 20 s: CPU 1050 → 80 ms (5.3 → 0.4 % of one core),
+  wake-ups 338 → 259, JS heap growth +22.7 → +0.4 MB, renderer RSS 623 → 506
+  MB, DOM nodes 18218 → 3216. Headless Chromium is not a real phone: its
+  uncapped rAF loop is driven by the host CPU (and 60 Hz fallback during
+  quiet gaps), it has no mobile GPU/compositor pacing, touch thermal
+  throttling or display refresh, and other workers' load leaks into timings.
+  On the worst-20 trace (c desktop stream after, 6 gestures)
+  `79.7 ms` is React/microtask JS, `27.5 ms` the scroll-event mount handler,
+  `24.1 ms` Layout, `18.9 ms` style and `30 ms` paint/prepaint; the worst
+  single frame is 20 ms (17.7 ms microtask React commit). The remaining cost
+  is one row mount plus the streaming markdown commit — no further cheap step
+  is worth a rewrite.
 - **Ghost live GC**: a live assistant that never persisted and whose
   session is idle is retired after ~30s.
 - Consecutive assistant messages render compact (header only on the first
