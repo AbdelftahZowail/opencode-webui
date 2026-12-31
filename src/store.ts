@@ -1105,12 +1105,10 @@ function sessionTargetFor(key: string): string | null {
 }
 
 function decorateSession(session: SessionInfo, key: string): SessionInfo {
-  if (key === "") {
-    if (!session.machine) return session;
-    const copy = { ...session };
-    delete copy.machine;
-    return copy;
-  }
+  // Keep the engine/session payload's own `machine` field intact for the local
+  // list too (the badge target and extensions receive it as `row.machine`);
+  // ownership routing reads the authoritative session→machine map, not this.
+  if (key === "") return session;
   return session.machine === key ? session : { ...session, machine: key };
 }
 
