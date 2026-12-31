@@ -6,6 +6,8 @@ import { searchContent, type ContentHits, type MessageHit } from "../lib/searchI
 import { findHome, workspaceName } from "../lib/workspaces";
 import { isDraftSession, setHighlightMessage, selectSession, useStore } from "../store";
 import { Target } from "../extensions/registry";
+import { machineOfSession } from "../lib/machines";
+import "./machines/MachineBadge";
 
 /** Content/server search kicks in from this query length. */
 const SEARCH_DEBOUNCE_MIN_LENGTH = 2;
@@ -265,6 +267,7 @@ export function SearchPanel({ open, onClose }: SearchPanelProps) {
           title={s.title ?? "Untitled session"}
           updated={s.time.updated}
           selected={s.id === current}
+          machine={(s as SessionInfo & { machine?: string }).machine ?? machineOfSession(s.id) ?? undefined}
           onSelect={() => {
             void selectSession(s.id);
             onClose();

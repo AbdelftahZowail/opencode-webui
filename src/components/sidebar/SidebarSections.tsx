@@ -7,6 +7,8 @@ import { useSidebarPrefs } from "./sidebarPrefs";
 import { isSessionSettled, useSessionFlags } from "./sessionFlags";
 import { toggleSessionSettled } from "./sidebarActions";
 import { folderLabel, useStableActiveOrder } from "./sidebarModel";
+import { machineOfSession, useMachines } from "../../lib/machines";
+import { effectiveMachineFilter, useMachineFilter } from "../machines/machineFilter";
 
 export function SidebarSections() {
   const sessions = useStore((s) => s.sessions);
@@ -20,7 +22,20 @@ export function SidebarSections() {
   const pins = useSessionPinRefs();
   const flags = useSessionFlags();
   const prefs = useSidebarPrefs();
-  const orderKeys = useStableActiveOrder(sessions, running, queued);
+  const { self, machines, paired } = useMachines();
+  const machineFilter = useMachineFilter();
+  const machineIDs = useMemo(
+    () => [self?.id, ...machines.map((m) => m.id)].filter((x): x is string => !!x),
+    [self?.id, machines],
+  );
+  const activeMachineFilter = paired ? effectiveMachineFilter(machineFilter, machineIDs) : "all";
+  const machineOf = (s: SessionInfo) => (s as SessionInfo & { machine?: string }).machine ?? machineOfSession(s.id) ?? self?.id;
+  const visibleSessions = useMemo(() => {
+    if (!paired || activeMachineFilter === "all") return sessions;
+    return sessions.filter((s) => machineOf(s) === activeMachineFilter);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- machineOf closes over self.id
+  }, [sessions, paired, activeMachineFilter, self?.id]);
+  const orderKeys = useStableActiveOrder(visibleSessions, running, queued);
   const [settledOpen, setSettledOpen] = useState(false);
   const [settledLimit, setSettledLimit] = useState(20);
   const [expandedFinished, setExpandedFinished] = useState<Set<string>>(() => new Set());
@@ -39,7 +54,7 @@ export function SidebarSections() {
   const isLive = (id: string) => !!running[id] || !!queued[id] || activeIDs.includes(id);
   const childByParent = useMemo(() => {
     const map = new Map<string, SessionInfo[]>();
-    for (const s of sessions) {
+    for (const s of visibleSessions) {
       if (!s.parentID) continue;
       const list = map.get(s.parentID) ?? [];
       list.push(s);
@@ -49,12 +64,12 @@ export function SidebarSections() {
     // ordering rule explicit.
     for (const list of map.values()) list.sort((a, b) => a.time.created - b.time.created || a.id.localeCompare(b.id));
     return map;
-  }, [sessions]);
+  }, [visibleSessions]);
 
   const { active, settled } = useMemo(() => {
     const activeList: SessionInfo[] = [];
     const settledList: SessionInfo[] = [];
-    for (const session of sessions) {
+    for (const session of visibleSessions) {
       if (session.parentID || pinnedIDs.has(session.id)) continue;
       const children = childByParent.get(session.id) ?? [];
       const blocked =
@@ -77,7 +92,7 @@ export function SidebarSections() {
     settledList.sort((a, b) => b.time.updated - a.time.updated || a.id.localeCompare(b.id));
     return { active: activeList, settled: settledList };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- isLive closes over slices above
-  }, [sessions, pinnedIDs, childByParent, pendingIDs, flags, prefs.autoSettleDays, orderKeys, running, queued, activeIDs]);
+  }, [visibleSessions, pinnedIDs, childByParent, pendingIDs, flags, prefs.autoSettleDays, orderKeys, running, queued, activeIDs]);
 
   const communication = (s: SessionInfo, opts: { settled: boolean; depth: number }) => {
     const pin = pins.find((p) => p.sessionID === s.id);

@@ -24,6 +24,8 @@ import {
 import { log } from "../lib/log";
 import { getPrefs, subscribePrefs } from "../prefs";
 import { Target } from "../extensions/registry";
+import { machineOfSession, useMachines } from "../lib/machines";
+import "./machines/MachineBadge";
 // Side-effect: register the `form.review` target rendered below.
 import "./FormReview";
 // Side-effect: register the `permission.reject` target rendered below.
@@ -89,6 +91,8 @@ function RequestPanel({ item, behind }: { item: PendingRequest; behind: number }
   const accent = ACCENT[item.kind];
   const boxRef = useRef<HTMLDivElement>(null);
   const label = useStore((s) => sessionLabel(s, item.req.sessionID));
+  const { self, paired } = useMachines();
+  const machineID = paired ? (machineOfSession(item.req.sessionID) ?? self?.id ?? null) : null;
 
   // R12: a permission prompt may render full-screen (v2
   // `permission.prompt.fullscreen`). The state is seeded from the persisted
@@ -190,6 +194,7 @@ function RequestPanel({ item, behind }: { item: PendingRequest; behind: number }
         >
           {label}
         </Badge>
+        {machineID && <Target id="machine.badge" machineID={machineID} />}
       </div>
       <div className="flex shrink-0 items-center gap-2">
         {isPermission && (

@@ -3,6 +3,10 @@ import { ArrowLeft, Columns2, Menu, Plus } from "lucide-react";
 import { ImageViewer } from "./components/ImageViewer";
 import { ConnectDialog } from "./components/ConnectDialog";
 import { openSettings } from "./components/settings/SettingsDialog";
+import { machineOfSession, useMachines } from "./lib/machines";
+// Side-effect: self-register the machine badge + move notice targets.
+import "./components/machines/MachineBadge";
+import "./components/machines/MoveNotices";
 
 const CommandPalette = lazy(() =>
   import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })),
@@ -450,6 +454,7 @@ export default function App() {
         </Suspense>
       </div>
       <ForeignPendingChip />
+      <Target id="move.notices" />
       {splitPickerOpen && (
         <Suspense fallback={null}>
           <SplitPicker />
@@ -904,6 +909,7 @@ function ForeignPendingChip() {
   // Set compares equal and the selector freezes at its mount value (labelling
   // every foreign session "(closed)").
   const sessions = useStore((s) => s.sessions);
+  const { self, paired } = useMachines();
   const known = useMemo(() => new Set(sessions.map((x) => x.id)), [sessions]);
   // One line per SESSION, not per request: three permissions in one session is
   // "one session is blocked", and the old tooltip printed that session id three
@@ -939,6 +945,11 @@ function ForeignPendingChip() {
       className={`${kbOpen ? "hidden sm:flex" : "flex"} fixed right-4 bottom-10 z-40 items-center gap-1.5 rounded-full border border-[color-mix(in_oklch,var(--surface-warning-strong)_45%,transparent)] bg-[var(--surface-float-base)] px-2.5 py-1 text-xs text-[var(--text-weak)] shadow-md transition-colors hover:text-[var(--text-strong)]`}
     >
       <span className="size-1.5 animate-pulse rounded-full bg-[color:var(--surface-warning-strong)]" aria-hidden />
+      {paired &&
+        groups.map(([sessionID]) => {
+          const mid = machineOfSession(sessionID) ?? self?.id;
+          return mid ? <Target key={sessionID} id="machine.badge" machineID={mid} /> : null;
+        })}
       {total} waiting in {groups.length === 1 ? "another session" : "other sessions"} — switch
     </button>
   );

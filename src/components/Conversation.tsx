@@ -49,6 +49,10 @@ import { ThemePicker } from "./ThemePicker";
 import { WorkspacePicker } from "./WorkspacePicker";
 import { copyText } from "./markdown/clipboard";
 import { notify } from "../lib/notify";
+import { isSessionOffline, machineOfSession, newSessionMachine, useMachines } from "../lib/machines";
+// Side-effect: self-register the machine badge + moved banner targets.
+import "./machines/MachineBadge";
+import "./machines/MoveBanner";
 import {
   collectRevertDetail,
   lastAssistantResponseText,
@@ -149,6 +153,9 @@ export function Conversation({
   // Every in-pane navigation routes through onNavigate when provided so a
   // split pane swaps ITS content instead of yanking the whole app.
   const go: NavigateFn = (sid) => (onNavigate ? onNavigate(sid) : void selectSession(sid));
+  // Subscribe to the machine list so offline state flips live.
+  useMachines();
+  const offline = isSessionOffline(sessionID);
   // Pane root: scopes DOM lookups so split panes (which can hold the same
   // session) never resolve each other's elements.
   const rootRef = useRef<HTMLDivElement>(null);
@@ -342,6 +349,7 @@ export function Conversation({
         go={go}
         onClose={onClose}
       />
+      <Target id="session.moveBanner" sessionID={sessionID} />
       {!isDraftSession(sessionID) && <SubagentStrip sessionID={sessionID} onNavigate={onNavigate} />}
 
       {initialMessagesLoading ? (
@@ -406,7 +414,41 @@ export function Conversation({
           <Slot id="composer.above" sessionID={sessionID} />
         </div>
       )}
-      {!focused ? (
+      {offline ? (
+        <div
+          data-oc-machine-offline
+          className="shrink-0 border-t border-[var(--border-weak-base)] bg-[var(--background-base)] px-3 py-2.5"
+        >
+          <div className="mx-auto max-w-3xl">
+            <p
+              data-oc-machine-offline-line
+              className="mb-1.5 flex items-center gap-1.5 text-[11px] text-[var(--surface-warning-strong)]"
+            >
+              <span className="size-1.5 shrink-0 rounded-full bg-[var(--surface-warning-strong)]" aria-hidden />
+              Machine is offline — this session cannot be reached right now.
+            </p>
+            <div className="flex items-end gap-2 rounded-lg border border-[var(--border-weak-base)] bg-[var(--surface-base)] p-2 opacity-60">
+              <textarea
+                data-oc-composer-input
+                disabled
+                rows={1}
+                placeholder="Machine is offline"
+                aria-label="Message (machine offline)"
+                className="min-h-9 flex-1 resize-none bg-transparent px-1.5 py-1 text-sm text-[var(--text-weak)] outline-none placeholder:text-[var(--text-weaker)]"
+              />
+              <button
+                type="button"
+                disabled
+                data-oc-composer-send
+                aria-label="Send disabled while the machine is offline"
+                className="inline-flex size-7 items-center justify-center rounded-md bg-[var(--button-primary-base)] text-[var(--background-base)] opacity-50"
+              >
+                <ArrowUp className="size-4" />
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : !focused ? (
         // Unfocused panes stream their own live projection but carry none of
         // the focused pane's global chrome — always the plain composer,
         // never the runs-panel/gate swaps.
@@ -1822,6 +1864,10 @@ function Header({
   // instead of a title/id pair.
   const isDraft = isDraftSession(sessionID);
   const draftWorkspace = useStore((s) => s.draftWorkspace);
+  const { self, paired } = useMachines();
+  const machineID = isDraft
+    ? (newSessionMachine() ?? self?.id ?? null)
+    : (machineOfSession(sessionID) ?? self?.id ?? null);
   // R9 copy variants: the last assistant response's prose + the session id.
   const sessionMessages = useStore((s) => s.messages[sessionID] ?? []);
   const lastResponse = useMemo(
@@ -1863,6 +1909,7 @@ function Header({
         <span className="truncate text-[var(--font-size-base)] font-medium text-[var(--text-strong)]">
           {isDraft ? "New session" : (title ?? "Untitled session")}
         </span>
+        {paired && machineID && <Target id="machine.badge" machineID={machineID} />}
         {isDraft ? (
           // Sidebar groups by workspace with the same "~" collapse; mirror it
           // so the draft's target reads exactly like the sidebar entry.

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Archive, Download, EllipsisVertical, GitFork, Pencil, ShieldCheck } from "lucide-react";
+import { Archive, ArrowRightLeft, Download, EllipsisVertical, GitFork, Pencil, ShieldCheck } from "lucide-react";
 import {
   compactSession,
   deleteSavedPermission,
@@ -17,7 +17,16 @@ import type { PermissionRuleset, PermissionSavedInfo } from "../api/types";
 import { notify } from "../lib/notify";
 import { Button } from "./ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "./ui/dropdown-menu";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+  DropdownMenuTrigger,
+} from "./ui/dropdown-menu";
 import { Input } from "./ui/input";
 import { Textarea } from "./ui/textarea";
 import { Target } from "../extensions/registry";
@@ -25,13 +34,19 @@ import { Target } from "../extensions/registry";
 // `permission.rulesEditor` target (rendered through <Target> below), so its
 // module must evaluate here.
 import "./PermissionRulesEditor";
+import { machineOfSession, useMachines } from "../lib/machines";
+import "./machines/MoveDialog";
 
-type SessionDialog = "rename" | "fork" | "compact" | "permissions" | null;
+type SessionDialog = "rename" | "fork" | "compact" | "permissions" | "move" | null;
 
 export function SessionMenu({ sessionID }: { sessionID: string }) {
   const session = useStore((s) => s.sessions.find((x) => x.id === sessionID));
+  const { self, machines, paired } = useMachines();
   const [menuOpen, setMenuOpen] = useState(false);
   const [dialog, setDialog] = useState<SessionDialog>(null);
+  const [moveTarget, setMoveTarget] = useState<string | null>(null);
+  const sourceMachineID = machineOfSession(sessionID) ?? self?.id;
+  const moveTargets = machines.filter((m) => m.id !== sourceMachineID);
 
   return (
     <>
@@ -51,6 +66,31 @@ export function SessionMenu({ sessionID }: { sessionID: string }) {
           <DropdownMenuItem onSelect={() => void downloadTranscript(sessionID)}>
             <Download /> Export
           </DropdownMenuItem>
+          {paired && moveTargets.length > 0 && (
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger data-oc-move-menu>
+                <ArrowRightLeft /> Move to…
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent className="w-56">
+                {moveTargets.map((m) => (
+                  <DropdownMenuItem
+                    key={m.id}
+                    data-oc-move-to={m.id}
+                    disabled={!m.online}
+                    onSelect={() => {
+                      setMoveTarget(m.id);
+                      setDialog("move");
+                    }}
+                  >
+                    <span className="min-w-0 flex-1 truncate">Move to {m.name}</span>
+                    {!m.online && (
+                      <span className="shrink-0 font-mono text-[10px] text-[var(--text-weaker)]">offline</span>
+                    )}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
+          )}
           <DropdownMenuSeparator />
           <DropdownMenuItem onSelect={() => setDialog("compact")}>
             <Archive /> Compact
@@ -69,6 +109,17 @@ export function SessionMenu({ sessionID }: { sessionID: string }) {
       {dialog === "compact" && <CompactDialog sessionID={sessionID} onClose={() => setDialog(null)} />}
       {dialog === "permissions" && (
         <PermissionRulesDialog sessionID={sessionID} onClose={() => setDialog(null)} />
+      )}
+      {dialog === "move" && moveTarget && (
+        <Target
+          id="session.moveDialog"
+          sessionID={sessionID}
+          targetID={moveTarget}
+          onClose={() => {
+            setDialog(null);
+            setMoveTarget(null);
+          }}
+        />
       )}
     </>
   );

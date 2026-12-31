@@ -17,6 +17,9 @@ import { findHome, sameDirectory, workspaceName } from "../../lib/workspaces";
 import { isSessionUnseen, useActivityVersion, useSessionUnseen } from "../../lib/sessionActivity";
 import { Target } from "../../extensions/registry";
 import { folderLabel } from "./sidebarModel";
+import { machineOfSession, useMachines } from "../../lib/machines";
+import { effectiveMachineFilter, useMachineFilter } from "../machines/machineFilter";
+import "../machines/MachineBadge";
 
 const SECTION_LIMIT = 3;
 const SECTION_STEP = 5;
@@ -30,11 +33,25 @@ function useWorkspaceGroups(): SessionGroup[] {
   const activeIDs = useStore((s) => s.activeIDs);
   const current = useStore((s) => s.currentSessionID);
   const activityVersion = useActivityVersion();
-  const home = useMemo(() => findHome(sessions.map((s) => s.location?.directory)), [sessions]);
+  const { self, machines, paired } = useMachines();
+  const machineFilter = useMachineFilter();
+  const machineIDs = useMemo(
+    () => [self?.id, ...machines.map((m) => m.id)].filter((x): x is string => !!x),
+    [self?.id, machines],
+  );
+  const activeMachineFilter = paired ? effectiveMachineFilter(machineFilter, machineIDs) : "all";
+  const visibleSessions = useMemo(() => {
+    if (!paired || activeMachineFilter === "all") return sessions;
+    return sessions.filter(
+      (s) =>
+        ((s as SessionInfo & { machine?: string }).machine ?? machineOfSession(s.id) ?? self?.id) === activeMachineFilter,
+    );
+  }, [sessions, paired, activeMachineFilter, self?.id]);
+  const home = useMemo(() => findHome(visibleSessions.map((s) => s.location?.directory)), [visibleSessions]);
 
   return useMemo(() => {
     const buckets = new Map<string, typeof sessions>();
-    for (const s of sessions) {
+    for (const s of visibleSessions) {
       if (s.parentID) continue;
       const key = workspaceName(s.location?.directory, home);
       const list = buckets.get(key) ?? [];
@@ -67,7 +84,7 @@ function useWorkspaceGroups(): SessionGroup[] {
     });
     return sorted;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- isLive closes over slices above
-  }, [sessions, home, running, queued, activeIDs, current, activityVersion]);
+  }, [visibleSessions, home, running, queued, activeIDs, current, activityVersion]);
 }
 
 export function WorkspaceSessions() {
@@ -125,6 +142,7 @@ export function WorkspaceSessions() {
                 onTogglePin={() => (pinned ? unpinSession(s.id) : toggleSessionPin(s.id))}
                 onSelect={() => void selectSession(s.id)}
                 folder={folderLabel(s) ?? ""}
+                machine={(s as SessionInfo & { machine?: string }).machine}
               />
             </div>
           );

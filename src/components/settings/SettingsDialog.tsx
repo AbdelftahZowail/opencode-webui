@@ -1,6 +1,6 @@
 import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
-import { ArrowLeft, Blocks, Bell, ChevronLeft, ChevronRight, Info, Palette, Puzzle, ShieldCheck, Smartphone, Terminal, XIcon } from "lucide-react";
+import { ArrowLeft, Blocks, Bell, ChevronLeft, ChevronRight, Info, Network, Palette, Puzzle, ShieldCheck, Smartphone, Terminal, XIcon } from "lucide-react";
 import { api } from "../../api/client";
 import { Button } from "../ui/button";
 import { Dialog, DialogClose, DialogHeader, DialogOverlay, DialogPortal, DialogTitle } from "../ui/dialog";
@@ -35,6 +35,8 @@ import "./ShellSection";
 import "./TelemetrySection";
 import "./AboutSection";
 import "../../theme/AppearanceSection";
+// Side-effect: self-registers `settings.machines` (Settings › Machines).
+import "../machines/MachinesSection";
 import { Empty, SectionHeader, inputCls } from "./shared";
 import { checkPlugins, loadPlugins, updatePlugins, useStore } from "../../store";
 
@@ -122,6 +124,7 @@ export function SettingsDialog() {
       { id: "plugins", label: "Plugins", icon: Puzzle },
       { id: "notifications", label: "Notifications", icon: Bell },
       { id: "security", label: "Security", icon: ShieldCheck },
+      { id: "machines", label: "Machines", icon: Network },
       { id: "about", label: "About", icon: Info },
       { id: "appearance", label: "Appearance", icon: Palette },
       { id: "shell", label: "Shell", icon: Terminal },
@@ -165,7 +168,7 @@ export function SettingsDialog() {
           <DialogHeader className="pr-8">
             <DialogTitle>Settings</DialogTitle>
             <p className="text-xs text-[var(--text-base)]">
-              Extensions · plugins · notifications · security · about · appearance · shell{phone ? " · app" : ""}
+              Extensions · plugins · notifications · security · machines · about · appearance · shell{phone ? " · app" : ""}
             </p>
           </DialogHeader>
 
@@ -193,6 +196,9 @@ export function SettingsDialog() {
                   <PermissionSection />
                   <AccessSection />
                 </div>
+              </TabsContent>
+              <TabsContent value="machines">
+                <Target id="settings.machines" />
               </TabsContent>
               <TabsContent value="about">
                 <Target id="settings.about" />

@@ -9,7 +9,6 @@ import {
 } from "../../store";
 import {
   getContributions,
-  hasTarget,
   subscribeRegistry,
   Target,
   type ContextMenuContribution,
@@ -25,6 +24,9 @@ import {
   ContextMenuTrigger,
 } from "../ui/context-menu";
 import { SessionUnseenBadge } from "../SessionUnseenBadge";
+import { isSessionOffline, useMachines } from "../../lib/machines";
+// Side-effect: self-register the `machine.badge` target rendered below.
+import "../machines/MachineBadge";
 
 export interface SessionRowProps {
   id: string;
@@ -66,13 +68,6 @@ function useRegistryVersion(): number {
   return useSyncExternalStore(subscribeRegistryVersion, () => registryVersion, () => 0);
 }
 
-function MachineBadge({ machine }: { machine: string }) {
-  const version = useRegistryVersion();
-  const present = version >= 0 && hasTarget("machine.badge");
-  if (!present) return null;
-  return <Target id="machine.badge" machineID={machine} />;
-}
-
 export function SessionRow({
   id,
   title,
@@ -95,6 +90,9 @@ export function SessionRow({
     [version],
   );
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const { self, paired } = useMachines();
+  const offline = isSessionOffline(id);
+  const machineID = machine ?? self?.id;
   const live = useStore((s) => sessionOrSubagentsLive(s, id));
   const waiting = useStore(
     (s) =>
@@ -115,7 +113,9 @@ export function SessionRow({
           data-oc-settled={settled ? "true" : "false"}
           data-oc-session-depth={depth}
           data-oc-subagent-row={depth > 0 ? "true" : "false"}
-          className={`group relative mb-0.5 w-full min-w-0 max-w-full ${depth > 0 ? "pl-4" : ""}`}
+          data-oc-session-machine={machine ?? undefined}
+          data-oc-session-offline={offline ? "true" : "false"}
+          className={`group relative mb-0.5 w-full min-w-0 max-w-full ${depth > 0 ? "pl-4" : ""} ${offline ? "opacity-55" : ""}`}
         >
           <a
             href={sessionHref(id)}
@@ -147,7 +147,7 @@ export function SessionRow({
                     {quickSlot}
                   </span>
                 )}
-                {machine ? <MachineBadge machine={machine} /> : null}
+                {paired && machineID ? <Target id="machine.badge" machineID={machineID} /> : null}
                 {unseen && <SessionUnseenBadge updated={updated} />}
                 {waiting ? (
                   <Badge

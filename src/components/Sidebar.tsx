@@ -37,6 +37,7 @@ import { useSidebarPrefs } from "./sidebar/sidebarPrefs";
 import { initSessionFlags } from "./sidebar/sessionFlags";
 import { ensureSidebarCommands } from "./sidebar/sidebarCommands";
 import { SidebarMoreMenu } from "./sidebar/SidebarMoreMenu";
+import { MachineFilterBar } from "./machines/MachineFilterBar";
 
 const EXT_NAVIGATE_EVENT = "webui:navigate";
 const SIDEBAR_DEFAULT_WIDTH = 288;
@@ -301,6 +302,9 @@ export function Sidebar() {
           </ScrollArea>
         ) : (
           <>
+            <div className="px-2 pt-2">
+              <MachineFilterBar />
+            </div>
             <Target
               id="sidebar.sessionPins"
               pins={pins}
