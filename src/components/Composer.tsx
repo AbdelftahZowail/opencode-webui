@@ -639,11 +639,13 @@ export function Composer({
 
   function askBtw(question: string) {
     const q = question.trim();
+    // Reopening the question form (or asking again) supersedes any in-flight
+    // answer so a late response can never overwrite the open input.
+    const seq = ++btwSeqRef.current;
     if (!q) {
       setBtw({ question: "", answer: "", loading: false, error: null, asking: true });
       return;
     }
-    const seq = ++btwSeqRef.current;
     if (isDraftSession(sessionID)) {
       setBtw({ question: q, answer: "", loading: false, error: "Open a session first", asking: false });
       return;
