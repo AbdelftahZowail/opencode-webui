@@ -218,7 +218,13 @@ existing target directory is given a suffixed name instead.
   first, up to 50) with `moveID`, `sessionID`, `from`, `to`, `fromName`,
   `toName`, `step`, `progress`, `error?`, `by`, `continue`, `instruction?`,
   `startedAt`, `updatedAt`, `cancelable`, `role?`, and `backupPath?` when a
-  move-back reused a checkout in place (the durable backup directory).
+  move-back reused a checkout in place (the durable backup directory). Move
+  progress also carries `bytesDone`, `bytesTotal`, and `phase` while bytes are
+  being scanned, archived, hashed, uploaded, received, applied, exported or
+  imported. When anything was not transferred, the result also carries
+  `transferredSummary`, `notTransferredSummary` (one readable line per reason
+  with a count and up to three example paths), and `notTransferredPath` (the
+  file containing the complete `path: reason` list).
 - `POST /api/webui/machines/moves/<moveID>/cancel` → `{ ok, canceling, moveID }`.
   Allowed through `waiting`, `preflight`, `files`, and before the destination
   import begins; once import has started it returns 409. Cancelling cleans up
@@ -244,15 +250,25 @@ existing target directory is given a suffixed name instead.
   Reading (GET/HEAD, plus view/wait markers and deleting the stale source copy),
   and the move manager's own per-boot-token internal engine calls, stay allowed.
 
-Every move step change emits `{ "type": "webui.move", "data": { moveID,
-sessionID, from, to, step, by, progress, error? } }` to attached browser event
-streams on both machines (`from`/`to` are machine ids).
+Every move step and progress change emits `{ "type": "webui.move", "data": {
+moveID, sessionID, from, to, step, by, progress, error?, phase?, bytesDone?,
+bytesTotal?, notTransferredPath? } }` to attached browser event streams on
+both machines (`from`/`to` are machine ids). Progress events are throttled
+(to avoid flooding the stream); `GET /api/webui/machines/moves` always has the
+latest values. Cancelling aborts the active upload within a couple of seconds
+and removes the destination's partial staging file; a dropped link mid-upload
+retries cleanly from byte zero (the destination writes to a temporary name and
+renames only a complete staging file, so a half-written result is never used).
 
 ### Steps and failure cleanup
 
 Steps are `waiting` → `preflight` (destination online, protocol version,
 destination engine reachable, disk space) → `files` → `session` → `mark` →
-`continue` → `done` (or `failed` / `cancelled`). Any failure leaves the source
+`continue` → `done` (or `failed` / `cancelled`). Before transferring files the
+move estimates the tree and checks free space on both machines: source needs
+the staging copy, destination needs the staging copy plus the in-place reuse
+backup (estimated tree plus a small margin); failure is reported clearly with
+the needed and free bytes. Any failure leaves the source
 fully usable and unmarked and removes only what this move created on the
 destination (new worktrees/new repos/non-git directories, imported sessions
 and restored older copies, marks and notes on temporary destination records,
@@ -298,9 +314,11 @@ When the session directory is inside a git repository:
   snapshot because the other machine deleted it (not merely skipped on the way
   back: present ignored files that were not transferred back are reported via
   `ignoredPresent`), and still has the recorded content. Unsupported or unsent
-  entries — ignored files over the size/total limit or skipped on an
-  unencrypted return link, symlinks that escape, empty directories, nested
-  repository and submodule contents — are left alone.
+  entries — ignored files skipped on an unencrypted return link and symlinks
+  that escape — are left alone. Ignored directories are sent with their empty
+  directories, modes and safe symlinks; nested repository and submodule
+  contents use a separate worktree because reuse is not attempted when the
+  checkout contains them.
 - Before changing anything, reuse writes a durable backup under
   `$XDG_STATE_HOME/opencode-webui/move-backups/<moveID>/` (0700 directory with
   `backup.json`, hash-verified copies of every file/symlink about to be
@@ -315,29 +333,53 @@ When the session directory is inside a git repository:
   removes only paths this reuse created, restores the original index and
   HEAD/branch, cleans staging, and marks the interrupted move failed. A later
   failure (for example session import) rolls back from the same manifest.
-- Submodules and Git LFS objects are detected and reported as not moved.
-- Ignored files (`.env*` and other ignored files, each up to 1 MB and 20 MB in
-  total) are included only over a link marked encrypted; dependency/build/cache
-  directories (`node_modules`, `dist`, `build`, `target`, `.venv`,
-  `__pycache__`, `.next`, `.cache` and similar) are excluded. Every ignored
-  file not sent is listed with its reason.
+- There are no file-size, total-size, file-count or skipped-directory limits.
+  Ignored directories and files (`node_modules`, `dist`, `.venv`, caches,
+  `.env*`, everything) are sent in full over a link marked encrypted. Untracked
+  `.env*` files are never included in the git snapshot over an unencrypted
+  link; ignored entries and nested/submodule contents are reported instead.
+- Ignored directories keep their empty directories, exact modes and safe
+  symlinks (for example `node_modules/.bin/...`). Directory symlinks whose
+  target resolves inside the moved repository arrive as symlinks; escaping
+  links are reported and skipped. Empty non-ignored directories are sent too.
+- Nested git repositories and submodule working-tree contents are sent as
+  ordinary files over an encrypted link (including their `.git` files; the
+  parent snapshot excludes them as gitlinks); they are still reported when the
+  link is unencrypted or their contents are absent. Files present in the
+  working tree of a Git LFS repository are sent as their actual working-tree
+  content, not as pointers. Reuse in place still falls back to a separate
+  worktree when the checkout has submodules or nested repositories.
+- Every skipped entry is reported with its reason: the move result and note
+  carry a readable summary grouped by reason with counts, and
+  `notTransferredPath` names the complete list file (no truncation).
 
-Outside a git repository, the session directory is copied to the same
-home-relative path (suffixed if that path already exists), with a 500 MB limit
-and the same dependency/build/cache directory exclusions. `.env*` files still
-require an encrypted link. A session directory equal to the home directory or
-`/` moves no files.
+Outside a git repository, the whole session directory is copied to the same
+home-relative path (suffixed if that path already exists), including
+`node_modules`, caches, empty directories, exact modes and safe symlinks;
+`.env*` files still require an encrypted link. A session directory equal to the
+home directory or `/` moves no files.
 
-Every incoming archive path is validated entry by entry: absolute paths, `..`,
-symlink escapes, special files and overwrites are rejected; modes are
-preserved; git runs with hooks disabled (`-c core.hooksPath=/dev/null`) and no
-shell. Staging uploads are capped per kind and removed on finish/cleanup.
+Files, tar archives, git bundles, hashes, uploads and session exports/imports
+are streamed in constant memory with event-loop yields, and tar supports
+8 GB+ sizes (GNU base-256) and long names/links. Every incoming archive path is
+validated entry by entry: absolute paths, `..`, symlink escapes, special files
+and overwrites are rejected; modes are preserved; git runs with hooks disabled
+(`-c core.hooksPath=/dev/null`) and no shell. Staging uploads have no fixed
+byte cap (only JSON control messages are capped) and are removed on
+finish/cleanup. Large checkouts use staged line-oriented files for modes,
+sent-file records, ignored-present roots and the full report, so control
+messages never carry unbounded lists.
 
 ### Session, marks, and notes
 
 The session is exported through the engine's export API with all subagent
-children (parents before children) and imported on the destination with the
-new directory as its location. If the destination already has one of those
+children (parents before children): each export response is streamed into a
+per-session `session-N.messages.json` file and `sessions.json` holds only the
+small `{ version: 2, sessions: [{ info, messagesFile }] }` index, so very long
+chats never have to fit in a JSON control message. The destination imports the
+messages by streaming each file as the import request body with the new
+directory as its location (legacy v1 `sessions.json` exports are still
+accepted). If the destination already has one of those
 session ids, it is replaced only when its copy is marked as moved away to the
 source machine (`{ movedTo: <source id> }`; a child of a moved root inherits
 that rule); otherwise the move fails with a clear 409 message.
