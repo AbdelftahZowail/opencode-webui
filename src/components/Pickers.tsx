@@ -288,7 +288,7 @@ function useModelMemoryVersion(): number {
 }
 
 /** Machine that owns this picker's session (draft uses the remembered one). */
-function pickerMachine(sessionID: string): string | null {
+function pickerMachine(sessionID: string): string | null | undefined {
   return isDraftSession(sessionID) ? newSessionMachine() : machineOfSession(sessionID);
 }
 

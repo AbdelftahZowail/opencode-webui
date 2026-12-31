@@ -101,12 +101,20 @@ export function startUpload(
   onProgress?: (loaded: number, total: number) => void,
   machine?: string | null,
 ): UploadHandle {
+  // An explicit-but-unknown owner must never fall through to local disk.
+  const target = arguments.length >= 4 ? machine : null;
+  if (target === undefined) {
+    return {
+      promise: Promise.reject(new Error("Session owner is unknown; cannot upload.")),
+      abort: () => {},
+    };
+  }
   const xhr = new XMLHttpRequest();
   const promise = new Promise<UploadResult>((resolve, reject) => {
     const params = new URLSearchParams();
     params.set("name", file.name || "file");
     if (sessionID) params.set("session", sessionID);
-    xhr.open("POST", machineUrl(`/api/webui/uploads?${params.toString()}`, machine));
+    xhr.open("POST", machineUrl(`/api/webui/uploads?${params.toString()}`, target));
     xhr.withCredentials = true;
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable) onProgress?.(ev.loaded, ev.total);
@@ -117,7 +125,7 @@ export function startUpload(
           const data = JSON.parse(xhr.responseText) as UploadResult;
           if (!data || typeof data.path !== "string") throw new Error("invalid upload response");
           uploadSessions.set(data.path, ownerSession(sessionID));
-          uploadMachines.set(data.path, machine ?? null);
+          uploadMachines.set(data.path, target);
           onProgress?.(file.size, file.size);
           resolve(data);
         } catch (err) {
@@ -159,7 +167,8 @@ export async function deleteUpload(
 ): Promise<void> {
   const session = sessionID ?? uploadSessions.get(path) ?? sessionFromUploadPath(path);
   if (!session) throw new Error("upload session is unknown");
-  const target = machine !== undefined ? machine : (uploadMachines.get(path) ?? null);
+  const target = arguments.length >= 3 ? machine : (uploadMachines.get(path) ?? null);
+  if (target === undefined) throw new Error("Session owner is unknown; cannot delete upload.");
   const params = new URLSearchParams({ path, session });
   const res = await fetch(machineUrl(`/api/webui/uploads?${params.toString()}`, target), {
     method: "DELETE",

@@ -37,7 +37,7 @@ function focusComposerEnd(paneKey: string) {
   });
 }
 
-export function RunsPanel({ sessionID, paneKey = "main", machine }: { sessionID: string; paneKey?: string; machine: string | null }) {
+export function RunsPanel({ sessionID, paneKey = "main", machine }: { sessionID: string; paneKey?: string; machine: string | null | undefined }) {
   const sessions = useStore((s) => s.sessions);
   const runningMap = useStore((s) => s.running);
   const activeIDs = useStore((s) => s.activeIDs);

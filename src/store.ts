@@ -508,7 +508,7 @@ export interface State {
    * prop plumbing. Additive signal only — never read for logic.
    */
   shellPanelTick: number;
-  shellPanelMachine: string | null;
+  shellPanelMachine: string | null | undefined;
   /**
    * One-shot open requests for surfaces whose open state lives elsewhere
    * (pickers, file explorer, runs dialog, help). Components subscribe to
@@ -5152,7 +5152,7 @@ function retireVanishedSession(sessionID: string, reason: string) {
 // ---- actions ------------------------------------------------------------
 
 /** Ask any mounted ShellPanel to open/focus (see State.shellPanelTick). */
-export function requestShellPanel(machine?: string | null) {
+export function requestShellPanel(machine?: string | null | undefined) {
   setState({
     shellPanelTick: state.shellPanelTick + 1,
     shellPanelMachine: machine === undefined ? getFocusedMachine() : machine,
@@ -5626,9 +5626,18 @@ export function stashDeleteEntry(entry: StashEntry) {
 }
 
 /** Machine for a location-less action on the current session or draft. */
-function currentActionMachine(): string | null {
+function currentActionMachine(): string | null | undefined {
   const sid = state.currentSessionID;
-  return sid && isDraftSession(sid) ? rememberedNewSessionMachine() : machineOfSession(sid);
+  if (!sid) return null;
+  return isDraftSession(sid) ? rememberedNewSessionMachine() : machineOfSession(sid);
+}
+
+const UNKNOWN_OWNER_MESSAGE = "Session owner is unknown; cannot run this action.";
+
+/** Reject an unknown owner instead of silently falling back to this machine. */
+function requireActionMachine(machine: string | null | undefined): string | null {
+  if (machine === undefined) throw new Error(UNKNOWN_OWNER_MESSAGE);
+  return machine;
 }
 
 /** P3 — the directory worktree actions target (explicit, else the focused session). */
@@ -5638,13 +5647,17 @@ function worktreeDirectory(): string | null {
 
 export async function loadWorktrees(directory?: string | null, explicitMachine?: string | null) {
   const dir = directory ?? worktreeDirectory();
-  const machine = explicitMachine === undefined ? currentActionMachine() : explicitMachine;
   setState({
     worktreesBusy: true,
     worktreesError: null,
     worktreesDirectory: dir,
   });
   try {
+    // A provided-but-undefined second argument means an explicitly unknown
+    // owner (e.g. a pane with no resolved owner); omit arguments to focus.
+    const machine = requireActionMachine(
+      arguments.length >= 2 ? explicitMachine : currentActionMachine(),
+    );
     const res = await api.worktreeList(
       dir ? { directory: dir, machine } : { machine },
     );
@@ -5682,9 +5695,11 @@ export async function createWorktree(
   explicitMachine?: string | null,
 ) {
   const dir = explicitDirectory ?? worktreeDirectory();
-  const machine = explicitMachine === undefined ? currentActionMachine() : explicitMachine;
   setState({ worktreesBusy: true, worktreesError: null });
   try {
+    const machine = requireActionMachine(
+      arguments.length >= 3 ? explicitMachine : currentActionMachine(),
+    );
     await api.worktreeCreate(input, dir ? { directory: dir, machine } : { machine });
     setState({ worktreesBusy: false });
     await loadWorktrees(dir, machine);
@@ -5701,9 +5716,11 @@ export async function createWorktree(
  * project directory explicitly.
  */
 export async function createWorktreeForDirectory(directory: string, explicitMachine?: string | null) {
-  const machine = explicitMachine === undefined ? currentActionMachine() : explicitMachine;
   setState({ worktreesDirectory: directory, worktreesBusy: true, worktreesError: null });
   try {
+    const machine = requireActionMachine(
+      arguments.length >= 2 ? explicitMachine : currentActionMachine(),
+    );
     await api.worktreeCreate({}, { directory, machine });
     setState({ worktreesBusy: false });
     await loadWorktrees(directory, machine);
@@ -5719,9 +5736,11 @@ export async function removeWorktree(
   explicitMachine?: string | null,
 ) {
   const dir = explicitDirectory ?? worktreeDirectory();
-  const machine = explicitMachine === undefined ? currentActionMachine() : explicitMachine;
   setState({ worktreesBusy: true, worktreesError: null });
   try {
+    const machine = requireActionMachine(
+      arguments.length >= 3 ? explicitMachine : currentActionMachine(),
+    );
     await api.worktreeRemove(input, dir ? { directory: dir, machine } : { machine });
     setState({ worktreesBusy: false });
     await loadWorktrees(dir, machine);
@@ -5734,9 +5753,11 @@ export async function removeWorktree(
 /** Rediscover worktrees and reconcile the shared project inventory. */
 export async function refreshWorktrees(explicitDirectory?: string | null, explicitMachine?: string | null) {
   const dir = explicitDirectory ?? worktreeDirectory();
-  const machine = explicitMachine === undefined ? currentActionMachine() : explicitMachine;
   setState({ worktreesBusy: true, worktreesError: null });
   try {
+    const machine = requireActionMachine(
+      arguments.length >= 2 ? explicitMachine : currentActionMachine(),
+    );
     await api.worktreeRefresh(dir ? { directory: dir, machine } : { machine });
     setState({ worktreesBusy: false });
     await loadWorktrees(dir, machine);
@@ -5760,9 +5781,9 @@ export async function moveSessionToDirectory(sessionID: string, directory: strin
 
 export async function loadPlugins() {
   const dir = sessionDirectory(state.currentSessionID);
-  const machine = currentActionMachine();
   setState({ pluginsBusy: "load", pluginsError: null });
   try {
+    const machine = requireActionMachine(currentActionMachine());
     const res = await api.pluginList(dir ? { directory: dir, machine } : { machine });
     setState({ plugins: res.data, pluginsBusy: null });
   } catch (err) {
@@ -5773,11 +5794,11 @@ export async function loadPlugins() {
 /** Check one package (by target) or every package plugin for updates. */
 export async function checkPlugins(target?: string | null) {
   const dir = sessionDirectory(state.currentSessionID);
-  const machine = currentActionMachine();
   // Encode the target in the busy key so the row that started the action owns
   // the spinner (``check:<target>``); a whole-catalog check stays bare.
   setState({ pluginsBusy: target ? `check:${target}` : "check", pluginsError: null });
   try {
+    const machine = requireActionMachine(currentActionMachine());
     const res: PluginCheckResult = await api.pluginCheck(
       target ?? null,
       dir ? { directory: dir, machine } : { machine },
@@ -5794,15 +5815,15 @@ export async function checkPlugins(target?: string | null) {
  * list's `state` is the authority).
  */
 export async function updatePlugins(targets: string[]) {
-  const dir = sessionDirectory(state.currentSessionID);
-  const machine = currentActionMachine();
-  const location = dir ? { directory: dir, machine } : { machine };
   // A single target names its row; a batch is a whole-catalog action.
   setState({
     pluginsBusy: targets.length === 1 ? `update:${targets[0]}` : "update",
     pluginsError: null,
   });
   try {
+    const dir = sessionDirectory(state.currentSessionID);
+    const machine = requireActionMachine(currentActionMachine());
+    const location = dir ? { directory: dir, machine } : { machine };
     await api.pluginUpdate(targets, location);
     await api.pluginAwaitActivation(location).catch(() => undefined);
     const res = await api.pluginList(location);
@@ -6027,13 +6048,14 @@ export async function selectSession(
     if (state.draftWorkspace !== null) setState({ draftWorkspace: null });
     const knownLocally =
       state.sessions.some((s) => s.id === sessionID) || !!state.sessionDetails[sessionID];
-    if (!knownLocally && machineOfSession(sessionID) === null) {
-      const owner = await probeSessionOwner(sessionID);
-      if (owner) noteSessionMachine(sessionID, owner);
-    }
-    if (!knownLocally && machineOfSession(sessionID) === null) {
-      void loadSessionDetail(sessionID);
-    } else if (!knownLocally) {
+    if (!knownLocally) {
+      // Unknown owner (paired, not in any list) and known local both probe
+      // online machines before falling back to the local detail fetch.
+      const owner = machineOfSession(sessionID);
+      if (owner === null || owner === undefined) {
+        const found = await probeSessionOwner(sessionID);
+        if (found) noteSessionMachine(sessionID, found);
+      }
       void loadSessionDetail(sessionID);
     }
     await loadMessages(sessionID);

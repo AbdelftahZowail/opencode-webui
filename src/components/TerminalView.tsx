@@ -38,7 +38,7 @@ export function TerminalView({
   onError,
 }: {
   ptyID: string;
-  machine: string | null;
+  machine: string | null | undefined;
   onClose: () => void;
   onError?: (message: string) => void;
 }) {
@@ -49,7 +49,7 @@ export function TerminalView({
   const ptyIDRef = useRef(ptyID);
   ptyIDRef.current = ptyID;
   // Owned by the machine captured when the ShellPanel opened.
-  const machineRef = useRef<string | null>(machine);
+  const machineRef = useRef<string | null | undefined>(machine);
   machineRef.current = machine;
   // Brief in-flight flag so the kill button can't double-fire while the
   // DELETE request is round-tripping.

@@ -318,10 +318,17 @@ const sessionMachines = new Map<string, string | null>();
 /** Fallback learned from remote events / per-machine listings. */
 const learnedSessionMachines = new Map<string, string>();
 
-export function machineOfSession(sessionID: string | null | undefined): string | null {
+export function machineOfSession(
+  sessionID: string | null | undefined,
+): string | null | undefined {
   if (!sessionID || sessionID === "__draft__") return null;
   if (sessionMachines.has(sessionID)) return remoteMachineId(sessionMachines.get(sessionID));
-  return remoteMachineId(learnedSessionMachines.get(sessionID));
+  if (learnedSessionMachines.has(sessionID)) {
+    return remoteMachineId(learnedSessionMachines.get(sessionID));
+  }
+  // Unknown owner is distinct from "this machine" (null) only while paired;
+  // an unpaired deployment keeps treating every session as local as before.
+  return snapshot.paired ? undefined : null;
 }
 
 /**
@@ -370,21 +377,22 @@ export function isSessionOffline(sessionID: string | null | undefined): boolean 
 
 // ---- focused machine (for location-less calls) ----------------------------
 
-let focusedProvider: (() => string | null) | null = null;
+let focusedProvider: (() => string | null | undefined) | null = null;
 const focusListeners = new Set<() => void>();
 
-export function setFocusedMachineProvider(fn: () => string | null): void {
+export function setFocusedMachineProvider(fn: () => string | null | undefined): void {
   focusedProvider = fn;
 }
 
 /** Remote machine of the focused session or draft; null = this machine. */
-export function getFocusedMachine(): string | null {
-  let raw: string | null = null;
+export function getFocusedMachine(): string | null | undefined {
+  let raw: string | null | undefined = null;
   try {
     raw = focusedProvider ? focusedProvider() : null;
   } catch {
     raw = null;
   }
+  if (raw === undefined) return undefined;
   return remoteMachineId(raw);
 }
 
@@ -511,8 +519,16 @@ export function resolveRequestMachine(
   if (isLocalWebuiPath(path)) return null;
   if (explicit !== undefined) return remoteMachineId(explicit);
   const sid = sessionIDFromPath(path) ?? sessionIDFromBody(init?.body);
-  if (sid) return machineOfSession(sid);
-  return getFocusedMachine();
+  const machine = sid ? machineOfSession(sid) : getFocusedMachine();
+  if (machine === undefined) {
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      throw new Error("Session owner is unknown; cannot run this action.");
+    }
+    // Unknown reads still hit the local proxy and fail as before.
+    return null;
+  }
+  return machine;
 }
 
 // ---- new-session machine memory -------------------------------------------
@@ -830,6 +846,7 @@ export async function startMove(
   opts: { continue?: boolean; instruction?: string } = {},
 ): Promise<{ moveID: string }> {
   const owner = machineOfSession(sessionID);
+  if (owner === undefined) throw new Error("Session owner is unknown; cannot move it.");
   const toLocal = remoteMachineId(to) === null;
   // Taking back a session this machine moved away: the local reclaim route
   // clears the moved-away mark and tells the destination to block its copy.

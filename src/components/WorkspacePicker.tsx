@@ -43,9 +43,15 @@ export function WorkspacePicker({ sessionID }: { sessionID: string }) {
   const [loading, setLoading] = useState(false);
 
   const dir = session?.location.directory ?? location?.directory;
-  const machine = session?.machine ?? machineOfSession(sessionID) ?? null;
+  // Preserve undefined (unknown owner) — never coerce it to local null.
+  const machine = session?.machine ?? machineOfSession(sessionID);
 
   function refresh() {
+    if (machine === undefined) {
+      // Unknown owner: let the store surface the error, do not query local.
+      void loadWorktrees(dir ?? null, machine);
+      return;
+    }
     setLoading(true);
     void Promise.all([api.locationInfo(machine), api.projectCurrent(machine), api.projectList(machine)])
       .then(([loc, cur, list]) => {

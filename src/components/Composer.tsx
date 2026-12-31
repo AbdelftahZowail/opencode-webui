@@ -147,7 +147,7 @@ import {
   skillsCatalog,
 } from "../lib/catalogs";
 
-function composerMachine(sessionID: string): string | null {
+function composerMachine(sessionID: string): string | null | undefined {
   return isDraftSession(sessionID) ? newSessionMachine() : machineOfSession(sessionID);
 }
 
@@ -266,7 +266,7 @@ function usePrefs(): Prefs {
  * scheduler: ~5s while anything is live, ~15s in a quiet visible tab,
  * nothing while the tab is hidden (the old own-setInterval + hidden check).
  */
-function useRunningRuns(location: string | undefined, machine: string | null): { shells: ShellInfo[]; ptys: PtyInfo[] } {
+function useRunningRuns(location: string | undefined, machine: string | null | undefined): { shells: ShellInfo[]; ptys: PtyInfo[] } {
   const [runs, setRuns] = useState<{ shells: ShellInfo[]; ptys: PtyInfo[] }>({ shells: [], ptys: [] });
   useEffect(() => {
     let cancelled = false;

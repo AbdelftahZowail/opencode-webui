@@ -60,7 +60,7 @@ export function ShellPanel({ trigger }: { trigger?: ReactNode }) {
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState("shell");
   const shellPanelMachine = useStore((s) => s.shellPanelMachine);
-  const [machine, setMachine] = useState<string | null>(null);
+  const [machine, setMachine] = useState<string | null | undefined>(null);
   // Distant surfaces (composer run chips) can ask the panel to open via
   // store.requestShellPanel(); the tick is an additive open signal.
   const shellPanelTick = useStore((s) => s.shellPanelTick);
@@ -117,7 +117,7 @@ export function ShellPanel({ trigger }: { trigger?: ReactNode }) {
   );
 }
 
-function ShellTab({ active, machine }: { active: boolean; machine: string | null }) {
+function ShellTab({ active, machine }: { active: boolean; machine: string | null | undefined }) {
   const [shells, setShells] = useState<ShellInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -355,7 +355,7 @@ type PtyConnection =
   | { kind: "connected"; ticket: string; expiresAt: number }
   | { kind: "error"; message: string };
 
-function TerminalsTab({ active, machine }: { active: boolean; machine: string | null }) {
+function TerminalsTab({ active, machine }: { active: boolean; machine: string | null | undefined }) {
   const [ptys, setPtys] = useState<PtyInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
