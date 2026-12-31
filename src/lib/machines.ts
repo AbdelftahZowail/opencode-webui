@@ -1,0 +1,898 @@
+/**
+ * Machines — client data layer for a webui paired with other webui proxies.
+ *
+ * The proxy owns identity, pairing and links (`docs/reference/machines.md`);
+ * this module owns what the browser knows about them:
+ *
+ *  - the machine list (`GET /api/webui/machines`, refreshed on
+ *    `webui.machines.changed`),
+ *  - which machine owns each visible session (filled by the store while it
+ *    merges every online machine's session list),
+ *  - the one URL-prefix rule used by the API client, shelf and terminal
+ *    WebSocket building: `/api/webui/m/<id>/<path>` for remote targets,
+ *    untouched for local ones,
+ *  - the remembered machine for new sessions, moved-session marks and moves.
+ *
+ * No pairing ⇒ `useMachines()` reports `paired: false` and keeps the old UI:
+ * only the single local machine list request is made, never any per-machine
+ * session/catalog request.
+ */
+import { useEffect, useSyncExternalStore } from "react";
+
+export type Machine = {
+  id: string;
+  name: string;
+  online: boolean;
+  via: string | null;
+  encrypted: boolean;
+  version: string | null;
+  platform: string | null;
+  home: string | null;
+  lastSeen: number | null;
+  self: boolean;
+};
+
+export type MoveStep =
+  | "waiting"
+  | "preflight"
+  | "files"
+  | "session"
+  | "mark"
+  | "continue"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export interface Move {
+  moveID: string;
+  sessionID: string;
+  from: string;
+  to: string;
+  fromName: string;
+  toName: string;
+  step: MoveStep | string;
+  progress: number;
+  error?: string;
+  by: "user" | "agent";
+  continue: boolean;
+  instruction?: string;
+  startedAt: number;
+  updatedAt: number;
+  cancelable: boolean;
+  role?: "source" | "destination";
+  backupPath?: string;
+  bytesDone?: number;
+  bytesTotal?: number;
+  phase?: string;
+  notTransferredPath?: string;
+  notTransferredSummary?: string[];
+  transferredSummary?: string[];
+  /** Alias for the not-sent summary used by the move worker (wt/move). */
+  notSent?: string[];
+}
+
+export type MovedMark = { movedTo?: string; movedFrom?: string; at: number };
+
+export interface MachinesSnapshot {
+  self: Machine | null;
+  machines: Machine[];
+  paired: boolean;
+}
+
+// ---- raw wire types -------------------------------------------------------
+
+interface WireSelf {
+  id: string;
+  name: string;
+  version?: string | null;
+  platform?: string | null;
+  home?: string | null;
+}
+interface WireMachine {
+  id: string;
+  name: string;
+  online: boolean;
+  via: string | null;
+  encrypted: boolean;
+  version?: string | null;
+  platform?: string | null;
+  home?: string | null;
+  lastSeen?: number | null;
+}
+interface WireMachines {
+  self?: WireSelf;
+  machines?: WireMachine[];
+}
+
+// ---- tiny local fetch helpers (machine routes stay local) -----------------
+
+async function localJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, init);
+  if (!res.ok) {
+    let message = `${res.status} ${res.statusText}`;
+    try {
+      const body = (await res.json()) as { error?: string; message?: string };
+      if (body.error) message = body.error;
+      else if (body.message) message = body.message;
+    } catch {
+      /* non-JSON error body */
+    }
+    throw Object.assign(new Error(message), { status: res.status });
+  }
+  if (res.status === 204) return undefined as T;
+  return (await res.json()) as T;
+}
+
+function localPost<T>(path: string, body?: unknown): Promise<T> {
+  return localJson<T>(path, {
+    method: "POST",
+    ...(body !== undefined
+      ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }
+      : {}),
+  });
+}
+
+// ---- machine list ---------------------------------------------------------
+
+let snapshot: MachinesSnapshot = { self: null, machines: [], paired: false };
+const listeners = new Set<() => void>();
+let loaded = false;
+let loading: Promise<void> | null = null;
+
+function emit(): void {
+  for (const fn of listeners) fn();
+}
+
+function setMachines(next: MachinesSnapshot): void {
+  const same =
+    snapshot.paired === next.paired &&
+    snapshot.self?.id === next.self?.id &&
+    snapshot.self?.name === next.self?.name &&
+    snapshot.machines.length === next.machines.length &&
+    snapshot.machines.every((m, i) => {
+      const n = next.machines[i];
+      return (
+        !!n &&
+        m.id === n.id &&
+        m.name === n.name &&
+        m.online === n.online &&
+        m.via === n.via &&
+        m.encrypted === n.encrypted &&
+        m.version === n.version &&
+        m.platform === n.platform &&
+        m.home === n.home &&
+        m.lastSeen === n.lastSeen
+      );
+    });
+  if (same) return;
+  snapshot = next;
+  emit();
+  notifyFocusedMachineChanged();
+}
+
+function toMachine(m: WireMachine): Machine {
+  return {
+    id: m.id,
+    name: m.name,
+    online: m.online === true,
+    via: m.via ?? null,
+    encrypted: m.encrypted === true,
+    version: m.version ?? null,
+    platform: m.platform ?? null,
+    home: m.home ?? null,
+    lastSeen: typeof m.lastSeen === "number" ? m.lastSeen : null,
+    self: false,
+  };
+}
+
+function applyWire(body: WireMachines): void {
+  const selfRaw = body.self;
+  const self: Machine | null = selfRaw
+    ? {
+        id: selfRaw.id,
+        name: selfRaw.name,
+        online: true,
+        via: null,
+        encrypted: true,
+        version: selfRaw.version ?? null,
+        platform: selfRaw.platform ?? null,
+        home: selfRaw.home ?? null,
+        lastSeen: null,
+        self: true,
+      }
+    : snapshot.self;
+  const machines = Array.isArray(body.machines) ? body.machines.map(toMachine) : [];
+  const wasPaired = snapshot.paired;
+  setMachines({ self, machines, paired: machines.length > 0 });
+  // Once paired, warm the move/mark caches so hooks have data without waiting.
+  if (machines.length > 0 && !wasPaired) {
+    void refreshMoves();
+    void refreshMoved();
+  }
+  if (snapshot.self) {
+    // A stored new-session machine that is no longer paired falls back local.
+    const picked = readStoredNewSessionMachine();
+    if (picked && picked !== snapshot.self.id && !machines.some((m) => m.id === picked)) {
+      writeNewSessionMachine(null);
+    }
+  }
+}
+
+async function fetchMachines(): Promise<void> {
+  try {
+    const body = await localJson<WireMachines>("/api/webui/machines");
+    applyWire(body);
+  } catch {
+    /* route unavailable or transient proxy failure — stay with last known */
+  } finally {
+    loaded = true;
+  }
+}
+
+/** Ensure the machine list has been read once (safe to call from render/boot). */
+export function ensureMachines(): Promise<void> {
+  if (loaded) return Promise.resolve();
+  if (loading) return loading;
+  loading = fetchMachines().finally(() => {
+    loading = null;
+  });
+  return loading;
+}
+
+/** Re-read the machine list (webui.machines.changed event / pairing actions). */
+export function refreshMachines(): Promise<void> {
+  if (loading) return loading;
+  loading = fetchMachines().finally(() => {
+    loading = null;
+  });
+  return loading;
+}
+
+/** True once the initial machine list read has completed. */
+export function machinesLoaded(): boolean {
+  return loaded;
+}
+
+export function getMachinesSnapshot(): MachinesSnapshot {
+  return snapshot;
+}
+
+export function subscribeMachines(fn: () => void): () => void {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
+export function useMachines(): MachinesSnapshot {
+  return useSyncExternalStore(subscribeMachines, getMachinesSnapshot, getMachinesSnapshot);
+}
+
+export function useMachine(id: string | null): Machine | null {
+  const { self, machines } = useMachines();
+  if (!id) return null;
+  if (self && self.id === id) return self;
+  return machines.find((m) => m.id === id) ?? null;
+}
+
+export function getSelf(): Machine | null {
+  return snapshot.self;
+}
+
+export function getMachine(id: string | null | undefined): Machine | null {
+  if (!id) return null;
+  if (snapshot.self && snapshot.self.id === id) return snapshot.self;
+  return snapshot.machines.find((m) => m.id === id) ?? null;
+}
+
+export function getMachines(): Machine[] {
+  return snapshot.machines;
+}
+
+export function isPaired(): boolean {
+  return snapshot.paired;
+}
+
+/** Normalise a machine id to the remote target, or null for local/self. */
+export function remoteMachineId(id: string | null | undefined): string | null {
+  if (!id) return null;
+  if (snapshot.self && id === snapshot.self.id) return null;
+  return id;
+}
+
+export function machineIsRemote(id: string | null | undefined): boolean {
+  return remoteMachineId(id) !== null;
+}
+
+// ---- session → machine map ------------------------------------------------
+
+/** Authoritative map for visible sessions (set by the store's merged list). */
+const sessionMachines = new Map<string, string>();
+/** Fallback learned from remote events / per-machine listings. */
+const learnedSessionMachines = new Map<string, string>();
+
+export function machineOfSession(sessionID: string | null | undefined): string | null {
+  if (!sessionID || sessionID === "__draft__") return null;
+  const id = sessionMachines.get(sessionID) ?? learnedSessionMachines.get(sessionID);
+  return id ? remoteMachineId(id) : null;
+}
+
+/**
+ * Replace the authoritative session→machine map from the store's merged
+ * session list. Local/unknown sessions are absent (or null) so they resolve
+ * local; learned fallbacks are kept only for ids not present in the list.
+ */
+export function setSessionMachineMap(entries: Iterable<[string, string | null]>): void {
+  const keep = new Set<string>();
+  for (const [sid, machine] of entries) {
+    keep.add(sid);
+    const remote = remoteMachineId(machine);
+    if (remote) {
+      sessionMachines.set(sid, remote);
+      learnedSessionMachines.delete(sid);
+    } else {
+      sessionMachines.delete(sid);
+      learnedSessionMachines.delete(sid);
+    }
+  }
+  for (const sid of [...sessionMachines.keys()]) {
+    if (!keep.has(sid)) sessionMachines.delete(sid);
+  }
+}
+
+/** Record a remote machine for a session not (yet) in the authoritative list. */
+export function noteSessionMachine(sessionID: string, machine: string | null | undefined): void {
+  if (!sessionID || !machine) return;
+  const remote = remoteMachineId(machine);
+  if (!remote) return;
+  if (!sessionMachines.has(sessionID)) learnedSessionMachines.set(sessionID, remote);
+}
+
+export function clearSessionMachines(): void {
+  sessionMachines.clear();
+  learnedSessionMachines.clear();
+}
+
+export function isSessionOffline(sessionID: string | null | undefined): boolean {
+  const mid = machineOfSession(sessionID);
+  if (!mid) return false;
+  const m = getMachine(mid);
+  return !m || !m.online;
+}
+
+// ---- focused machine (for location-less calls) ----------------------------
+
+let focusedProvider: (() => string | null) | null = null;
+const focusListeners = new Set<() => void>();
+
+export function setFocusedMachineProvider(fn: () => string | null): void {
+  focusedProvider = fn;
+}
+
+/** Remote machine of the focused session or draft; null = this machine. */
+export function getFocusedMachine(): string | null {
+  let raw: string | null = null;
+  try {
+    raw = focusedProvider ? focusedProvider() : null;
+  } catch {
+    raw = null;
+  }
+  return remoteMachineId(raw);
+}
+
+export function subscribeMachineFocus(fn: () => void): () => void {
+  focusListeners.add(fn);
+  return () => focusListeners.delete(fn);
+}
+
+export function notifyFocusedMachineChanged(): void {
+  for (const fn of [...focusListeners]) {
+    try {
+      fn();
+    } catch {
+      /* isolated */
+    }
+  }
+}
+
+// ---- URL routing ----------------------------------------------------------
+
+const LOCAL_WEBUI_PREFIXES = [
+  "/api/webui/settings",
+  "/api/webui/update",
+  "/api/webui/telemetry",
+  "/api/webui/notices",
+  "/api/webui/config",
+  "/api/webui/status",
+  "/api/webui/machines",
+  "/api/webui/extensions",
+  "/api/webui/read-state",
+  "/api/webui/session-flags",
+  "/api/debug",
+  "/api/event",
+];
+const LOCAL_WEBUI_EXACT = new Set(["/api/event"]);
+
+/** Calls about this webui itself always stay on the local proxy. */
+export function isLocalWebuiPath(path: string): boolean {
+  const pathname = path.split("?")[0] ?? path;
+  if (LOCAL_WEBUI_EXACT.has(pathname)) return true;
+  if (pathname === "/api/webui/machines") return true;
+  if (pathname.startsWith("/api/webui/m/")) return true;
+  return LOCAL_WEBUI_PREFIXES.some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+  );
+}
+
+/** Prefix `/api/webui/m/<id>` when `machineId` is a remote machine. */
+export function machineUrl(path: string, machineId?: string | null): string {
+  const remote = remoteMachineId(machineId);
+  if (!remote) return path;
+  if (path.startsWith("/api/webui/m/")) return path;
+  const normalized = path.startsWith("/") ? path : `/${path}`;
+  return `/api/webui/m/${encodeURIComponent(remote)}${normalized}`;
+}
+
+function decodeSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/** Session id from a session-scoped API path, if any. */
+export function sessionIDFromPath(path: string): string | null {
+  const pathname = path.split("?")[0] ?? path;
+  const m = /^\/api\/(?:experimental\/)?session\/([^/?#]+)/.exec(pathname);
+  if (m) {
+    const sid = decodeSegment(m[1]!);
+    if (sid && sid !== "active" && sid !== "stats") return sid;
+  }
+  // `GET /api/session?search=...` has no session id.
+  if (/^\/api\/session\/?$/.test(pathname)) {
+    try {
+      const q = new URL(path, "http://local").searchParams;
+      const sid = q.get("sessionID") ?? q.get("sessionId");
+      if (sid) return sid;
+    } catch {
+      /* ignore */
+    }
+  }
+  // replay/proxy routes carry the session in the query string.
+  if (pathname.startsWith("/api/webui/replay") || pathname.includes("replay")) {
+    try {
+      const q = new URL(path, "http://local").searchParams;
+      const sid = q.get("sessionID") ?? q.get("sessionId");
+      if (sid) return sid;
+    } catch {
+      /* ignore */
+    }
+  }
+  // move routes carry the session id in the path (/moved/<sid>/reclaim).
+  const moved = /^\/api\/webui\/machines\/moved\/([^/]+)\/reclaim$/.exec(pathname);
+  if (moved) return decodeSegment(moved[1]!);
+  return null;
+}
+
+/** Session id from a JSON request body (sessionID / sessionId). */
+export function sessionIDFromBody(body: BodyInit | null | undefined): string | null {
+  if (typeof body !== "string" || body.length === 0 || body.length > 1_000_000) return null;
+  try {
+    const parsed = JSON.parse(body) as { sessionID?: unknown; sessionId?: unknown };
+    if (typeof parsed.sessionID === "string" && parsed.sessionID) return parsed.sessionID;
+    if (typeof parsed.sessionId === "string" && parsed.sessionId) return parsed.sessionId;
+  } catch {
+    /* not JSON */
+  }
+  return null;
+}
+
+/**
+ * The one target-resolution rule:
+ *  1. explicitly passed machine (null = local),
+ *  2. the machine of the session id in the path or body,
+ *  3. the focused session/draft machine for session-less calls,
+ * with webui-local routes always staying local.
+ */
+export function resolveRequestMachine(
+  path: string,
+  init?: RequestInit,
+  explicit?: string | null,
+): string | null {
+  if (isLocalWebuiPath(path)) return null;
+  if (explicit !== undefined) return remoteMachineId(explicit);
+  const sid = sessionIDFromPath(path) ?? sessionIDFromBody(init?.body);
+  if (sid) return machineOfSession(sid);
+  return getFocusedMachine();
+}
+
+// ---- new-session machine memory -------------------------------------------
+
+const NEW_SESSION_MACHINE_KEY = "webui.newSessionMachine";
+
+function readStoredNewSessionMachine(): string | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(NEW_SESSION_MACHINE_KEY);
+    return raw && raw.length > 0 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+let newSessionMachineValue: string | null | undefined;
+
+function writeNewSessionMachine(value: string | null): void {
+  newSessionMachineValue = value;
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (value) localStorage.setItem(NEW_SESSION_MACHINE_KEY, value);
+    else localStorage.removeItem(NEW_SESSION_MACHINE_KEY);
+  } catch {
+    /* storage unavailable */
+  }
+  if (value === null) {
+    // Keep null distinct from "not yet read" in memory.
+    newSessionMachineValue = null;
+  }
+}
+
+/** Remembered machine for the next new session; null = this machine. */
+export function newSessionMachine(): string | null {
+  if (newSessionMachineValue === undefined) {
+    newSessionMachineValue = readStoredNewSessionMachine();
+  }
+  const raw = newSessionMachineValue ?? null;
+  // A stale machine id that is no longer paired resolves local.
+  if (raw && snapshot.self && raw !== snapshot.self.id) {
+    if (loaded && !snapshot.machines.some((m) => m.id === raw)) return null;
+  }
+  return raw;
+}
+
+export function setNewSessionMachine(id: string | null): void {
+  const next = id && id.length > 0 ? id : null;
+  writeNewSessionMachine(next);
+  // The draft's location-less API calls follow this choice immediately.
+  notifyFocusedMachineChanged();
+  emit();
+}
+
+// ---- pairing actions ------------------------------------------------------
+
+export async function createInvite(): Promise<{ invite: string; expiresAt: number }> {
+  return localPost<{ invite: string; expiresAt: number }>("/api/webui/machines/invite");
+}
+
+export async function joinMachine(invite: string): Promise<{ id: string; name: string }> {
+  const res = await localPost<{
+    ok?: boolean;
+    id?: string;
+    name?: string;
+    machine?: { id: string; name: string };
+  }>("/api/webui/machines/join", { invite });
+  const machine = res.machine ?? (res.id && res.name ? { id: res.id, name: res.name } : null);
+  await refreshMachines();
+  if (!machine) throw new Error("join returned no machine");
+  return { id: machine.id, name: machine.name };
+}
+
+export async function renameSelf(name: string): Promise<void> {
+  const res = await localJson<{ ok?: boolean; self?: { id: string; name: string } }>(
+    "/api/webui/machines/self",
+    {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name }),
+    },
+  );
+  if (snapshot.self) {
+    const nextName = res.self?.name ?? name;
+    setMachines({
+      ...snapshot,
+      self: { ...snapshot.self, name: nextName },
+    });
+  }
+  await refreshMachines();
+}
+
+export async function unpairMachine(id: string): Promise<void> {
+  await localJson<{ ok?: boolean }>(`/api/webui/machines/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  await refreshMachines();
+  await pruneMachineCachesAfterUnpair(id);
+}
+
+// Prune hook the store registers so an unpaired machine's cached rows vanish.
+let unpairHook: ((id: string) => void) | null = null;
+export function setUnpairHook(fn: (id: string) => void): void {
+  unpairHook = fn;
+}
+async function pruneMachineCachesAfterUnpair(id: string): Promise<void> {
+  try {
+    unpairHook?.(id);
+  } catch {
+    /* ignore */
+  }
+}
+
+// ---- moves and moved marks ------------------------------------------------
+
+let moves: Move[] = [];
+let movesLoaded = false;
+let movesPromise: Promise<void> | null = null;
+let movesTimer: ReturnType<typeof setTimeout> | null = null;
+const moveListeners = new Set<() => void>();
+
+function emitMoves(): void {
+  for (const fn of moveListeners) fn();
+}
+
+function normalizeMove(raw: Partial<Move> & Record<string, unknown>): Move | null {
+  if (typeof raw.moveID !== "string" || typeof raw.sessionID !== "string") return null;
+  const notTransferred = Array.isArray(raw.notTransferredSummary)
+    ? (raw.notTransferredSummary as unknown[]).map(String)
+    : undefined;
+  return {
+    moveID: raw.moveID,
+    sessionID: raw.sessionID,
+    from: typeof raw.from === "string" ? raw.from : "",
+    to: typeof raw.to === "string" ? raw.to : "",
+    fromName: typeof raw.fromName === "string" ? raw.fromName : "",
+    toName: typeof raw.toName === "string" ? raw.toName : "",
+    step: typeof raw.step === "string" ? raw.step : "waiting",
+    progress: typeof raw.progress === "number" ? raw.progress : 0,
+    ...(typeof raw.error === "string" ? { error: raw.error } : {}),
+    by: raw.by === "agent" ? "agent" : "user",
+    continue: raw.continue === true,
+    ...(typeof raw.instruction === "string" ? { instruction: raw.instruction } : {}),
+    startedAt: typeof raw.startedAt === "number" ? raw.startedAt : Date.now(),
+    updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : Date.now(),
+    cancelable: raw.cancelable === true,
+    ...(raw.role === "source" || raw.role === "destination" ? { role: raw.role } : {}),
+    ...(typeof raw.backupPath === "string" ? { backupPath: raw.backupPath } : {}),
+    ...(typeof raw.bytesDone === "number" ? { bytesDone: raw.bytesDone } : {}),
+    ...(typeof raw.bytesTotal === "number" ? { bytesTotal: raw.bytesTotal } : {}),
+    ...(typeof raw.phase === "string" ? { phase: raw.phase } : {}),
+    ...(typeof raw.notTransferredPath === "string"
+      ? { notTransferredPath: raw.notTransferredPath }
+      : {}),
+    ...(notTransferred ? { notTransferredSummary: notTransferred, notSent: notTransferred } : {}),
+    ...(Array.isArray(raw.transferredSummary)
+      ? { transferredSummary: (raw.transferredSummary as unknown[]).map(String) }
+      : {}),
+  };
+}
+
+export function getMovesSnapshot(): Move[] {
+  return moves;
+}
+
+export function subscribeMoves(fn: () => void): () => void {
+  moveListeners.add(fn);
+  return () => moveListeners.delete(fn);
+}
+
+function fetchMoves(): Promise<void> {
+  if (movesPromise) return movesPromise;
+  movesPromise = (async () => {
+    try {
+      const body = await localJson<{ moves?: unknown[] }>("/api/webui/machines/moves");
+      const list = Array.isArray(body.moves)
+        ? body.moves.map((m) => normalizeMove(m as Partial<Move> & Record<string, unknown>)).filter(
+            (m): m is Move => !!m,
+          )
+        : [];
+      moves = list;
+      movesLoaded = true;
+      emitMoves();
+    } catch {
+      // Older proxy without moves routes (or transient failure): keep last list.
+      movesLoaded = true;
+    } finally {
+      movesPromise = null;
+    }
+  })();
+  return movesPromise;
+}
+
+export function ensureMoves(): Promise<void> {
+  if (!snapshot.paired) return Promise.resolve();
+  if (movesLoaded) return Promise.resolve();
+  return fetchMoves();
+}
+
+export function refreshMoves(): Promise<void> {
+  if (!snapshot.paired) return Promise.resolve();
+  if (movesPromise) return movesPromise;
+  movesLoaded = false;
+  return fetchMoves();
+}
+
+/** Debounced refresh — webui.move events can stream at ~8/s during files. */
+export function refreshMovesSoon(delayMs = 250): void {
+  if (!snapshot.paired) return;
+  if (movesTimer) clearTimeout(movesTimer);
+  movesTimer = setTimeout(() => {
+    movesTimer = null;
+    void refreshMoves();
+  }, delayMs);
+}
+
+export function useMoves(): Move[] {
+  const list = useSyncExternalStore(subscribeMoves, getMovesSnapshot, getMovesSnapshot);
+  const { paired } = useMachines();
+  useEffect(() => {
+    if (paired) void ensureMoves();
+  }, [paired]);
+  return list;
+}
+
+let movedMarks: Record<string, MovedMark> = {};
+let movedLoaded = false;
+let movedPromise: Promise<void> | null = null;
+const movedListeners = new Set<() => void>();
+
+function emitMoved(): void {
+  for (const fn of movedListeners) fn();
+}
+
+function fetchMoved(): Promise<void> {
+  if (movedPromise) return movedPromise;
+  movedPromise = (async () => {
+    try {
+      const body = await localJson<{ moved?: Record<string, MovedMark> }>(
+        "/api/webui/machines/moved",
+      );
+      const raw = body.moved && typeof body.moved === "object" ? body.moved : {};
+      const next: Record<string, MovedMark> = {};
+      for (const [sid, mark] of Object.entries(raw)) {
+        if (!mark || typeof mark !== "object") continue;
+        const m: MovedMark = { at: typeof mark.at === "number" ? mark.at : 0 };
+        if (typeof mark.movedTo === "string") m.movedTo = mark.movedTo;
+        if (typeof mark.movedFrom === "string") m.movedFrom = mark.movedFrom;
+        next[sid] = m;
+      }
+      movedMarks = next;
+      movedLoaded = true;
+      emitMoved();
+    } catch {
+      // Older proxy without the route: treat as no marks.
+      movedLoaded = true;
+    } finally {
+      movedPromise = null;
+    }
+  })();
+  return movedPromise;
+}
+
+export function ensureMoved(): Promise<void> {
+  if (!snapshot.paired) return Promise.resolve();
+  if (movedLoaded) return Promise.resolve();
+  return fetchMoved();
+}
+
+export function refreshMoved(): Promise<void> {
+  if (!snapshot.paired) return Promise.resolve();
+  if (movedPromise) return movedPromise;
+  movedLoaded = false;
+  return fetchMoved();
+}
+
+export function getMovedMarks(): Record<string, MovedMark> {
+  return movedMarks;
+}
+
+export function getMovedMark(sessionID: string | null | undefined): MovedMark | null {
+  if (!sessionID) return null;
+  return movedMarks[sessionID] ?? null;
+}
+
+export function subscribeMoved(fn: () => void): () => void {
+  movedListeners.add(fn);
+  return () => movedListeners.delete(fn);
+}
+
+export function useMovedMark(sessionID: string): MovedMark | null {
+  const marks = useSyncExternalStore(subscribeMoved, getMovedMarks, getMovedMarks);
+  const { paired } = useMachines();
+  useEffect(() => {
+    if (paired) void ensureMoved();
+  }, [paired]);
+  return marks[sessionID] ?? null;
+}
+
+export function useMovedMarks(): Record<string, MovedMark> {
+  const marks = useSyncExternalStore(subscribeMoved, getMovedMarks, getMovedMarks);
+  const { paired } = useMachines();
+  useEffect(() => {
+    if (paired) void ensureMoved();
+  }, [paired]);
+  return marks;
+}
+
+export async function startMove(
+  sessionID: string,
+  to: string,
+  opts: { continue?: boolean; instruction?: string } = {},
+): Promise<{ moveID: string }> {
+  const body: Record<string, unknown> = {
+    sessionID,
+    to,
+    continue: opts.continue === true,
+  };
+  if (opts.instruction !== undefined) body.instruction = opts.instruction;
+  // The move starts on the machine that owns the session; the browser route
+  // resolves through the same prefix rule as every other call.
+  const target = machineOfSession(sessionID);
+  const res = await localJson<{ moveID: string }>(machineUrl("/api/webui/machines/move", target), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  void refreshMoves();
+  void refreshMoved();
+  return res;
+}
+
+export async function cancelMove(moveID: string): Promise<void> {
+  await localPost(`/api/webui/machines/moves/${encodeURIComponent(moveID)}/cancel`);
+  void refreshMoves();
+  void refreshMoved();
+}
+
+export async function reclaimSession(sessionID: string): Promise<void> {
+  await localPost(`/api/webui/machines/moved/${encodeURIComponent(sessionID)}/reclaim`);
+  await Promise.all([refreshMoved(), refreshMoves()]);
+}
+
+// ---- event hook -----------------------------------------------------------
+
+/**
+ * Feed a browser event to the machines layer. Called by the store for every
+ * event BEFORE its reducer ignores remote/global ones.
+ */
+export function handleMachineEvent(event: {
+  type: string;
+  data?: unknown;
+  machine?: string | null;
+}): void {
+  if (event.type === "webui.machines.changed") {
+    void refreshMachines();
+    return;
+  }
+  if (event.type === "webui.move") {
+    const data = (event.data ?? {}) as Partial<Move> & Record<string, unknown>;
+    if (typeof data.moveID === "string") {
+      const idx = moves.findIndex((m) => m.moveID === data.moveID);
+      if (idx >= 0) {
+        const prev = moves[idx]!;
+        const merged: Move = {
+          ...prev,
+          ...(typeof data.step === "string" ? { step: data.step } : {}),
+          ...(typeof data.progress === "number" ? { progress: data.progress } : {}),
+          ...(typeof data.phase === "string" ? { phase: data.phase } : {}),
+          ...(typeof data.bytesDone === "number" ? { bytesDone: data.bytesDone } : {}),
+          ...(typeof data.bytesTotal === "number" ? { bytesTotal: data.bytesTotal } : {}),
+          ...(typeof data.error === "string" ? { error: data.error } : {}),
+          ...(typeof data.backupPath === "string" ? { backupPath: data.backupPath } : {}),
+          ...(typeof data.notTransferredPath === "string"
+            ? { notTransferredPath: data.notTransferredPath }
+            : {}),
+          updatedAt: Date.now(),
+        };
+        moves = [...moves.slice(0, idx), merged, ...moves.slice(idx + 1)];
+        emitMoves();
+      }
+    }
+    void refreshMovesSoon();
+    if (
+      data.step === "mark" ||
+      data.step === "done" ||
+      data.step === "failed" ||
+      data.step === "cancelled"
+    ) {
+      void refreshMoved();
+    }
+  }
+}
