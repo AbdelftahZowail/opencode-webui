@@ -209,6 +209,40 @@ function publishNotice(next: ModelNotice, machine?: string | null): void {
 
 // ---- the cascade ----------------------------------------------------------
 
+/** Share `/api/model/default` across concurrent resolvers and the first few seconds. */
+const DEFAULT_TTL_MS = 5_000;
+const defaults = new Map<
+  string,
+  { at: number; value: ModelRef | undefined; inflight: Promise<ModelRef | undefined> | null }
+>();
+function fetchEngineDefault(machine?: string | null): Promise<ModelRef | undefined> {
+  const machineForDefault =
+    machine === undefined ? (getFocusedMachine() ?? "") : (remoteMachineId(machine) ?? "");
+  const key = machineForDefault === "" ? STORAGE_KEY : `${STORAGE_KEY}.${machineForDefault}`;
+  let slot = defaults.get(key);
+  if (!slot) {
+    slot = { at: 0, value: undefined, inflight: null };
+    defaults.set(key, slot);
+  }
+  if (slot.at && Date.now() - slot.at < DEFAULT_TTL_MS) return Promise.resolve(slot.value);
+  if (slot.inflight) return slot.inflight;
+  const target = machineForDefault === "" ? null : machineForDefault;
+  const owned = slot;
+  owned.inflight = api
+    .modelDefault(target)
+    .then((def) => {
+      const value = def ? { id: def.modelID, providerID: def.providerID } : undefined;
+      owned.value = value;
+      owned.at = Date.now();
+      return value;
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      owned.inflight = null;
+    });
+  return owned.inflight;
+}
+
 /**
  * Resolve the model a NEW session should open on. Validates remembered refs
  * against the enabled catalog; publishes a one-time notice when a remembered
@@ -232,13 +266,7 @@ export async function resolveNewSessionModel(
     return last;
   }
 
-  let engine: ModelRef | undefined;
-  try {
-    const def = await api.modelDefault(machine === undefined ? undefined : machine);
-    if (def) engine = { id: def.modelID, providerID: def.providerID };
-  } catch {
-    /* fall through to the first enabled model */
-  }
+  const engine = await fetchEngineDefault(machine);
   if (engine && isRefAvailable(enabled, engine)) {
     if (pinned) publishNotice({ role: "pinned", ref: pinned, fallback: engine }, machine);
     else if (last) publishNotice({ role: "lastUsed", ref: last, fallback: engine }, machine);

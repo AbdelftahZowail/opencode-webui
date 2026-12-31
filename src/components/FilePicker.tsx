@@ -1,10 +1,16 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Bot, BookMarked, File, Folder, Plug, Sparkles } from "lucide-react";
 import { api } from "../api/client";
-import { getFocusedMachine } from "../lib/machines";
 import type { FsEntry, McpResource, ReferenceInfo } from "../api/client";
 import type { AgentInfo, SkillInfo } from "../api/types";
 import { frecencyScore } from "../lib/frecency";
+import { useCatalog } from "../lib/catalog";
+import {
+  agentsCatalog,
+  mcpResourcesCatalog,
+  referencesCatalog,
+  skillsCatalog,
+} from "../lib/catalogs";
 import { loadFrecency, recordFileUsage } from "../lib/frecencyStore";
 import {
   Command,
@@ -33,6 +39,8 @@ interface FilePickerProps {
   open: boolean;
   query: string;
   location?: string;
+  /** Owning machine of the focused session/draft (null = local). */
+  machine?: string | null;
   onOpenChange: (open: boolean) => void;
   onPick: (pick: MentionPick) => void;
   children: ReactNode;
@@ -49,61 +57,16 @@ const KIND_LABEL: Record<MentionKind, string> = {
   reference: "ref",
 };
 
-// ---- catalogs (one-shot, cached) ------------------------------------------
+// ---- catalogs (shared stale-while-revalidate cache) -----------------------
 //
 // Agents / skills / MCP resources / reference aliases are the "beyond files"
-// `@` targets. They change rarely, so one shared fetch per page (mirrors the
-// composer's cached model/agent loaders) — components fetching one-shot
-// catalog data is the sanctioned exception to "the store owns state".
+// `@` targets. They share one cache with the composer; opening the `@` menu
+// refreshes stale entries (at most every 5 s) while cached rows render at once.
 
-interface MentionCatalog {
-  agents: AgentInfo[];
-  skills: SkillInfo[];
-  resources: McpResource[];
-  references: ReferenceInfo[];
-}
-
-const EMPTY_CATALOG: MentionCatalog = { agents: [], skills: [], resources: [], references: [] };
-const mentionCatalogs = new Map<string, { value: MentionCatalog | null; promise: Promise<MentionCatalog> | null }>();
-
-function loadCatalog(location?: string): Promise<MentionCatalog> {
-  const machine = getFocusedMachine();
-  const key = `${machine ?? ""}\u0000${location ?? ""}`;
-  let slot = mentionCatalogs.get(key);
-  if (!slot) {
-    slot = { value: null, promise: null };
-    mentionCatalogs.set(key, slot);
-  }
-  if (slot.value) return Promise.resolve(slot.value);
-  if (!slot.promise) {
-    slot.promise = Promise.all([
-      api.agents(machine).catch(() => [] as AgentInfo[]),
-      api.skills(machine).catch(() => [] as SkillInfo[]),
-      api
-        .mcpResource(
-          location
-            ? { directory: location, machine }
-            : { machine },
-        )
-        .then((r) => r.data.resources)
-        .catch(() => [] as McpResource[]),
-      api.referenceList(machine).then((r) => r.data).catch(() => [] as ReferenceInfo[]),
-    ]).then(([agents, skills, resources, references]) => {
-      const value = { agents, skills, resources, references };
-      slot!.value = value;
-      return value;
-    });
-  }
-  return slot.promise;
-}
-
-function peekCatalog(): MentionCatalog {
-  const machine = getFocusedMachine();
-  for (const [key, slot] of mentionCatalogs) {
-    if (key.startsWith(`${machine ?? ""}\u0000`) && slot.value) return slot.value;
-  }
-  return EMPTY_CATALOG;
-}
+const EMPTY_AGENTS: AgentInfo[] = [];
+const EMPTY_SKILLS: SkillInfo[] = [];
+const EMPTY_RESOURCES: McpResource[] = [];
+const EMPTY_REFERENCES: ReferenceInfo[] = [];
 
 function isSubsequence(needle: string, haystack: string): boolean {
   let i = 0;
@@ -168,10 +131,21 @@ function toPick(item: MentionItem): MentionPick {
  * from the wrapped textarea's onKeyDown (Composer routes ArrowUp/Down to
  * commandMove and Enter/Tab to commandSelectActive) — no document-level keys.
  */
-export function FilePicker({ open, query, location, onOpenChange, onPick, children }: FilePickerProps) {
+export function FilePicker({ open, query, location, machine, onOpenChange, onPick, children }: FilePickerProps) {
   const [files, setFiles] = useState<FsEntry[]>([]);
-  const [cat, setCat] = useState<MentionCatalog>(() => peekCatalog());
   const [resolvedLocation, setResolvedLocation] = useState<string | undefined>(location);
+  const agentsCat = useMemo(() => agentsCatalog(machine), [machine]);
+  const skillsCat = useMemo(() => skillsCatalog(machine), [machine]);
+  const referencesCat = useMemo(() => referencesCatalog(machine), [machine]);
+  const agents = useCatalog(agentsCat, EMPTY_AGENTS, { active: open });
+  const skills = useCatalog(skillsCat, EMPTY_SKILLS, { active: open });
+  const references = useCatalog(referencesCat, EMPTY_REFERENCES, { active: open });
+  const resourcesCatalog = useMemo(() => mcpResourcesCatalog(resolvedLocation, machine), [resolvedLocation, machine]);
+  const resources = useCatalog(resourcesCatalog, EMPTY_RESOURCES, { active: open });
+  const cat = useMemo(
+    () => ({ agents, skills, resources, references }),
+    [agents, skills, resources, references],
+  );
 
   // Session location can arrive after the picker mounts (session list/hydration);
   // keep the workspace in sync so relative file picks resolve in that session.
@@ -182,17 +156,11 @@ export function FilePicker({ open, query, location, onOpenChange, onPick, childr
   useEffect(() => {
     if (open && !location && !resolvedLocation) {
       void api
-        .location()
+        .location(machine)
         .then((loc) => setResolvedLocation(loc.directory))
         .catch(() => undefined);
     }
-  }, [open, location, resolvedLocation]);
-
-  // One-shot catalogs — fetched once per page, refreshes on each open.
-  useEffect(() => {
-    if (!open) return;
-    void loadCatalog(resolvedLocation).then(setCat);
-  }, [open, resolvedLocation]);
+  }, [open, location, resolvedLocation, machine]);
 
   useEffect(() => {
     if (!open) {
@@ -202,7 +170,7 @@ export function FilePicker({ open, query, location, onOpenChange, onPick, childr
     let cancelled = false;
     const timer = setTimeout(() => {
       void api
-        .fsFind(query, { location: resolvedLocation, limit: 20 })
+        .fsFind(query, { location: resolvedLocation, limit: 20, machine })
         .then((res) => {
           if (!cancelled) setFiles(res.data);
         })
@@ -214,7 +182,7 @@ export function FilePicker({ open, query, location, onOpenChange, onPick, childr
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [open, query, resolvedLocation]);
+  }, [open, query, resolvedLocation, machine]);
 
   const fileFrecency = useMemo(() => loadFrecency(resolvedLocation), [resolvedLocation]);
   const globalFrecency = useMemo(() => loadFrecency(undefined), []);

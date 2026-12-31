@@ -1,104 +1,39 @@
 /**
- * Shared, prefetched model catalog — keyed by machine.
+ * Shared model catalog facade — delegates to the app-wide `modelsCatalog`
+ * instance in `lib/catalogs.ts`, keyed by machine.
  *
- * One cache per owning machine (local = ""): the focused session's machine or
- * the draft/new-session machine resolves the default key, while callers that
- * already know the machine pass it explicitly. Deliberately NO store import —
- * the store imports `lib/modelMemory`, which imports this.
+ * Deliberately NO store import — the store imports `lib/modelMemory`, which
+ * imports this; a store import here would cycle.
  */
 
-import { api } from "../api/client";
 import type { ModelInfo } from "../api/types";
-import { getFocusedMachine, remoteMachineId, subscribeMachineFocus } from "./machines";
+import type { CatalogStatus } from "./catalog";
+import { modelsCatalog } from "./catalogs";
 
-export type CatalogStatus = "idle" | "loading" | "ready" | "error";
+export type { CatalogStatus };
 
-interface Entry {
-  models: ModelInfo[];
-  status: CatalogStatus;
-  inflight: Promise<ModelInfo[]> | null;
-}
-
-const entries = new Map<string, Entry>();
-const listeners = new Set<() => void>();
-
-function emit(): void {
-  for (const fn of listeners) fn();
-}
-
-function keyFor(machine?: string | null): string {
-  if (machine !== undefined) return remoteMachineId(machine) ?? "";
-  return getFocusedMachine() ?? "";
-}
-
-function targetFor(key: string): string | null {
-  return key === "" ? null : key;
-}
-
-function entryFor(key: string): Entry {
-  let entry = entries.get(key);
-  if (!entry) {
-    entry = { models: [], status: "idle", inflight: null };
-    entries.set(key, entry);
-  }
-  return entry;
-}
+/** Stable empty array so `useSyncExternalStore` snapshots stay referentially equal. */
+const NO_MODELS: ModelInfo[] = [];
 
 export function subscribeCatalog(fn: () => void): () => void {
-  listeners.add(fn);
-  return () => listeners.delete(fn);
+  // The catalog is shared per machine; subscribers are notified through the
+  // model picker/usage bar using that machine's Catalog instance directly.
+  return modelsCatalog(undefined).subscribe(fn);
 }
 
 export function getModels(machine?: string | null): ModelInfo[] {
-  return entryFor(keyFor(machine)).models;
+  return modelsCatalog(machine).get() ?? NO_MODELS;
 }
 
 export function getCatalogStatus(machine?: string | null): CatalogStatus {
-  return entryFor(keyFor(machine)).status;
+  return modelsCatalog(machine).status();
 }
 
 export function getEnabledModels(machine?: string | null): ModelInfo[] {
   return getModels(machine).filter((m) => m.enabled);
 }
 
-/**
- * Ensure the catalog for a machine is loaded; concurrent callers share one
- * request. A previous failure is retried on the next call.
- */
+/** Ensure the catalog for a machine is loaded; concurrent callers share one request. */
 export function ensureModels(machine?: string | null): Promise<ModelInfo[]> {
-  const key = keyFor(machine);
-  const entry = entryFor(key);
-  if (entry.status === "ready") return Promise.resolve(entry.models);
-  if (entry.inflight) return entry.inflight;
-  entry.status = "loading";
-  emit();
-  entry.inflight = api
-    .models(targetFor(key))
-    .then((list) => {
-      entry.models = list;
-      entry.status = "ready";
-      return entry.models;
-    })
-    .catch(() => {
-      entry.status = "error";
-      return entry.models;
-    })
-    .finally(() => {
-      entry.inflight = null;
-      emit();
-    });
-  return entry.inflight;
-}
-
-// A focus/machine change repaints subscribers and warms the newly focused
-// machine's catalog once (each machine is fetched at most once while ready).
-subscribeMachineFocus(() => {
-  emit();
-  void ensureModels();
-});
-
-// Prefetch at boot — importing this module is enough. Guarded so a non-browser
-// import (tests, tooling) never touches the network.
-if (typeof window !== "undefined") {
-  void ensureModels();
+  return modelsCatalog(machine).ensure().then((list) => list ?? NO_MODELS);
 }

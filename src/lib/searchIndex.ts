@@ -119,7 +119,7 @@ async function indexSession(session: SessionInfo, opts: { full?: boolean } = {})
     for (;;) {
       const res = cursor
         ? await api.messagesWithCursor(id, MESSAGES_PER_PAGE, cursor, undefined, machine)
-        : await api.messages(id, MESSAGES_PER_PAGE, undefined, machine);
+        : await api.messages(id, MESSAGES_PER_PAGE, undefined, undefined, machine);
       all.push(...res.data);
       cursor = res.cursor?.next ?? null;
       pages++;

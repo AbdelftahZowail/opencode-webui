@@ -1,27 +1,26 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Archive, ClipboardPaste, ListTree, Paperclip, Pencil, Send, Square, Terminal, X } from "lucide-react";
 import { api } from "../api/client";
 import { machineOfSession, newSessionMachine } from "../lib/machines";
 import type { PromptFile, PtyInfo, ShellInfo } from "../api/client";
-import type { AgentInfo, CommandInfo, ModelInfo, SkillInfo, UserMessage } from "../api/types";
+import type { AgentInfo, CommandInfo, FileAttachment, ModelInfo, SkillInfo, UserMessage } from "../api/types";
 import {
   attachmentPromptFile,
   collectImageAttachments,
-  ENGINE_IMAGE_ACCEPT,
   engineImageMimeFromName,
   fileToAttachment,
   isEngineImageFile,
+  isEngineImageMime,
+  normalizeImageMime,
   type PendingAttachment,
 } from "../lib/attachments";
 import {
-  activateSkill,
   backgroundSubagents,
   childSessionsOf,
   closeStashPanel,
   compactSession,
   consumeRevertPrompt,
   consumeStashPrompt,
-  exportSession,
   forkSession,
   focusedPaneKey,
   interrupt,
@@ -33,7 +32,11 @@ import {
   commitPreparedDraft,
   preparedDraftSendFailed,
   closeRunsPanel,
+  openDebug,
   openDiffViewer,
+  openMcpServers,
+  openOpenPicker,
+  openPair,
   openRunsPanel,
   openStashPanel,
   openTimeline,
@@ -41,6 +44,7 @@ import {
   refreshStash,
   renameSession,
   requestInterrupt,
+  requestShellPanel,
   selectSession,
   sendCommand,
   sendPromptTo,
@@ -57,24 +61,48 @@ import {
   type SendPromptOptions,
 } from "../store";
 import { registerPoller } from "../lib/scheduler";
-import { loadDraft, saveDraft } from "../lib/drafts";
 import { recordModelUsed, resolveNewSessionModel } from "../lib/modelMemory";
 import { notify } from "../lib/notify";
+import { copyText } from "./markdown/clipboard";
+import { lastAssistantResponseText } from "../lib/grouping";
+import { OPEN_SEARCH_EVENT } from "../lib/uiEvents";
+import { reloadEngineConfig } from "../lib/engineActions";
+import { openSettings } from "./settings/SettingsDialog";
 import { hasCoarsePointer } from "../lib/platform";
+import { isHardwareKeyEvent, isSoftKeyboardDevice } from "../lib/composerKeyboard";
+import {
+  deleteUpload,
+  isTextFile,
+  startUpload,
+  TEXT_FILE_MAX_BYTES,
+  type UploadEntry,
+  type UploadResult,
+} from "../lib/uploads";
 import { findHome } from "../lib/workspaces";
 import { contractHome, resolveDirectory } from "../lib/dirRecents";
 import {
-  clearPasteBlocks,
   expandAllPastes,
-  expandPlaceholder,
-  loadPasteBlocks,
+  findBlockPlaceholders,
+  findPlaceholder,
   makePasteBlock,
   pasteLabel,
-  removePlaceholder,
-  savePasteBlocks,
+  pastePreview,
   shouldCollapsePaste,
   type PasteBlock,
 } from "../lib/paste";
+import {
+  bindPreparedSentDraft,
+  confirmSentDraft,
+  findUploadSession,
+  forgetSentDraft,
+  getDraft,
+  recordSentDraft,
+  recordSentText,
+  setDraftPickedFilesFor,
+  setDraftTextFor,
+  setDraftUploadsFor,
+  useComposerDraft,
+} from "../lib/draftStore";
 import { STREAM_MODE_SHORT, getPrefs, nextStreamMode, setPref, subscribePrefs, type Prefs } from "../prefs";
 import { Target, autoRegister, getContributions, subscribeRegistry, type SlashContribution } from "../extensions/registry";
 import { Slot } from "../extensions/slots";
@@ -87,7 +115,12 @@ import "./DirectoryPicker";
 // Side-effect import: registers the `composer.usageBar` core default (defined
 // in its own file) rendered via <Target> below.
 import "./ComposerUsageBar";
-import { downloadTranscript, formatTranscript } from "./SessionMenu";
+// Side-effect import: registers the `composer.btwCard` target rendered below.
+import "./composer/BtwCard";
+import type { BtwState } from "./composer/BtwCard";
+// Side-effect import: registers the `composer.uploads` target rendered below.
+import "./composer/UploadChips";
+import { downloadTranscript } from "./SessionMenu";
 import { Spinner } from "./ui";
 import { Button } from "@/components/ui/button";
 import {
@@ -101,69 +134,48 @@ import {
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { Textarea } from "@/components/ui/textarea";
 import { useKeyboardOpen } from "../hooks/useKeyboardOpen";
-
-const modelsCaches = new Map<string, Promise<ModelInfo[]>>();
-function loadModels(machine?: string | null): Promise<ModelInfo[]> {
-  const key = machine ?? "";
-  let cache = modelsCaches.get(key);
-  if (!cache) {
-    cache = api.models(machine).catch(() => []);
-    modelsCaches.set(key, cache);
-  }
-  return cache;
-}
+import { useCatalog } from "../lib/catalog";
+import {
+  readClipboardPayload,
+  registerComposerPasteHandler,
+  type ComposerPastePayload,
+} from "../lib/composerPaste";
+import {
+  agentsCatalog,
+  commandsCatalog,
+  modelsCatalog,
+  skillsCatalog,
+} from "../lib/catalogs";
 
 function composerMachine(sessionID: string): string | null {
   return isDraftSession(sessionID) ? newSessionMachine() : machineOfSession(sessionID);
 }
 
-const agentsCaches = new Map<string, Promise<AgentInfo[]>>();
-function loadAgents(machine?: string | null): Promise<AgentInfo[]> {
-  const key = machine ?? "";
-  let cache = agentsCaches.get(key);
-  if (!cache) {
-    cache = api.agents(machine).catch(() => []);
-    agentsCaches.set(key, cache);
-  }
-  return cache;
-}
+const EMPTY_COMMANDS: CommandInfo[] = [];
+const EMPTY_SKILLS: SkillInfo[] = [];
+const EMPTY_MODELS: ModelInfo[] = [];
+const EMPTY_AGENTS: AgentInfo[] = [];
 
-/** TUI /copy — transcript markdown to the clipboard. */
-async function copyTranscript(sessionID: string) {
-  try {
-    // Guard before fetching: on the `auth: "none"` + non-loopback deployments
-    // this webui supports over HTTP/Tailscale, `navigator.clipboard` is
-    // simply undefined — without this the user read a raw TypeError instead
-    // of a reason, after waiting on a request that could not have worked.
-    if (!navigator.clipboard) {
-      notify({
-        title: "Copy unavailable",
-        description: "This browser blocks clipboard access over plain HTTP. Use HTTPS, or “Export” to download instead.",
-        variant: "destructive",
-      });
-      return;
-    }
-    const data = await exportSession(sessionID);
-    await navigator.clipboard.writeText(formatTranscript(data));
-  } catch (err) {
-    // Covers BOTH failure modes the old empty catch hid: the clipboard being
-    // unavailable (permissions/insecure context) and the fetch failing.
-    notify({
-      title: "Copy failed",
-      description: err instanceof Error ? err.message : String(err),
-      variant: "destructive",
-    });
-  }
-}
+type PasteUndoEntry =
+  | { kind: "insert"; blockId: string; label: string }
+  | {
+      kind: "remove";
+      blockId: string;
+      block: PasteBlock;
+      blockIndex: number;
+      start: number;
+      removedText: string;
+    };
 
 // ---- slash menu (v2 TUI autocomplete parity) -----------------------------
 //
 // Upstream (packages/tui/src/component/prompt/autocomplete.tsx) shows ONE
 // flat list for "/" mode: built-in palette actions that have a slashName and
 // server commands, sorted alphabetically by display, capped at 10 items,
-// fuzzy-filtered over [name, description, aliases]. Built-ins execute
-// immediately on select; server commands insert "/<name> " into the input
-// (insert-with-args). Rows show the display text plus a muted trailing
+// fuzzy-filtered over [name, description, aliases]. Built-ins without
+// arguments execute immediately on select; argument-taking built-ins, server
+// commands and skills insert "/<name> " into the input (insert-with-args) and
+// show a muted [text] marker. Rows show the display text plus a muted trailing
 // description — no icons, no group headings.
 
 const SLASH_MENU_LIMIT = 10;
@@ -180,6 +192,8 @@ interface SlashEntry {
   /** Primary name first, then aliases — matched without the leading "/". */
   names: string[];
   description?: string;
+  /** Accepts trailing text after the command token. */
+  takesText?: boolean;
   onSelect: () => void;
 }
 
@@ -234,7 +248,9 @@ interface SlashAction {
   name: string;
   aliases?: string[];
   description?: string;
-  /** Executes immediately when selected or submitted as "/name args". */
+  /** Selecting inserts "/name " and waits for a second Enter with arguments. */
+  takesText?: boolean;
+  /** Executes when selected (no args) or submitted as "/name args". */
   run: (args: string) => void;
 }
 
@@ -295,13 +311,10 @@ function placeCaretEnd(el: HTMLTextAreaElement) {
   el.setSelectionRange(len, len);
 }
 
-/** In-memory handoff for staged items across the draft -> real session remount. */
-interface StagedCarryover {
-  pickedFiles: { path: string; content?: string }[];
-  attachments: PendingAttachment[];
-  pasteBlocks: PasteBlock[];
-}
-const stagedCarryover = new Map<string, StagedCarryover>();
+// Upload runs survive composer remounts (draft -> real session commit) so a
+// file started during the first send still lands in the committed session.
+const activeUploadRuns = new Map<string, Promise<UploadResult | null>>();
+const activeUploadAborts = new Map<string, () => void>();
 
 export interface ComposerProps {
   sessionID: string;
@@ -317,57 +330,48 @@ export function Composer({
   onNavigate,
 }: ComposerProps) {
   const machine = composerMachine(sessionID);
+  const modelsCat = useMemo(() => modelsCatalog(machine), [machine]);
+  const agentsCat = useMemo(() => agentsCatalog(machine), [machine]);
+  const commandsCat = useMemo(() => commandsCatalog(machine), [machine]);
+  const skillsCat = useMemo(() => skillsCatalog(machine), [machine]);
   // Navigation inside a split must swap THAT pane, not the whole app.
   const go = (sid: string | null) => (onNavigate ? onNavigate(sid) : void selectSession(sid));
-  // The unsent message is a silent per-session draft: seeded from storage,
-  // saved on every change (typing, history walk, /undo restore), cleared on
-  // send. No labels, no UI — switching away and back just works.
-  const [text, setText] = useState(() => loadDraft(sessionID));
+  // The unsent message + staged items live in the session draft store; the
+  // mounted Composer renders from it and follows external send cleanup.
+  const {
+    text,
+    pickedFiles,
+    attachments,
+    pasteBlocks,
+    uploads,
+    setText,
+    setPickedFiles,
+    setAttachments,
+    setPasteBlocks,
+  } = useComposerDraft(sessionID);
   const [busy, setBusy] = useState(false);
   // Mobile keyboard: while a text entry owns focus (keyboard open) only the
   // typing box rides above it — the meta-row (runs/shell/pickers) and hint
   // line collapse on <sm. Shared hook so strips/activity/chip gate on the
   // same value. Desktop keeps everything visible.
   const inputFocused = useKeyboardOpen();
-  const [commands, setCommands] = useState<CommandInfo[]>([]);
-  const [skills, setSkills] = useState<SkillInfo[]>([]);
   const prefs = usePrefs();
+  const softKeyboard = useMemo(() => isSoftKeyboardDevice(), []);
+  const hardwareKeyboardRef = useRef(false);
   // The active-region string present when the menu was last dismissed; the
   // menu stays closed for exactly that region (upstream closes on select and
   // reopens on typing). Keyed on the caret-anchored region rather than the
   // whole buffer so dismissal still lands while trailing text exists.
   const [dismissedAt, setDismissedAt] = useState<string | null>(null);
-  const carryRef = useRef<StagedCarryover | null | undefined>(undefined);
-  if (carryRef.current === undefined) {
-    const carried = stagedCarryover.get(sessionID);
-    if (carried) stagedCarryover.delete(sessionID);
-    carryRef.current = carried ?? null;
-  }
-  const carried = carryRef.current;
-  const [pickedFiles, setPickedFiles] = useState<{ path: string; content?: string }[]>(
-    () => carried?.pickedFiles.slice() ?? [],
-  );
-  /** Images staged for the next send (paste / drop / @-pick), as data URIs. */
-  const [attachments, setAttachments] = useState<PendingAttachment[]>(
-    () => carried?.attachments.slice() ?? [],
-  );
   const [dragDepth, setDragDepth] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [shellMode, setShellMode] = useState(false);
-  /** R8: pasted blocks collapsed to `[Pasted ~N lines]` placeholders. */
-  const [pasteBlocks, setPasteBlocks] = useState<PasteBlock[]>(
-    () => carried?.pasteBlocks.slice() ?? loadPasteBlocks(sessionID),
-  );
-  // Latest staged lists for async send cleanup: only the snapshot sent with
-  // this prompt is removed; items added while the send is in flight stay.
-  const pickedFilesRef = useRef(pickedFiles);
-  pickedFilesRef.current = pickedFiles;
-  const attachmentsRef = useRef(attachments);
-  attachmentsRef.current = attachments;
-  const pasteBlocksRef = useRef(pasteBlocks);
-  pasteBlocksRef.current = pasteBlocks;
-  const [models, setModels] = useState<ModelInfo[]>([]);
-  const [agents, setAgents] = useState<AgentInfo[]>([]);
+  const applyPasteRef = useRef<((payload: ComposerPastePayload) => boolean) | null>(null);
+  const pasteUndoRef = useRef<PasteUndoEntry[]>([]);
+  const [btw, setBtw] = useState<BtwState | null>(null);
+  const btwSeqRef = useRef(0);
+  const models = useCatalog(modelsCat, EMPTY_MODELS, { eager: true });
+  const agents = useCatalog(agentsCat, EMPTY_AGENTS, { eager: true });
   const running = useStore((s) => s.running[sessionID] ?? false);
   const queued = useStore((s) => !!s.queued[sessionID]);
   const interruptArmed = useStore((s) => s.interruptArmed);
@@ -416,30 +420,12 @@ export function Composer({
   /** Buffer captured when the walk started, restored when walking past the end. */
   const histDraftRef = useRef("");
 
-  /** Which session the current `text` belongs to (guards cross-session saves). */
-  const textSessionRef = useRef(sessionID);
-
   useEffect(() => {
     setHistIdx(null);
-    if (textSessionRef.current === sessionID) return;
-    textSessionRef.current = sessionID;
-    setText(loadDraft(sessionID));
-    setPasteBlocks(loadPasteBlocks(sessionID));
+    pasteUndoRef.current = [];
+    btwSeqRef.current += 1;
+    setBtw(null);
   }, [sessionID]);
-
-  // Persist the buffer whenever it changes — but never attribute a stale
-  // buffer to a freshly switched session before its own draft is restored.
-  useEffect(() => {
-    if (textSessionRef.current !== sessionID) return;
-    saveDraft(sessionID, text);
-  }, [sessionID, text]);
-
-  // Collapsed pastes ride with the draft (R8) so a reload never sends the
-  // literal `[Pasted ~N lines]` placeholder instead of the pasted text.
-  useEffect(() => {
-    if (textSessionRef.current !== sessionID) return;
-    savePasteBlocks(sessionID, pasteBlocks);
-  }, [sessionID, pasteBlocks]);
 
   // Meta-row run indicators: child/subagent sessions of this session plus
   // live shells (backgrounded / currently-running commands) and PTYs.
@@ -470,28 +456,9 @@ export function Composer({
   const runsPanelOpen = useStore((s) => s.runsPanelOpen);
   const [skillsMenu, setSkillsMenu] = useState(false);
   const skillsMenuRef = useDismiss(skillsMenu, () => setSkillsMenu(false));
-  const skillsRequestedRef = useRef<string | null>(null);
-  /** The skill catalog is ~638 KB: only fetch it on first need (slash menu or skills picker). */
-  const ensureSkills = useCallback(() => {
-    const key = machine ?? "";
-    if (skillsRequestedRef.current === key) return;
-    skillsRequestedRef.current = key;
-    void api
-      .skills(machine)
-      .then(setSkills)
-      .catch(() => {
-        if (skillsRequestedRef.current === key) skillsRequestedRef.current = null;
-      });
-  }, [machine]);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
   const pendingEdit = useStore((s) => s.pendingEdit);
   const isEditingThisSession = pendingEdit?.sessionID === sessionID;
-
-  useEffect(() => {
-    void api.commands(machine).then(setCommands);
-    void loadModels(machine).then(setModels);
-    void loadAgents(machine).then(setAgents);
-  }, [machine]);
 
   /** Programmatic refocus: focus plus caret at the buffer's end. */
   function refocusComposer() {
@@ -539,26 +506,80 @@ export function Composer({
     setCaret(el.value.length);
   }, [sessionID]);
 
-  // /undo hands the reverted message's text back to the composer (TUI puts
-  // it into the prompt so it can be edited and re-sent).
-  const revertPrompt = useStore((s) => s.revertPrompt);
-  useEffect(() => {
-    if (revertPrompt) {
-      setText(revertPrompt);
-      consumeRevertPrompt();
-      // Land the caret at the END so an Edit/undo puts the text in the
-      // composer ready to continue typing, not with the cursor at offset 0.
-      setCaret(revertPrompt.length);
-      requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (!el) return;
-        // Only the focused pane's composer takes focus — a split view mounts
-        // one per pane and the global revertPrompt reaches all of them.
-        if (focusedPaneKey() === paneKey) el.focus();
-        placeCaretEnd(el);
+  /** Re-stage a restored message's files (edit / undo): images as removable
+   *  attachments, other files as picked-file mention chips. */
+  function restoreMessageFiles(files: FileAttachment[]) {
+    if (files.length === 0) return;
+    const restoredAtts: PendingAttachment[] = [];
+    const restoredPicked: { path: string; content?: string }[] = [];
+    for (const file of files) {
+      const mime =
+        engineImageMimeFromName(file.name) ??
+        (isEngineImageMime(file.mime) ? normalizeImageMime(file.mime) : undefined);
+      if (mime) {
+        let uri = "";
+        if (file.data) uri = `data:${mime};base64,${file.data}`;
+        else if (file.source?.type === "uri") uri = file.source.uri;
+        if (!uri) continue;
+        const name = file.name || "image";
+        restoredAtts.push({
+          id: `att_restored_${Date.now().toString(36)}_${restoredAtts.length}_${Math.random().toString(36).slice(2, 6)}`,
+          name,
+          mime,
+          uri,
+        });
+        continue;
+      }
+      let path = file.name ?? "";
+      if (!path && file.source?.type === "uri") {
+        const uri = file.source.uri;
+        if (uri.startsWith("file://")) {
+          try {
+            path = decodeURIComponent(new URL(uri).pathname);
+          } catch {
+            /* no display name either */
+          }
+        } else if (uri.startsWith("/")) {
+          path = uri;
+        }
+      }
+      if (path) restoredPicked.push({ path });
+    }
+    if (restoredAtts.length > 0) {
+      setAttachments((prev) => {
+        const have = new Set(prev.map((a) => `${a.name}|${a.uri}`));
+        return [...prev, ...restoredAtts.filter((a) => !have.has(`${a.name}|${a.uri}`))];
       });
     }
-  }, [revertPrompt]);
+    if (restoredPicked.length > 0) {
+      setPickedFiles((prev) => {
+        const have = new Set(prev.map((f) => f.path));
+        return [...prev, ...restoredPicked.filter((f) => !have.has(f.path))];
+      });
+    }
+  }
+
+  // /undo and message edit hand the reverted message's text and files back to
+  // the composer so they can be edited and re-sent.
+  const revertPrompt = useStore((s) => s.revertPrompt);
+  const revertFiles = useStore((s) => s.revertFiles);
+  useEffect(() => {
+    if (revertPrompt === null) return;
+    setText(revertPrompt);
+    restoreMessageFiles(revertFiles);
+    consumeRevertPrompt();
+    // Land the caret at the END so an Edit/undo puts the text in the
+    // composer ready to continue typing, not with the cursor at offset 0.
+    setCaret(revertPrompt.length);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      // Only the focused pane's composer takes focus — a split view mounts
+      // one per pane and the global revertPrompt reaches all of them.
+      if (focusedPaneKey() === paneKey) el.focus();
+      placeCaretEnd(el);
+    });
+  }, [revertPrompt, revertFiles]);
 
   // P6 stash: popping an entry hands its text to the composer (same one-shot
   // channel as /undo). The panel owns the list; the composer owns the buffer.
@@ -600,12 +621,11 @@ export function Composer({
     !/^\S+\s+\S/.test(slashRegion) &&
     dismissedAt !== slashRegion;
   const slashQuery = slashRegion.slice(1);
-
-  // Skills enter both the slash menu and the skills picker; load the catalog
-  // lazily on first open instead of at composer mount.
-  useEffect(() => {
-    if (isSlash || skillsMenu) ensureSkills();
-  }, [isSlash, skillsMenu, ensureSkills]);
+  // Cached rows show immediately; opening the slash menu refreshes commands
+  // (eager-loaded at mount) and the large skill catalog (lazy until needed),
+  // throttled to once per 5 s by the shared catalog cache.
+  const commands = useCatalog(commandsCat, EMPTY_COMMANDS, { eager: true, active: isSlash });
+  const skills = useCatalog(skillsCat, EMPTY_SKILLS, { active: isSlash || skillsMenu });
 
   /**
    * R8 `session.cd`: resolve a typed directory (`~`, `~/`, `../`, absolute are
@@ -636,6 +656,57 @@ export function Composer({
     applyDirectory(dir);
   }
 
+  const BTW_INSTRUCTION =
+    "The user is asking a quick side question about the conversation so far. Answer directly and concisely in markdown from what you already know. Do not call any tools and do not take any actions.";
+
+  function askBtw(question: string) {
+    const q = question.trim();
+    // Reopening the question form (or asking again) supersedes any in-flight
+    // answer so a late response can never overwrite the open input.
+    const seq = ++btwSeqRef.current;
+    if (!q) {
+      setBtw({ question: "", answer: "", loading: false, error: null, asking: true });
+      return;
+    }
+    if (isDraftSession(sessionID)) {
+      setBtw({ question: q, answer: "", loading: false, error: "Open a session first", asking: false });
+      return;
+    }
+    setBtw({ question: q, answer: "", loading: true, error: null, asking: false });
+    void api
+      .sessionGenerate(sessionID, `${BTW_INSTRUCTION}\n${q}`)
+      .then((res) => {
+        if (seq !== btwSeqRef.current) return;
+        setBtw({
+          question: q,
+          answer: res.data.text?.trim() ?? "",
+          loading: false,
+          error: null,
+          asking: false,
+        });
+      })
+      .catch((err: unknown) => {
+        if (seq !== btwSeqRef.current) return;
+        setBtw({
+          question: q,
+          answer: "",
+          loading: false,
+          error: err instanceof Error ? err.message : String(err),
+          asking: false,
+        });
+      });
+  }
+
+  function dismissBtw() {
+    btwSeqRef.current += 1;
+    setBtw(null);
+  }
+
+  function openStats() {
+    window.history.pushState({}, "", "/stats");
+    window.dispatchEvent(new Event("webui:navigate"));
+  }
+
   const slashActions = useMemo<SlashAction[]>(
     () => [
       {
@@ -654,12 +725,14 @@ export function Composer({
         name: "cd",
         aliases: ["chdir"],
         description: "Change this session's directory",
+        takesText: true,
         run: (args) => runDirectory(args),
       },
       {
         name: "move",
         aliases: ["workspace"],
         description: "Move session to another workspace",
+        takesText: true,
         run: (args) => runDirectory(args),
       },
       {
@@ -693,6 +766,7 @@ export function Composer({
       {
         name: "rename",
         description: "Rename session",
+        takesText: true,
         run: (args) => {
           const title = args.trim();
           if (title) void renameSession(sessionID, title);
@@ -710,8 +784,17 @@ export function Composer({
       },
       {
         name: "copy",
-        description: "Copy session transcript",
-        run: () => void copyTranscript(sessionID),
+        description: "Copy last assistant message",
+        run: () => {
+          const response = lastAssistantResponseText(getState().messages[sessionID] ?? []);
+          if (!response) {
+            notify({ title: "No assistant message to copy" });
+            return;
+          }
+          void copyText(response).then((ok) => {
+            if (!ok) notify({ title: "Copy failed", variant: "destructive" });
+          });
+        },
       },
       {
         name: "compact",
@@ -721,7 +804,7 @@ export function Composer({
       },
       {
         name: "connect",
-        aliases: ["login"],
+        aliases: ["login", "auth"],
         description: "Connect model providers",
         run: () => openConnect(),
       },
@@ -733,6 +816,7 @@ export function Composer({
       },
       {
         name: "variants",
+        aliases: ["effort"],
         description: "Switch model variant",
         run: () => signalUI("variants"),
       },
@@ -763,12 +847,100 @@ export function Composer({
         run: () => openTimeline(sessionID),
       },
       {
+        name: "btw",
+        description: "Ask a side question",
+        takesText: true,
+        run: (args) => askBtw(args),
+      },
+      {
+        name: "find",
+        description: "Find in session",
+        run: () => window.dispatchEvent(new Event(OPEN_SEARCH_EVENT)),
+      },
+      {
+        name: "open",
+        aliases: ["projects", "project"],
+        description: "Open session or project",
+        run: () => openOpenPicker(),
+      },
+      {
+        name: "worktrees",
+        description: "Manage workspaces",
+        run: () => openOpenPicker(),
+      },
+      {
+        name: "terminal",
+        description: "New terminal",
+        run: () => requestShellPanel(),
+      },
+      {
+        name: "usage",
+        description: "View usage",
+        run: () => openStats(),
+      },
+      {
         name: "stats",
         description: "Open stats",
+        run: () => openStats(),
+      },
+      {
+        name: "mcps",
+        description: "MCP servers",
+        run: () => openMcpServers(),
+      },
+      {
+        name: "settings",
+        description: "Open settings",
+        run: () => openSettings(),
+      },
+      {
+        name: "status",
+        description: "View status",
+        run: () => openDebug(),
+      },
+      {
+        name: "update",
+        description: "Update OpenCode",
+        run: () => openSettings("about"),
+      },
+      {
+        name: "pair",
+        aliases: ["web"],
+        description: "Pair device",
+        run: () => openPair(),
+      },
+      {
+        name: "reload",
+        description: "Reload configuration",
         run: () => {
-          window.history.pushState({}, "", "/stats");
-          window.dispatchEvent(new Event("webui:navigate"));
+          void reloadEngineConfig()
+            .then(() => {
+              void Promise.all([
+                commandsCatalog(machine).refresh(true),
+                skillsCatalog(machine).refresh(true),
+                agentsCatalog(machine).refresh(true),
+                modelsCatalog(machine).refresh(true),
+              ]);
+              notify({ title: "Configuration reloaded" });
+            })
+            .catch((err: unknown) =>
+              notify({
+                title: "Reload failed",
+                description: err instanceof Error ? err.message : String(err),
+                variant: "destructive",
+              }),
+            );
         },
+      },
+      {
+        name: "debug",
+        description: "View debug info",
+        run: () => openDebug(),
+      },
+      {
+        name: "plugins",
+        description: "Plugins",
+        run: () => openSettings("plugins"),
       },
       {
         name: "help",
@@ -779,19 +951,14 @@ export function Composer({
     [sessionID, home, sessionLocation, prefs.showReasoning, prefs.showTimestamps, prefs.streamMode],
   );
 
-  // Skills the engine also exposes as commands accept upstream's
-  // insert-with-args select action; others use the dedicated skill endpoint.
   const commandNames = useMemo(() => new Set(commands.map((c) => c.name)), [commands]);
 
+  /** TUI parity: every skill fills its slash token and runs on the next Enter. */
   function pickSkill(skill: SkillInfo) {
-    if (commandNames.has(skill.name)) {
-      setText(`/${skill.name} `);
-      setDismissedAt(`/${skill.name} `);
-      refocusComposer();
-    } else {
-      setText("");
-      void activateSkill(skill.id);
-    }
+    const token = `/${skill.name} `;
+    setText(token);
+    setDismissedAt(token);
+    refocusComposer();
   }
 
   // TUI parity: /variants only exists while the current model has variants.
@@ -814,7 +981,15 @@ export function Composer({
         display: `/${action.name}`,
         names: [action.name, ...(action.aliases ?? [])],
         description: action.description,
+        takesText: action.takesText,
         onSelect: () => {
+          if (action.takesText) {
+            const token = `/${action.name} `;
+            setText(token);
+            setDismissedAt(token);
+            refocusComposer();
+            return;
+          }
           // Client-side slash commands are UI operations. The token that
           // invoked one is consumed, so clear it: a real draft can't both
           // start with "/" and be a message, and leaving "/connect" behind
@@ -844,6 +1019,7 @@ export function Composer({
         display: `/${command.name}`,
         names: [command.name],
         description: command.description,
+        takesText: true,
         onSelect: () => {
           setText(`/${command.name} `);
           setDismissedAt(`/${command.name} `);
@@ -857,6 +1033,7 @@ export function Composer({
         display: `/${skill.name}`,
         names: [skill.name],
         description: skill.description,
+        takesText: true,
         onSelect: () => pickSkill(skill),
       });
     }
@@ -914,24 +1091,191 @@ export function Composer({
     setAttachments((prev) => [...prev, ...taken]);
   }
 
-  /**
-   * Stage user-provided files: engine-supported images become attachments,
-   * everything else is reported. Never throws — a rejected file must not
-   * abort the paste/drop that carried it.
-   */
-  async function stageImageFiles(files: Iterable<File>) {
-    const { attachments: staged, errors, unsupported } = await collectImageAttachments(files);
-    addAttachments(staged);
-    for (const error of errors) {
-      notify({ title: "Attachment failed", description: error, variant: "destructive" });
-    }
-    if (unsupported > 0) {
-      notify({
-        title: `${unsupported} file${unsupported === 1 ? "" : "s"} skipped`,
-        description: "The engine only accepts PNG, JPEG, GIF and WebP images.",
-        variant: "destructive",
+  function startUploadEntry(file: File, existingId?: string): string {
+    const id =
+      existingId ?? `upload_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const entry: UploadEntry = {
+      id,
+      name: file.name || "file",
+      size: file.size,
+      status: "uploading",
+      progress: 0,
+      file,
+    };
+    const current = getDraft(sessionID).uploads;
+    setDraftUploadsFor(
+      sessionID,
+      current.some((u) => u.id === id)
+        ? current.map((u) => (u.id === id ? entry : u))
+        : [...current, entry],
+    );
+    const handle = startUpload(
+      file,
+      isDraftSession(sessionID) ? undefined : sessionID,
+      (loaded, total) => {
+        const progress = total > 0 ? Math.min(1, loaded / total) : 0;
+        const target = findUploadSession(id) ?? sessionID;
+        setDraftUploadsFor(target, (prev) =>
+          prev.map((u) => (u.id === id ? { ...u, progress } : u)),
+        );
+      },
+      machine,
+    );
+    activeUploadAborts.set(id, handle.abort);
+    let run: Promise<UploadResult | null> = Promise.resolve(null);
+    run = handle.promise
+      .then((res): UploadResult | null => {
+        const target = findUploadSession(id) ?? sessionID;
+        setDraftUploadsFor(target, (prev) =>
+          prev.map((u) =>
+            u.id === id
+              ? {
+                  ...u,
+                  status: "done",
+                  progress: 1,
+                  path: res.path,
+                  storedName: res.name,
+                  size: res.size,
+                  // The File object was only needed to send; release it.
+                  file: undefined,
+                }
+              : u,
+          ),
+        );
+        insertUploadMention(res.path, id, target);
+        return res;
+      })
+      .catch((err: unknown): null => {
+        if ((err as { name?: string } | null)?.name === "AbortError") return null;
+        const target = findUploadSession(id) ?? sessionID;
+        setDraftUploadsFor(target, (prev) =>
+          prev.map((u) =>
+            u.id === id
+              ? {
+                  ...u,
+                  status: "error",
+                  error: err instanceof Error ? err.message : String(err),
+                }
+              : u,
+          ),
+        );
+        return null;
+      })
+      .finally(() => {
+        if (activeUploadRuns.get(id) === run) activeUploadRuns.delete(id);
+        if (activeUploadAborts.get(id) === handle.abort) activeUploadAborts.delete(id);
       });
+    activeUploadRuns.set(id, run);
+    void run;
+    return id;
+  }
+
+  function retryUpload(id: string) {
+    const entry = getDraft(sessionID).uploads.find((u) => u.id === id);
+    if (!entry || entry.status === "uploading" || !entry.file) return;
+    startUploadEntry(entry.file, id);
+  }
+
+  /** Remove a staged upload: abort it in flight, delete any landed file. */
+  function removeUpload(id: string) {
+    const entry = getDraft(sessionID).uploads.find((u) => u.id === id);
+    if (!entry) return;
+    const abort = activeUploadAborts.get(id);
+    activeUploadAborts.delete(id);
+    abort?.();
+    setDraftUploadsFor(sessionID, (prev) => prev.filter((u) => u.id !== id));
+    if (entry.path) {
+      void deleteUpload(entry.path, undefined, machine).catch((err) =>
+        notify({
+          title: "Could not delete upload",
+          description: err instanceof Error ? err.message : String(err),
+          variant: "destructive",
+        }),
+      );
+      forgetUploadMention(entry.path);
     }
+  }
+
+  /** Drop the stage mention/pick for a path whose upload was removed. */
+  function forgetUploadMention(path: string) {
+    setPickedFiles((prev) =>
+      prev.some((f) => f.path === path) ? prev.filter((f) => f.path !== path) : prev,
+    );
+    const token = `@${path}`;
+    setText((prev) =>
+      prev.includes(token)
+        ? prev.split(token).join("").replace(/[ \t]+\n/g, "\n").replace(/[ \t]+$/, "")
+        : prev,
+    );
+  }
+
+  function insertUploadMention(path: string, uploadID?: string, knownTarget?: string) {
+    const target = knownTarget ?? (uploadID ? findUploadSession(uploadID) : null) ?? sessionID;
+    const token = `@${path}`;
+    setDraftTextFor(target, (prev) => {
+      if (prev.includes(token)) return prev;
+      const base = prev.replace(/[ \t]+$/, "");
+      const sep = !base ? "" : base.endsWith("\n") ? "" : " ";
+      return `${base}${sep}${token} `;
+    });
+    setDraftPickedFilesFor(target, (prev) =>
+      prev.some((f) => f.path === path) ? prev : [...prev, { path }],
+    );
+    if (target !== sessionID) return;
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      setCaret(el.value.length);
+      if (document.activeElement === el) el.setSelectionRange(el.value.length, el.value.length);
+    });
+  }
+
+  /**
+   * Stage any user-provided files: engine images become inline attachments,
+   * small text files become collapsed paste blocks named after the file, and
+   * everything else uploads to the webui state dir and is mentioned by path.
+   */
+  async function stageFiles(files: Iterable<File>) {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    const imageFiles: File[] = [];
+    const textFiles: File[] = [];
+    const uploadFiles: File[] = [];
+    for (const file of list) {
+      if (isEngineImageFile(file)) imageFiles.push(file);
+      else if (isTextFile(file) && file.size > 0 && file.size <= TEXT_FILE_MAX_BYTES) textFiles.push(file);
+      else uploadFiles.push(file);
+    }
+    if (imageFiles.length > 0) {
+      const { attachments: staged, errors } = await collectImageAttachments(imageFiles);
+      addAttachments(staged);
+      for (const error of errors) {
+        notify({ title: "Attachment failed", description: error, variant: "destructive" });
+      }
+    }
+    for (const file of textFiles) {
+      try {
+        const content = await file.text();
+        if (!content) {
+          // An empty text file has no paste content to collapse — upload it
+          // like any other file so its chip and mention still appear.
+          startUploadEntry(file);
+          continue;
+        }
+        insertPasteBlock(content, {
+          name: file.name || "file",
+          force: true,
+          atEnd: true,
+        });
+      } catch (err) {
+        notify({
+          title: "Could not read file",
+          description: `${file.name}: ${err instanceof Error ? err.message : "unreadable"}`,
+          variant: "destructive",
+        });
+      }
+    }
+    for (const file of uploadFiles) startUploadEntry(file);
   }
 
   /** Stage an image attachment from raw workspace-file bytes. */
@@ -1004,20 +1348,281 @@ export function Composer({
     refocusComposer();
   }
 
+  function forgetPasteUndo(blockId: string) {
+    pasteUndoRef.current = pasteUndoRef.current.filter((entry) => entry.blockId !== blockId);
+  }
+
+  function pushPasteUndo(entry: PasteUndoEntry) {
+    pasteUndoRef.current = [
+      ...pasteUndoRef.current.filter((existing) => existing.blockId !== entry.blockId),
+      entry,
+    ].slice(-50);
+  }
+
+  /** Ctrl/Cmd+Z over the paste undo stack: inserted pastes are removed,
+   *  unit-deleted labels are put back with their block and chip. */
+  function undoPasteChange(): boolean {
+    const stack = pasteUndoRef.current;
+    while (stack.length > 0) {
+      const entry = stack[stack.length - 1]!;
+      const fresh = getDraft(sessionID);
+      if (entry.kind === "insert") {
+        if (!fresh.pasteBlocks.some((b) => b.id === entry.blockId)) {
+          stack.pop();
+          continue;
+        }
+        const reserved = fresh.pasteBlocks.filter((b) => b.id !== entry.blockId).map((b) => pasteLabel(b));
+        const range = findPlaceholder(fresh.text, entry.label, { reserved });
+        if (!range) return false;
+        stack.pop();
+        const next = fresh.text.slice(0, range.start) + fresh.text.slice(range.end);
+        setText(next);
+        setCaret(range.start);
+        setPasteBlocks((prev) => prev.filter((b) => b.id !== entry.blockId));
+        requestAnimationFrame(() => {
+          const t = textareaRef.current;
+          if (!t) return;
+          t.focus();
+          t.setSelectionRange(range.start, range.start);
+        });
+        return true;
+      }
+      if (fresh.pasteBlocks.some((b) => b.id === entry.blockId)) {
+        stack.pop();
+        continue;
+      }
+      stack.pop();
+      const pos = Math.max(0, Math.min(entry.start, fresh.text.length));
+      const next = fresh.text.slice(0, pos) + entry.removedText + fresh.text.slice(pos);
+      const caretNext = pos + entry.removedText.length;
+      setText(next);
+      setCaret(caretNext);
+      setPasteBlocks((prev) => {
+        if (prev.some((b) => b.id === entry.blockId)) return prev;
+        const copy = [...prev];
+        const index = Math.max(0, Math.min(entry.blockIndex, copy.length));
+        copy.splice(index, 0, entry.block);
+        return copy;
+      });
+      requestAnimationFrame(() => {
+        const t = textareaRef.current;
+        if (!t) return;
+        t.focus();
+        t.setSelectionRange(caretNext, caretNext);
+      });
+      return true;
+    }
+    return false;
+  }
+
+  /** Backspace/Delete at or inside a label removes it with its block as one unit. */
+  function deletePasteLabelAtCaret(el: HTMLTextAreaElement, backspace: boolean): boolean {
+    if (el.selectionStart !== el.selectionEnd) return false;
+    const caretAt = el.selectionStart ?? 0;
+    const fresh = getDraft(sessionID);
+    if (fresh.pasteBlocks.length === 0) return false;
+    const match = findBlockPlaceholders(fresh.text, fresh.pasteBlocks).find(({ range }) =>
+      backspace ? caretAt > range.start && caretAt <= range.end : caretAt >= range.start && caretAt < range.end,
+    );
+    if (!match) return false;
+    const block = fresh.pasteBlocks[match.index]!;
+    const removedText = fresh.text.slice(match.range.start, match.range.end);
+    const next = fresh.text.slice(0, match.range.start) + fresh.text.slice(match.range.end);
+    setHistIdx(null);
+    setText(next);
+    setCaret(match.range.start);
+    setPasteBlocks((prev) => prev.filter((b) => b.id !== block.id));
+    pushPasteUndo({
+      kind: "remove",
+      blockId: block.id,
+      block,
+      blockIndex: match.index,
+      start: match.range.start,
+      removedText,
+    });
+    requestAnimationFrame(() => {
+      const t = textareaRef.current;
+      if (!t) return;
+      t.focus();
+      t.setSelectionRange(match.range.start, match.range.start);
+    });
+    return true;
+  }
+
+  /** After a real user edit, drop blocks whose label is gone or unrecognisable
+   *  so the chip and the buffer always agree. Only called from onChange —
+   *  programmatic restores/loads never trigger it. */
+  function reconcilePasteLabelsAfterEdit(nextText: string) {
+    const fresh = getDraft(sessionID);
+    const blocks = fresh.pasteBlocks;
+    if (blocks.length === 0) return;
+    const matches = findBlockPlaceholders(nextText, blocks);
+    if (matches.length === blocks.length) return;
+    const alive = new Set(matches.map((m) => m.index));
+    const dropped = new Set(blocks.filter((_, i) => !alive.has(i)).map((b) => b.id));
+    setPasteBlocks((prev) => prev.filter((b) => !dropped.has(b.id)));
+    pasteUndoRef.current = pasteUndoRef.current.filter((entry) => !dropped.has(entry.blockId));
+  }
+
   /** R8: expand a collapsed `[Pasted ~N lines]` block back into the buffer. */
   function expandPaste(block: PasteBlock) {
-    const next = expandPlaceholder(text, pasteLabel(block.lines), block.text);
+    const fresh = getDraft(sessionID);
+    const reserved = fresh.pasteBlocks.filter((b) => b.id !== block.id).map((b) => pasteLabel(b));
+    const range = findPlaceholder(fresh.text, pasteLabel(block), { reserved });
+    // A chip whose label was deleted entirely still keeps its text: append it
+    // rather than dropping the pasted bytes.
+    const next = range
+      ? fresh.text.slice(0, range.start) + block.text + fresh.text.slice(range.end)
+      : fresh.text + block.text;
     setText(next);
     setCaret(next.length);
     setPasteBlocks((prev) => prev.filter((b) => b.id !== block.id));
+    forgetPasteUndo(block.id);
     requestAnimationFrame(() => refocusComposer());
   }
 
   /** Drop a collapsed block and its placeholder without expanding it. */
   function removePaste(block: PasteBlock) {
-    setText(removePlaceholder(text, pasteLabel(block.lines)));
+    const fresh = getDraft(sessionID);
+    const reserved = fresh.pasteBlocks.filter((b) => b.id !== block.id).map((b) => pasteLabel(b));
+    const range = findPlaceholder(fresh.text, pasteLabel(block), { reserved });
+    setText(range ? fresh.text.slice(0, range.start) + fresh.text.slice(range.end) : fresh.text);
     setPasteBlocks((prev) => prev.filter((b) => b.id !== block.id));
+    forgetPasteUndo(block.id);
   }
+
+  function nextPasteOrdinal(blocks: PasteBlock[]): number {
+    if (blocks.length === 0) return 1;
+    return blocks.reduce((max, block) => Math.max(max, block.ordinal ?? 1), 0) + 1;
+  }
+
+  /**
+   * Collapse a large text block at the caret (shared by direct paste, file
+   * content, drop and the paste-anywhere handoff). Pasting the same text again
+   * while its block is collapsed expands that block instead of adding another.
+   */
+  function insertPasteBlock(
+    pasted: string,
+    opts: {
+      name?: string;
+      force?: boolean;
+      textarea?: HTMLTextAreaElement | null;
+      atEnd?: boolean;
+    } = {},
+  ): boolean {
+    if (!pasted) return false;
+    const el = opts.textarea ?? textareaRef.current;
+    const fresh = getDraft(sessionID);
+    const freshBlocks = fresh.pasteBlocks;
+    const atEnd = opts.atEnd === true;
+    // Sequential file drops/pastes await each read; read the live draft rather
+    // than the render closure so the second block sees the first one's label.
+    const current = atEnd ? fresh.text : el ? el.value : fresh.text;
+    const start = !atEnd && el ? (el.selectionStart ?? current.length) : current.length;
+    const end = !atEnd && el ? (el.selectionEnd ?? start) : current.length;
+    const existing = freshBlocks.find((b) => b.text === pasted);
+    if (existing) {
+      const placeholder = pasteLabel(existing);
+      const reserved = freshBlocks.filter((b) => b.id !== existing.id).map((b) => pasteLabel(b));
+      const range = findPlaceholder(current, placeholder, { reserved });
+      if (range) {
+        const next = current.slice(0, range.start) + existing.text + current.slice(range.end);
+        const caretNext = range.start + existing.text.length;
+        setText(next);
+        setCaret(caretNext);
+        setPasteBlocks((prev) => prev.filter((b) => b.id !== existing.id));
+        forgetPasteUndo(existing.id);
+        requestAnimationFrame(() => {
+          const t = textareaRef.current;
+          if (!t) return;
+          t.focus();
+          t.setSelectionRange(caretNext, caretNext);
+        });
+        return true;
+      }
+    }
+    if (!opts.force && !shouldCollapsePaste(pasted)) return false;
+    const usedLabels = new Set(freshBlocks.map((b) => pasteLabel(b)));
+    let ordinal = nextPasteOrdinal(freshBlocks);
+    let block = makePasteBlock(pasted, {
+      ...(opts.name ? { name: opts.name } : {}),
+      ordinal,
+    });
+    while (usedLabels.has(pasteLabel(block))) {
+      ordinal += 1;
+      block = makePasteBlock(pasted, {
+        ...(opts.name ? { name: opts.name } : {}),
+        ordinal,
+      });
+    }
+    const placeholder = pasteLabel(block);
+    setPasteBlocks((prev) => [...prev, block]);
+    pushPasteUndo({ kind: "insert", blockId: block.id, label: placeholder });
+    const next = current.slice(0, start) + placeholder + current.slice(end);
+    setText(next);
+    const caretNext = start + placeholder.length;
+    setCaret(caretNext);
+    requestAnimationFrame(() => {
+      const t = textareaRef.current;
+      if (!t) return;
+      t.focus();
+      t.setSelectionRange(caretNext, caretNext);
+    });
+    return true;
+  }
+
+  function insertNewlineAtCaret() {
+    const el = textareaRef.current;
+    const current = el ? el.value : text;
+    const start = el ? (el.selectionStart ?? current.length) : current.length;
+    const end = el ? (el.selectionEnd ?? start) : current.length;
+    const next = current.slice(0, start) + "\n" + current.slice(end);
+    const caretNext = start + 1;
+    setText(next);
+    setCaret(caretNext);
+    requestAnimationFrame(() => {
+      const t = textareaRef.current;
+      if (!t) return;
+      t.focus();
+      t.setSelectionRange(caretNext, caretNext);
+    });
+  }
+
+  /**
+   * The one paste executor: direct textarea paste and the paste-anywhere
+   * handoff both route here (see lib/composerPaste.ts).
+   */
+  function applyPaste(payload: ComposerPastePayload): boolean {
+    if (payload.files.length > 0) {
+      void stageFiles(payload.files);
+      return true;
+    }
+    const pasted = payload.text;
+    if (!pasted) return false;
+    const el = textareaRef.current;
+    const current = el ? el.value : text;
+    const start = el ? (el.selectionStart ?? current.length) : current.length;
+    const end = el ? (el.selectionEnd ?? start) : current.length;
+    if (insertPasteBlock(pasted)) return true;
+    const next = current.slice(0, start) + pasted + current.slice(end);
+    const caretNext = start + pasted.length;
+    setText(next);
+    setCaret(caretNext);
+    requestAnimationFrame(() => {
+      const t = textareaRef.current;
+      if (!t) return;
+      t.focus();
+      t.setSelectionRange(caretNext, caretNext);
+    });
+    return true;
+  }
+  applyPasteRef.current = applyPaste;
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    return registerComposerPasteHandler(el, (payload) => applyPasteRef.current?.(payload) ?? false);
+  }, []);
 
   /**
    * Every send kind routes through here so the draft session is materialized
@@ -1027,10 +1632,10 @@ export function Composer({
    * materializing the draft ("draft already materializing" — double-Enter
    * guard; drop silently, same contract as the busy flag).
    */
-  async function resolveSendTarget(): Promise<string | null> {
+  async function resolveSendTarget(draftText: string): Promise<string | null> {
     if (isDraftSession(sessionID)) {
       try {
-        return await prepareDraftSend(text);
+        return await prepareDraftSend(draftText);
       } catch {
         return null; // error is already recorded on the draft for SendErrorStrip
       }
@@ -1039,36 +1644,72 @@ export function Composer({
   }
 
   async function submit(opts?: SendPromptOptions) {
-    const submittedRaw = text;
-    const value = text.trim();
+    if (busy) return;
+    // Sending waits for in-flight uploads so their landed paths are mentioned
+    // in the snapshot below (and carried in the prompt's files list).
+    const waiting = [...activeUploadRuns.entries()]
+      .filter(([id]) => (findUploadSession(id) ?? sessionID) === sessionID)
+      .map(([, p]) => p);
+    if (waiting.length > 0) {
+      setBusy(true);
+      try {
+        await Promise.all(waiting);
+      } finally {
+        setBusy(false);
+      }
+    }
+    // Memory draft state is updated synchronously by upload completion, so
+    // read it fresh after the wait rather than from the render closure.
+    const fresh = getDraft(sessionID);
+    const submittedRaw = fresh.text;
+    const value = submittedRaw.trim();
+    const pickedFiles = fresh.pickedFiles;
+    const attachments = fresh.attachments;
+    const pasteBlocks = fresh.pasteBlocks;
     // Image-only sends (empty text) are allowed — the engine takes {text,
     // files} and a bare attachment prompt is meaningful.
     if ((!value && attachments.length === 0) || busy) return;
     // R8: expand collapsed pastes back to their full text before anything goes
-    // out. Classification above stays on the compact `value`; the wire payload
-    // (and mention offsets) use the expanded text.
-    const outgoing = expandAllPastes(value, pasteBlocks);
-    // Snapshot exactly what this send consumes. Anything staged while the
-    // request is in flight must survive the successful cleanup.
-    const submittedSessionID = sessionID;
-    const sentPickedPaths = pickedFilesRef.current.map((f) => f.path);
-    const sentAttachmentIDs = new Set(attachmentsRef.current.map((a) => a.id));
-    const sentPasteIDs = new Set(pasteBlocksRef.current.map((b) => b.id));
+    // out. Expand the RAW draft (not `value`) so collapsed and directly typed
+    // pastes send identical bytes, including outer whitespace. Classification
+    // uses the trimmed form; the wire payload uses the raw expanded text.
+    const outgoing = expandAllPastes(submittedRaw, pasteBlocks);
+    const outgoingTrimmed = outgoing.trim();
+    const isShellPath = shellMode || outgoingTrimmed.startsWith("!");
     setBusy(true);
     setHistIdx(null);
     let preparedSid: string | null = null;
+    let stagedSend: ReturnType<typeof recordSentDraft> | null = null;
+    let stagedHandedOff = false;
     try {
+      // The skills catalog is lazy; a directly typed `/skill text` must wait
+      // for it (or reuse the already-loaded list) before being classified.
+      let loadedSkills = skills;
+      if (outgoingTrimmed.startsWith("/") && !shellMode) {
+        loadedSkills = skillsCat.hasValue()
+          ? (skillsCat.get() ?? [])
+          : ((await skillsCat.refresh(false)) ?? []);
+      }
       // Classify a leading slash ONCE. A "/" only reaches the engine as a
       // slash command when its first token is an actual command in the loaded
       // catalog — otherwise the whole buffer is a normal message ("/tmp/foo",
       // "/r/some-url", a lone "/"). That keeps "Missing key"/"Command not
       // found" errors scoped to commands the user really invoked instead of
       // erroring on any text that happens to start with a slash.
-      const slashParts = value.startsWith("/") ? value.slice(1).split(" ") : null;
+      const slashParts = outgoingTrimmed.startsWith("/") ? outgoingTrimmed.slice(1).split(" ") : null;
       const slashName = slashParts?.[0] ?? "";
       const slashArgs = slashParts ? slashParts.slice(1).join(" ") : "";
+      const matchedSkill =
+        slashParts !== null && !shellMode
+          ? loadedSkills.find(
+              (s) =>
+                s.name.toLowerCase() === slashName.toLowerCase() ||
+                s.id.toLowerCase() === slashName.toLowerCase(),
+            )
+          : undefined;
+      const isSkillCommand = !!matchedSkill && !commandNames.has(slashName);
       const isEngineCommand =
-        slashParts !== null && (commandNames.size === 0 || commandNames.has(slashName));
+        slashParts !== null && !isSkillCommand && (commandNames.size === 0 || commandNames.has(slashName));
       // Built-in slash actions are pure UI operations — they must run WITHOUT
       // materializing the draft ("/new" on a draft would otherwise create an
       // orphan session before opening the next one).
@@ -1090,11 +1731,29 @@ export function Composer({
           return;
         }
       }
+      // Shell/engine commands clear only the typed buffer on success; prompt
+      // sends consume the full staged snapshot (picked files, attachments,
+      // collapsed pastes) through the draft store.
+      const commandOnly = isShellPath || isEngineCommand;
+      stagedSend = commandOnly
+        ? recordSentText(sessionID, submittedRaw)
+        : recordSentDraft(sessionID, {
+            text: submittedRaw,
+            pasteBlocks,
+            attachments,
+            pickedFiles,
+          });
       // Resolve the target FIRST: a draft must become a real session before
       // any of the send kinds below may run.
-      const sid = await resolveSendTarget();
-      if (!sid) return;
-      if (isDraftSession(sessionID)) preparedSid = sid;
+      const sid = await resolveSendTarget(submittedRaw);
+      if (!sid) {
+        forgetSentDraft(stagedSend);
+        return;
+      }
+      if (isDraftSession(sessionID)) {
+        preparedSid = sid;
+        bindPreparedSentDraft(sid, stagedSend);
+      }
       // Staged edit: commit the revert only when the user actually sends (accident-free).
       const pending = getState().pendingEdit;
       if (pending && pending.sessionID === sid) {
@@ -1107,7 +1766,7 @@ export function Composer({
       // before the prompt goes out. An explicit pick (including one carried off
       // a draft by `materializeDraft`) always wins, and shell sends never
       // consume a model.
-      const isShellSend = shellMode || value.startsWith("!");
+      const isShellSend = isShellPath;
       if (!isShellSend) {
         const st = getState();
         const sessionModel = st.sessionDetails[sid]?.model ?? st.sessions.find((s) => s.id === sid)?.model;
@@ -1124,81 +1783,69 @@ export function Composer({
         stBefore.sessionDetails[sid]?.model ??
         stBefore.sessions.find((s) => s.id === sid)?.model;
       if (shellMode) {
-        await sendShell(outgoing.startsWith("!") ? outgoing.slice(1) : outgoing, sid);
-      } else if (value.startsWith("!")) {
-        await sendShell(outgoing.slice(1), sid);
+        await sendShell(outgoingTrimmed.startsWith("!") ? outgoingTrimmed.slice(1) : outgoingTrimmed, sid);
+        stagedHandedOff = true;
+        confirmSentDraft(stagedSend);
+      } else if (outgoingTrimmed.startsWith("!")) {
+        await sendShell(outgoingTrimmed.slice(1), sid);
+        stagedHandedOff = true;
+        confirmSentDraft(stagedSend);
       } else if (isEngineCommand) {
         await sendCommand(slashName, slashArgs || undefined, sid);
-      } else if (pickedFiles.length > 0 || attachments.length > 0) {
-        // A draft has no server-side location yet — its workspace only lives
-        // in the store, so fall back to it for @file URI resolution.
-        const draftWorkspace = getState().draftWorkspace;
-        const fileBase = sessionLocation ?? draftWorkspace ?? undefined;
-        const files: PromptFile[] = [];
-        for (const picked of pickedFiles) {
-          if (!fileBase) continue;
-          const token = `@${picked.path}`;
-          const idx = outgoing.indexOf(token);
-          files.push({
-            uri: `file://${encodeURI(`${fileBase.replace(/\/+$/, "")}/${picked.path}`)}`,
-            name: picked.path,
-            mention: idx !== -1 ? { start: idx, end: idx + token.length, text: token } : undefined,
-          });
-        }
-        // Pasted/dropped images go out as data: URIs in the same uri-only
-        // files field — the engine resolves data: URLs like the TUI's pastes.
-        for (const att of attachments) {
-          files.push(attachmentPromptFile(att));
-        }
-        if (files.length > 0) {
-          await sendPromptTo(sid, outgoing, { ...opts, files });
-        } else {
-          await sendPromptTo(sid, outgoing, opts);
-        }
-      } else {
-        await sendPromptTo(sid, outgoing, opts);
-      }
-      // Remove only what this prompt sent; anything staged during the flight
-      // (picked files, attachments, collapsed pastes) stays staged.
-      const remainingPicked = [...pickedFilesRef.current];
-      for (const path of sentPickedPaths) {
-        const idx = remainingPicked.findIndex((f) => f.path === path);
-        if (idx !== -1) remainingPicked.splice(idx, 1);
-      }
-      const remainingAttachments = attachmentsRef.current.filter((a) => !sentAttachmentIDs.has(a.id));
-      const remainingPastes = pasteBlocksRef.current.filter((b) => !sentPasteIDs.has(b.id));
-      if (preparedSid) {
-        // The draft key is about to be replaced by the real session id, which
-        // remounts the Composer (App keys panes by session id): carry unsent
-        // staged items through the mount and transfer paste storage before
-        // switching so the new session loads them instead of wiping them.
-        stagedCarryover.set(preparedSid, {
-          pickedFiles: remainingPicked.slice(),
-          attachments: remainingAttachments.slice(),
-          pasteBlocks: remainingPastes.slice(),
+        stagedHandedOff = true;
+        confirmSentDraft(stagedSend);
+      } else if (matchedSkill) {
+        stagedHandedOff = true;
+        await sendPromptTo(sid, slashArgs, {
+          ...opts,
+          skills: [{ id: matchedSkill.id }],
+          stagedSend,
         });
-        savePasteBlocks(preparedSid, remainingPastes);
-        if (submittedSessionID !== preparedSid) clearPasteBlocks(submittedSessionID);
-        const switched = commitPreparedDraft(preparedSid);
-        if (!switched) stagedCarryover.delete(preparedSid);
+        confirmSentDraft(stagedSend);
+      } else {
+        let sendOpts: SendPromptOptions = { ...opts, stagedSend };
+        if (pickedFiles.length > 0 || attachments.length > 0) {
+          // A draft has no server-side location yet — its workspace only lives
+          // in the store, so fall back to it for @file URI resolution.
+          const draftWorkspace = getState().draftWorkspace;
+          const fileBase = sessionLocation ?? draftWorkspace ?? undefined;
+          const files: PromptFile[] = [];
+          for (const picked of pickedFiles) {
+            if (!fileBase && !picked.path.startsWith("/")) continue;
+            const token = `@${picked.path}`;
+            const idx = outgoing.indexOf(token);
+            const fullPath = picked.path.startsWith("/")
+              ? picked.path
+              : `${(fileBase ?? "").replace(/\/+$/, "")}/${picked.path}`;
+            files.push({
+              uri: `file://${encodeURI(fullPath)}`,
+              name: picked.path,
+              mention: idx !== -1 ? { start: idx, end: idx + token.length, text: token } : undefined,
+            });
+          }
+          // Pasted/dropped images go out as data: URIs in the same uri-only
+          // files field — the engine resolves data: URLs like the TUI's pastes.
+          for (const att of attachments) {
+            files.push(attachmentPromptFile(att));
+          }
+          if (files.length > 0) sendOpts = { ...sendOpts, files };
+        }
+        stagedHandedOff = true;
+        await sendPromptTo(sid, outgoing, sendOpts);
+        confirmSentDraft(stagedSend);
+      }
+      pasteUndoRef.current = [];
+      if (preparedSid) {
+        commitPreparedDraft(preparedSid);
         preparedSid = null;
       }
       // lastUsed/recents: only a COMMITTED send counts (a dirty pick switched
       // back never reaches here), and subagents are excluded — the engine owns
       // their model.
       if (!parentID && intendedModel) recordModelUsed(intendedModel);
-      // Never clear text the user typed while the send was in flight.
-      setText((cur) => (cur === submittedRaw ? "" : cur));
-      setPickedFiles(remainingPicked);
-      setAttachments(remainingAttachments);
-      setPasteBlocks(remainingPastes);
     } catch {
-      // Send failed (SendErrorStrip shows the reason) — put the text back so
-      // the user can retry without retyping. Attachments are deliberately
-      // KEPT (cleared only after a successful send) so they're never lost
-      // silently; the strip above the input shows they're still staged.
       if (preparedSid) preparedDraftSendFailed(preparedSid);
-      setText((cur) => (cur === submittedRaw ? value : cur));
+      if (stagedSend && !stagedHandedOff) forgetSentDraft(stagedSend);
     } finally {
       setBusy(false);
       refocusComposer();
@@ -1242,10 +1889,12 @@ export function Composer({
   return (
     <div className="shrink-0 border-t border-[color:var(--border-weak-base)] bg-[var(--background-base)] px-2 pt-2 pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:px-3">
       <div className="mx-auto max-w-3xl">
+        <Target id="composer.btwCard" btw={btw} onAsk={askBtw} onDismiss={dismissBtw} />
         <div className="relative">
           {skillsMenu && (
             <div
               ref={skillsMenuRef}
+              data-oc-composer-skills
               className="absolute bottom-full left-0 z-40 mb-2 max-h-80 w-[min(26rem,calc(100vw-2rem))] overflow-y-auto rounded-lg border border-[color:var(--border-weak-base)] bg-[color:var(--surface-float-base)] p-1 shadow-xl"
             >
               {skills.length === 0 && (
@@ -1255,6 +1904,7 @@ export function Composer({
                 <button
                   key={skill.id}
                   type="button"
+                  data-oc-composer-skill={skill.id}
                   onClick={() => {
                     setSkillsMenu(false);
                     pickSkill(skill);
@@ -1294,11 +1944,8 @@ export function Composer({
               onDrop={(e) => {
                 setDragDepth(0);
                 if (e.dataTransfer.files.length === 0) return;
-                // Dropping engine-supported images stages them; anything else
-                // is reported (never silently swallowed). Plain text files
-                // still belong to the @-mention flow.
                 e.preventDefault();
-                void stageImageFiles(e.dataTransfer.files);
+                void stageFiles(e.dataTransfer.files);
               }}
               className={`rounded-lg border bg-[color:var(--input-base)] p-2 transition-colors focus-within:border-[color:var(--border-selected)] ${
                 dragDepth > 0 || shellMode
@@ -1338,8 +1985,16 @@ export function Composer({
                         title="Click to expand into the composer"
                         className="cursor-pointer font-mono transition-colors hover:text-[color:var(--text-strong)]"
                       >
-                        {pasteLabel(block.lines)}
+                        {pasteLabel(block)}
                       </button>
+                      {pastePreview(block) && (
+                        <span
+                          data-oc-composer-paste-preview
+                          className="max-w-44 truncate text-[10px] text-[color:var(--text-weaker)]"
+                        >
+                          {pastePreview(block)}
+                        </span>
+                      )}
                       <button
                         type="button"
                         onClick={() => removePaste(block)}
@@ -1380,6 +2035,39 @@ export function Composer({
                   </span>
                 </div>
               )}
+              {pickedFiles.length > 0 && (
+                <div
+                  data-oc-composer-picked
+                  className="mb-1.5 flex flex-wrap items-center gap-2 border-b border-[color:var(--border-weak-base)] pb-1.5"
+                >
+                  {pickedFiles.map((picked) => (
+                    <span
+                      key={picked.path}
+                      data-oc-composer-picked-item
+                      className="inline-flex max-w-full items-center gap-1 rounded-md border border-[color:var(--border-weak-base)] bg-[color:var(--surface-inset-base)] px-1.5 py-0.5 text-[11px] text-[color:var(--text-weak)]"
+                    >
+                      <Paperclip className="size-3 shrink-0" />
+                      <span className="min-w-0 truncate font-mono">@{picked.path}</span>
+                      <button
+                        type="button"
+                        title="Remove file"
+                        onClick={() =>
+                          setPickedFiles((prev) => prev.filter((p) => p.path !== picked.path))
+                        }
+                        className="flex cursor-pointer items-center justify-center rounded transition-colors hover:text-[color:var(--text-strong)]"
+                      >
+                        <X className="size-2.5" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              <Target
+                id="composer.uploads"
+                uploads={uploads}
+                onRetry={retryUpload}
+                onRemove={removeUpload}
+              />
               <FilePicker
                 // One autocomplete at a time: anchoring "/" at index 0 lets a
                 // leading slash region and a later @-query coexist in the
@@ -1387,6 +2075,7 @@ export function Composer({
                 open={mentionQuery !== undefined && !mentionDismissed && !isSlash}
                 query={mentionQuery ?? ""}
                 location={sessionLocation}
+                machine={machine}
                 onOpenChange={setMentionDismissed}
                 onPick={handleMentionPick}
               >
@@ -1394,12 +2083,14 @@ export function Composer({
                   <Textarea
                     id={`composer-input-${paneKey}`}
                     data-oc-composer-input
+                    enterKeyHint={softKeyboard ? "enter" : undefined}
                     ref={textareaRef}
                     value={text}
                     placeholder={placeholder}
                     className={`max-h-40 min-h-0 flex-1 resize-none border-0 bg-transparent px-1.5 py-1 text-sm placeholder:text-[color:var(--text-weaker)] focus-visible:ring-0 ${shellMode ? "font-mono" : ""}`}
                     onChange={(e) => {
                       setHistIdx(null);
+                      reconcilePasteLabelsAfterEdit(e.target.value);
                       setText(e.target.value);
                       syncCaret(e.currentTarget);
                     }}
@@ -1407,51 +2098,42 @@ export function Composer({
                     onClick={(e) => syncCaret(e.currentTarget)}
                     onKeyUp={(e) => syncCaret(e.currentTarget)}
                     onPaste={(e) => {
-                      // Image paste (screenshots): stage as attachments.
-                      // Only intercept when an engine-supported image is
-                      // present so normal text/file pastes keep working; a
-                      // lone unsupported file is reported, never silently
-                      // dropped.
-                      const files: File[] = [];
-                      for (const item of Array.from(e.clipboardData?.items ?? [])) {
-                        if (item.kind !== "file") continue;
-                        const file = item.getAsFile();
-                        if (file) files.push(file);
-                      }
-                      if (files.length > 0) {
-                        if (!files.some(isEngineImageFile)) {
-                          // Keep a paste that also carries text (some apps add
-                          // both); only swallow when there's nothing else.
-                          if ((e.clipboardData?.getData("text/plain") ?? "").length > 0) return;
-                          e.preventDefault();
-                          notify({
-                            title: "Unsupported paste",
-                            description: "The engine only accepts PNG, JPEG, GIF and WebP images.",
-                            variant: "destructive",
-                          });
-                          return;
-                        }
-                        e.preventDefault();
-                        void stageImageFiles(files);
-                        return;
-                      }
-                      // R8: collapse a large TEXT paste to `[Pasted ~N lines]`.
-                      const pasted = e.clipboardData?.getData("text/plain") ?? "";
-                      if (!shouldCollapsePaste(pasted)) return;
-                      e.preventDefault();
-                      const el = e.currentTarget;
-                      const current = el.value;
-                      const start = el.selectionStart ?? current.length;
-                      const end = el.selectionEnd ?? start;
-                      const block = makePasteBlock(pasted);
-                      const placeholder = pasteLabel(block.lines);
-                      setPasteBlocks((prev) => [...prev, block]);
-                      setText(current.slice(0, start) + placeholder + current.slice(end));
-                      const caretNext = start + placeholder.length;
-                      setCaret(caretNext);
-                      requestAnimationFrame(() => el.setSelectionRange(caretNext, caretNext));
+                      const payload = readClipboardPayload(e.clipboardData);
+                      if (payload.files.length === 0 && !payload.text) return;
+                      if (applyPasteRef.current?.(payload)) e.preventDefault();
                     }}
                     onKeyDown={(e) => {
+                      // IME composition owns every key (including Enter/Tab
+                      // picks and submit): confirming a candidate must never
+                      // run a menu action or send the half-composed buffer.
+                      if (
+                        e.nativeEvent.isComposing ||
+                        e.nativeEvent.keyCode === 229 ||
+                        e.keyCode === 229
+                      ) {
+                        return;
+                      }
+                      if (softKeyboard && isHardwareKeyEvent(e)) hardwareKeyboardRef.current = true;
+                      if (
+                        (e.ctrlKey || e.metaKey) &&
+                        !e.shiftKey &&
+                        !e.altKey &&
+                        e.key.toLowerCase() === "z" &&
+                        undoPasteChange()
+                      ) {
+                        e.preventDefault();
+                        return;
+                      }
+                      if (
+                        (e.key === "Backspace" || e.key === "Delete") &&
+                        !e.ctrlKey &&
+                        !e.metaKey &&
+                        !e.altKey &&
+                        deletePasteLabelAtCaret(e.currentTarget, e.key === "Backspace")
+                      ) {
+                        e.preventDefault();
+                        return;
+                      }
                       if (isSlash) {
                         // While the slash menu is visible the TUI routes
                         // Enter/Tab/Esc to the autocomplete, never to submit.
@@ -1649,6 +2331,10 @@ export function Composer({
                       }
                       if (e.key === "Enter" && !e.shiftKey) {
                         e.preventDefault();
+                        if (softKeyboard && !hardwareKeyboardRef.current) {
+                          insertNewlineAtCaret();
+                          return;
+                        }
                         void submit();
                       }
                     }}
@@ -1663,13 +2349,12 @@ export function Composer({
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept={ENGINE_IMAGE_ACCEPT}
                     multiple
                     data-oc-composer-attach-input
                     className="hidden"
                     onChange={(e) => {
                       const picked = e.currentTarget.files;
-                      if (picked && picked.length > 0) void stageImageFiles(picked);
+                      if (picked && picked.length > 0) void stageFiles(picked);
                       // Reset so re-picking the same file fires change again.
                       e.currentTarget.value = "";
                     }}
@@ -1679,8 +2364,8 @@ export function Composer({
                     variant="outline"
                     size="icon-sm"
                     data-oc-composer-attach
-                    aria-label="Attach images"
-                    title="Attach images (PNG, JPEG, GIF, WebP)"
+                    aria-label="Attach files"
+                    title="Attach files"
                     onClick={() => fileInputRef.current?.click()}
                   >
                     <Paperclip />
@@ -1827,6 +2512,14 @@ export function Composer({
                 {filteredSlash.map((entry) => (
                   <CommandItem key={entry.key} value={entry.key} onSelect={entry.onSelect}>
                     <span className="font-mono text-[color:var(--text-base)]">{entry.display}</span>
+                    {entry.takesText && (
+                      <span
+                        data-oc-slash-text
+                        className="ml-2 shrink-0 font-mono text-[10px] text-[color:var(--text-weaker)]"
+                      >
+                        [text]
+                      </span>
+                    )}
                     {entry.description && (
                       <span className="ml-auto max-w-[55%] truncate pl-3 text-xs text-[color:var(--text-weaker)]">
                         {entry.description}

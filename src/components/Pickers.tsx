@@ -10,7 +10,6 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { api } from "../api/client";
 import type { AgentInfo, ModelInfo, ModelRef } from "../api/types";
 import {
   isDraftSession,
@@ -23,13 +22,8 @@ import {
 import { machineOfSession, newSessionMachine } from "../lib/machines";
 import { AlertTriangle, RotateCcw, Search, Star, X } from "lucide-react";
 import { formatModelRef } from "../lib/modelLabel";
-import {
-  type CatalogStatus,
-  ensureModels,
-  getCatalogStatus,
-  getModels,
-  subscribeCatalog,
-} from "../lib/modelCatalog";
+import { useCatalog, useCatalogState } from "../lib/catalog";
+import { agentsCatalog, modelsCatalog } from "../lib/catalogs";
 import {
   clearNotice,
   getAvailableRecents,
@@ -266,7 +260,7 @@ function useMenuKeys({
 
 async function defaultAgent(machine?: string | null): Promise<AgentInfo | undefined> {
   try {
-    const agents = await api.agents(machine);
+    const agents = (await agentsCatalog(machine).ensure()) ?? [];
     return agents.find((a) => a.mode === "primary" && !a.hidden) ?? agents[0];
   } catch {
     return undefined;
@@ -293,22 +287,13 @@ function useModelMemoryVersion(): number {
   return version;
 }
 
-/** Shared prefetched model catalog, kept in sync with the module cache. */
+/** Machine that owns this picker's session (draft uses the remembered one). */
 function pickerMachine(sessionID: string): string | null {
   return isDraftSession(sessionID) ? newSessionMachine() : machineOfSession(sessionID);
 }
 
-function useModelCatalog(machine?: string | null): { models: ModelInfo[]; status: CatalogStatus } {
-  const [snap, setSnap] = useState(() => ({ models: getModels(machine), status: getCatalogStatus(machine) }));
-  useEffect(() => {
-    const sync = () => setSnap({ models: getModels(machine), status: getCatalogStatus(machine) });
-    sync();
-    const unsub = subscribeCatalog(sync);
-    void ensureModels(machine);
-    return unsub;
-  }, [machine]);
-  return snap;
-}
+const EMPTY_MODELS: ModelInfo[] = [];
+const EMPTY_AGENTS: AgentInfo[] = [];
 
 const ITEM_CLASSES =
   "flex w-full cursor-pointer items-center justify-between px-3 py-2 text-left transition-colors hover:bg-[color:var(--surface-base-hover)] data-[hl=true]:bg-[color:var(--surface-raised-base-active)]";
@@ -330,8 +315,9 @@ export function ModelPicker({
   const machine = pickerMachine(sessionID);
   const pendingModel = useStore((s) => s.pendingModels[sessionID] ?? null);
   const memVersion = useModelMemoryVersion();
-  const { models, status } = useModelCatalog(machine);
   const [open, setOpen] = useState(false);
+  const modelsCat = useMemo(() => modelsCatalog(machine), [machine]);
+  const { value: models, status } = useCatalogState(modelsCat, EMPTY_MODELS, { active: open });
   const [fallback, setFallback] = useState<ModelRef | null>(null);
   const { anchorRef, menuRef, style: menuStyle } = useAnchoredMenu({
     open,
@@ -497,9 +483,16 @@ export function ModelPicker({
         className={ITEM_CLASSES}
         onClick={() => pickModel(index)}
       >
-        <span className="min-w-0 truncate">
-          <span className="font-mono text-[color:var(--text-strong)]">{m.name}</span>
-          <span className="ml-2 font-mono text-[color:var(--text-weaker)]">{m.providerID}</span>
+        <span className="flex min-w-0 flex-col">
+          <span data-oc-model-name className="truncate font-mono text-[color:var(--text-strong)]">
+            {m.name}
+          </span>
+          <span
+            data-oc-model-provider
+            className="truncate text-[11px] text-[color:var(--text-weaker)]"
+          >
+            {m.providerID}
+          </span>
         </span>
         <span className="flex shrink-0 items-center gap-1.5">
           {isPinned && (
@@ -652,7 +645,7 @@ export function ModelPicker({
                   <button
                     type="button"
                     className="font-medium text-[color:var(--surface-brand-base)] underline underline-offset-2"
-                    onClick={() => void ensureModels()}
+                    onClick={() => void modelsCatalog(machine).refresh(true)}
                   >
                     Retry
                   </button>
@@ -718,7 +711,7 @@ export function VariantPicker({
   const machine = pickerMachine(sessionID);
   const pendingModel = useStore((s) => s.pendingModels[sessionID] ?? null);
   const [open, setOpen] = useState(false);
-  const { models } = useModelCatalog(machine);
+  const models = useCatalog(modelsCatalog(machine), EMPTY_MODELS, { eager: true });
   const { anchorRef, menuRef, style: menuStyle } = useAnchoredMenu({
     open,
     onClose: () => setOpen(false),
@@ -845,7 +838,7 @@ export function AgentPicker({
   const machine = pickerMachine(sessionID);
   const pendingAgent = useStore((s) => s.pendingAgent);
   const [open, setOpen] = useState(false);
-  const [agents, setAgents] = useState<AgentInfo[]>([]);
+  const agents = useCatalog(agentsCatalog(machine), EMPTY_AGENTS, { active: open });
   const [fallback, setFallback] = useState<string | null>(null);
   const { anchorRef, menuRef, style: menuStyle } = useAnchoredMenu({
     open,
@@ -870,10 +863,6 @@ export function AgentPicker({
   const listId = "menu-agents";
 
   const current: string | undefined = pendingAgent ?? detail?.agent ?? session?.agent ?? fallback ?? undefined;
-
-  useEffect(() => {
-    if (open && agents.length === 0) void api.agents(machine).then(setAgents);
-  }, [open, agents.length, machine]);
 
   useEffect(() => {
     if (!session?.agent && fallback === null) {
