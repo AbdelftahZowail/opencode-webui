@@ -39,6 +39,25 @@ function agentInfo() {
   return info;
 }
 
+// Silent until at least one machine is paired: registering machine tools on a
+// standalone install only adds noise to the model's tool list. The state file
+// is written by the proxy before the engine activates plugins. If the file is
+// not there yet, keep the tools available rather than hiding them on a read
+// error.
+function hasPairedMachines() {
+  var base = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
+  var file = path.join(base, "opencode-webui", "machines.json");
+  try {
+    var parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!parsed || typeof parsed !== "object") return true;
+    var peers = parsed.peers;
+    if (!peers || typeof peers !== "object") return false;
+    return Object.keys(peers).length > 0;
+  } catch (err) {
+    return true;
+  }
+}
+
 async function call(method, route, body, signal) {
   var info = agentInfo();
   var res = await fetch(info.url + route, {
@@ -64,6 +83,7 @@ function outputOf(data) {
 
 async function setup(api) {
   if (!api || !api.tool || typeof api.tool.transform !== "function") return undefined;
+  if (!hasPairedMachines()) return undefined;
   await api.tool.transform(function (tools) {
     tools.add({
       name: "machines_list",

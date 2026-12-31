@@ -12,7 +12,7 @@ users don't pay for `bunx` on every start and the webui comes up with OpenCode.
   (hardlinks — no disk, no network) and the wrapper + `launch.json` point at the
   mirror; that is what keeps `bunx opencode-webui` and the lifecycle plugin
   working across reboots.
-- **Managed engine plugins (three)**: first-run setup writes ALL three built-in
+- **Managed engine plugins (four)**: first-run setup writes ALL four built-in
   engine plugins, each in its own marker-gated directory under
   `<config>/opencode/plugins/`, which the engine auto-discovers globally:
   - `opencode-webui/` — the lifecycle plugin (`server/lifecyclePlugin.ts`,
@@ -29,17 +29,33 @@ users don't pay for `bunx` on every start and the webui comes up with OpenCode.
     (`~~~html` / `~~~svg` / `~~~pdf` / `~~~image`; `backtick` fences stay code) —
     the renderer is core (which also accepts the `live-*` aliases), the hint is
     what makes it used.
+  - `opencode-webui-machines/` — the machine tools plugin
+    (`server/machineEnginePlugin.ts`): `machines_list`, `session_move` and
+    `machine_get_files` over the move agent bridge. It is always installed
+    (pairing can happen after the engine starts, so a conditional install could
+    not take effect without an engine restart) but stays silent — registers no
+    tools — while `<state>/opencode-webui/machines.json` has no paired peers.
+    If the state file is absent/unreadable it keeps the tools available rather
+    than hiding them on a read error.
   This is the documented exception to "the webui never installs engine plugins"
   (see `engine-payload-convention.md` §2).
 - **Handoff**: each boot writes `launch.json` in the state dir (argv + port +
   version) — the stable thing the plugin and `restart` read; plus `webui.pid`
   so `stop`/`restart`/`update` can find the server (verified pid before signal).
-- **One gate, user-owned**: `uninstall` removes the wrapper + ALL THREE managed
-  plugin dirs + handoff and writes a declined marker so the next boot won't resurrect
-  it; `opencode-webui setup` re-enables. `WEBUI_NO_SETUP=1` skips a run,
-  `WEBUI_NO_PLUGIN=1` installs the command but none of the three plugins,
-  `WEBUI_SETUP=1`
-  forces a dev checkout. Sandbox never installs.
+- **One gate, user-owned**: `uninstall` removes the wrapper + ALL FOUR managed
+  plugin dirs + handoff + the stale pidfile and writes a declined marker so the
+  next boot won't resurrect it; `opencode-webui setup` re-enables.
+  `WEBUI_NO_SETUP=1` skips a run, `WEBUI_NO_PLUGIN=1` installs the command but
+  none of the four plugins, `WEBUI_SETUP=1` forces a dev checkout. Sandbox never
+  installs.
+- **Compiled binary**: the same setup runs with the executable as the launch
+  command. The binary embeds `dist/`, the agent skills **and** the shipped
+  `webui-extensions/` folders (materialized into a private temp directory on
+  first lookup), so the frontend, the extension manifest, and the shipped
+  extensions' proxy strata (`ask-user`, `status`, `report`) work with no app
+  directory beside the executable. Setup, pairing, remote sessions, a session
+  move, the machines engine plugin and uninstall are verified by running the
+  binary in an isolated HOME/XDG tree.
 - **Foreign files are never clobbered**: the wrapper and each plugin dir are only
   overwritten when they carry our marker.
 - **Update**: `opencode-webui update` runs `bun x opencode-webui@latest
