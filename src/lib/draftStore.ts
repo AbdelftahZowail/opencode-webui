@@ -342,8 +342,7 @@ function removeSentText(current: string, sent: string, edited: boolean): string 
   return current;
 }
 
-function cleanupText(current: string, record: SentDraftRecord, remainingPastes: PasteBlock[]): string {
-  void remainingPastes;
+function cleanupText(current: string, record: SentDraftRecord): string {
   if (!current) return "";
   const baseRevision = textRevisions.get(record.sessionID) ?? 0;
   const edited = record.textRevision !== undefined && baseRevision !== record.textRevision;
@@ -379,7 +378,7 @@ export function confirmSentDraft(record: SentDraftRecord | null | undefined): vo
   const sentAttachmentIDs = new Set(record.attachmentIDs);
   const remainingPastes = base.pasteBlocks.filter((b) => !sentPasteIDs.has(b.id));
   const next: StagedDraft = {
-    text: cleanupText(base.text, record, remainingPastes),
+    text: cleanupText(base.text, record),
     pasteBlocks: remainingPastes,
     pickedFiles: removePickedFiles(base.pickedFiles, record.pickedPaths),
     attachments: base.attachments.filter((a) => !sentAttachmentIDs.has(a.id)),

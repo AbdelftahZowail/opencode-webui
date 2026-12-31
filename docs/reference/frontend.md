@@ -71,8 +71,13 @@ about the shipped frontend and its streaming model.
   above the input shows name, size, progress, error + Retry, remove (which
   also `DELETE`s the stored file) and the landed path; sending waits for
   running uploads and uploads stay staged until removed.
-- **Composer drafts** (`src/lib/drafts.ts`): unsent input is silently saved
-  per session (localStorage) and restored when the session returns. Shared
+- **Composer drafts** (`src/lib/draftStore.ts`, persisted keys in
+  `src/lib/drafts.ts`/`paste.ts`): unsent text, paste blocks, picked files,
+  uploads and attachments live per session in memory, with localStorage only
+  a copy. Send cleanup is owned by the draft store (in-flight edits and
+  retypes survive; storage failures never lose typed text), shell/engine
+  command success clears the typed buffer while failure keeps it, and closing
+  or deleting a session releases its in-memory attachments. Shared
   catalogs (`src/lib/catalog.ts`: commands, skills, agents, models, MCP
   resources, references) are stale-while-revalidate: cached rows render at
   once, and a stale entry refetches when its menu opens (at most every 5 s), on
