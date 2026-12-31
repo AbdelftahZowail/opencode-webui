@@ -3,8 +3,8 @@
  *
  *   POST   /api/webui/uploads?name=<file>&session=<id>   raw request body
  *          -> 200 { path, name, size }
- *   DELETE /api/webui/uploads?path=<absolute stored path>
- *          -> 200 { ok: true }
+ *   DELETE /api/webui/uploads?path=<absolute stored path>&session=<id>
+ *          -> 200 { ok: true }   (the path must live in that session's dir)
  *
  * Files live under <webui state>/uploads/<session or "new">/, outside every
  * repository, and are kept until explicitly deleted. Auth is the same cookie
@@ -174,12 +174,23 @@ async function postUpload(req: Request, url: URL): Promise<Response> {
 function deleteUpload(url: URL): Response {
   const raw = url.searchParams.get("path") ?? "";
   if (!raw) return Response.json({ error: "path is required" }, { status: 400 });
-  const root = uploadsRoot();
+  const rawSession = (url.searchParams.get("session") ?? "").trim();
+  if (!rawSession) return Response.json({ error: "session is required" }, { status: 400 });
+  const session = safeSession(rawSession);
   let rootReal: string;
   try {
-    rootReal = realpathSync(root);
+    rootReal = realpathSync(uploadsRoot());
   } catch {
     return Response.json({ error: "upload not found" }, { status: 404 });
+  }
+  let sessionDir: string;
+  try {
+    sessionDir = realpathSync(join(rootReal, session));
+  } catch {
+    return Response.json({ error: "upload not found" }, { status: 404 });
+  }
+  if (!sessionDir.startsWith(rootReal + sep)) {
+    return Response.json({ error: "session directory is outside the uploads directory" }, { status: 403 });
   }
   const candidate = resolve(raw);
   let targetReal: string;
@@ -190,6 +201,9 @@ function deleteUpload(url: URL): Response {
   }
   if (!targetReal.startsWith(rootReal + sep)) {
     return Response.json({ error: "path is outside the uploads directory" }, { status: 403 });
+  }
+  if (!targetReal.startsWith(sessionDir + sep)) {
+    return Response.json({ error: "upload does not belong to this session" }, { status: 403 });
   }
   try {
     if (!statSync(targetReal).isFile()) {

@@ -74,6 +74,15 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/** Session that owns each landed upload path, so DELETE can name it. */
+const uploadSessions = new Map<string, string>();
+
+function ownerSession(sessionID: string | undefined): string {
+  const trimmed = (sessionID ?? "").trim();
+  if (!trimmed || trimmed === "__draft__") return "new";
+  return trimmed;
+}
+
 export function startUpload(
   file: File,
   sessionID: string | undefined,
@@ -94,6 +103,7 @@ export function startUpload(
         try {
           const data = JSON.parse(xhr.responseText) as UploadResult;
           if (!data || typeof data.path !== "string") throw new Error("invalid upload response");
+          uploadSessions.set(data.path, ownerSession(sessionID));
           onProgress?.(file.size, file.size);
           resolve(data);
         } catch (err) {
@@ -128,11 +138,17 @@ export function startUpload(
   };
 }
 
-export async function deleteUpload(path: string): Promise<void> {
-  const res = await fetch(`/api/webui/uploads?path=${encodeURIComponent(path)}`, {
+export async function deleteUpload(path: string, sessionID?: string): Promise<void> {
+  const session = sessionID ?? uploadSessions.get(path);
+  if (!session) throw new Error("upload session is unknown");
+  const params = new URLSearchParams({ path, session });
+  const res = await fetch(`/api/webui/uploads?${params.toString()}`, {
     method: "DELETE",
   });
-  if (res.ok || res.status === 404) return;
+  if (res.ok || res.status === 404) {
+    uploadSessions.delete(path);
+    return;
+  }
   let message = `${res.status} ${res.statusText}`;
   try {
     const body = (await res.json()) as { error?: string; message?: string };
