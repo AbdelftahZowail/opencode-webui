@@ -5,7 +5,7 @@
  *
  * Filter during development: COMPOSER_CHECK=task1 bun scripts/uitest/composer-check.ts
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Reporter, expect, sleep, start, waitFor, type TestkitHandle } from "../testkit/harness";
 
@@ -23,7 +23,7 @@ let h: TestkitHandle | null = null;
 let browser: any = null;
 
 const GATE_INIT = `(() => {
-  window.__gate = { posts: [], gets: [], delayCommandGet: 0, btwDelay: 0, failBtw: false, passthroughPrompt: false };
+  window.__gate = { posts: [], gets: [], delayCommandGet: 0, btwDelay: 0, failBtw: false, passthroughPrompt: false, promptDelayMs: 0 };
   const orig = window.fetch;
   window.fetch = async function(input, init) {
     const url = typeof input === "string" ? input : (input && input.url) || String(input);
@@ -47,6 +47,9 @@ const GATE_INIT = `(() => {
       return new Response(JSON.stringify({ data: { text: "**BTW_ANSWER_42**" } }), { status: 200, headers: { "content-type": "application/json" } });
     }
     if (method === "POST" && /\\/api\\/session\\/[^/]+\\/prompt$/.test(url)) {
+      if (window.__gate.promptDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, window.__gate.promptDelayMs));
+      }
       if (window.__gate.passthroughPrompt) return orig.call(this, input, init);
       let parsed = {};
       try { parsed = JSON.parse(String((init && init.body) || "{}")); } catch {}
@@ -79,6 +82,8 @@ try {
   h = await start({
     mockModel: { turns: [[{ text: "OK", chunkSize: 4, chunkDelayMs: 2 }]] } as never,
     artifactsDir: EVIDENCE,
+    // Lowered upload cap for the edge-case check (instead of a real 300 MB file).
+    env: { WEBUI_UPLOAD_MAX_BYTES: String(32 * 1024) },
   });
   if (!h.browser.available || !h.browser.chromium) throw new Error(h.browser.reason ?? "no browser");
   await h.ui.start();
@@ -749,6 +754,226 @@ try {
       expect(!afterRemove.value.includes(delayedPath), "removed path dropped from mention text").toBe(true);
     });
     await ctx.close();
+  }
+
+  // ---- Task 8 upload edge cases ----
+  if (want("task8edge")) {
+    const sid = await newSession("task8edge");
+    const uploadDir = join(h.paths.state, "opencode-webui", "uploads", sid);
+    const uploadsRoot = join(h.paths.state, "opencode-webui", "uploads");
+    const ctxEdge = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+    await ctxEdge.addInitScript(GATE_INIT);
+    const page = await openPage(ctxEdge, `/session/${sid}`);
+    const fileInput = page.locator('input[type="file"]');
+    const chipState = async () =>
+      (await page.evaluate(`(() => Array.from(document.querySelectorAll("[data-oc-composer-upload]")).map((el) => ({
+        name: el.querySelector("[data-oc-upload-name]")?.textContent || "",
+        status: el.getAttribute("data-status") || "",
+        path: el.querySelector("[data-oc-upload-path]")?.textContent || "",
+        error: el.querySelector("[data-oc-upload-error]")?.textContent || "",
+      })))()`)) as Array<{ name: string; status: string; path: string; error: string }>;
+    const waitDone = async (n: number) =>
+      waitFor(async () => {
+        const chips = await chipState();
+        return chips.filter((c) => c.status === "done").length >= n;
+      }, { timeoutMs: 10000, intervalMs: 50, label: `upload chips done=${n}` });
+    // Same filename uploaded twice gets collision-safe distinct names.
+    await fileInput.setInputFiles({
+      name: "same.bin",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.from([1, 2, 3]),
+    });
+    await waitDone(1);
+    await fileInput.setInputFiles({
+      name: "same.bin",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.from([9, 9]),
+    });
+    await waitDone(2);
+    const dupChips = await chipState();
+    const dupPaths = dupChips.filter((c) => c.name === "same.bin").map((c) => c.path).sort();
+    const dupA = dupPaths[0] ? new Uint8Array(await Bun.file(dupPaths[0]).bytes().catch(() => new ArrayBuffer(0))) : new Uint8Array();
+    const dupB = dupPaths[1] ? new Uint8Array(await Bun.file(dupPaths[1]).bytes().catch(() => new ArrayBuffer(0))) : new Uint8Array();
+    const dupBytesOk =
+      dupPaths.length === 2 &&
+      dupA.length === 2 && dupA[0] === 9 && dupA[1] === 9 &&
+      dupB.length === 3 && dupB[0] === 1 && dupB[1] === 2 && dupB[2] === 3;
+    // Spaces, Arabic, emoji, zero-byte files.
+    await fileInput.setInputFiles([
+      { name: "my file.bin", mimeType: "application/octet-stream", buffer: Buffer.from("SPACE") },
+      { name: "ملف.bin", mimeType: "application/octet-stream", buffer: Buffer.from("ARABIC") },
+      { name: "📄.bin", mimeType: "application/octet-stream", buffer: Buffer.from("EMOJI") },
+      { name: "zero.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(0) },
+    ]);
+    await waitDone(6);
+    const specialChips = await chipState();
+    const findChip = (name: string) => specialChips.find((c) => c.name === name);
+    const spacePath = findChip("my file.bin")?.path ?? "";
+    const arabicPath = findChip("ملف.bin")?.path ?? "";
+    const emojiPath = findChip("📄.bin")?.path ?? "";
+    const zeroPath = findChip("zero.bin")?.path ?? "";
+    const specialOk =
+      spacePath === join(uploadDir, "my file.bin") &&
+      arabicPath === join(uploadDir, "ملف.bin") &&
+      emojiPath === join(uploadDir, "📄.bin") &&
+      zeroPath === join(uploadDir, "zero.bin") &&
+      (await Bun.file(spacePath).text().catch(() => "")) === "SPACE" &&
+      (await Bun.file(arabicPath).text().catch(() => "")) === "ARABIC" &&
+      (await Bun.file(emojiPath).text().catch(() => "")) === "EMOJI" &&
+      (await Bun.file(zeroPath).exists().catch(() => false)) &&
+      (await Bun.file(zeroPath).size === 0);
+    // Traversal-shaped filename stays inside the session upload directory.
+    const trav = (await page.evaluate(`(async () => {
+      const res = await fetch("/api/webui/uploads?name=" + encodeURIComponent("../evil-r2.bin") + "&session=" + encodeURIComponent(${JSON.stringify(sid)}), {
+        method: "POST",
+        body: new Blob(["EVIL"]),
+      });
+      return { status: res.status, body: await res.json() };
+    })()`)) as { status: number; body: { path?: string } };
+    const travPath = trav.body.path ?? "";
+    const travOk =
+      trav.status === 200 &&
+      travPath === join(uploadDir, "evil-r2.bin") &&
+      (await Bun.file(travPath).text().catch(() => "")) === "EVIL" &&
+      !existsSync(join(uploadsRoot, "evil-r2.bin"));
+    // Lowered cap returns a clear 413 error and leaves no file.
+    await fileInput.setInputFiles({
+      name: "big.bin",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.alloc(64 * 1024, 7),
+    });
+    await waitFor(async () => (await chipState()).some((c) => c.status === "error"), {
+      timeoutMs: 10000,
+      intervalMs: 50,
+      label: "upload over cap errored",
+    });
+    const bigChip = (await chipState()).find((c) => c.name === "big.bin");
+    const bigOk =
+      !!bigChip &&
+      /too large/i.test(bigChip.error) &&
+      /32 KB/.test(bigChip.error) &&
+      !existsSync(join(uploadDir, "big.bin"));
+    // Remove the error chip before continuing.
+    await page.locator('[data-oc-composer-upload][data-status="error"] [data-oc-upload-remove]').click();
+    await waitFor(async () => (await chipState()).every((c) => c.status !== "error"), {
+      timeoutMs: 4000,
+      intervalMs: 50,
+      label: "error chip removed",
+    });
+    // Aborted/interrupted streaming upload leaves no partial file behind.
+    const interrupted = (await page.evaluate(`(async () => {
+      let sent = false;
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(1024).fill(3));
+          sent = true;
+          setTimeout(() => {
+            try { controller.error(new Error("client interrupted")); } catch {}
+          }, 60);
+        },
+      });
+      try {
+        const res = await fetch("/api/webui/uploads?name=" + encodeURIComponent("partial.bin") + "&session=" + encodeURIComponent(${JSON.stringify(sid)}), {
+          method: "POST",
+          body: stream,
+          duplex: "half",
+        });
+        return { resolved: true, status: res.status, ok: res.ok };
+      } catch (err) {
+        return { resolved: false, error: String(err) };
+      }
+    })()`)) as { resolved?: boolean; status?: number; ok?: boolean; error?: string };
+    await sleep(500);
+    const leftovers = existsSync(uploadDir)
+      ? readdirSync(uploadDir).filter((n) => n.includes("partial"))
+      : [];
+    const interruptedOk = leftovers.length === 0 && (interrupted.resolved === false || interrupted.ok === false);
+    await page.screenshot({ path: join(EVIDENCE, "task8edge-uploads.png") }).catch(() => {});
+    await rep.check("task8edge: duplicate/spaced/Arabic/emoji/traversal/zero-byte/413/interrupted uploads are safe", async () => {
+      expect(dupPaths, `dup paths=${JSON.stringify(dupPaths)}`).toEqual([
+        join(uploadDir, "same-1.bin"),
+        join(uploadDir, "same.bin"),
+      ]);
+      expect(dupBytesOk, "both duplicate uploads have their own bytes").toBe(true);
+      expect(!!(spacePath && arabicPath && emojiPath && zeroPath), "special-name chips show landed paths").toBe(true);
+      expect(specialOk, `special files on disk=${JSON.stringify({ spacePath, arabicPath, emojiPath, zeroPath })}`).toBe(true);
+      expect(travOk, `traversal sanitized=${JSON.stringify(trav)}`).toBe(true);
+      expect(bigOk, `over-cap error=${JSON.stringify(bigChip)}`).toBe(true);
+      expect(interruptedOk, `interrupted upload leftovers=${JSON.stringify(leftovers)} result=${JSON.stringify(interrupted)}`).toBe(true);
+    });
+
+    // Upload while the first message of a new chat is being sent (upload
+    // outlives the draft -> real-session switch), then keep the file after
+    // sending and delete only on explicit remove.
+    const ctxDraft = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+    await ctxDraft.addInitScript(GATE_INIT);
+    await ctxDraft.route(/\/api\/webui\/uploads/, async (route: any) => {
+      if (route.request().method() !== "POST") return route.continue();
+      await sleep(1500);
+      return route.continue();
+    });
+    const pd = await ctxDraft.newPage();
+    await pd.goto(`${h.ui.appUrl}/new-session`, { waitUntil: "domcontentloaded", timeout: 30000 });
+    await pd.waitForSelector("[data-oc-composer-input]", { timeout: 20000 });
+    await pd.evaluate(`(() => { window.__opencodeUI.store.newSession(); return true; })()`);
+    await sleep(250);
+    await pd.evaluate(`(() => { Object.assign(window.__gate, { promptDelayMs: 600, posts: [] }); return true; })()`);
+    await pd.fill("[data-oc-composer-input]", "DRAFT_FIRST_MESSAGE");
+    await pd.locator("[data-oc-composer-input]").press("Enter");
+    await waitFor(async () => Boolean(await pd.evaluate(`window.__gate.posts.some((p) => p.url.endsWith("/prompt"))`)), {
+      timeoutMs: 8000,
+      intervalMs: 25,
+      label: "draft prompt in flight",
+    });
+    await pd.locator('input[type="file"]').setInputFiles({
+      name: "draftupload.bin",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.from("DRAFT_UPLOAD"),
+    });
+    const draftSid = await waitFor(async () => {
+      const cur = (await pd.evaluate(`window.__opencodeUI.advanced.store.getState().currentSessionID`)) as string;
+      return cur && !cur.startsWith("__") ? cur : false;
+    }, { timeoutMs: 10000, intervalMs: 50, label: "draft committed to real session" });
+    const uploadedChip = await waitFor(async () => {
+      const info = (await pd.evaluate(`(() => {
+        const chip = document.querySelector("[data-oc-composer-upload]");
+        return { status: chip?.getAttribute("data-status") || "", path: chip?.querySelector("[data-oc-upload-path]")?.textContent || "" };
+      })()`)) as { status: string; path: string };
+      return info.status === "done" && info.path ? info : false;
+    }, { timeoutMs: 8000, intervalMs: 50, label: "draft upload landed after commit" });
+    const uploadPath = uploadedChip.path;
+    const mentionAfterCommit = (await pd.inputValue("[data-oc-composer-input]")) as string;
+    const draftUploadDisk = join(uploadsRoot, "new", "draftupload.bin");
+    const draftUploadOk =
+      uploadPath === draftUploadDisk &&
+      mentionAfterCommit.includes(`@${uploadPath}`) &&
+      (await Bun.file(uploadPath).text().catch(() => "")) === "DRAFT_UPLOAD";
+    // Send a prompt that mentions the file: file must stay on disk and chip stays.
+    await pd.evaluate(`(() => { Object.assign(window.__gate, { promptDelayMs: 0, posts: [] }); return true; })()`);
+    await pd.fill("[data-oc-composer-input]", `KEEP_ME @${uploadPath}`);
+    await pd.locator("[data-oc-composer-input]").press("Enter");
+    await waitFor(async () => (await pd.inputValue("[data-oc-composer-input]")) === "", {
+      timeoutMs: 8000,
+      intervalMs: 40,
+      label: "sent mention cleared",
+    });
+    await sleep(250);
+    const afterSendExists = (await Bun.file(uploadPath).exists()) && (await pd.locator("[data-oc-composer-upload]").count()) === 1;
+    await pd.locator("[data-oc-composer-upload] [data-oc-upload-remove]").click();
+    await waitFor(async () => !(await Bun.file(uploadPath).exists()), {
+      timeoutMs: 5000,
+      intervalMs: 50,
+      label: "explicit remove deleted sent upload file",
+    });
+    const afterRemoveGone = (await pd.locator("[data-oc-composer-upload]").count()) === 0;
+    await rep.check("task8edge: upload during first draft send lands in committed session, stays after send, deletes only on remove", async () => {
+      expect(draftSid && !draftSid.startsWith("__"), `committed sid=${draftSid}`).toBe(true);
+      expect(draftUploadOk, `uploadPath=${uploadPath} mention=${JSON.stringify(mentionAfterCommit)}`).toBe(true);
+      expect(afterSendExists, "file and chip kept after a send mentioning it").toBe(true);
+      expect(afterRemoveGone, "chip removed and file deleted after explicit remove").toBe(true);
+    });
+    await ctxDraft.close();
+    await ctxEdge.close();
   }
 
   // ---- Task 9: model picker shows provider below the model name ----
