@@ -31,6 +31,7 @@ import { Marker, MarkerContent } from "./ui/marker";
 import { getPrefs, subscribePrefs } from "../prefs";
 import {
   Target,
+  TargetErrorBoundary,
   autoRegister,
   getContributions,
   getHooks,
@@ -87,7 +88,10 @@ function FastTarget({ id, ...props }: { id: string; [key: string]: unknown }) {
   if (chain.wraps.length === 0 && chain.replaces.length === 0) {
     const core = chain.core;
     if (!core) return null;
-    return core(props);
+    // Keep per-leaf crash isolation: a throwing core render must null only
+    // this leaf, not escape to the app boundary. No registry subscription
+    // here (the row already subscribes) keeps the fast path cheap.
+    return <TargetErrorBoundary id={id}>{core(props)}</TargetErrorBoundary>;
   }
   return <Target id={id} {...props} />;
 }
