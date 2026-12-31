@@ -32,8 +32,7 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { globalUserExtensionsDir, projectUserExtensionsDir, warnOnce } from "../userExtensions";
+import { globalUserExtensionsDir, projectUserExtensionsDir, shippedExtensionsDir, warnOnce } from "../userExtensions";
 import { engine } from "./engine";
 import { kvFor } from "./kv";
 import type { ExtEngineEvent, ExtServerContext, ServerExtensionModule } from "./types";
@@ -53,8 +52,7 @@ const loaded = new Map<string, LoadedExt>();
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 
 function shippedDir(): string | null {
-  const root = fileURLToPath(new URL("../../", import.meta.url));
-  const dir = join(root, "webui-extensions");
+  const dir = shippedExtensionsDir();
   return existsSync(dir) ? dir : null;
 }
 

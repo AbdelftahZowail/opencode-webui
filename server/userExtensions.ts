@@ -28,6 +28,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { embeddedShippedExtensionsDir } from "./shippedExtensions";
 
 export type UIEntry = {
   id: string;
@@ -79,6 +80,8 @@ export function projectUserExtensionsDir(): string | null {
  * this module's location (not cwd — the proxy may be launched from any
  * project directory; only the PROJECT source is cwd-relative). */
 export function shippedExtensionsDir(): string {
+  const embedded = embeddedShippedExtensionsDir();
+  if (embedded) return embedded;
   try {
     return join(dirname(fileURLToPath(import.meta.url)), "..", "webui-extensions");
   } catch {
