@@ -32,6 +32,8 @@ import { modelsCatalog } from "../lib/catalogs";
 import { useCatalog } from "../lib/catalog";
 import type { AssistantMessage, MessageInfo, ModelInfo, ModelRef } from "../api/types";
 
+const EMPTY_MODELS: ModelInfo[] = [];
+
 /** Resolve a model's context window from the shared (prefetched) catalog. */
 function contextLimitFor(
   ref: ModelRef | undefined,
@@ -59,7 +61,7 @@ export function ComposerUsageBar({
   fallbackCost?: number;
 }) {
   const modelsCat = useMemo(() => modelsCatalog(machine), [machine]);
-  const models = useCatalog(modelsCat, []);
+  const models = useCatalog(modelsCat, EMPTY_MODELS);
   const assistant = useMemo(
     () => (messages ?? []).filter((m): m is AssistantMessage => m.type === "assistant"),
     [messages],

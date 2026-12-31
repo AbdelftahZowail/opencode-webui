@@ -245,25 +245,32 @@ export function useCatalogState<T>(
   fallback: T,
   opts: UseCatalogOptions = {},
 ): { value: T; status: CatalogStatus } {
-  const [snap, setSnap] = useState(() => ({
-    value: catalog.get() ?? fallback,
+  const [snap, setSnap] = useState<{ value: T | undefined; status: CatalogStatus }>(() => ({
+    value: catalog.get(),
     status: catalog.status(),
   }));
   useEffect(() => {
-    const sync = () => setSnap({ value: catalog.get() ?? fallback, status: catalog.status() });
+    const sync = () =>
+      setSnap((prev) => {
+        const value = catalog.get();
+        const status = catalog.status();
+        // Same cached value and status: keep the existing snapshot so a
+        // subscriber tick never triggers a render (or a render loop).
+        return prev.value === value && prev.status === status ? prev : { value, status };
+      });
     sync();
     const off = catalog.subscribe(sync);
     if (opts.eager) void catalog.refresh(false);
     return () => {
       off();
     };
-    // catalog identity is stable per key; fallback callers pass a constant.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [catalog, fallback, opts.eager]);
+  }, [catalog, opts.eager]);
   useEffect(() => {
     if (opts.active) void catalog.refresh(false);
   }, [catalog, opts.active]);
-  return snap;
+  // The fallback is applied at render time: its identity never re-runs the
+  // effect or resets the snapshot.
+  return { value: snap.value ?? fallback, status: snap.status };
 }
 
 export function useCatalog<T>(
