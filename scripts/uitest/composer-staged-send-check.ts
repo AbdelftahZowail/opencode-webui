@@ -318,7 +318,7 @@ try {
       expect(after.atts.includes("fail_new.png"), `in-flight attachment kept=${JSON.stringify(after.atts)}`).toBe(true);
       expect(after.pastes.some((p) => p.includes("~30 lines")), `sent paste kept=${JSON.stringify(after.pastes)}`).toBe(true);
       expect(after.pastes.some((p) => p.includes("~12 lines")), `in-flight paste kept=${JSON.stringify(after.pastes)}`).toBe(true);
-      expect(after.text ?? "", "text with staged paste placeholders kept").toContain("[Pasted ~12 lines]");
+      expect(after.text ?? "", "text with staged paste placeholders kept").toContain("[Pasted #2 ~12 lines]");
       expect((after.pasteStore[sid] ?? []).length, "both paste blocks still persisted").toBe(2);
     });
   }

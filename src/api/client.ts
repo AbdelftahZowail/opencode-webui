@@ -1077,10 +1077,13 @@ const apiRaw = {
     }),
 
   // messaging
-  messages: (sessionID: string, limit = 100, type?: MessageTypeFilter) => {
+  messages: (sessionID: string, limit = 100, type?: MessageTypeFilter, signal?: AbortSignal) => {
     const params = new URLSearchParams({ limit: String(limit), order: "desc" });
     if (type) params.set("type", type);
-    return request<MessagesResponse>(`/api/session/${sessionID}/message?${params.toString()}`);
+    return request<MessagesResponse>(
+      `/api/session/${sessionID}/message?${params.toString()}`,
+      signal ? { signal } : undefined,
+    );
   },
   messagesWithCursor: (sessionID: string, limit = 100, cursor?: string | null, type?: MessageTypeFilter) => {
     const params = new URLSearchParams({ limit: String(limit) });
@@ -1706,6 +1709,12 @@ const apiRaw = {
   pairCode: () => request<{ code: string; expires_in: number }>("/api/pair", { method: "POST" }),
 
   // misc
+  /**
+   * `POST /api/session/{id}/generate` — transient one-shot answer from the
+   * session's context without mutating session history (`/btw`).
+   */
+  sessionGenerate: (sessionID: string, prompt: string) =>
+    post<GenerateResponse>(`/api/session/${encodeURIComponent(sessionID)}/generate`, { prompt }),
   /**
    * Stateless one-shot generation. The route moved `/api/generate` →
    * `POST /api/experimental/generate`; fall back to the legacy path on

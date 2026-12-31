@@ -24,6 +24,8 @@ about the shipped frontend and its streaming model.
   leave an agent blocked. Mid-task questions arrive as `form.created`
   events with `metadata.kind === "question"`; reply/reject route through
   the form endpoints (multi-select answers as arrays, singles as strings).
+  Question options render their description as visible muted text under the
+  label; when any option has one, options become stacked full-width rows.
 - Forms arrive via the global listing (`/api/form` on the current engine;
   `/api/form/request` is the legacy path, tried on 404) and are answered with
   `POST /api/session/{id}/form/{formID}/reply`.
@@ -39,16 +41,49 @@ about the shipped frontend and its streaming model.
   sessions are created WITH that model (`POST /session`); legacy unpinned
   sessions get pinned on first send (`ensureSessionModel`). A committed send
   records the model as last-used/recents, and the pickers expose the pin footer
-  + a Recent section (`Pickers.tsx`, `src/lib/modelMemory.ts`). The pickers read
-  the authoritative `GET /api/session/{id}` from the `sessionDetails` slice.
+  + a Recent section (`Pickers.tsx`, `src/lib/modelMemory.ts`); each model row
+  shows the model name with the provider small and muted underneath. The
+  pickers read the authoritative `GET /api/session/{id}` from the
+  `sessionDetails` slice.
 - **Esc** interrupts the active run site-wide in TWO steps
   (`requestInterrupt`): first press arms (yellow hint, self-reverts after
   2.5s), second press aborts. Esc yields to the focused composer and to
   open overlays.
-- **Composer drafts** (`src/lib/drafts.ts`): unsent input is silently saved
-  per session (localStorage) and restored when the session returns. The
-  skill catalog (`/api/skill`) loads lazily once, on first slash-menu or
-  skills-picker need, not at composer mount.
+- **Phone keyboard**: on a coarse-pointer device without a fine pointer, Enter
+  inserts a newline (`enterkeyhint="enter"`) and the Send button submits; an
+  attached physical keyboard (real `event.code`) restores Enter-to-send, and
+  Ctrl/Cmd+Enter always sends/queues. Slash and `@` menus keep Enter for row
+  selection.
+- **Long pastes and sent messages**: pasted text at/over 8 lines or 800
+  characters collapses to a `[Pasted ~N lines]` placeholder (unique `#N`
+  suffix for subsequent blocks, chip preview of the first lines); pasting the
+  same text again expands the existing block. Slash arguments and prompt
+  payloads always expand every block. Long user messages in the transcript
+  render collapsed with a preview and Show more/Show less, with the full text
+  kept in the DOM and copy payload.
+- **Composer uploads**: paste, drop and the paperclip accept any file. Engine
+  images stay inline attachments; text files up to 50 KB become collapsed
+  paste blocks named after the file; everything else uploads to
+  `<webui state>/uploads/<session or "new">/` through the cookie-authenticated
+  `POST /api/webui/uploads` (default 200 MB cap, `WEBUI_UPLOAD_MAX_BYTES`;
+  0600 files, collision-safe sanitised names) and is mentioned by absolute
+  path automatically with the same file/mention payload as `@file`. The chip
+  above the input shows name, size, progress, error + Retry, remove (which
+  also `DELETE`s the stored file) and the landed path; sending waits for
+  running uploads and uploads stay staged until removed.
+- **Composer drafts** (`src/lib/draftStore.ts`, persisted keys in
+  `src/lib/drafts.ts`/`paste.ts`): unsent text, paste blocks, picked files,
+  uploads and attachments live per session in memory, with localStorage only
+  a copy. Send cleanup is owned by the draft store (in-flight edits and
+  retypes survive; storage failures never lose typed text), shell/engine
+  command success clears the typed buffer while failure keeps it, and closing
+  or deleting a session releases its in-memory attachments. Shared
+  catalogs (`src/lib/catalog.ts`: commands, skills, agents, models, MCP
+  resources, references) are stale-while-revalidate: cached rows render at
+  once, and a stale entry refetches when its menu opens (at most every 5 s), on
+  window focus, or on the engine's catalog/config change events. The large
+  skill catalog stays lazy until the slash menu or skills picker first needs
+  it.
 - **Split view** (`panes` in the store): the routed main surface plus up to
   3 pinned sessions, each a fully interactive Conversation+Composer.
   Exactly ONE pane is focused and owns the global single-session machinery;
