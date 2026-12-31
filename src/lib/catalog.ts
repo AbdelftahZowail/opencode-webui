@@ -10,8 +10,10 @@
  * Focus and engine events are wired ONCE per catalog entry (shared by every
  * subscriber), coalesce a burst of events into one refresh, and obey the same
  * 5 s throttle as menu-open refreshes — an idle page asks for each list at
- * most once inside the window. Explicit user actions may still pass
- * `refresh(true)` to skip the throttle.
+ * most once inside the window. Engine events are never dropped: an event
+ * inside the window runs one refresh when the window ends, and one arriving
+ * while a load is in flight runs one more refresh after it. Explicit user
+ * actions may still pass `refresh(true)` to skip the throttle.
  */
 import { useEffect, useState } from "react";
 import { subscribeEvents } from "./eventBus";
@@ -51,6 +53,7 @@ interface Entry<T> {
   attached: boolean;
   onFocus: (() => void) | null;
   scheduled: ReturnType<typeof setTimeout> | null;
+  pendingEvent: boolean;
   load: () => Promise<T>;
 }
 
@@ -63,11 +66,21 @@ function emit<T>(entry: Entry<T>) {
   for (const fn of [...entry.listeners]) fn();
 }
 
+function clearScheduled<T>(entry: Entry<T>) {
+  if (entry.scheduled === null) return;
+  clearTimeout(entry.scheduled);
+  entry.scheduled = null;
+}
+
 function refreshEntry<T>(entry: Entry<T>, force = false): Promise<T | undefined> {
   if (!force && entry.has && Date.now() - entry.lastFetch < MIN_REFRESH_MS) {
     return Promise.resolve(entry.value);
   }
   if (entry.inflight) return entry.inflight;
+  // This fresh request covers any earlier event; one arriving after this
+  // point sets pendingEvent again and queues a follow-up refresh.
+  clearScheduled(entry);
+  entry.pendingEvent = false;
   entry.state = "loading";
   emit(entry);
   entry.inflight = entry.load()
@@ -88,18 +101,44 @@ function refreshEntry<T>(entry: Entry<T>, force = false): Promise<T | undefined>
     })
     .finally(() => {
       entry.inflight = null;
+      if (entry.pendingEvent) schedulePendingEvent(entry);
     });
   return entry.inflight;
 }
 
-function scheduleEventRefresh<T>(entry: Entry<T>) {
-  if (entry.scheduled !== null) clearTimeout(entry.scheduled);
+function schedulePendingEvent<T>(entry: Entry<T>) {
+  clearScheduled(entry);
+  if (!entry.pendingEvent) return;
+  if (!entry.attached) return;
+  // Lazy catalogs with no cached rows and no load in flight stay idle until
+  // something asks for them.
+  if (!entry.has && !entry.inflight) {
+    entry.pendingEvent = false;
+    return;
+  }
+  // A load in flight will schedule the follow-up once it settles.
+  if (entry.inflight) return;
+  const now = Date.now();
+  const delay = Math.max(EVENT_SETTLE_MS, entry.lastFetch + MIN_REFRESH_MS - now);
   entry.scheduled = setTimeout(() => {
     entry.scheduled = null;
-    // Lazy catalogs with no cached rows stay idle until something asks.
-    if (!entry.has) return;
+    if (!entry.pendingEvent || !entry.attached) return;
+    if (!entry.has && !entry.inflight) {
+      entry.pendingEvent = false;
+      return;
+    }
+    if (entry.inflight) return;
+    if (entry.has && Date.now() - entry.lastFetch < MIN_REFRESH_MS) {
+      schedulePendingEvent(entry);
+      return;
+    }
     void refreshEntry(entry, false);
-  }, EVENT_SETTLE_MS);
+  }, Math.max(0, delay));
+}
+
+function scheduleEventRefresh<T>(entry: Entry<T>) {
+  entry.pendingEvent = true;
+  schedulePendingEvent(entry);
 }
 
 function attach<T>(entry: Entry<T>) {
@@ -113,6 +152,8 @@ function attach<T>(entry: Entry<T>) {
     window.addEventListener("focus", onFocus);
   }
   for (const ev of entry.events) subscribeEntryEvent(entry, ev);
+  // Re-attaching after an event whose timer was cancelled while detached.
+  if (entry.pendingEvent) schedulePendingEvent(entry);
 }
 
 function subscribeEntryEvent<T>(entry: Entry<T>, ev: string) {
@@ -130,10 +171,8 @@ function detach<T>(entry: Entry<T>) {
   entry.onFocus = null;
   for (const off of entry.eventOffs.values()) off();
   entry.eventOffs.clear();
-  if (entry.scheduled !== null) {
-    clearTimeout(entry.scheduled);
-    entry.scheduled = null;
-  }
+  // Cancel the timer but keep pendingEvent so a re-attach refreshes it.
+  clearScheduled(entry);
 }
 
 export function catalogFor<T>(
@@ -156,6 +195,7 @@ export function catalogFor<T>(
       attached: false,
       onFocus: null,
       scheduled: null,
+      pendingEvent: false,
       load,
     };
     entries.set(key, entry as Entry<unknown>);

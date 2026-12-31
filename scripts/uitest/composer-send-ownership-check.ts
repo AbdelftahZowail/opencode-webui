@@ -376,7 +376,7 @@ try {
       return true;
     })()`);
     await waitFor(async () => Number(await page.evaluate(`window.__gate.commandGets`)) > beforeCmdGets, {
-      timeoutMs: 5000,
+      timeoutMs: 8000,
       intervalMs: 50,
       label: "command catalog refetched with gate command",
     });
