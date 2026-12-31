@@ -36,12 +36,18 @@ const SNIPPET_CONTEXT = 40;
 
 type IndexedMessage = { id: string; text: string; lower: string };
 type IndexedEntry = {
+  sessionID: string;
+  machine: string;
   messages: IndexedMessage[];
   combinedLower: string;
   updated: number;
   truncated: boolean;
   full: boolean;
 };
+
+function searchKey(session: SessionInfo): string {
+  return `${session.machine ?? ""}\u0000${session.id}`;
+}
 
 const index = new Map<string, IndexedEntry>();
 
@@ -101,6 +107,8 @@ function buildSnippet(text: string, qLower: string, qLen: number): { snippet: st
 
 async function indexSession(session: SessionInfo, opts: { full?: boolean } = {}): Promise<void> {
   const id = session.id;
+  const key = searchKey(session);
+  const machine = session.machine ?? null;
   const fullRequested = opts.full === true;
   const maxPages = fullRequested ? Number.POSITIVE_INFINITY : MAX_MESSAGE_PAGES;
   const all: MessageInfo[] = [];
@@ -110,8 +118,8 @@ async function indexSession(session: SessionInfo, opts: { full?: boolean } = {})
     let pages = 0;
     for (;;) {
       const res = cursor
-        ? await api.messagesWithCursor(id, MESSAGES_PER_PAGE, cursor)
-        : await api.messages(id, MESSAGES_PER_PAGE);
+        ? await api.messagesWithCursor(id, MESSAGES_PER_PAGE, cursor, undefined, machine)
+        : await api.messages(id, MESSAGES_PER_PAGE, undefined, machine);
       all.push(...res.data);
       cursor = res.cursor?.next ?? null;
       pages++;
@@ -127,7 +135,9 @@ async function indexSession(session: SessionInfo, opts: { full?: boolean } = {})
     // it is not retried until the session updates. A later-page failure keeps
     // the pages already read.
     if (all.length === 0) {
-      index.set(id, {
+      index.set(key, {
+        sessionID: session.id,
+        machine: session.machine ?? "",
         messages: [],
         combinedLower: "",
         updated: session.time.updated,
@@ -144,7 +154,9 @@ async function indexSession(session: SessionInfo, opts: { full?: boolean } = {})
     })
     .filter((x): x is IndexedMessage => !!x);
   const combinedLower = msgs.map((m) => m.lower).join("\n");
-  index.set(id, {
+  index.set(key, {
+    sessionID: session.id,
+    machine: session.machine ?? "",
     messages: msgs,
     combinedLower,
     updated: session.time.updated,
@@ -157,7 +169,8 @@ function scan(qLower: string, allowed?: Set<string>): ContentHits {
   const hits = new Map<string, MessageHit[]>() as ContentHits;
   const truncated = new Set<string>();
   const qLen = qLower.length;
-  for (const [id, entry] of index) {
+  for (const [, entry] of index) {
+    const id = entry.sessionID;
     if (allowed && !allowed.has(id)) continue;
     if (entry.truncated) truncated.add(id);
     if (!entry.combinedLower.includes(qLower)) continue;
@@ -200,11 +213,11 @@ export function searchContent(
     return Promise.resolve(empty);
   }
 
-  const sessionMap = new Map(sessions.map((s) => [s.id, s]));
+  const sessionByKey = new Map(sessions.map((s) => [searchKey(s), s]));
   // Invalidate cached transcripts whose session changed since they were read.
-  for (const [id, entry] of [...index.entries()]) {
-    const session = sessionMap.get(id);
-    if (session && entry.updated !== session.time.updated) index.delete(id);
+  for (const [key, entry] of [...index.entries()]) {
+    const session = sessionByKey.get(key);
+    if (session && entry.updated !== session.time.updated) index.delete(key);
   }
 
   const scopeID = opts.sessionID ?? null;
@@ -215,7 +228,7 @@ export function searchContent(
   const allowed = scopeID ? new Set([scopeID]) : undefined;
 
   const targets = eligible.filter((s) => {
-    const entry = index.get(s.id);
+    const entry = index.get(searchKey(s));
     if (!entry) return true;
     if (entry.updated !== s.time.updated) return true;
     return full && !entry.full;

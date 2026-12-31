@@ -29,6 +29,11 @@ import type {
 } from "./types";
 import type { SessionStatsInfo } from "../lib/stats";
 import { fireHooks } from "../extensions/hooks";
+import {
+  machineOfSession,
+  machineUrl,
+  resolveRequestMachine,
+} from "../lib/machines";
 
 export type ForkBoundary =
   | { type: "before"; messageID: string }
@@ -54,6 +59,17 @@ export type VcsMode = "working" | "branch" | "committed";
 export interface VcsLocation {
   directory?: string | null;
   workspace?: string | null;
+  /** Explicit target machine for this call (absent = resolve by session/focus). */
+  machine?: string | null;
+}
+
+export interface RequestTarget {
+  /** Explicit target machine; null forces the local proxy. */
+  machine?: string | null;
+}
+
+function targetOf(obj: { machine?: string | null } | undefined): RequestTarget | undefined {
+  return obj && obj.machine !== undefined ? { machine: obj.machine } : undefined;
 }
 
 export interface VcsFileStatus {
@@ -156,9 +172,13 @@ function vcsQuery(
  * an unresolvable location (a non-project directory, an unreachable engine)
  * yields `undefined`, and the caller reports that no project could be resolved.
  */
-async function projectIDFor(query: string): Promise<string | undefined> {
+async function projectIDFor(query: string, machine?: string | null): Promise<string | undefined> {
   try {
-    const loc = await request<LocationInfo>(`/api/location?${query}`);
+    const loc = await request<LocationInfo>(
+      `/api/location?${query}`,
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    );
     return loc.project?.id;
   } catch {
     return undefined;
@@ -191,28 +211,55 @@ function statusOf(err: unknown): number | undefined {
   return m ? Number(m[1]) : undefined;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, init);
+/**
+ * The ONE fetch entry point for client calls. Resolves the target machine
+ * (explicit option → session id in path/body → focused session/draft) and
+ * prefixes `/api/webui/m/<id>` when it is remote; webui-local routes and
+ * unpaired deployments keep the exact same request path as before.
+ */
+export async function apiFetch(
+  path: string,
+  init?: RequestInit,
+  target?: RequestTarget,
+): Promise<Response> {
+  const machine = resolveRequestMachine(path, init, target?.machine);
+  return fetch(machineUrl(path, machine), init);
+}
+
+async function request<T>(
+  path: string,
+  init?: RequestInit,
+  target?: RequestTarget,
+): Promise<T> {
+  const res = await apiFetch(path, init, target);
   // Attach the status so a caller can branch on route/body drift.
   if (!res.ok) throw Object.assign(new Error(await responseError(res)), { status: res.status });
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }
 
-function post<T>(path: string, body: unknown): Promise<T> {
-  return request<T>(path, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: body == null ? undefined : JSON.stringify(body),
-  });
+function post<T>(path: string, body: unknown, target?: RequestTarget): Promise<T> {
+  return request<T>(
+    path,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: body == null ? undefined : JSON.stringify(body),
+    },
+    target,
+  );
 }
 
-function patch<T>(path: string, body: unknown): Promise<T> {
-  return request<T>(path, {
-    method: "PATCH",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
+function patch<T>(path: string, body: unknown, target?: RequestTarget): Promise<T> {
+  return request<T>(
+    path,
+    {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    target,
+  );
 }
 
 /**
@@ -260,12 +307,13 @@ async function mcpRequest(
           body: JSON.stringify(body),
         }
       : { method };
+  const target = targetOf(location);
   try {
-    return await request<unknown>(`/api/experimental/mcp/${name}${suffix}?${q}`, init);
+    return await request<unknown>(`/api/experimental/mcp/${name}${suffix}?${q}`, init, target);
   } catch (err) {
     const status = statusOf(err);
     if (status !== 404 && status !== 405) throw err;
-    return request<unknown>(`/api/mcp/${name}${suffix}?${q}`, init);
+    return request<unknown>(`/api/mcp/${name}${suffix}?${q}`, init, target);
   }
 }
 
@@ -733,7 +781,11 @@ const apiRaw = {
     // /api/webui/status only proves the proxy resolved an engine endpoint;
     // verify the engine actually answers through it before calling it healthy.
     try {
-      await request<{ data: Record<string, unknown> }>("/api/session/active");
+      await request<{ data: Record<string, unknown> }>(
+        "/api/session/active",
+        undefined,
+        { machine: null },
+      );
       return status;
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -743,11 +795,11 @@ const apiRaw = {
   // serve/security settings — GET, save (with a danger-confirm path), restart
   webuiSettings: () => request<WebuiSettings>("/api/webui/settings"),
   webuiSettingsUpdate: async (patch: WebuiConfigPatch, confirm = false): Promise<WebuiUpdateResult> => {
-    const res = await fetch("/api/webui/settings", {
+    const res = await apiFetch("/api/webui/settings", {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ ...patch, confirm }),
-    });
+    }, { machine: null });
     const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (res.status === 409 && body.needConfirm === true) {
       return { ok: false, needConfirm: true, exposure: body.exposure as WebuiExposure };
@@ -800,6 +852,8 @@ const apiRaw = {
       data: Array<{ id: string; created: number; type: string; data: unknown; streamOffset?: number }>;
     }>(
       `/api/webui/replay?sessionID=${encodeURIComponent(sessionID)}${since ? `&since=${encodeURIComponent(since)}` : ""}`,
+      undefined,
+      { machine: machineOfSession(sessionID) },
     ),
 
   /** Shared session read markers (sessionID -> last-read engine ms). */
@@ -811,7 +865,7 @@ const apiRaw = {
       body: JSON.stringify({ markers }),
     }),
 
-  listSessions: (opts: { limit?: number; cursor?: string | null; search?: string } = {}) => {
+  listSessions: (opts: { limit?: number; cursor?: string | null; search?: string; machine?: string | null } = {}) => {
     const params = new URLSearchParams();
     params.set("limit", String(opts.limit ?? 50));
     if (opts.cursor) {
@@ -820,10 +874,18 @@ const apiRaw = {
       params.set("order", "desc");
       if (opts.search) params.set("search", opts.search);
     }
-    return request<SessionsResponse>(`/api/session?${params.toString()}`);
+    return request<SessionsResponse>(
+      `/api/session?${params.toString()}`,
+      undefined,
+      opts.machine !== undefined ? { machine: opts.machine } : undefined,
+    );
   },
-  activeSessions: () =>
-    request<{ data: Record<string, { type: "running" }> }>("/api/session/active"),
+  activeSessions: (machine?: string | null) =>
+    request<{ data: Record<string, { type: "running" }> }>(
+      "/api/session/active",
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    ),
   /**
    * `POST /api/experimental/session/{sessionID}/wait` — engine-native
    * long-poll that resolves when the session's agent loop goes idle. Returns
@@ -837,10 +899,10 @@ const apiRaw = {
    */
   sessionWait: (sessionID: string, signal?: AbortSignal): Promise<number> => {
     const id = encodeURIComponent(sessionID);
-    return fetch(`/api/experimental/session/${id}/wait`, { method: "POST", signal }).then(
+    return apiFetch(`/api/experimental/session/${id}/wait`, { method: "POST", signal }).then(
       (r) =>
         r.status === 404
-          ? fetch(`/api/session/${id}/wait`, { method: "POST", signal }).then(
+          ? apiFetch(`/api/session/${id}/wait`, { method: "POST", signal }).then(
               (r2) => r2.status,
               () => -1,
             )
@@ -858,7 +920,7 @@ const apiRaw = {
    */
   sessionLogHead: async (sessionID: string): Promise<number | null> => {
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/experimental/session/${encodeURIComponent(sessionID)}/log?follow=false`,
       );
       if (!res.ok) return null;
@@ -877,19 +939,26 @@ const apiRaw = {
       return null;
     }
   },
-  createSession: (body: {
-    title?: string | null;
-    agent?: string | null;
-    model?: ModelRef | null;
-    location?: { directory: string } | null;
-    /** Session-scoped permission rules, evaluated after the agent's. */
-    permissions?: PermissionRuleset | null;
-  }) =>
-    request<{ data: SessionInfo }>("/api/session", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    }),
+  createSession: (
+    body: {
+      title?: string | null;
+      agent?: string | null;
+      model?: ModelRef | null;
+      location?: { directory: string } | null;
+      /** Session-scoped permission rules, evaluated after the agent's. */
+      permissions?: PermissionRuleset | null;
+    },
+    target?: RequestTarget,
+  ) =>
+    request<{ data: SessionInfo }>(
+      "/api/session",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      target,
+    ),
   getSession: (sessionID: string) =>
     request<{ data: SessionInfo }>(`/api/session/${sessionID}`),
   /**
@@ -939,7 +1008,7 @@ const apiRaw = {
   exportSession: async (sessionID: string, sanitize = false) => {
     const id = encodeURIComponent(sessionID);
     const query = `?sanitize=${sanitize}`;
-    const res = await fetch(`/api/experimental/session/${id}/export${query}`);
+    const res = await apiFetch(`/api/experimental/session/${id}/export${query}`);
     if (res.ok) return (await res.json()) as { data: SessionExportData };
     if (res.status !== 404) throw new Error(await responseError(res));
     return request<{ data: SessionExportData }>(`/api/session/${id}/export${query}`);
@@ -1077,19 +1146,33 @@ const apiRaw = {
     }),
 
   // messaging
-  messages: (sessionID: string, limit = 100, type?: MessageTypeFilter) => {
+  messages: (sessionID: string, limit = 100, type?: MessageTypeFilter, machine?: string | null) => {
     const params = new URLSearchParams({ limit: String(limit), order: "desc" });
     if (type) params.set("type", type);
-    return request<MessagesResponse>(`/api/session/${sessionID}/message?${params.toString()}`);
+    return request<MessagesResponse>(
+      `/api/session/${sessionID}/message?${params.toString()}`,
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    );
   },
-  messagesWithCursor: (sessionID: string, limit = 100, cursor?: string | null, type?: MessageTypeFilter) => {
+  messagesWithCursor: (
+    sessionID: string,
+    limit = 100,
+    cursor?: string | null,
+    type?: MessageTypeFilter,
+    machine?: string | null,
+  ) => {
     const params = new URLSearchParams({ limit: String(limit) });
     if (cursor) params.set("cursor", cursor);
     else params.set("order", "desc");
     // The filter must be re-sent on every page or the cursor walks a
     // different result set than the one it was created against.
     if (type) params.set("type", type);
-    return request<MessagesResponse>(`/api/session/${sessionID}/message?${params.toString()}`);
+    return request<MessagesResponse>(
+      `/api/session/${sessionID}/message?${params.toString()}`,
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    );
   },
   /**
    * Send a prompt. `delivery` only matters while the session is busy: omit it
@@ -1153,8 +1236,12 @@ const apiRaw = {
   },
 
   // permissions
-  pendingPermissions: () =>
-    request<{ location: unknown; data: PermissionRequest[] }>("/api/permission/request"),
+  pendingPermissions: (machine?: string | null) =>
+    request<{ location: unknown; data: PermissionRequest[] }>(
+      "/api/permission/request",
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    ),
   /**
    * One session's pending permissions. This is the AUTHORITATIVE removal
    * evidence for a request the global listing stopped returning — see
@@ -1200,9 +1287,11 @@ const apiRaw = {
    * The project's saved ("always allow") rules — what an `always` reply with a
    * `save` list persists. NOT location-scoped: the route takes `projectID`.
    */
-  permissionSavedList: (projectID?: string) =>
+  permissionSavedList: (projectID?: string, machine?: string | null) =>
     request<{ data: PermissionSavedInfo[] }>(
       `/api/permission/saved?${vcsQuery(undefined, { projectID })}`,
+      undefined,
+      machine !== undefined ? { machine } : undefined,
     ),
   /** Remove one saved permission. Returns 204. */
   permissionSavedDelete: (id: string) =>
@@ -1214,13 +1303,14 @@ const apiRaw = {
    * engine and the listing lives at `/api/form`. Try the current route and fall
    * back, so one stale route name cannot silently blank the question panels.
    */
-  pendingForms: async () => {
+  pendingForms: async (machine?: string | null) => {
+    const target = machine !== undefined ? { machine } : undefined;
     try {
-      return await request<{ location: unknown; data: FormInfo[] }>("/api/form");
+      return await request<{ location: unknown; data: FormInfo[] }>("/api/form", undefined, target);
     } catch (err) {
       const status = statusOf(err);
       if (status !== 404 && status !== 405) throw err;
-      return request<{ location: unknown; data: FormInfo[] }>("/api/form/request");
+      return request<{ location: unknown; data: FormInfo[] }>("/api/form/request", undefined, target);
     }
   },
   /** Per-session form listing — fresher than the global one (which can omit
@@ -1303,16 +1393,19 @@ const apiRaw = {
   inboxPrompt: (sessionID: string, text: string) => apiRaw.prompt(sessionID, text, "queue"),
 
   // filesystem & location
-  location: () => request<LocationInfo>("/api/location"),
-  locationInfo: () => request<LocationInfo>("/api/location"),
+  location: (machine?: string | null) =>
+    request<LocationInfo>("/api/location", undefined, machine !== undefined ? { machine } : undefined),
+  locationInfo: (machine?: string | null) =>
+    request<LocationInfo>("/api/location", undefined, machine !== undefined ? { machine } : undefined),
   /**
    * The project for the engine's ambient location. `GET /api/project/current`
    * was removed upstream; `/api/location` now carries the resolved `project`
    * inline. Read it from there (current first) and fall back to the legacy
    * route only when the location has no project (older engines).
    */
-  projectCurrent: async (): Promise<ProjectInfo> => {
-    const loc = await request<LocationInfo>("/api/location");
+  projectCurrent: async (machine?: string | null): Promise<ProjectInfo> => {
+    const target = machine !== undefined ? { machine } : undefined;
+    const loc = await request<LocationInfo>("/api/location", undefined, target);
     if (loc.project) {
       return {
         id: loc.project.id,
@@ -1320,9 +1413,10 @@ const apiRaw = {
         directory: loc.project.directory,
       };
     }
-    return request<ProjectInfo>("/api/project/current");
+    return request<ProjectInfo>("/api/project/current", undefined, target);
   },
-  projectList: () => request<ProjectInfo[]>("/api/project"),
+  projectList: (machine?: string | null) =>
+    request<ProjectInfo[]>("/api/project", undefined, machine !== undefined ? { machine } : undefined),
   /**
    * `PATCH /api/project/{id}` — update display metadata and workspace
    * commands. `canonical` (added upstream) moves the project's canonical
@@ -1346,29 +1440,39 @@ const apiRaw = {
   // NOTE the response shapes: `Worktree.List` is a BARE array and
   // `Worktree.Info` a BARE object (unlike most routes, not wrapped in `{ data }`).
   worktreeList: async (location?: VcsLocation) => {
-    const projectID = await projectIDFor(vcsQuery(location));
+    const projectID = await projectIDFor(vcsQuery(location), location?.machine);
     if (!projectID) throw new Error("No project for this location — cannot list worktrees");
     return request<WorktreeDirectory[]>(
       `/api/worktree?projectID=${encodeURIComponent(projectID)}`,
+      undefined,
+      targetOf(location),
     );
   },
   worktreeCreate: async (body: WorktreeCreateInput, location?: VcsLocation) => {
-    const projectID = await projectIDFor(vcsQuery(location));
+    const projectID = await projectIDFor(vcsQuery(location), location?.machine);
     if (!projectID) throw new Error("No project for this location — cannot create a worktree");
-    return request<WorktreeInfo>("/api/worktree", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ ...body, projectID }),
-    });
+    return request<WorktreeInfo>(
+      "/api/worktree",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...body, projectID }),
+      },
+      targetOf(location),
+    );
   },
   worktreeRemove: async (body: WorktreeRemoveInput, location?: VcsLocation) => {
-    const projectID = await projectIDFor(vcsQuery(location));
+    const projectID = await projectIDFor(vcsQuery(location), location?.machine);
     if (!projectID) throw new Error("No project for this location — cannot remove a worktree");
-    return request<unknown>("/api/worktree", {
-      method: "DELETE",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ ...body, projectID }),
-    });
+    return request<unknown>(
+      "/api/worktree",
+      {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...body, projectID }),
+      },
+      targetOf(location),
+    );
   },
   /**
    * Rediscover worktrees and reconcile the shared project inventory (204).
@@ -1381,40 +1485,65 @@ const apiRaw = {
    */
   worktreeRefresh: async (location?: VcsLocation) => {
     const query = vcsQuery(location);
-    const loc = await request<LocationInfo>(`/api/location?${query}`);
+    const target = targetOf(location);
+    const loc = await request<LocationInfo>(`/api/location?${query}`, undefined, target);
     const projectID = loc.project?.id;
     if (!projectID) throw new Error("No project for this location — cannot refresh worktrees");
     try {
-      return await request<unknown>(`/api/worktree/refresh?${query}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ projectID }),
-      });
+      return await request<unknown>(
+        `/api/worktree/refresh?${query}`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ projectID }),
+        },
+        target,
+      );
     } catch (err) {
       const status = statusOf(err);
       if (status !== 400 && status !== 422) throw err;
-      return request<unknown>(`/api/worktree/refresh?${query}`, { method: "POST" });
+      return request<unknown>(`/api/worktree/refresh?${query}`, { method: "POST" }, target);
     }
   },
-  fsFind: (query: string, opts?: { location?: string; type?: "file" | "directory"; limit?: number }) => {
+  fsFind: (
+    query: string,
+    opts?: {
+      location?: string;
+      type?: "file" | "directory";
+      limit?: number;
+      machine?: string | null;
+    },
+  ) => {
     const params = new URLSearchParams({ query });
     if (opts?.location) params.set("location[directory]", opts.location);
     if (opts?.type) params.set("type", opts.type);
     if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
-    return request<FsFindResponse>(`/api/fs/find?${params.toString()}`);
+    return request<FsFindResponse>(
+      `/api/fs/find?${params.toString()}`,
+      undefined,
+      opts && opts.machine !== undefined ? { machine: opts.machine } : undefined,
+    );
   },
-  fsList: (opts?: { location?: string; path?: string }) => {
+  fsList: (opts?: { location?: string; path?: string; machine?: string | null }) => {
     const params = new URLSearchParams();
     if (opts?.location) params.set("location[directory]", opts.location);
     if (opts?.path) params.set("path", opts.path);
-    return request<FsListResponse>(`/api/fs/list?${params.toString()}`);
+    return request<FsListResponse>(
+      `/api/fs/list?${params.toString()}`,
+      undefined,
+      opts && opts.machine !== undefined ? { machine: opts.machine } : undefined,
+    );
   },
-  fsRead: async (path: string, location?: string) => {
+  fsRead: async (path: string, location?: string, machine?: string | null) => {
     const encoded = path.split("/").map(encodeURIComponent).join("/");
     const params = new URLSearchParams();
     if (location) params.set("location[directory]", location);
     const qs = params.toString();
-    const res = await fetch(`/api/fs/read/${encoded}${qs ? `?${qs}` : ""}`);
+    const res = await apiFetch(
+      `/api/fs/read/${encoded}${qs ? `?${qs}` : ""}`,
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    );
     if (!res.ok) {
       let message = `${res.status} ${res.statusText}`;
       try {
@@ -1428,41 +1557,69 @@ const apiRaw = {
     return res.text();
   },
   /** Byte-exact /api/fs/read — fsRead's res.text() corrupts binary files. */
-  fsReadBytes: async (path: string, location?: string): Promise<ArrayBuffer> => {
+  fsReadBytes: async (path: string, location?: string, machine?: string | null): Promise<ArrayBuffer> => {
     const encoded = path.split("/").map(encodeURIComponent).join("/");
     const params = new URLSearchParams();
     if (location) params.set("location[directory]", location);
     const qs = params.toString();
-    const res = await fetch(`/api/fs/read/${encoded}${qs ? `?${qs}` : ""}`);
+    const res = await apiFetch(
+      `/api/fs/read/${encoded}${qs ? `?${qs}` : ""}`,
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    );
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
     return res.arrayBuffer();
   },
 
   // catalog
-  models: async () => {
-    const res = await request<{ location: unknown; data: ModelInfo[] }>("/api/model");
+  models: async (machine?: string | null) => {
+    const res = await request<{ location: unknown; data: ModelInfo[] }>(
+      "/api/model",
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    );
     return res.data;
   },
-  modelDefault: async () => {
-    const res = await request<{ location: unknown; data: ModelInfo | null }>("/api/model/default");
+  modelDefault: async (machine?: string | null) => {
+    const res = await request<{ location: unknown; data: ModelInfo | null }>(
+      "/api/model/default",
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    );
     return res.data;
   },
-  agents: async () => {
-    const res = await request<{ location: unknown; data: AgentInfo[] }>("/api/agent");
+  agents: async (machine?: string | null) => {
+    const res = await request<{ location: unknown; data: AgentInfo[] }>(
+      "/api/agent",
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    );
     return res.data;
   },
-  commands: async () => {
-    const res = await request<{ location: unknown; data: CommandInfo[] }>("/api/command");
+  commands: async (machine?: string | null) => {
+    const res = await request<{ location: unknown; data: CommandInfo[] }>(
+      "/api/command",
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    );
     return res.data;
   },
-  skills: async () => {
-    const res = await request<{ location: unknown; data: SkillInfo[] }>("/api/skill");
+  skills: async (machine?: string | null) => {
+    const res = await request<{ location: unknown; data: SkillInfo[] }>(
+      "/api/skill",
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    );
     return res.data;
   },
 
   // vcs
   vcsStatus: (location?: VcsLocation) =>
-    request<{ location: unknown; data: VcsFileStatus[] }>(`/api/vcs/status?${vcsQuery(location)}`),
+    request<{ location: unknown; data: VcsFileStatus[] }>(
+      `/api/vcs/status?${vcsQuery(location)}`,
+      undefined,
+      targetOf(location),
+    ),
   vcsDiff: (
     mode: VcsMode,
     location?: VcsLocation,
@@ -1471,9 +1628,15 @@ const apiRaw = {
   ) =>
     request<{ location: unknown; data: VcsDiffFile[] }>(
       `/api/vcs/diff?${vcsQuery(location, { mode, context, base })}`,
+      undefined,
+      targetOf(location),
     ),
   vcsBase: (location?: VcsLocation) =>
-    request<{ location: unknown; data: VcsBase | null }>(`/api/vcs/base?${vcsQuery(location)}`),
+    request<{ location: unknown; data: VcsBase | null }>(
+      `/api/vcs/base?${vcsQuery(location)}`,
+      undefined,
+      targetOf(location),
+    ),
   /**
    * Branch names for the location. The route was RENAMED `vcs/branches` →
    * `vcs/branch` (and `data` is a bare `string[]`). Wrapped for the diff
@@ -1482,11 +1645,17 @@ const apiRaw = {
   vcsBranches: (opts: { location?: VcsLocation; search?: string; limit?: number } = {}) =>
     request<{ location: unknown; data: string[] }>(
       `/api/vcs/branch?${vcsQuery(opts.location, { search: opts.search, limit: opts.limit })}`,
+      undefined,
+      targetOf(opts.location),
     ),
 
   // shell
   shellList: (location?: VcsLocation) =>
-    request<{ location: unknown; data: ShellInfo[] }>(`/api/shell?${vcsQuery(location)}`),
+    request<{ location: unknown; data: ShellInfo[] }>(
+      `/api/shell?${vcsQuery(location)}`,
+      undefined,
+      targetOf(location),
+    ),
   shellCreate: (
     body: {
       command: string;
@@ -1496,15 +1665,27 @@ const apiRaw = {
     },
     location?: VcsLocation,
   ) =>
-    request<{ location: unknown; data: ShellInfo }>(`/api/shell?${vcsQuery(location)}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    }),
+    request<{ location: unknown; data: ShellInfo }>(
+      `/api/shell?${vcsQuery(location)}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      targetOf(location),
+    ),
   shellGet: (id: string, location?: VcsLocation) =>
-    request<{ location: unknown; data: ShellInfo }>(`/api/shell/${id}?${vcsQuery(location)}`),
+    request<{ location: unknown; data: ShellInfo }>(
+      `/api/shell/${id}?${vcsQuery(location)}`,
+      undefined,
+      targetOf(location),
+    ),
   shellDelete: (id: string, location?: VcsLocation) =>
-    request<unknown>(`/api/shell/${id}?${vcsQuery(location)}`, { method: "DELETE" }),
+    request<unknown>(
+      `/api/shell/${id}?${vcsQuery(location)}`,
+      { method: "DELETE" },
+      targetOf(location),
+    ),
   shellOutput: (
     id: string,
     opts?: { cursor?: number; limit?: number },
@@ -1512,11 +1693,17 @@ const apiRaw = {
   ) =>
     request<{ location: unknown; data: ShellOutputData }>(
       `/api/shell/${id}/output?${vcsQuery(location, { cursor: opts?.cursor, limit: opts?.limit })}`,
+      undefined,
+      targetOf(location),
     ),
 
   // pty
   ptyList: (location?: VcsLocation) =>
-    request<{ location: unknown; data: PtyInfo[] }>(`/api/pty?${vcsQuery(location)}`),
+    request<{ location: unknown; data: PtyInfo[] }>(
+      `/api/pty?${vcsQuery(location)}`,
+      undefined,
+      targetOf(location),
+    ),
   ptyCreate: (
     body: {
       command: string;
@@ -1527,30 +1714,51 @@ const apiRaw = {
     },
     location?: VcsLocation,
   ) =>
-    request<{ location: unknown; data: PtyInfo }>(`/api/pty?${vcsQuery(location)}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    }),
-  ptyDelete: (ptyID: string, location?: VcsLocation) =>
-    request<unknown>(`/api/pty/${ptyID}?${vcsQuery(location)}`, { method: "DELETE" }),
-  ptyConnectToken: (ptyID: string, location?: VcsLocation) =>
+    request<{ location: unknown; data: PtyInfo }>(
+      `/api/pty?${vcsQuery(location)}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      targetOf(location),
+    ),
+  ptyDelete: (ptyID: string, location?: VcsLocation, machine?: string | null) =>
+    request<unknown>(
+      `/api/pty/${ptyID}?${vcsQuery(location)}`,
+      { method: "DELETE" },
+      machine !== undefined ? { machine } : targetOf(location),
+    ),
+  ptyConnectToken: (ptyID: string, location?: VcsLocation, machine?: string | null) =>
     request<{ location: unknown; data: PtyConnectToken }>(
       `/api/pty/${ptyID}/connect-token?${vcsQuery(location)}`,
       { method: "POST", headers: { "x-opencode-ticket": "1" } },
+      machine !== undefined ? { machine } : targetOf(location),
     ),
-  ptyUpdate: (ptyID: string, body: { title?: string; size?: { cols: number; rows: number } }, location?: VcsLocation) =>
-    request<unknown>(`/api/pty/${ptyID}?${vcsQuery(location)}`, {
-      method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    }),
+  ptyUpdate: (ptyID: string, body: { title?: string; size?: { cols: number; rows: number } }, location?: VcsLocation, machine?: string | null) =>
+    request<unknown>(
+      `/api/pty/${ptyID}?${vcsQuery(location)}`,
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      machine !== undefined ? { machine } : targetOf(location),
+    ),
 
   // providers
-  providerList: () =>
-    request<{ location: unknown; data: ProviderInfo[] }>("/api/provider"),
-  providerGet: (providerID: string) =>
-    request<{ location: unknown; data: ProviderInfo }>(`/api/provider/${providerID}`),
+  providerList: (machine?: string | null) =>
+    request<{ location: unknown; data: ProviderInfo[] }>(
+      "/api/provider",
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    ),
+  providerGet: (providerID: string, machine?: string | null) =>
+    request<{ location: unknown; data: ProviderInfo }>(
+      `/api/provider/${providerID}`,
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    ),
 
   // integrations
   integrationList: () =>
@@ -1596,10 +1804,16 @@ const apiRaw = {
   // read routes stay at /api/mcp). Every route is location-scoped; PUT (not
   // PATCH) adds a server. Current route first, legacy path on 404/405.
   mcpList: (location?: VcsLocation) =>
-    request<{ location: unknown; data: McpServer[] }>(`/api/mcp?${vcsQuery(location)}`),
+    request<{ location: unknown; data: McpServer[] }>(
+      `/api/mcp?${vcsQuery(location)}`,
+      undefined,
+      targetOf(location),
+    ),
   mcpResource: (location?: VcsLocation) =>
     request<{ location: unknown; data: McpResourceCatalog }>(
       `/api/mcp/resource?${vcsQuery(location)}`,
+      undefined,
+      targetOf(location),
     ),
   mcpPut: (server: string, config: McpServerConfig, location?: VcsLocation) =>
     mcpRequest(server, "PUT", location, { config }),
@@ -1612,19 +1826,25 @@ const apiRaw = {
 
   // plugins
   pluginList: (location?: VcsLocation) =>
-    request<{ location: unknown; data: PluginInfo[] }>(`/api/plugin?${vcsQuery(location)}`),
+    request<{ location: unknown; data: PluginInfo[] }>(
+      `/api/plugin?${vcsQuery(location)}`,
+      undefined,
+      targetOf(location),
+    ),
   /** Check one (`target`) or every package plugin for available updates. */
   pluginCheck: (target?: string | null, location?: VcsLocation) =>
-    post<PluginCheckResult>(`/api/plugin/check?${vcsQuery(location)}`, {
-      target: target ?? null,
-    }),
+    post<PluginCheckResult>(
+      `/api/plugin/check?${vcsQuery(location)}`,
+      { target: target ?? null },
+      targetOf(location),
+    ),
   /**
    * Update package plugins concurrently and tell active locations to reload
    * them. Responds once every update finished; fails if any update fails.
    * Returns 204 (no body).
    */
   pluginUpdate: (targets: string[], location?: VcsLocation) =>
-    post<unknown>(`/api/plugin/update?${vcsQuery(location)}`, { targets }),
+    post<unknown>(`/api/plugin/update?${vcsQuery(location)}`, { targets }, targetOf(location)),
   /**
    * Wait for plugin activation at a location to settle (incl. missing-package
    * installs). Completion does NOT mean every plugin succeeded — check
@@ -1640,7 +1860,11 @@ const apiRaw = {
    */
   pluginAwaitActivation: async (location?: VcsLocation) => {
     try {
-      return await post<unknown>(`/api/plugin/await-activation?${vcsQuery(location)}`, null);
+      return await post<unknown>(
+        `/api/plugin/await-activation?${vcsQuery(location)}`,
+        null,
+        targetOf(location),
+      );
     } catch (err) {
       const status = statusOf(err);
       if (status === 404 || status === 405) return undefined;
@@ -1665,7 +1889,12 @@ const apiRaw = {
     }),
 
   // config & credentials
-  configGet: () => request<ConfigEntry[]>("/api/config"),
+  configGet: (machine?: string | null) =>
+    request<ConfigEntry[]>(
+      "/api/config",
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    ),
   /**
    * Patch the highest-precedence GLOBAL config document (no location — this is
    * not per-project). The route moved `/api/config/preferences` →
@@ -1684,7 +1913,12 @@ const apiRaw = {
     }
   },
   /** Shells available to terminal and agent execution. */
-  configShells: () => request<ConfigShellOption[]>("/api/config/shell"),
+  configShells: (machine?: string | null) =>
+    request<ConfigShellOption[]>(
+      "/api/config/shell",
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    ),
   credentialPatch: (credentialID: string, label: string) =>
     patch<unknown>(`/api/credential/${credentialID}`, { label }),
   credentialActivate: (credentialID: string) =>
@@ -1721,8 +1955,12 @@ const apiRaw = {
       return post<GenerateResponse>("/api/generate", body);
     }
   },
-  referenceList: () =>
-    request<{ location: unknown; data: ReferenceInfo[] }>("/api/reference"),
+  referenceList: (machine?: string | null) =>
+    request<{ location: unknown; data: ReferenceInfo[] }>(
+      "/api/reference",
+      undefined,
+      machine !== undefined ? { machine } : undefined,
+    ),
 };
 
 // ---- hook instrumentation (spec §5.1 + §11 step 2) --------------------------

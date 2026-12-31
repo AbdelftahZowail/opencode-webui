@@ -38,6 +38,8 @@ export interface BusEvent {
   payload: unknown;
   /** Event timestamp (epoch ms) when known. */
   created?: number;
+  /** Remote machine that forwarded this event (absent = this machine). */
+  machine?: string;
 }
 
 export type BusListener = (event: BusEvent) => void;
@@ -76,9 +78,15 @@ export function subscribeEvents(pattern: string, listener: BusListener): () => v
 /** Publish an event to the bus. Core-only; queue is drained on the next frame. */
 export function publishEvent(
   name: string,
-  opts: { sessionID?: string; payload: unknown; created?: number },
+  opts: { sessionID?: string; payload: unknown; created?: number; machine?: string },
 ): void {
-  queue.push({ name, sessionID: opts.sessionID, payload: opts.payload, created: opts.created });
+  queue.push({
+    name,
+    sessionID: opts.sessionID,
+    payload: opts.payload,
+    created: opts.created,
+    ...(opts.machine ? { machine: opts.machine } : {}),
+  });
   if (!flushTimer) flushTimer = setTimeout(flushEvents, FRAME_MS);
 }
 

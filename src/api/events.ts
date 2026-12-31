@@ -48,6 +48,8 @@ export interface V2Event {
   data: V2EventData;
   /** Exact character offset of this delta inside its part's text stream (proxy recorder). */
   streamOffset?: number;
+  /** Owning machine for a remote event forwarded over a machine link. */
+  machine?: string;
 }
 
 export interface EventEnvelope {
@@ -167,6 +169,11 @@ export async function connectEvents(
         }
         const type = typeof parsed.type === "string" ? parsed.type : null;
         if (!type) return false;
+        const machine =
+          typeof (parsed as Record<string, unknown>).machine === "string" &&
+          ((parsed as Record<string, unknown>).machine as string).length > 0
+            ? ((parsed as Record<string, unknown>).machine as string)
+            : undefined;
         const v2: V2Event = {
           id: typeof parsed.id === "string" ? parsed.id : "",
           created: typeof parsed.created === "number" ? parsed.created : Date.now(),
@@ -175,6 +182,7 @@ export async function connectEvents(
           ...(typeof parsed.streamOffset === "number" && Number.isFinite(parsed.streamOffset)
             ? { streamOffset: parsed.streamOffset }
             : {}),
+          ...(machine ? { machine } : {}),
         };
         onEvent({ id: v2.id, event: type, data: v2 });
         return true;

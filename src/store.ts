@@ -61,6 +61,23 @@ import { publishEvent } from "./lib/eventBus";
 import type { SessionStatsInfo } from "./lib/stats";
 import { registerPoller, startScheduler } from "./lib/scheduler";
 import { getPrefs } from "./prefs";
+import {
+  ensureMachines,
+  getMachinesSnapshot,
+  getMovedMarks,
+  handleMachineEvent,
+  machineOfSession,
+  newSessionMachine as rememberedNewSessionMachine,
+  noteSessionMachine,
+  notifyFocusedMachineChanged,
+  refreshMoved,
+  refreshMoves,
+  setFocusedMachineProvider,
+  setSessionMachineMap,
+  setUnpairHook,
+  subscribeMachines,
+  subscribeMoved,
+} from "./lib/machines";
 import type {
   AssistantMessage,
   InboxInfo,
@@ -749,6 +766,17 @@ const listeners = new Set<() => void>();
 let stateBatchDepth = 0;
 let stateBatchPending = false;
 
+// Location-less API calls (models, files, shells, projects, …) follow the
+// focused session, or the draft/new-session machine when a draft is open.
+setFocusedMachineProvider(() => {
+  const sid = state.currentSessionID;
+  if (sid && !isDraftSession(sid)) return machineOfSession(sid);
+  if (sid === DRAFT_SESSION_ID || state.draftWorkspace !== null) {
+    return rememberedNewSessionMachine();
+  }
+  return null;
+});
+
 /**
  * Run lifecycle reason for the derived `run.ended` event. The terminal engine
  * case (execution.succeeded/failed/interrupted, status/session idle) records
@@ -778,6 +806,7 @@ function emitRunTransitions(prev: State, next: State) {
 function setState(patch: Partial<State>) {
   const prev = state;
   state = { ...state, ...patch };
+  if (prev.currentSessionID !== state.currentSessionID) notifyFocusedMachineChanged();
   emitRunTransitions(prev, state);
   // Store middleware (spec §5.1 + §11 step 2): every action flows through
   // here, so `store.dispatch` hooks observe every mutation. Fire-and-forget —
@@ -1023,106 +1052,373 @@ export function refreshSessions(opts?: { after?: number } | void): Promise<void>
   return refreshSessionsRead.call((opts as { after?: number } | undefined)?.after ?? 0);
 }
 
+// ---- multi-machine session lists ----------------------------------------
+//
+// Each machine's first page is fetched independently (parallel, never one
+// blocking another). Per-machine rows are cached so an offline machine keeps
+// its last known rows greyed instead of disappearing. Cursors are per machine
+// too; Load more advances each machine that still has a next page.
+
+const sessionsByMachine = new Map<string, SessionInfo[]>();
+const sessionCursorsByMachine = new Map<string, string | null>();
+const activeByMachine = new Map<string, Set<string>>();
+let sessionsBootComplete = false;
+const sessionFetchSeq = new Map<string, number>();
+const machineRefreshInFlight = new Map<string, Promise<void>>();
+
+function sessionTargetFor(key: string): string | null {
+  return key === "" ? null : key;
+}
+
+function decorateSession(session: SessionInfo, key: string): SessionInfo {
+  if (key === "") {
+    if (!session.machine) return session;
+    const copy = { ...session };
+    delete copy.machine;
+    return copy;
+  }
+  return session.machine === key ? session : { ...session, machine: key };
+}
+
+function pruneMachineSessionCaches(): boolean {
+  const allowed = new Set<string>([""]);
+  const snap = getMachinesSnapshot();
+  if (snap.self) allowed.add(snap.self.id);
+  for (const m of snap.machines) allowed.add(m.id);
+  let removed = false;
+  for (const key of [...sessionsByMachine.keys()]) {
+    if (!allowed.has(key)) {
+      sessionsByMachine.delete(key);
+      removed = true;
+    }
+  }
+  for (const key of [...sessionCursorsByMachine.keys()]) {
+    if (!allowed.has(key)) sessionCursorsByMachine.delete(key);
+  }
+  for (const key of [...activeByMachine.keys()]) {
+    if (!allowed.has(key)) activeByMachine.delete(key);
+  }
+  return removed;
+}
+
+function pickSessionRow(id: string, entries: Array<{ key: string; row: SessionInfo }>): { key: string; row: SessionInfo } {
+  const local = entries.find((e) => e.key === "");
+  const mark = getMovedMarks()[id];
+  if (local && mark?.movedTo) {
+    // This machine's copy is marked moved away → prefer the destination copy.
+    const destination = entries.find((e) => e.key === mark.movedTo);
+    if (destination) return destination;
+    const other = entries.find((e) => e.key !== "");
+    if (other) return other;
+  }
+  if (local && mark?.movedFrom) return local;
+  if (local && !mark) return local;
+  if (!local && mark?.movedTo) {
+    const destination = entries.find((e) => e.key === mark.movedTo);
+    if (destination) return destination;
+  }
+  let best = entries[0]!;
+  for (const e of entries) {
+    if (e.row.time.updated > best.row.time.updated) best = e;
+  }
+  return best;
+}
+
+function mergedCursor(): string | null {
+  const local = sessionCursorsByMachine.get("");
+  if (local) return local;
+  for (const cursor of sessionCursorsByMachine.values()) if (cursor) return cursor;
+  return null;
+}
+
+function applyMergedSessions(): void {
+  const grouped = new Map<string, Array<{ key: string; row: SessionInfo }>>();
+  for (const [key, rows] of sessionsByMachine) {
+    for (const session of rows) {
+      const decorated = decorateSession(session, key);
+      const list = grouped.get(decorated.id);
+      if (list) list.push({ key, row: decorated });
+      else grouped.set(decorated.id, [{ key, row: decorated }]);
+    }
+  }
+  const chosen: SessionInfo[] = [];
+  const machineEntries: Array<[string, string | null]> = [];
+  for (const [id, entries] of grouped) {
+    const winner = pickSessionRow(id, entries);
+    chosen.push(winner.row);
+    machineEntries.push([id, winner.key === "" ? null : winner.key]);
+  }
+  setSessionMachineMap(machineEntries);
+  const sessions = chosen.sort((a, b) => b.time.updated - a.time.updated);
+  const cursor = mergedCursor();
+  const sessionsChanged =
+    state.sessions.length !== sessions.length ||
+    state.sessions.some((s, i) => {
+      const n = sessions[i];
+      if (!n) return true;
+      return (
+        n.id !== s.id ||
+        n.time.updated !== s.time.updated ||
+        n.title !== s.title ||
+        n.machine !== s.machine ||
+        n.location?.directory !== s.location?.directory ||
+        n.parentID !== s.parentID
+      );
+    });
+  const cursorChanged = state.sessionsCursor !== cursor;
+  // Never prune tabs against a partial first load: the tab may belong to a
+  // remote machine whose session list is still arriving.
+  const tabsPruned = sessionsBootComplete
+    ? pruneTabSlice(
+        state.tabs,
+        (id) => sessions.some((x) => x.id === id) || !!state.sessionDetails[id],
+      )
+    : state.tabs;
+  const tabsChanged = tabsPruned !== state.tabs;
+  if (!sessionsChanged && !cursorChanged && !tabsChanged) return;
+  const prevCurrentMachine = state.currentSessionID ? machineOfSession(state.currentSessionID) : null;
+  setState({
+    ...(sessionsChanged ? { sessions } : {}),
+    ...(cursorChanged ? { sessionsCursor: cursor } : {}),
+    ...(tabsChanged ? { tabs: tabsPruned } : {}),
+  });
+  if (tabsChanged) saveTabs();
+  const nextCurrentMachine = state.currentSessionID ? machineOfSession(state.currentSessionID) : null;
+  if (prevCurrentMachine !== nextCurrentMachine) notifyFocusedMachineChanged();
+  if (
+    prevCurrentMachine !== nextCurrentMachine &&
+    state.currentSessionID &&
+    !isDraftSession(state.currentSessionID)
+  ) {
+    // A move (or stale learned mapping) switched the owning machine for the
+    // open session: re-read it from that machine instead of showing the old
+    // copy's transcript/location.
+    const sid = state.currentSessionID;
+    seenEventIDs.clear();
+    void loadSessionDetail(sid, { after: nowTick(), fresh: true });
+    void loadMessages(sid, { after: nowTick() });
+    void fetchReplay(sid);
+  }
+}
+
+function recomputeActiveState(): void {
+  const activeKeys = new Set<string>();
+  for (const set of activeByMachine.values()) for (const id of set) activeKeys.add(id);
+  const now = Date.now();
+  const running = { ...state.running };
+  const newlyActive: string[] = [];
+  for (const id of activeKeys) {
+    if (running[id]) continue;
+    if (now - (lastRunEnd.get(id) ?? 0) < ACTIVE_READD_SUPPRESS_MS) continue;
+    running[id] = true;
+    newlyActive.push(id);
+  }
+  for (const id of newlyActive) if (isWatched(id)) ensureSessionWait(id);
+  for (const [sid, on] of Object.entries(running)) {
+    if (!on || activeKeys.has(sid)) continue;
+    if (now - lastLiveSignalAt(sid) < RUNNING_WATCHDOG_MS) continue;
+    delete running[sid];
+  }
+  const queued = { ...state.queued };
+  for (const [sid, on] of Object.entries(queued)) {
+    if (!on || activeKeys.has(sid) || running[sid]) continue;
+    if (now - lastLiveSignalAt(sid) < QUEUED_WATCHDOG_MS) continue;
+    delete queued[sid];
+  }
+  const activeIDs = [...activeKeys];
+  const activeChanged =
+    state.activeIDs.length !== activeIDs.length ||
+    state.activeIDs.some((id, i) => id !== activeIDs[i]);
+  const flagsEqual = (a: Record<string, boolean>, b: Record<string, boolean>) => {
+    const ka = Object.keys(a).filter((k) => a[k]);
+    const kb = Object.keys(b).filter((k) => b[k]);
+    return ka.length === kb.length && ka.every((k) => b[k]);
+  };
+  const runningChanged = !flagsEqual(state.running, running);
+  const queuedChanged = !flagsEqual(state.queued, queued);
+  if (!activeChanged && !runningChanged && !queuedChanged) return;
+  setState({
+    ...(activeChanged ? { activeIDs } : {}),
+    ...(runningChanged ? { running } : {}),
+    ...(queuedChanged ? { queued } : {}),
+  });
+}
+
+function withTimeout<T>(promise: Promise<T>, ms = 15_000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("machine request timed out"));
+    }, ms);
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function refreshMachineSessions(key: string): Promise<void> {
+  const seq = (sessionFetchSeq.get(key) ?? 0) + 1;
+  sessionFetchSeq.set(key, seq);
+  const prior = sessionsByMachine.get(key) ?? [];
+  const limit = Math.max(SESSION_PAGE, prior.length + 1);
+  const target = sessionTargetFor(key);
+  const [list, active] = await Promise.allSettled([
+    withTimeout(api.listSessions({ limit, machine: target })),
+    withTimeout(api.activeSessions(target)),
+  ]);
+  if (sessionFetchSeq.get(key) !== seq) return;
+  let gotList = false;
+  let gotActive = false;
+  if (list.status === "fulfilled") {
+    sessionsByMachine.set(
+      key,
+      (list.value.data ?? []).map((s) => decorateSession(s, key)),
+    );
+    sessionCursorsByMachine.set(key, list.value.cursor?.next ?? null);
+    gotList = true;
+  } else {
+    console.warn(`refreshSessions(${key || "local"}) list failed:`, list.reason);
+  }
+  if (active.status === "fulfilled") {
+    activeByMachine.set(key, new Set(Object.keys(active.value?.data ?? {})));
+    gotActive = true;
+  } else {
+    console.warn(`refreshSessions(${key || "local"}) active failed:`, active.reason);
+  }
+  if (!gotList && !gotActive) return;
+  batchState(() => {
+    if (gotList) applyMergedSessions();
+    if (gotActive) recomputeActiveState();
+  });
+}
+
+function refreshMachineSessionsGuarded(key: string): Promise<void> {
+  const existing = machineRefreshInFlight.get(key);
+  if (existing) return existing;
+  const p = refreshMachineSessions(key).finally(() => {
+    if (machineRefreshInFlight.get(key) === p) machineRefreshInFlight.delete(key);
+  });
+  machineRefreshInFlight.set(key, p);
+  return p;
+}
+
+function onlineRemoteMachineIds(): string[] {
+  const snap = getMachinesSnapshot();
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const m of snap.machines) {
+    if (!m.online) continue;
+    if (m.id === snap.self?.id) continue;
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    ids.push(m.id);
+  }
+  return ids;
+}
+
+/** Fetch local + every online machine once (used at boot before deep-link sync). */
+async function refreshAllSessionLists(): Promise<void> {
+  await ensureMachines();
+  pruneMachineSessionCaches();
+  const keys = ["", ...onlineRemoteMachineIds()];
+  await Promise.allSettled(keys.map((key) => refreshMachineSessionsGuarded(key)));
+}
+
 async function doRefreshSessions() {
   try {
-    const [res, active] = await Promise.all([
-      api.listSessions({ limit: Math.max(SESSION_PAGE, state.sessions.length + 1) }),
-      api.activeSessions(),
-    ]);
-    const activeKeys = new Set(Object.keys(active.data));
-    const now = Date.now();
-    const running = { ...state.running };
-    // The active map is the only signal that a session STARTED elsewhere
-    // (another tab, engine-side) — keep adding it, but never over a local
-    // end we just recorded: the map is laggy, our end is not.
-    const newlyActive: string[] = [];
-    for (const id of activeKeys) {
-      if (running[id]) continue;
-      if (now - (lastRunEnd.get(id) ?? 0) < ACTIVE_READD_SUPPRESS_MS) continue;
-      running[id] = true;
-      newlyActive.push(id);
-    }
-    // Only arm the per-session idle long-poll for sessions this tab SHOWS.
-    // Background sessions clear their flags via the active map + watchdog;
-    // arming one loop per globally-running session (engine-wide) put a
-    // long-lived socket per running session into every tab for work no tab
-    // displays — the HTTP/1.1 pool pressure behind "a new tab / send hangs".
-    for (const id of newlyActive) if (isWatched(id)) ensureSessionWait(id);
-    // Watchdog: the engine says idle AND no live event for a fair window →
-    // the flag is stale (its clearing event was missed). Clear it.
-    for (const [sid, on] of Object.entries(running)) {
-      if (!on || activeKeys.has(sid)) continue;
-      if (now - lastLiveSignalAt(sid) < RUNNING_WATCHDOG_MS) continue;
-      delete running[sid];
-    }
-    const queued = { ...state.queued };
-    for (const [sid, on] of Object.entries(queued)) {
-      if (!on || activeKeys.has(sid) || running[sid]) continue;
-      if (now - lastLiveSignalAt(sid) < QUEUED_WATCHDOG_MS) continue;
-      delete queued[sid];
-    }
-    const sessions = [...res.data].sort((a, b) => b.time.updated - a.time.updated);
-    // Compare-before-set: this sweep runs every 10-20s forever, and replacing
-    // the sessions array (or the flags) unconditionally re-rendered the
-    // Sidebar even when nothing changed — the visible "refresh every few
-    // seconds" churn. Only touch what actually moved.
-    const sessionsChanged =
-      state.sessions.length !== sessions.length ||
-      state.sessions.some((s, i) => {
-        const n = sessions[i];
-        if (!n) return true;
-        return n.id !== s.id || n.time.updated !== s.time.updated || n.title !== s.title;
-      });
-    const flagsEqual = (a: Record<string, boolean>, b: Record<string, boolean>) => {
-      const ka = Object.keys(a).filter((k) => a[k]);
-      const kb = Object.keys(b).filter((k) => b[k]);
-      return ka.length === kb.length && ka.every((k) => b[k]);
-    };
-    const activeIDs = [...activeKeys];
-    const activeChanged =
-      state.activeIDs.length !== activeIDs.length ||
-      state.activeIDs.some((id, i) => id !== activeIDs[i]);
-    // R3: drop tabs / reopen entries / pins whose session is gone (boot-time
-    // prune). Identity-stable when nothing changed, so it costs nothing here.
-    const tabsPruned = pruneTabSlice(
-      state.tabs,
-      (id) => sessions.some((x) => x.id === id) || !!state.sessionDetails[id],
-    );
-    const tabsChanged = tabsPruned !== state.tabs;
-    if (
-      !sessionsChanged &&
-      !activeChanged &&
-      !tabsChanged &&
-      flagsEqual(state.running, running) &&
-      flagsEqual(state.queued, queued)
-    ) {
-      return;
-    }
-    setState({
-      ...(sessionsChanged ? { sessions, sessionsCursor: res.cursor.next } : {}),
-      ...(activeChanged ? { activeIDs } : {}),
-      ...(!flagsEqual(state.running, running) ? { running } : {}),
-      ...(!flagsEqual(state.queued, queued) ? { queued } : {}),
-      ...(tabsChanged ? { tabs: tabsPruned } : {}),
-    });
-    if (tabsChanged) saveTabs();
+    await ensureMachines();
+    const pruned = pruneMachineSessionCaches();
+    if (pruned) applyMergedSessions();
+    // Local list + active are awaited (the old refresh contract); each online
+    // machine starts in parallel and applies when it answers, so a slow or
+    // unreachable peer never holds up local rows or the next poll.
+    await refreshMachineSessionsGuarded("");
+    for (const key of onlineRemoteMachineIds()) void refreshMachineSessionsGuarded(key);
   } catch (err) {
     console.warn("refreshSessions failed:", err);
   }
 }
 
 export async function loadMoreSessions() {
-  try {
-    const res = await api.listSessions({ limit: SESSION_PAGE, cursor: state.sessionsCursor });
-    const merged = new Map<string, SessionInfo>();
-    for (const s of state.sessions) merged.set(s.id, s);
-    for (const s of res.data) merged.set(s.id, s);
-    const sessions = [...merged.values()].sort((a, b) => b.time.updated - a.time.updated);
-    setState({ sessions, sessionsCursor: res.cursor.next });
-  } catch (err) {
-    console.warn("loadMoreSessions failed:", err);
-  }
+  await ensureMachines();
+  const entries = [...sessionCursorsByMachine.entries()].filter(([, cursor]) => !!cursor);
+  if (entries.length === 0) return;
+  await Promise.allSettled(
+    entries.map(async ([key, cursor]) => {
+      const target = sessionTargetFor(key);
+      try {
+        const res = await api.listSessions({ limit: SESSION_PAGE, cursor: cursor!, machine: target });
+        const prev = sessionsByMachine.get(key) ?? [];
+        const merged = new Map<string, SessionInfo>();
+        for (const s of prev) merged.set(s.id, s);
+        for (const s of res.data ?? []) merged.set(s.id, decorateSession(s, key));
+        sessionsByMachine.set(key, [...merged.values()]);
+        sessionCursorsByMachine.set(key, res.cursor?.next ?? null);
+        applyMergedSessions();
+      } catch (err) {
+        console.warn(`loadMoreSessions(${key || "local"}) failed:`, err);
+      }
+    }),
+  );
 }
+
+// Unpairing removes the machine's cached rows and its tabs/links promptly.
+setUnpairHook((id) => {
+  sessionsByMachine.delete(id);
+  sessionCursorsByMachine.delete(id);
+  activeByMachine.delete(id);
+  machineRefreshInFlight.delete(id);
+  applyMergedSessions();
+  recomputeActiveState();
+});
+
+// Machine list changes (pair/join/rename/online) refresh the rows and marks.
+let lastMachineSignature = "";
+let bootReady = false;
+function machineListSignature(): string {
+  const snap = getMachinesSnapshot();
+  return (
+    `${snap.self?.id ?? ""}|${snap.self?.name ?? ""}|` +
+    snap.machines
+      .map((m) => `${m.id}:${m.online ? 1 : 0}:${m.name}`)
+      .sort()
+      .join(",")
+  );
+}
+subscribeMachines(() => {
+  const snap = getMachinesSnapshot();
+  const signature = machineListSignature();
+  if (!started || !bootReady) {
+    lastMachineSignature = signature;
+    return;
+  }
+  if (signature === lastMachineSignature) return;
+  lastMachineSignature = signature;
+  const pruned = pruneMachineSessionCaches();
+  if (pruned) applyMergedSessions();
+  void refreshSessions();
+  if (snap.paired) {
+    void refreshMoved();
+    void refreshMoves();
+  }
+});
+// Moved marks can resolve duplicate ids differently (source vs destination).
+subscribeMoved(() => {
+  if (sessionsByMachine.size > 0) applyMergedSessions();
+});
 
 const refreshQueuesRead = new CoalescedRead(() => doRefreshQueues());
 
@@ -1133,15 +1429,63 @@ function refreshQueues(opts: { after?: number } = {}): Promise<void> {
 async function doRefreshQueues() {
   // Independent fetches: one failing endpoint must never blank the others
   // (a single rejected Promise.all here used to silently kill ALL queue
-  // loads — the "request popup never shows" bug).
+  // loads — the "request popup never shows" bug). Every online machine is
+  // asked in parallel; only its own listings feed the shared queue.
   const mounted = new Set(
     state.panes.map((p) => p.sessionID).filter((sid): sid is string => !!sid),
   );
-  const [perms, forms, ...perSession] = await Promise.allSettled([
-    api.pendingPermissions(),
-    api.pendingForms(),
+  await ensureMachines();
+  const targets: Array<{ key: string; machine: string | null }> = [
+    { key: "", machine: null },
+    ...onlineRemoteMachineIds().map((id) => ({ key: id, machine: id })),
+  ];
+  const [permsByTarget, formsByTarget, ...perSession] = await Promise.allSettled([
+    Promise.allSettled(
+      targets.map(async (t) => ({
+        target: t,
+        res: await api.pendingPermissions(t.machine),
+      })),
+    ),
+    Promise.allSettled(
+      targets.map(async (t) => ({
+        target: t,
+        res: await api.pendingForms(t.machine),
+      })),
+    ),
     ...[...mounted].map((sid) => api.sessionForms(sid)),
   ]);
+
+  function collectMachineListings<T extends { sessionID?: string }>(
+    settled: PromiseSettledResult<
+      PromiseSettledResult<{ target: { key: string; machine: string | null }; res: { data: T[] } }>[]
+    >,
+    label: string,
+  ): T[] | null {
+    if (settled.status !== "fulfilled") {
+      console.warn(`refreshQueues ${label} failed:`, settled.reason);
+      return null;
+    }
+    const out: T[] = [];
+    let anyOk = false;
+    for (const item of settled.value) {
+      if (item.status === "fulfilled") {
+        anyOk = true;
+        for (const row of item.value.res.data ?? []) {
+          if (row.sessionID) noteSessionMachine(row.sessionID, item.value.target.machine);
+          out.push(row);
+        }
+      } else {
+        console.warn(
+          `refreshQueues ${label} failed for one machine:`,
+          item.reason instanceof Error ? item.reason.message : String(item.reason),
+        );
+      }
+    }
+    return anyOk ? out : null;
+  }
+
+  const listedPermissions = collectMachineListings<PermissionRequest>(permsByTarget, "permissions");
+  const listedForms = collectMachineListings<FormInfo>(formsByTarget, "forms");
 
   /**
    * Merge a listing into a queue WITHOUT clobbering concurrent event writes.
@@ -1159,7 +1503,7 @@ async function doRefreshQueues() {
     return [...merged.values()];
   }
 
-  if (perms.status === "fulfilled") {
+  if (listedPermissions !== null) {
     // Removal needs EVIDENCE, not just absence.
     //
     // The union below can only ever ADD (listings lag on both sides), so a
@@ -1170,7 +1514,7 @@ async function doRefreshQueues() {
     // chip you cannot click away: the request is long gone and the badge is
     // not. So absence is treated as a CLAIM and confirmed against the
     // per-session listing, which is the authoritative scope for that session.
-    const listed = perms.value.data;
+    const listed = listedPermissions;
     const listedIds = new Set(listed.map((r) => r.id));
     const unconfirmed = state.permissions.filter((r) => !listedIds.has(r.id));
 
@@ -1229,9 +1573,9 @@ async function doRefreshQueues() {
     setState({
       permissions: unionById(state.permissions, admittable).filter((r) => !settled.has(r.id)),
     });
-  } else console.warn("refreshQueues permissions failed:", perms.reason);
+  } else console.warn("refreshQueues permissions failed");
 
-  if (forms.status === "fulfilled") {
+  if (listedForms !== null) {
     // The GLOBAL form listing is an unreliable hint for question-kind forms:
     // it can omit a pending one indefinitely under load (measured: absent for
     // 45s straight while the panel was on screen). Per-session listings are
@@ -1241,7 +1585,7 @@ async function doRefreshQueues() {
     const push = (f: FormInfo) => {
       if (!byId.has(f.id)) byId.set(f.id, f);
     };
-    forms.value.data.forEach(push);
+    listedForms.forEach(push);
     for (const r of perSession) {
       if (r.status === "fulfilled") r.value.data.forEach(push);
       else console.warn("refreshQueues session forms failed:", r.reason);
@@ -1299,7 +1643,7 @@ async function doRefreshQueues() {
     setState({
       forms: unionById(state.forms, stillListed).filter((f) => !settled.has(f.id)),
     });
-  } else console.warn("refreshQueues forms failed:", forms.reason);
+  } else console.warn("refreshQueues forms failed");
   // NOTE: questions are NOT fetched here — this engine version exposes no
   // question REST routes; they arrive as `form.created` events whose
   // metadata.kind is "question" (projected in pendingRequests() below), and
@@ -3060,7 +3404,8 @@ async function runLoadSessionDetail(sessionID: string) {
   try {
     const res = await api.getSession(sessionID);
     if (detailRequests.get(sessionID) !== request) return;
-    const detail = res.data;
+    const detailMachine = machineOfSession(sessionID);
+    const detail = detailMachine ? { ...res.data, machine: detailMachine } : res.data;
     // First-sight adoption only: if a revert event or local action already
     // set/cleared the marker, a fetched detail (whose snapshot may predate
     // the commit) must not resurrect or contradict it.
@@ -3088,8 +3433,8 @@ async function runLoadSessionDetail(sessionID: string) {
  * the very next resolution; the old page-lifetime `defaultModelPromise` is the
  * exact staleness this replaces.
  */
-export function resolveDefaultModel(): Promise<ModelRef | undefined> {
-  return resolveNewSessionModel();
+export function resolveDefaultModel(machine?: string | null): Promise<ModelRef | undefined> {
+  return resolveNewSessionModel(undefined, machine);
 }
 
 /** Copy a per-session map without one key (never mutates the shared state). */
@@ -3124,7 +3469,9 @@ async function commitPendingSelections(sessionID: string) {
       log("model", `committed model ${model.providerID}/${model.id} on send`);
       // lastUsed/recents: only a COMMITTED send counts; subagents are excluded
       // (the engine owns their model).
-      if (!state.sessions.find((s) => s.id === sessionID)?.parentID) recordModelUsed(model);
+      if (!state.sessions.find((s) => s.id === sessionID)?.parentID) {
+        recordModelUsed(model, machineOfSession(sessionID));
+      }
     } catch (err) {
       console.warn("switchModel on send failed:", err);
     }
@@ -3143,7 +3490,7 @@ async function ensureSessionModel(sessionID: string) {
     await commitPendingSelections(sessionID);
     return;
   }
-  const m = await resolveDefaultModel();
+  const m = await resolveDefaultModel(machineOfSession(sessionID));
   if (m) {
     try {
       await api.switchModel(sessionID, m);
@@ -3322,8 +3669,41 @@ function finishRun(sessionID: string, type: string, error?: StructuredError) {
   debouncedRefreshSessions();
 }
 
+function eventSessionIDOf(type: string, data: unknown): string | undefined {
+  const d = (data ?? {}) as Record<string, unknown>;
+  if (typeof d.sessionID === "string" && d.sessionID) return d.sessionID;
+  if (type.startsWith("form.") && d.form && typeof d.form === "object") {
+    const sid = (d.form as { sessionID?: unknown }).sessionID;
+    if (typeof sid === "string" && sid) return sid;
+  }
+  return undefined;
+}
+
+/** Remote events are applied only when they belong to a session; global
+ * catalog/project/MCP events from another machine never touch local caches. */
+function isRemoteSessionScoped(type: string, sessionID: string | undefined): boolean {
+  if (type.startsWith("permission.") || type.startsWith("question.") || type.startsWith("form.")) {
+    return true;
+  }
+  return !!sessionID && type.startsWith("session.");
+}
+
 export function handleEvent(event: V2Event) {
   const { type, data } = event;
+  // Machines layer sees every event first (machines.changed / move progress).
+  handleMachineEvent({ type, data, machine: event.machine ?? null });
+  if (type === "webui.move") {
+    const step = (data as { step?: string }).step;
+    if (
+      step === "mark" ||
+      step === "done" ||
+      step === "failed" ||
+      step === "cancelled"
+    ) {
+      void refreshMoved();
+      debouncedRefreshSessions();
+    }
+  }
   const dataOffset = (data as { streamOffset?: unknown }).streamOffset;
   const streamOffset =
     typeof event.streamOffset === "number" && Number.isFinite(event.streamOffset)
@@ -3331,7 +3711,12 @@ export function handleEvent(event: V2Event) {
       : typeof dataOffset === "number" && Number.isFinite(dataOffset)
         ? dataOffset
         : undefined;
-  const eventSessionID = (data as { sessionID?: string }).sessionID;
+  const eventSessionID = eventSessionIDOf(type, data);
+  const remoteMachine = event.machine ? event.machine : null;
+  if (remoteMachine) {
+    if (eventSessionID) noteSessionMachine(eventSessionID, remoteMachine);
+    if (!isRemoteSessionScoped(type, eventSessionID)) return;
+  }
   if (eventSessionID && (LIVE_TYPES.has(type) || type === "session.status")) {
     // Freshest possible liveness signal — the active-map watchdog compares
     // its age against engine-reported inactivity.
@@ -3373,7 +3758,12 @@ export function handleEvent(event: V2Event) {
   // Event bus (roadmap 3): every deduped engine event is observable under its
   // own type. Raw consumers subscribe by exact type (or "*"); derived
   // lifecycle events are published where core already knows them.
-  publishEvent(type, { sessionID: eventSessionID, payload: data, created: event.created });
+  publishEvent(type, {
+    sessionID: eventSessionID,
+    payload: data,
+    created: event.created,
+    ...(remoteMachine ? { machine: remoteMachine } : {}),
+  });
 
   switch (type) {
     case "webui.readState": {
@@ -3965,6 +4355,7 @@ async function doFetchReplay(sessionID: string) {
     for (const evt of events) {
       if (evt.id) lastReplayID.set(sessionID, evt.id);
       // Same pipeline as SSE events; dedupe is id-based downstream.
+      const replayMachine = machineOfSession(sessionID);
       const v2: V2Event = {
         id: evt.id,
         created: evt.created,
@@ -3973,6 +4364,7 @@ async function doFetchReplay(sessionID: string) {
         ...(typeof evt.streamOffset === "number" && Number.isFinite(evt.streamOffset)
           ? { streamOffset: evt.streamOffset }
           : {}),
+        ...(replayMachine ? { machine: replayMachine } : {}),
       };
       enqueueEvent(v2);
     }
@@ -4307,9 +4699,30 @@ export function startStore() {
     // Restore pinned splits immediately (validated after sessions load).
     const restored = loadSplits();
     if (restored.length > 0) setState({ panes: [{ id: MAIN_PANE, sessionID: null }, ...restored] });
-    syncLocation();
+    // Load the machine list, moved marks and every online machine's sessions
+    // before syncing a deep link, so /session/<id> resolves to the owning
+    // machine on the first attempt. Unpaired: one machine-list request plus
+    // the exact same local session refresh as before.
+    void (async () => {
+      await ensureMachines();
+      if (getMachinesSnapshot().paired) await refreshMoved();
+      await refreshAllSessionLists();
+      sessionsBootComplete = true;
+      applyMergedSessions();
+      bootReady = true;
+      lastMachineSignature = machineListSignature();
+      pruneSplits();
+      syncLocation();
+    })().catch((err) => {
+      sessionsBootComplete = true;
+      bootReady = true;
+      console.warn("machine boot failed:", err);
+      syncLocation();
+    });
+  } else {
+    sessionsBootComplete = true;
+    void refreshSessions().then(pruneSplits).catch(() => undefined);
   }
-  void refreshSessions().then(pruneSplits).catch(() => undefined);
   void refreshQueues();
   // R11b: best-effort update probe at boot — non-blocking, never throws, and
   // SILENT unless a real update is offered (no recurring toast on reload).
@@ -4721,10 +5134,41 @@ export async function searchSessions(query: string, allProjects: boolean) {
   }
   setState({ sessionSearch: { query: q, allProjects, results: null, searching: true } });
   try {
-    const res = await api.listSessions({ search: q, limit: 100 });
+    await ensureMachines();
+    const targets: Array<{ key: string; machine: string | null }> = [
+      { key: "", machine: null },
+      ...onlineRemoteMachineIds().map((id) => ({ key: id, machine: id })),
+    ];
+    const settled = await Promise.allSettled(
+      targets.map(async (t) => ({
+        target: t,
+        res: await api.listSessions({ search: q, limit: 100, machine: t.machine }),
+      })),
+    );
     // A newer search superseded this one — drop the stale response.
     if (state.sessionSearch.query !== q || state.sessionSearch.allProjects !== allProjects) return;
-    setState({ sessionSearch: { ...state.sessionSearch, results: res.data, searching: false } });
+    let anyOk = false;
+    const grouped = new Map<string, Array<{ key: string; row: SessionInfo }>>();
+    for (const item of settled) {
+      if (item.status !== "fulfilled") {
+        console.warn("searchSessions machine failed:", item.reason);
+        continue;
+      }
+      anyOk = true;
+      const { target, res } = item.value;
+      for (const raw of res.data ?? []) {
+        const row = decorateSession(raw, target.key);
+        if (target.machine) noteSessionMachine(row.id, target.machine);
+        const list = grouped.get(row.id);
+        if (list) list.push({ key: target.key, row });
+        else grouped.set(row.id, [{ key: target.key, row }]);
+      }
+    }
+    if (!anyOk) throw new Error("all machines failed");
+    const results = [...grouped.entries()]
+      .map(([id, entries]) => pickSessionRow(id, entries).row)
+      .sort((a, b) => b.time.updated - a.time.updated);
+    setState({ sessionSearch: { ...state.sessionSearch, results, searching: false } });
   } catch (err) {
     console.warn("searchSessions failed:", err);
     if (state.sessionSearch.query !== q) return;
@@ -4839,8 +5283,11 @@ export function setDiffBase(sessionID: string, branch: string | null) {
 export async function loadDiffBranches(sessionID: string) {
   if (isDraftSession(sessionID)) return;
   const location = sessionDirectory(sessionID);
+  const machine = machineOfSession(sessionID);
   try {
-    const res = await api.vcsBranches({ location: location ? { directory: location } : undefined });
+    const res = await api.vcsBranches({
+      location: location ? { directory: location, machine } : { machine },
+    });
     patchDiff(sessionID, { branches: res.data });
   } catch { patchDiff(sessionID, { branches: [] }); }
 }
@@ -4859,6 +5306,7 @@ export async function loadSessionDiff(sessionID: string, source?: DiffSource) {
   const prev = state.diffs[sessionID] ?? emptyDiffState();
   const mode = source ?? prev.source;
   const location = sessionDirectory(sessionID);
+  const diffMachine = machineOfSession(sessionID);
   patchDiff(sessionID, { source: mode, loading: true, error: null });
   try {
     let files: FileDiffInfo[];
@@ -4874,14 +5322,14 @@ export async function loadSessionDiff(sessionID: string, source?: DiffSource) {
       if (mode === "branch") {
         base =
           (await api
-            .vcsBase(location ? { directory: location } : undefined)
+            .vcsBase(location ? { directory: location, machine: diffMachine } : { machine: diffMachine })
             .then((r) => r.data)
             .catch(() => null)) ?? null;
       }
       const chosenBase = state.diffs[sessionID]?.baseRef ?? null;
       const res = await api.vcsDiff(
         mode,
-        location ? { directory: location } : undefined,
+        location ? { directory: location, machine: diffMachine } : { machine: diffMachine },
         VCS_DIFF_CONTEXT_LINES,
         chosenBase ?? base?.ref ?? null,
       );
@@ -4973,13 +5421,16 @@ function worktreeDirectory(): string | null {
 
 export async function loadWorktrees(directory?: string | null) {
   const dir = directory ?? worktreeDirectory();
+  const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
   setState({
     worktreesBusy: true,
     worktreesError: null,
     worktreesDirectory: dir,
   });
   try {
-    const res = await api.worktreeList(dir ? { directory: dir } : undefined);
+    const res = await api.worktreeList(
+      dir ? { directory: dir, machine } : { machine },
+    );
     // `Worktree.List` is a bare array, but guard anyway: a shape change must
     // degrade to "no worktrees", never crash the panel that renders it.
     setState({ worktrees: Array.isArray(res) ? res : [], worktreesBusy: false });
@@ -5012,7 +5463,8 @@ export async function createWorktree(input: WorktreeCreateInput) {
   const dir = worktreeDirectory();
   setState({ worktreesBusy: true, worktreesError: null });
   try {
-    await api.worktreeCreate(input, dir ? { directory: dir } : undefined);
+    const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
+    await api.worktreeCreate(input, dir ? { directory: dir, machine } : { machine });
     setState({ worktreesBusy: false });
     await loadWorktrees(dir);
     // The managed inventory changed — realign the sidebar's workspace groups.
@@ -5030,7 +5482,8 @@ export async function createWorktree(input: WorktreeCreateInput) {
 export async function createWorktreeForDirectory(directory: string) {
   setState({ worktreesDirectory: directory, worktreesBusy: true, worktreesError: null });
   try {
-    await api.worktreeCreate({}, { directory });
+    const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
+    await api.worktreeCreate({}, { directory, machine });
     setState({ worktreesBusy: false });
     await loadWorktrees(directory);
     void refreshSessions();
@@ -5043,7 +5496,8 @@ export async function removeWorktree(input: WorktreeRemoveInput) {
   const dir = worktreeDirectory();
   setState({ worktreesBusy: true, worktreesError: null });
   try {
-    await api.worktreeRemove(input, dir ? { directory: dir } : undefined);
+    const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
+    await api.worktreeRemove(input, dir ? { directory: dir, machine } : { machine });
     setState({ worktreesBusy: false });
     await loadWorktrees(dir);
     void refreshSessions();
@@ -5057,7 +5511,8 @@ export async function refreshWorktrees() {
   const dir = worktreeDirectory();
   setState({ worktreesBusy: true, worktreesError: null });
   try {
-    await api.worktreeRefresh(dir ? { directory: dir } : undefined);
+    const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
+    await api.worktreeRefresh(dir ? { directory: dir, machine } : { machine });
     setState({ worktreesBusy: false });
     await loadWorktrees(dir);
     void refreshSessions();
@@ -5080,9 +5535,10 @@ export async function moveSessionToDirectory(sessionID: string, directory: strin
 
 export async function loadPlugins() {
   const dir = sessionDirectory(state.currentSessionID);
+  const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
   setState({ pluginsBusy: "load", pluginsError: null });
   try {
-    const res = await api.pluginList(dir ? { directory: dir } : undefined);
+    const res = await api.pluginList(dir ? { directory: dir, machine } : { machine });
     setState({ plugins: res.data, pluginsBusy: null });
   } catch (err) {
     setState({ pluginsBusy: null, pluginsError: parityError(err) });
@@ -5092,13 +5548,14 @@ export async function loadPlugins() {
 /** Check one package (by target) or every package plugin for updates. */
 export async function checkPlugins(target?: string | null) {
   const dir = sessionDirectory(state.currentSessionID);
+  const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
   // Encode the target in the busy key so the row that started the action owns
   // the spinner (``check:<target>``); a whole-catalog check stays bare.
   setState({ pluginsBusy: target ? `check:${target}` : "check", pluginsError: null });
   try {
     const res: PluginCheckResult = await api.pluginCheck(
       target ?? null,
-      dir ? { directory: dir } : undefined,
+      dir ? { directory: dir, machine } : { machine },
     );
     setState({ plugins: res.data, pluginsBusy: null });
   } catch (err) {
@@ -5113,7 +5570,8 @@ export async function checkPlugins(target?: string | null) {
  */
 export async function updatePlugins(targets: string[]) {
   const dir = sessionDirectory(state.currentSessionID);
-  const location = dir ? { directory: dir } : undefined;
+  const machine = machineOfSession(state.currentSessionID) ?? rememberedNewSessionMachine();
+  const location = dir ? { directory: dir, machine } : { machine };
   // A single target names its row; a batch is a whole-catalog action.
   setState({
     pluginsBusy: targets.length === 1 ? `update:${targets[0]}` : "update",
@@ -6444,7 +6902,7 @@ async function probeSessionState(sessionID: string): Promise<SessionProbe> {
     const [msgs, inbox, active] = await Promise.all([
       api.messages(sessionID, 100),
       api.inboxList(sessionID),
-      api.activeSessions(),
+      api.activeSessions(machineOfSession(sessionID)),
     ]);
     const activeMap = (active as { data?: Record<string, unknown> } | undefined)?.data ?? {};
     return {
@@ -7126,14 +7584,19 @@ let materializing = false;
  * picker's "start a new session" flow.
  */
 export async function createRealSession(directory: string | null): Promise<string> {
-  const model = await resolveDefaultModel();
-  const res = await api.createSession({
-    title: null,
-    agent: null,
-    model: model ?? null,
-    location: directory ? { directory } : null,
-  });
+  const targetMachine = rememberedNewSessionMachine();
+  const model = await resolveDefaultModel(targetMachine);
+  const res = await api.createSession(
+    {
+      title: null,
+      agent: null,
+      model: model ?? null,
+      location: directory ? { directory } : null,
+    },
+    { machine: targetMachine },
+  );
   const sid = res.data.id;
+  if (targetMachine) noteSessionMachine(sid, targetMachine);
   if (model) log("model", `new session ${sid} -> ${model.providerID}/${model.id}`);
   await refreshSessions();
   await loadSessionDetail(sid);
@@ -7235,14 +7698,19 @@ export async function prepareDraftSend(text: string): Promise<string> {
     log("session", `draft -> prepare (workspace=${directory ?? "default"})`);
     let sid: string;
     try {
-      const model = await resolveDefaultModel();
-      const res = await api.createSession({
-        title: null,
-        agent: null,
-        model: model ?? null,
-        location: directory ? { directory } : null,
-      });
+      const targetMachine = rememberedNewSessionMachine();
+      const model = await resolveDefaultModel(targetMachine);
+      const res = await api.createSession(
+        {
+          title: null,
+          agent: null,
+          model: model ?? null,
+          location: directory ? { directory } : null,
+        },
+        { machine: targetMachine },
+      );
       sid = res.data.id;
+      if (targetMachine) noteSessionMachine(sid, targetMachine);
       if (model) log("model", `new session ${sid} -> ${model.providerID}/${model.id}`);
     } catch (err) {
       recordSendFailure(DRAFT_SESSION_ID, text, err, { definite: true });

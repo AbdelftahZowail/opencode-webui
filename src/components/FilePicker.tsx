@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Bot, BookMarked, File, Folder, Plug, Sparkles } from "lucide-react";
 import { api } from "../api/client";
+import { getFocusedMachine } from "../lib/machines";
 import type { FsEntry, McpResource, ReferenceInfo } from "../api/client";
 import type { AgentInfo, SkillInfo } from "../api/types";
 import { frecencyScore } from "../lib/frecency";
@@ -63,24 +64,45 @@ interface MentionCatalog {
 }
 
 const EMPTY_CATALOG: MentionCatalog = { agents: [], skills: [], resources: [], references: [] };
-let catalog: MentionCatalog | null = null;
-let catalogPromise: Promise<MentionCatalog> | null = null;
+const mentionCatalogs = new Map<string, { value: MentionCatalog | null; promise: Promise<MentionCatalog> | null }>();
 
 function loadCatalog(location?: string): Promise<MentionCatalog> {
-  if (catalog) return Promise.resolve(catalog);
-  catalogPromise ??= Promise.all([
-    api.agents().catch(() => [] as AgentInfo[]),
-    api.skills().catch(() => [] as SkillInfo[]),
-    api
-      .mcpResource(location ? { directory: location } : undefined)
-      .then((r) => r.data.resources)
-      .catch(() => [] as McpResource[]),
-    api.referenceList().then((r) => r.data).catch(() => [] as ReferenceInfo[]),
-  ]).then(([agents, skills, resources, references]) => {
-    catalog = { agents, skills, resources, references };
-    return catalog;
-  });
-  return catalogPromise;
+  const machine = getFocusedMachine();
+  const key = `${machine ?? ""}\u0000${location ?? ""}`;
+  let slot = mentionCatalogs.get(key);
+  if (!slot) {
+    slot = { value: null, promise: null };
+    mentionCatalogs.set(key, slot);
+  }
+  if (slot.value) return Promise.resolve(slot.value);
+  if (!slot.promise) {
+    slot.promise = Promise.all([
+      api.agents(machine).catch(() => [] as AgentInfo[]),
+      api.skills(machine).catch(() => [] as SkillInfo[]),
+      api
+        .mcpResource(
+          location
+            ? { directory: location, machine }
+            : { machine },
+        )
+        .then((r) => r.data.resources)
+        .catch(() => [] as McpResource[]),
+      api.referenceList(machine).then((r) => r.data).catch(() => [] as ReferenceInfo[]),
+    ]).then(([agents, skills, resources, references]) => {
+      const value = { agents, skills, resources, references };
+      slot!.value = value;
+      return value;
+    });
+  }
+  return slot.promise;
+}
+
+function peekCatalog(): MentionCatalog {
+  const machine = getFocusedMachine();
+  for (const [key, slot] of mentionCatalogs) {
+    if (key.startsWith(`${machine ?? ""}\u0000`) && slot.value) return slot.value;
+  }
+  return EMPTY_CATALOG;
 }
 
 function isSubsequence(needle: string, haystack: string): boolean {
@@ -148,7 +170,7 @@ function toPick(item: MentionItem): MentionPick {
  */
 export function FilePicker({ open, query, location, onOpenChange, onPick, children }: FilePickerProps) {
   const [files, setFiles] = useState<FsEntry[]>([]);
-  const [cat, setCat] = useState<MentionCatalog>(catalog ?? EMPTY_CATALOG);
+  const [cat, setCat] = useState<MentionCatalog>(() => peekCatalog());
   const [resolvedLocation, setResolvedLocation] = useState<string | undefined>(location);
 
   // Session location can arrive after the picker mounts (session list/hydration);
