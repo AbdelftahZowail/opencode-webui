@@ -1077,10 +1077,13 @@ const apiRaw = {
     }),
 
   // messaging
-  messages: (sessionID: string, limit = 100, type?: MessageTypeFilter) => {
+  messages: (sessionID: string, limit = 100, type?: MessageTypeFilter, signal?: AbortSignal) => {
     const params = new URLSearchParams({ limit: String(limit), order: "desc" });
     if (type) params.set("type", type);
-    return request<MessagesResponse>(`/api/session/${sessionID}/message?${params.toString()}`);
+    return request<MessagesResponse>(
+      `/api/session/${sessionID}/message?${params.toString()}`,
+      signal ? { signal } : undefined,
+    );
   },
   messagesWithCursor: (sessionID: string, limit = 100, cursor?: string | null, type?: MessageTypeFilter) => {
     const params = new URLSearchParams({ limit: String(limit) });

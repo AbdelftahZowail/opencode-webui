@@ -60,7 +60,6 @@ import {
   type SendPromptOptions,
 } from "../store";
 import { registerPoller } from "../lib/scheduler";
-import { loadDraft, saveDraft } from "../lib/drafts";
 import { recordModelUsed, resolveNewSessionModel } from "../lib/modelMemory";
 import { notify } from "../lib/notify";
 import { copyText } from "./markdown/clipboard";
@@ -81,18 +80,24 @@ import {
 import { findHome } from "../lib/workspaces";
 import { contractHome, resolveDirectory } from "../lib/dirRecents";
 import {
-  clearPasteBlocks,
   expandAllPastes,
   expandPlaceholder,
-  loadPasteBlocks,
   makePasteBlock,
   pasteLabel,
   pastePreview,
   removePlaceholder,
-  savePasteBlocks,
   shouldCollapsePaste,
   type PasteBlock,
 } from "../lib/paste";
+import {
+  bindPreparedSentDraft,
+  confirmSentDraft,
+  forgetSentDraft,
+  getDraft,
+  recordSentDraft,
+  recordSentText,
+  useComposerDraft,
+} from "../lib/draftStore";
 import { STREAM_MODE_SHORT, getPrefs, nextStreamMode, setPref, subscribePrefs, type Prefs } from "../prefs";
 import { Target, autoRegister, getContributions, subscribeRegistry, type SlashContribution } from "../extensions/registry";
 import { Slot } from "../extensions/slots";
@@ -286,15 +291,6 @@ function placeCaretEnd(el: HTMLTextAreaElement) {
   el.setSelectionRange(len, len);
 }
 
-/** In-memory handoff for staged items across the draft -> real session remount. */
-interface StagedCarryover {
-  pickedFiles: { path: string; content?: string }[];
-  attachments: PendingAttachment[];
-  pasteBlocks: PasteBlock[];
-  uploads: UploadEntry[];
-}
-const stagedCarryover = new Map<string, StagedCarryover>();
-
 export interface ComposerProps {
   sessionID: string;
   /** DOM id suffix — every split pane mounts its own composer. */
@@ -310,12 +306,20 @@ export function Composer({
 }: ComposerProps) {
   // Navigation inside a split must swap THAT pane, not the whole app.
   const go = (sid: string | null) => (onNavigate ? onNavigate(sid) : void selectSession(sid));
-  // The unsent message is a silent per-session draft: seeded from storage,
-  // saved on every change (typing, history walk, /undo restore), cleared on
-  // send. No labels, no UI — switching away and back just works.
-  const [text, setText] = useState(() => loadDraft(sessionID));
-  const textRef = useRef(text);
-  textRef.current = text;
+  // The unsent message + staged items live in the session draft store; the
+  // mounted Composer renders from it and follows external send cleanup.
+  const {
+    text,
+    pickedFiles,
+    attachments,
+    pasteBlocks,
+    uploads,
+    setText,
+    setPickedFiles,
+    setAttachments,
+    setPasteBlocks,
+    setUploads,
+  } = useComposerDraft(sessionID);
   const [busy, setBusy] = useState(false);
   // Mobile keyboard: while a text entry owns focus (keyboard open) only the
   // typing box rides above it — the meta-row (runs/shell/pickers) and hint
@@ -330,40 +334,11 @@ export function Composer({
   // reopens on typing). Keyed on the caret-anchored region rather than the
   // whole buffer so dismissal still lands while trailing text exists.
   const [dismissedAt, setDismissedAt] = useState<string | null>(null);
-  const carryRef = useRef<StagedCarryover | null | undefined>(undefined);
-  if (carryRef.current === undefined) {
-    const carried = stagedCarryover.get(sessionID);
-    if (carried) stagedCarryover.delete(sessionID);
-    carryRef.current = carried ?? null;
-  }
-  const carried = carryRef.current;
-  const [pickedFiles, setPickedFiles] = useState<{ path: string; content?: string }[]>(
-    () => carried?.pickedFiles.slice() ?? [],
-  );
-  /** Images staged for the next send (paste / drop / @-pick), as data URIs. */
-  const [attachments, setAttachments] = useState<PendingAttachment[]>(
-    () => carried?.attachments.slice() ?? [],
-  );
   const [dragDepth, setDragDepth] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [shellMode, setShellMode] = useState(false);
-  /** R8: pasted blocks collapsed to `[Pasted ~N lines]` placeholders. */
-  const [pasteBlocks, setPasteBlocks] = useState<PasteBlock[]>(
-    () => carried?.pasteBlocks.slice() ?? loadPasteBlocks(sessionID),
-  );
-  const [uploads, setUploads] = useState<UploadEntry[]>(() => carried?.uploads.slice() ?? []);
   const uploadRunsRef = useRef(new Map<string, Promise<UploadResult | null>>());
   const uploadAbortsRef = useRef(new Map<string, () => void>());
-  // Latest staged lists for async send cleanup: only the snapshot sent with
-  // this prompt is removed; items added while the send is in flight stay.
-  const pickedFilesRef = useRef(pickedFiles);
-  pickedFilesRef.current = pickedFiles;
-  const attachmentsRef = useRef(attachments);
-  attachmentsRef.current = attachments;
-  const pasteBlocksRef = useRef(pasteBlocks);
-  pasteBlocksRef.current = pasteBlocks;
-  const uploadsRef = useRef(uploads);
-  uploadsRef.current = uploads;
   const applyPasteRef = useRef<((payload: ComposerPastePayload) => boolean) | null>(null);
   const [btw, setBtw] = useState<BtwState | null>(null);
   const btwSeqRef = useRef(0);
@@ -417,32 +392,11 @@ export function Composer({
   /** Buffer captured when the walk started, restored when walking past the end. */
   const histDraftRef = useRef("");
 
-  /** Which session the current `text` belongs to (guards cross-session saves). */
-  const textSessionRef = useRef(sessionID);
-
   useEffect(() => {
     setHistIdx(null);
-    if (textSessionRef.current === sessionID) return;
-    textSessionRef.current = sessionID;
     btwSeqRef.current += 1;
     setBtw(null);
-    setText(loadDraft(sessionID));
-    setPasteBlocks(loadPasteBlocks(sessionID));
   }, [sessionID]);
-
-  // Persist the buffer whenever it changes — but never attribute a stale
-  // buffer to a freshly switched session before its own draft is restored.
-  useEffect(() => {
-    if (textSessionRef.current !== sessionID) return;
-    saveDraft(sessionID, text);
-  }, [sessionID, text]);
-
-  // Collapsed pastes ride with the draft (R8) so a reload never sends the
-  // literal `[Pasted ~N lines]` placeholder instead of the pasted text.
-  useEffect(() => {
-    if (textSessionRef.current !== sessionID) return;
-    savePasteBlocks(sessionID, pasteBlocks);
-  }, [sessionID, pasteBlocks]);
 
   // Meta-row run indicators: child/subagent sessions of this session plus
   // live shells (backgrounded / currently-running commands) and PTYs.
@@ -1117,11 +1071,12 @@ export function Composer({
       progress: 0,
       file,
     };
-    const nextUploads = uploadsRef.current.some((u) => u.id === id)
-      ? uploadsRef.current.map((u) => (u.id === id ? entry : u))
-      : [...uploadsRef.current, entry];
-    uploadsRef.current = nextUploads;
-    setUploads(nextUploads);
+    const current = getDraft(sessionID).uploads;
+    setUploads(
+      current.some((u) => u.id === id)
+        ? current.map((u) => (u.id === id ? entry : u))
+        : [...current, entry],
+    );
     const handle = startUpload(
       file,
       isDraftSession(sessionID) ? undefined : sessionID,
@@ -1144,6 +1099,8 @@ export function Composer({
                   path: res.path,
                   storedName: res.name,
                   size: res.size,
+                  // The File object was only needed to send; release it.
+                  file: undefined,
                 }
               : u,
           ),
@@ -1176,21 +1133,19 @@ export function Composer({
   }
 
   function retryUpload(id: string) {
-    const entry = uploadsRef.current.find((u) => u.id === id);
-    if (!entry || entry.status === "uploading") return;
+    const entry = getDraft(sessionID).uploads.find((u) => u.id === id);
+    if (!entry || entry.status === "uploading" || !entry.file) return;
     startUploadEntry(entry.file, id);
   }
 
   /** Remove a staged upload: abort it in flight, delete any landed file. */
   function removeUpload(id: string) {
-    const entry = uploadsRef.current.find((u) => u.id === id);
+    const entry = getDraft(sessionID).uploads.find((u) => u.id === id);
     if (!entry) return;
     const abort = uploadAbortsRef.current.get(id);
     uploadAbortsRef.current.delete(id);
     abort?.();
-    const nextUploads = uploadsRef.current.filter((u) => u.id !== id);
-    uploadsRef.current = nextUploads;
-    setUploads(nextUploads);
+    setUploads(getDraft(sessionID).uploads.filter((u) => u.id !== id));
     if (entry.path) {
       void deleteUpload(entry.path).catch((err) =>
         notify({
@@ -1205,36 +1160,28 @@ export function Composer({
 
   /** Drop the stage mention/pick for a path whose upload was removed. */
   function forgetUploadMention(path: string) {
-    const nextPicked = pickedFilesRef.current.filter((f) => f.path !== path);
-    pickedFilesRef.current = nextPicked;
-    setPickedFiles(nextPicked);
+    setPickedFiles((prev) =>
+      prev.some((f) => f.path === path) ? prev.filter((f) => f.path !== path) : prev,
+    );
     const token = `@${path}`;
-    const prev = textRef.current;
-    if (!prev.includes(token)) return;
-    const next = prev
-      .split(token)
-      .join("")
-      .replace(/[ \t]+\n/g, "\n")
-      .replace(/[ \t]+$/, "");
-    textRef.current = next;
-    setText(next);
+    setText((prev) =>
+      prev.includes(token)
+        ? prev.split(token).join("").replace(/[ \t]+\n/g, "\n").replace(/[ \t]+$/, "")
+        : prev,
+    );
   }
 
   function insertUploadMention(path: string) {
     const token = `@${path}`;
-    const prev = textRef.current;
-    if (!prev.includes(token)) {
+    setText((prev) => {
+      if (prev.includes(token)) return prev;
       const base = prev.replace(/[ \t]+$/, "");
       const sep = !base ? "" : base.endsWith("\n") ? "" : " ";
-      const next = `${base}${sep}${token} `;
-      textRef.current = next;
-      setText(next);
-    }
-    if (!pickedFilesRef.current.some((f) => f.path === path)) {
-      const nextPicked = [...pickedFilesRef.current, { path }];
-      pickedFilesRef.current = nextPicked;
-      setPickedFiles(nextPicked);
-    }
+      return `${base}${sep}${token} `;
+    });
+    setPickedFiles((prev) =>
+      prev.some((f) => f.path === path) ? prev : [...prev, { path }],
+    );
     requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (!el) return;
@@ -1495,10 +1442,10 @@ export function Composer({
    * materializing the draft ("draft already materializing" — double-Enter
    * guard; drop silently, same contract as the busy flag).
    */
-  async function resolveSendTarget(): Promise<string | null> {
+  async function resolveSendTarget(draftText: string): Promise<string | null> {
     if (isDraftSession(sessionID)) {
       try {
-        return await prepareDraftSend(textRef.current);
+        return await prepareDraftSend(draftText);
       } catch {
         return null; // error is already recorded on the draft for SendErrorStrip
       }
@@ -1518,28 +1465,27 @@ export function Composer({
         setBusy(false);
       }
     }
-    const submittedRaw = textRef.current;
+    // Memory draft state is updated synchronously by upload completion, so
+    // read it fresh after the wait rather than from the render closure.
+    const fresh = getDraft(sessionID);
+    const submittedRaw = fresh.text;
     const value = submittedRaw.trim();
+    const pickedFiles = fresh.pickedFiles;
+    const attachments = fresh.attachments;
+    const pasteBlocks = fresh.pasteBlocks;
     // Image-only sends (empty text) are allowed — the engine takes {text,
     // files} and a bare attachment prompt is meaningful.
-    if ((!value && attachmentsRef.current.length === 0) || busy) return;
-    // Fresh staged lists: uploads that landed while waiting updated the refs.
-    const pickedFiles = pickedFilesRef.current;
-    const attachments = attachmentsRef.current;
-    const pasteBlocks = pasteBlocksRef.current;
+    if ((!value && attachments.length === 0) || busy) return;
     // R8: expand collapsed pastes back to their full text before anything goes
     // out. Classification above stays on the compact `value`; the wire payload
     // (and mention offsets) use the expanded text.
     const outgoing = expandAllPastes(value, pasteBlocks);
-    // Snapshot exactly what this send consumes. Anything staged while the
-    // request is in flight must survive the successful cleanup.
-    const submittedSessionID = sessionID;
-    const sentPickedPaths = pickedFilesRef.current.map((f) => f.path);
-    const sentAttachmentIDs = new Set(attachmentsRef.current.map((a) => a.id));
-    const sentPasteIDs = new Set(pasteBlocksRef.current.map((b) => b.id));
+    const isShellPath = shellMode || outgoing.startsWith("!");
     setBusy(true);
     setHistIdx(null);
     let preparedSid: string | null = null;
+    let stagedSend: ReturnType<typeof recordSentDraft> | null = null;
+    let stagedHandedOff = false;
     try {
       // Classify a leading slash ONCE. A "/" only reaches the engine as a
       // slash command when its first token is an actual command in the loaded
@@ -1582,11 +1528,29 @@ export function Composer({
           return;
         }
       }
+      // Shell/engine commands clear only the typed buffer on success; prompt
+      // sends consume the full staged snapshot (picked files, attachments,
+      // collapsed pastes) through the draft store.
+      const commandOnly = isShellPath || isEngineCommand;
+      stagedSend = commandOnly
+        ? recordSentText(sessionID, submittedRaw)
+        : recordSentDraft(sessionID, {
+            text: submittedRaw,
+            pasteBlocks,
+            attachments,
+            pickedFiles,
+          });
       // Resolve the target FIRST: a draft must become a real session before
       // any of the send kinds below may run.
-      const sid = await resolveSendTarget();
-      if (!sid) return;
-      if (isDraftSession(sessionID)) preparedSid = sid;
+      const sid = await resolveSendTarget(submittedRaw);
+      if (!sid) {
+        forgetSentDraft(stagedSend);
+        return;
+      }
+      if (isDraftSession(sessionID)) {
+        preparedSid = sid;
+        bindPreparedSentDraft(sid, stagedSend);
+      }
       // Staged edit: commit the revert only when the user actually sends (accident-free).
       const pending = getState().pendingEdit;
       if (pending && pending.sessionID === sid) {
@@ -1599,7 +1563,7 @@ export function Composer({
       // before the prompt goes out. An explicit pick (including one carried off
       // a draft by `materializeDraft`) always wins, and shell sends never
       // consume a model.
-      const isShellSend = shellMode || outgoing.startsWith("!");
+      const isShellSend = isShellPath;
       if (!isShellSend) {
         const st = getState();
         const sessionModel = st.sessionDetails[sid]?.model ?? st.sessions.find((s) => s.id === sid)?.model;
@@ -1617,89 +1581,67 @@ export function Composer({
         stBefore.sessions.find((s) => s.id === sid)?.model;
       if (shellMode) {
         await sendShell(outgoing.startsWith("!") ? outgoing.slice(1) : outgoing, sid);
+        stagedHandedOff = true;
+        confirmSentDraft(stagedSend);
       } else if (outgoing.startsWith("!")) {
         await sendShell(outgoing.slice(1), sid);
+        stagedHandedOff = true;
+        confirmSentDraft(stagedSend);
       } else if (isEngineCommand) {
         await sendCommand(slashName, slashArgs || undefined, sid);
+        stagedHandedOff = true;
+        confirmSentDraft(stagedSend);
       } else if (matchedSkill) {
+        stagedHandedOff = true;
         await sendPromptTo(sid, slashArgs, {
           ...opts,
           skills: [{ id: matchedSkill.id }],
+          stagedSend,
         });
-      } else if (pickedFiles.length > 0 || attachments.length > 0) {
-        // A draft has no server-side location yet — its workspace only lives
-        // in the store, so fall back to it for @file URI resolution.
-        const draftWorkspace = getState().draftWorkspace;
-        const fileBase = sessionLocation ?? draftWorkspace ?? undefined;
-        const files: PromptFile[] = [];
-        for (const picked of pickedFiles) {
-          if (!fileBase && !picked.path.startsWith("/")) continue;
-          const token = `@${picked.path}`;
-          const idx = outgoing.indexOf(token);
-          const fullPath = picked.path.startsWith("/")
-            ? picked.path
-            : `${(fileBase ?? "").replace(/\/+$/, "")}/${picked.path}`;
-          files.push({
-            uri: `file://${encodeURI(fullPath)}`,
-            name: picked.path,
-            mention: idx !== -1 ? { start: idx, end: idx + token.length, text: token } : undefined,
-          });
-        }
-        // Pasted/dropped images go out as data: URIs in the same uri-only
-        // files field — the engine resolves data: URLs like the TUI's pastes.
-        for (const att of attachments) {
-          files.push(attachmentPromptFile(att));
-        }
-        if (files.length > 0) {
-          await sendPromptTo(sid, outgoing, { ...opts, files });
-        } else {
-          await sendPromptTo(sid, outgoing, opts);
-        }
+        confirmSentDraft(stagedSend);
       } else {
-        await sendPromptTo(sid, outgoing, opts);
+        let sendOpts: SendPromptOptions = { ...opts, stagedSend };
+        if (pickedFiles.length > 0 || attachments.length > 0) {
+          // A draft has no server-side location yet — its workspace only lives
+          // in the store, so fall back to it for @file URI resolution.
+          const draftWorkspace = getState().draftWorkspace;
+          const fileBase = sessionLocation ?? draftWorkspace ?? undefined;
+          const files: PromptFile[] = [];
+          for (const picked of pickedFiles) {
+            if (!fileBase && !picked.path.startsWith("/")) continue;
+            const token = `@${picked.path}`;
+            const idx = outgoing.indexOf(token);
+            const fullPath = picked.path.startsWith("/")
+              ? picked.path
+              : `${(fileBase ?? "").replace(/\/+$/, "")}/${picked.path}`;
+            files.push({
+              uri: `file://${encodeURI(fullPath)}`,
+              name: picked.path,
+              mention: idx !== -1 ? { start: idx, end: idx + token.length, text: token } : undefined,
+            });
+          }
+          // Pasted/dropped images go out as data: URIs in the same uri-only
+          // files field — the engine resolves data: URLs like the TUI's pastes.
+          for (const att of attachments) {
+            files.push(attachmentPromptFile(att));
+          }
+          if (files.length > 0) sendOpts = { ...sendOpts, files };
+        }
+        stagedHandedOff = true;
+        await sendPromptTo(sid, outgoing, sendOpts);
+        confirmSentDraft(stagedSend);
       }
-      // Remove only what this prompt sent; anything staged during the flight
-      // (picked files, attachments, collapsed pastes) stays staged.
-      const remainingPicked = [...pickedFilesRef.current];
-      for (const path of sentPickedPaths) {
-        const idx = remainingPicked.findIndex((f) => f.path === path);
-        if (idx !== -1) remainingPicked.splice(idx, 1);
-      }
-      const remainingAttachments = attachmentsRef.current.filter((a) => !sentAttachmentIDs.has(a.id));
-      const remainingPastes = pasteBlocksRef.current.filter((b) => !sentPasteIDs.has(b.id));
       if (preparedSid) {
-        // The draft key is about to be replaced by the real session id, which
-        // remounts the Composer (App keys panes by session id): carry unsent
-        // staged items through the mount and transfer paste storage before
-        // switching so the new session loads them instead of wiping them.
-        stagedCarryover.set(preparedSid, {
-          pickedFiles: remainingPicked.slice(),
-          attachments: remainingAttachments.slice(),
-          pasteBlocks: remainingPastes.slice(),
-          uploads: uploadsRef.current.slice(),
-        });
-        savePasteBlocks(preparedSid, remainingPastes);
-        if (submittedSessionID !== preparedSid) clearPasteBlocks(submittedSessionID);
-        const switched = commitPreparedDraft(preparedSid);
-        if (!switched) stagedCarryover.delete(preparedSid);
+        commitPreparedDraft(preparedSid);
         preparedSid = null;
       }
       // lastUsed/recents: only a COMMITTED send counts (a dirty pick switched
       // back never reaches here), and subagents are excluded — the engine owns
       // their model.
       if (!parentID && intendedModel) recordModelUsed(intendedModel);
-      // Never clear text the user typed while the send was in flight.
-      setText((cur) => (cur === submittedRaw ? "" : cur));
-      setPickedFiles(remainingPicked);
-      setAttachments(remainingAttachments);
-      setPasteBlocks(remainingPastes);
     } catch {
-      // Send failed (SendErrorStrip shows the reason) — put the text back so
-      // the user can retry without retyping. Attachments are deliberately
-      // KEPT (cleared only after a successful send) so they're never lost
-      // silently; the strip above the input shows they're still staged.
       if (preparedSid) preparedDraftSendFailed(preparedSid);
-      setText((cur) => (cur === submittedRaw ? value : cur));
+      if (stagedSend && !stagedHandedOff) forgetSentDraft(stagedSend);
     } finally {
       setBusy(false);
       refocusComposer();

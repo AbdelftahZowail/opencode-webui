@@ -24,7 +24,18 @@ import { connectEvents, reconnectEventsNow, sseByteAgeMs, sseStale, type V2Event
 import { fireHooks } from "./extensions/hooks";
 import { promptFilesToHistory } from "./lib/attachments";
 import { BoundedMap } from "./lib/boundedMap";
-import { clearDraft, loadDraft, saveDraft } from "./lib/drafts";
+import {
+  confirmSentDraft,
+  findPreparedSentDraft,
+  forgetDraftSession,
+  forgetSentDraft,
+  getDraft,
+  moveDraftSession,
+  releaseDraftMemory,
+  releasePreparedSentDraft,
+  setDraftText,
+  type SentDraftRecord,
+} from "./lib/draftStore";
 import { log } from "./lib/log";
 import { VCS_DIFF_CONTEXT_LINES, type DiffSource } from "./lib/sessionDiff";
 import { getDismissedUpdateVersion } from "./lib/updateNotice";
@@ -1666,16 +1677,23 @@ interface SnapshotFocus {
 
 interface LiveSnapshotState {
   inFlight: boolean;
+  controller: AbortController | null;
   timer: ReturnType<typeof setTimeout> | null;
   delayMs: number;
   noImprove: number;
   nextDueAt: number;
+  stopped: boolean;
 }
 
 const liveSnapshotStates = new Map<string, LiveSnapshotState>();
 const LIVE_SNAPSHOT_GAP_MS = 500;
 const LIVE_SNAPSHOT_SAFE_MS = 1000;
 const LIVE_SNAPSHOT_MAX_MS = 5000;
+const LIVE_SNAPSHOT_TIMEOUT_MS = 10_000;
+
+function sessionSnapshotRunning(sessionID: string): boolean {
+  return !!state.running[sessionID] || !!state.queued[sessionID] || state.activeIDs.includes(sessionID);
+}
 
 function laneTextFor(assistant: LiveAssistant, key: string): string {
   if (key.startsWith("tool:")) return assistant.tools.get(key.slice("tool:".length))?.inputText ?? "";
@@ -1739,17 +1757,26 @@ function clearLiveSnapshotState(sessionID: string, expected?: LiveSnapshotState)
   if (!st || (expected && st !== expected)) return;
   if (st.timer) clearTimeout(st.timer);
   st.timer = null;
+  if (st.controller) {
+    try {
+      st.controller.abort();
+    } catch {
+      /* ignore */
+    }
+    st.controller = null;
+  }
   liveSnapshotStates.delete(sessionID);
 }
 
-async function fetchNewestStoredSnapshot(sessionID: string): Promise<void> {
+async function fetchNewestStoredSnapshot(sessionID: string, signal?: AbortSignal): Promise<void> {
   try {
     // Newest page only: the live assistant message is the newest row.
-    const res = await api.messages(sessionID, 200);
+    const res = await api.messages(sessionID, 200, undefined, signal);
     const page = [...(res.data as MessageInfo[])].reverse();
     applyFetchedMessages(sessionID, page);
   } catch (err) {
-    console.warn("live snapshot refresh failed:", err);
+    const name = err && typeof err === "object" && "name" in err ? String((err as { name?: unknown }).name) : "";
+    if (name !== "AbortError") console.warn("live snapshot refresh failed:", err);
   }
 }
 
@@ -1761,8 +1788,20 @@ function pumpLiveSnapshot(sessionID: string): void {
   }
   let st = liveSnapshotStates.get(sessionID);
   if (!st) {
-    st = { inFlight: false, timer: null, delayMs: 0, noImprove: 0, nextDueAt: 0 };
+    st = {
+      inFlight: false,
+      controller: null,
+      timer: null,
+      delayMs: 0,
+      noImprove: 0,
+      nextDueAt: 0,
+      stopped: false,
+    };
     liveSnapshotStates.set(sessionID, st);
+  }
+  if (st.stopped) {
+    if (!sessionSnapshotRunning(sessionID)) return;
+    st.stopped = false;
   }
   const baseMs = needs.gap ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS;
   if (st.delayMs <= 0) st.delayMs = baseMs;
@@ -1780,27 +1819,56 @@ function pumpLiveSnapshot(sessionID: string): void {
   }
   const state = st;
   state.inFlight = true;
+  const controller = new AbortController();
+  state.controller = controller;
   const focus = snapshotFocus(sessionID);
-  void fetchNewestStoredSnapshot(sessionID).finally(() => {
-    state.inFlight = false;
-    const after = sessionSnapshotNeeds(sessionID);
-    const remaining = after.gap || after.safe;
-    const baseAfter = after.gap ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS;
-    const improved = remaining ? snapshotImproved(focus) : false;
-    if (improved) {
-      state.noImprove = 0;
-      state.delayMs = baseAfter;
-    } else if (remaining) {
-      state.noImprove += 1;
-      state.delayMs =
-        state.noImprove <= 1
-          ? baseAfter
-          : Math.min(baseAfter * 2 ** Math.min(state.noImprove - 1, 6), LIVE_SNAPSHOT_MAX_MS);
-    }
-    state.nextDueAt = Date.now() + state.delayMs;
-    if (remaining) pumpLiveSnapshot(sessionID);
-    else clearLiveSnapshotState(sessionID, state);
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(() => {
+      controller.abort();
+      reject(new Error("live snapshot timeout"));
+    }, LIVE_SNAPSHOT_TIMEOUT_MS);
   });
+  void Promise.race([fetchNewestStoredSnapshot(sessionID, controller.signal), timeout])
+    .catch(() => undefined)
+    .finally(() => {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (state.controller === controller) state.controller = null;
+      state.inFlight = false;
+      // Session was cleared/aborted (ended, deleted, retired) while in flight.
+      if (liveSnapshotStates.get(sessionID) !== state) return;
+      const after = sessionSnapshotNeeds(sessionID);
+      const remaining = after.gap || after.safe;
+      const baseAfter = after.gap ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS;
+      const improved = remaining ? snapshotImproved(focus) : false;
+      if (improved) {
+        state.noImprove = 0;
+        state.delayMs = baseAfter;
+      } else if (remaining) {
+        state.noImprove += 1;
+        state.delayMs =
+          state.noImprove <= 1
+            ? baseAfter
+            : Math.min(baseAfter * 2 ** Math.min(state.noImprove - 1, 6), LIVE_SNAPSHOT_MAX_MS);
+      }
+      // Safe mode without .ended: once the run is over and two snapshots
+      // brought nothing new, stop refreshing this stalled lane.
+      const stalledSafe =
+        remaining &&
+        !after.gap &&
+        after.safe &&
+        !sessionSnapshotRunning(sessionID) &&
+        state.noImprove >= 2;
+      if (stalledSafe) {
+        state.stopped = true;
+        state.nextDueAt = 0;
+        state.timer = null;
+        return;
+      }
+      state.nextDueAt = Date.now() + state.delayMs;
+      if (remaining) pumpLiveSnapshot(sessionID);
+      else clearLiveSnapshotState(sessionID, state);
+    });
 }
 
 /** Ask for a stored-snapshot refresh (single flight, throttled, backoff). */
@@ -1817,10 +1885,12 @@ function requestLiveSnapshot(sessionID: string, need: LiveSnapshotNeed = "gap"):
   }
   liveSnapshotStates.set(sessionID, {
     inFlight: false,
+    controller: null,
     timer: null,
     delayMs: need === "gap" ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS,
     noImprove: 0,
     nextDueAt: 0,
+    stopped: false,
   });
   pumpLiveSnapshot(sessionID);
 }
@@ -2835,6 +2905,7 @@ function endLiveContentPart(
     content,
     streams: { ...(assistant.streams ?? {}), [key]: lane },
   });
+  pumpLiveSnapshot(assistant.sessionID);
 }
 
 function ensureLiveTool(
@@ -4538,6 +4609,8 @@ function retireVanishedSession(sessionID: string, reason: string) {
   });
   clearPersistedLive(sessionID);
   pollFailures.delete(sessionID);
+  clearLiveSnapshotState(sessionID);
+  forgetDraftSession(sessionID);
 }
 
 // ---- actions ------------------------------------------------------------
@@ -4762,6 +4835,8 @@ export function clearSessionSearch() {
 export async function deleteSession(sessionID: string) {
   try {
     await api.deleteSession(sessionID);
+    clearLiveSnapshotState(sessionID);
+    forgetDraftSession(sessionID);
     removeSessionTab(sessionID);
     if (state.currentSessionID === sessionID) void selectSession(null);
     await refreshSessions();
@@ -5408,6 +5483,7 @@ export function closeSessionTab(sessionID: string) {
   if (idx === -1) return;
   const wasCurrent = state.currentSessionID === sessionID;
   const next = closeTab(state.tabs, sessionID);
+  if (next !== state.tabs) releaseDraftMemory(sessionID);
   setTabs(next);
   // Closing the focused tab moves focus to its neighbour: the tab that shifted
   // into the closed slot (its right neighbour), else the one before it.
@@ -5415,13 +5491,21 @@ export function closeSessionTab(sessionID: string) {
 }
 
 export function closeOtherSessionTabs(sessionID: string) {
+  const before = state.tabs.open;
   const next = closeOtherTabs(state.tabs, sessionID);
-  if (next !== state.tabs) setTabs(next);
+  if (next !== state.tabs) {
+    for (const id of before) if (id !== sessionID) releaseDraftMemory(id);
+    setTabs(next);
+  }
 }
 
 export function closeAllSessionTabs() {
+  const before = state.tabs.open;
   const next = closeAllTabs(state.tabs);
-  if (next !== state.tabs) setTabs(next);
+  if (next !== state.tabs) {
+    for (const id of before) releaseDraftMemory(id);
+    setTabs(next);
+  }
 }
 
 export function reopenClosedTab() {
@@ -5439,6 +5523,7 @@ export function moveSessionTab(from: number, to: number) {
 /** Drop a session's tab WITHOUT neighbour selection — used when deleting. */
 export function removeSessionTab(sessionID: string) {
   const next = closeTab(state.tabs, sessionID);
+  forgetDraftSession(sessionID);
   if (next !== state.tabs) setTabs(next);
 }
 
@@ -5786,6 +5871,8 @@ export interface SendPromptOptions {
   files?: PromptFile[];
   /** Skill attachments delivered with the prompt (`/skill args`). */
   skills?: PromptSkillAttachment[];
+  /** Draft-store send record, so the later delivery check can clean its items. */
+  stagedSend?: SentDraftRecord;
 }
 
 /**
@@ -5829,7 +5916,7 @@ export async function sendPromptTo(
   await ensureSessionModel(sessionID);
   if (!isDraftSession(sessionID) && sessionBusy(sessionID)) {
     commitRevertOptimistically(sessionID);
-    await admitWhileBusy(sessionID, text, delivery, files, skills);
+    await admitWhileBusy(sessionID, text, delivery, files, skills, opts?.stagedSend);
     return;
   }
   commitRevertOptimistically(sessionID);
@@ -5855,10 +5942,7 @@ export async function sendPromptTo(
       !preparedDrafts.has(sessionID) &&
       (sessionID === DRAFT_SESSION_ID || materializedDraftSessions.has(sessionID))
     ) {
-      try {
-        const { clearDraft } = await import("./lib/drafts");
-        clearDraft(DRAFT_SESSION_ID);
-      } catch {}
+      setDraftText(DRAFT_SESSION_ID, "");
     }
     materializedDraftSessions.delete(sessionID);
   } catch (err) {
@@ -5868,6 +5952,7 @@ export async function sendPromptTo(
       beforeIDs,
       beforeInboxIDs: sendInboxBaseline,
       kind: "prompt",
+      stagedSend: opts?.stagedSend,
     });
     throw err;
   }
@@ -5935,6 +6020,7 @@ async function admitWhileBusy(
   delivery?: PromptDelivery,
   files?: PromptFile[],
   skills?: PromptSkillAttachment[],
+  stagedSend?: SentDraftRecord,
 ) {
   const key = `pend_${Date.now().toString(36)}_${++pendingSendSeq}`;
   const beforeIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
@@ -5980,6 +6066,7 @@ async function admitWhileBusy(
       beforeIDs,
       beforeInboxIDs: sendInboxBaseline,
       kind: "prompt",
+      stagedSend,
     });
     throw err;
   }
@@ -6437,6 +6524,8 @@ interface UnconfirmedSend {
   failedAt: number;
   baseType: string;
   baseMessage: string;
+  /** Draft-store record of exactly what this prompt consumed, if any. */
+  stagedSend?: SentDraftRecord;
 }
 
 const SEND_RECHECK_MS = 10_000;
@@ -6566,10 +6655,12 @@ function finishUnconfirmed(check: UnconfirmedSend, outcome: "delivered" | "not-s
     cancelDraftCleanup(check.sessionID);
     clearUnconfirmedError(check);
     if (prepared) commitPreparedDraft(check.sessionID, { late: true });
+    if (check.stagedSend && !check.stagedSend.confirmed) confirmSentDraft(check.stagedSend);
     void loadMessages(check.sessionID, { after: nowTick() });
     void refreshSessions();
     return;
   }
+  forgetSentDraft(check.stagedSend);
   if (outcome === "not-sent") {
     setSendErrorForCheck(check, {
       type: check.baseType,
@@ -6815,6 +6906,7 @@ function recordSendFailure(
     shellCommand?: string;
     commandName?: string;
     commandArgs?: string;
+    stagedSend?: SentDraftRecord;
   } = {},
 ) {
   const base = structuredSendError(err);
@@ -6828,6 +6920,7 @@ function recordSendFailure(
     (typeof status === "number" && status >= 400 && status < 500);
   const uiSessionID = preparedDrafts.has(sessionID) ? DRAFT_SESSION_ID : sessionID;
   if (definite) {
+    forgetSentDraft(ctx.stagedSend);
     const error: StructuredError = { type: base.type, message: `Not sent — ${base.message}` };
     console.warn("send failed:", error.type, error.message);
     setState({ sendErrors: { ...state.sendErrors, [uiSessionID]: error } });
@@ -6858,6 +6951,7 @@ function recordSendFailure(
     failedAt,
     baseType: base.type,
     baseMessage: base.message,
+    stagedSend: ctx.stagedSend,
   });
   void verifyUnconfirmedSends();
 }
@@ -7225,21 +7319,11 @@ const preparedDrafts = new Map<string, PreparedDraft>();
 let latestPreparedSid: string | null = null;
 
 function draftTextMatches(d: PreparedDraft): boolean {
-  if (typeof localStorage === "undefined") return true;
-  try {
-    return loadDraft(DRAFT_SESSION_ID) === d.draftText;
-  } catch {
-    return false;
-  }
+  return getDraft(DRAFT_SESSION_ID).text === d.draftText;
 }
 
 function clearDraftIfUnchanged(d: PreparedDraft): void {
-  if (typeof localStorage === "undefined") return;
-  try {
-    if (loadDraft(DRAFT_SESSION_ID) === d.draftText) clearDraft(DRAFT_SESSION_ID);
-  } catch {
-    /* storage unavailable */
-  }
+  if (getDraft(DRAFT_SESSION_ID).text === d.draftText) setDraftText(DRAFT_SESSION_ID, "");
 }
 
 /**
@@ -7322,6 +7406,7 @@ function abandonPreparedDraft(sid: string, opts: { notBefore?: number } = {}): v
 export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}): boolean {
   const d = preparedDrafts.get(sid);
   if (!d) return false;
+  const stagedSend = findPreparedSentDraft(sid);
   const stillOnDraft =
     state.currentSessionID === DRAFT_SESSION_ID &&
     state.draftWorkspace === d.workspace &&
@@ -7338,6 +7423,10 @@ export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}):
       latestPreparedSid !== sid;
     preparedDrafts.delete(sid);
     if (latestPreparedSid === sid) latestPreparedSid = null;
+    // Confirmation still consumes exactly the sent items from the draft key,
+    // while preserving anything edited or staged meanwhile.
+    confirmSentDraft(stagedSend);
+    releasePreparedSentDraft(sid, stagedSend);
     if (!otherDraftActive) clearDraftIfUnchanged(d);
     if (!opts.late) void loadSessionDetail(sid);
     void refreshSessions();
@@ -7346,13 +7435,10 @@ export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}):
   // If the user edited the draft while this send was in flight, carry that
   // buffer onto the target session so the composer's session-change restore
   // keeps it (never cleared, never stranded under the draft key).
-  let draftNow: string | null = null;
-  try {
-    draftNow = typeof localStorage !== "undefined" ? loadDraft(DRAFT_SESSION_ID) : null;
-  } catch {
-    draftNow = null;
-  }
-  const draftChanged = draftNow !== null && draftNow !== d.draftText;
+  const draftNow = getDraft(DRAFT_SESSION_ID).text;
+  const draftChanged = draftNow !== d.draftText;
+  // Confirm the sent items before moving what is left to the real session.
+  confirmSentDraft(stagedSend);
   preparedDrafts.delete(sid);
   if (latestPreparedSid === sid) latestPreparedSid = null;
   seenEventIDs.clear();
@@ -7375,13 +7461,11 @@ export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}):
   });
   rememberLastSession(sid);
   if (typeof window !== "undefined") updateSessionHistory(sid, "replace");
-  if (draftChanged) {
-    try {
-      if (draftNow) saveDraft(sid, draftNow);
-      clearDraft(DRAFT_SESSION_ID);
-    } catch {
-      /* storage unavailable — composer state still holds the buffer */
-    }
+  if (stagedSend) {
+    moveDraftSession(DRAFT_SESSION_ID, sid);
+    releasePreparedSentDraft(sid, stagedSend);
+  } else if (draftChanged) {
+    moveDraftSession(DRAFT_SESSION_ID, sid);
   } else {
     clearDraftIfUnchanged(d);
   }

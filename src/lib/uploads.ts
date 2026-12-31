@@ -19,7 +19,8 @@ export interface UploadEntry {
   /** Collision-safe stored basename. */
   storedName?: string;
   error?: string;
-  file: File;
+  /** Kept while an upload can be retried; released once it lands. */
+  file?: File;
 }
 
 export interface UploadHandle {
