@@ -34,7 +34,7 @@ import { Target } from "../extensions/registry";
 // `permission.rulesEditor` target (rendered through <Target> below), so its
 // module must evaluate here.
 import "./PermissionRulesEditor";
-import { machineOfSession, useMachines } from "../lib/machines";
+import { machineOfSession, useMachines, useMovedMark } from "../lib/machines";
 import "./machines/MoveDialog";
 
 type SessionDialog = "rename" | "fork" | "compact" | "permissions" | "move" | null;
@@ -45,11 +45,18 @@ export function SessionMenu({ sessionID }: { sessionID: string }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [dialog, setDialog] = useState<SessionDialog>(null);
   const [moveTarget, setMoveTarget] = useState<string | null>(null);
+  const mark = useMovedMark(sessionID);
   const sourceMachineID = machineOfSession(sessionID) ?? self?.id;
-  const moveTargets = [
-    ...(self && self.id !== sourceMachineID ? [{ id: self.id, name: self.name, online: true }] : []),
-    ...machines.filter((m) => m.id !== sourceMachineID),
-  ];
+  const localSource = !!self && sourceMachineID === self.id;
+  const canTakeBack = !!self && !localSource && mark?.movedTo === sourceMachineID;
+  // Remote-owned sessions cannot start a move from this browser: the link's
+  // deny list rejects /api/webui/machines/move on the owner. The one valid
+  // remote-owned action here is taking a moved-away session back via reclaim.
+  const moveTargets = localSource
+    ? machines.filter((m) => m.id !== sourceMachineID)
+    : canTakeBack && self
+      ? [{ id: self.id, name: self.name, online: true, back: true }]
+      : [];
 
   return (
     <>
@@ -85,7 +92,9 @@ export function SessionMenu({ sessionID }: { sessionID: string }) {
                       setDialog("move");
                     }}
                   >
-                    <span className="min-w-0 flex-1 truncate">Move to {m.name}</span>
+                    <span className="min-w-0 flex-1 truncate">
+                      {"back" in m && m.back ? `Take back to ${m.name}` : `Move to ${m.name}`}
+                    </span>
                     {!m.online && (
                       <span className="shrink-0 font-mono text-[10px] text-[var(--text-weaker)]">offline</span>
                     )}

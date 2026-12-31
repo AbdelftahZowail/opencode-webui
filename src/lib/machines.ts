@@ -816,16 +816,34 @@ export async function startMove(
   to: string,
   opts: { continue?: boolean; instruction?: string } = {},
 ): Promise<{ moveID: string }> {
+  const owner = machineOfSession(sessionID);
+  const toLocal = remoteMachineId(to) === null;
+  // Taking back a session this machine moved away: the local reclaim route
+  // clears the moved-away mark and tells the destination to block its copy.
+  // The destination protocol route it calls (move/dest/reclaim-mark) is
+  // allowed over the link; the browser-facing /api/webui/machines/move route
+  // is denied over a link, so never prefix it for this case.
+  if (toLocal && owner) {
+    if (snapshot.paired) await ensureMoved();
+    const mark = movedMarks[sessionID];
+    if (mark?.movedTo === owner) {
+      await reclaimSession(sessionID);
+      return { moveID: "" };
+    }
+  }
+  if (owner) {
+    const name = getMachine(owner)?.name ?? "another machine";
+    throw new Error(
+      `This session is owned by ${name}; start a move from that machine (or take it back if it was moved away from here).`,
+    );
+  }
   const body: Record<string, unknown> = {
     sessionID,
     to,
     continue: opts.continue === true,
   };
   if (opts.instruction !== undefined) body.instruction = opts.instruction;
-  // The move starts on the machine that owns the session; the browser route
-  // resolves through the same prefix rule as every other call.
-  const target = machineOfSession(sessionID);
-  const res = await localJson<{ moveID: string }>(machineUrl("/api/webui/machines/move", target), {
+  const res = await localJson<{ moveID: string }>("/api/webui/machines/move", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
