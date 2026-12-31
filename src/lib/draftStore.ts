@@ -37,6 +37,7 @@ export interface StagedDraft {
 
 const states = new Map<string, StagedDraft>();
 const listeners = new Map<string, Set<() => void>>();
+const textRevisions = new Map<string, number>();
 
 function emptyDraft(): StagedDraft {
   return { text: "", pasteBlocks: [], pickedFiles: [], attachments: [], uploads: [] };
@@ -92,6 +93,9 @@ function writeDraft(sessionID: string, next: StagedDraft): void {
     prev.uploads === next.uploads
   ) {
     return;
+  }
+  if (prev.text !== next.text) {
+    textRevisions.set(sessionID, (textRevisions.get(sessionID) ?? 0) + 1);
   }
   states.set(sessionID, next);
   persist(sessionID, next);
@@ -170,6 +174,26 @@ export function setDraftText(sessionID: string, text: string): void {
   updateField(sessionID, "text", text);
 }
 
+export function setDraftTextFor(sessionID: string, value: Setter<string>): void {
+  updateField(sessionID, "text", value);
+}
+
+export function setDraftPickedFilesFor(sessionID: string, value: Setter<PickedDraftFile[]>): void {
+  updateField(sessionID, "pickedFiles", value);
+}
+
+export function setDraftUploadsFor(sessionID: string, value: Setter<UploadEntry[]>): void {
+  updateField(sessionID, "uploads", value);
+}
+
+/** Find which session draft currently owns an upload entry (survives draft move). */
+export function findUploadSession(uploadID: string): string | null {
+  for (const [sessionID, draft] of states) {
+    if (draft.uploads.some((u) => u.id === uploadID)) return sessionID;
+  }
+  return null;
+}
+
 /** Move remaining staged state from the draft key to the real session id. */
 export function moveDraftSession(fromSessionID: string, toSessionID: string): void {
   if (fromSessionID === toSessionID) return;
@@ -211,6 +235,8 @@ export interface SentDraftRecord {
   targetSessionID?: string;
   /** Raw stored draft text that was sent (placeholders included). */
   text: string;
+  /** Draft text revision when the send snapshot was taken (detects retypes). */
+  textRevision?: number;
   pasteBlocks: SentPasteToken[];
   attachmentIDs: string[];
   pickedPaths: string[];
@@ -234,6 +260,7 @@ export function recordSentDraft(
     id: `sent_${Date.now().toString(36)}_${++recordSeq}`,
     sessionID,
     text: snapshot.text,
+    textRevision: textRevisions.get(sessionID) ?? 0,
     pasteBlocks: snapshot.pasteBlocks.map((b) => ({ id: b.id, placeholder: pasteLabel(b) })),
     attachmentIDs: snapshot.attachments.map((a) => a.id),
     pickedPaths: snapshot.pickedFiles.map((f) => f.path),
@@ -278,33 +305,16 @@ export function forgetSentDraft(record: SentDraftRecord | null | undefined): voi
   if (record.targetSessionID) releasePreparedSentDraft(record.targetSessionID, record);
 }
 
-function countOccurrences(haystack: string, needle: string): number {
-  if (!needle) return 0;
-  let count = 0;
-  let index = 0;
-  while ((index = haystack.indexOf(needle, index)) !== -1) {
-    count++;
-    index += needle.length;
-  }
-  return count;
-}
-
-function removeFirstOccurrence(haystack: string, needle: string): string {
-  if (!needle) return haystack;
-  const index = haystack.indexOf(needle);
-  if (index === -1) return haystack;
-  return haystack.slice(0, index) + haystack.slice(index + needle.length);
-}
-
 /**
- * Remove the characters of the sent buffer from `current` while preserving
- * everything the user typed or edited during the flight. Matches the sent
- * text as a subsequence when it was edited in place; unmatched characters in
- * `current` are the user's additions and are kept.
+ * Remove the sent buffer from `current` while preserving everything the user
+ * typed or edited during the flight. Only exact extensions, contained copies,
+ * or pure insertions/deletions inside the sent text are trimmed; an unrelated
+ * replacement/edit is left untouched so user-typed characters are never
+ * eaten. If the draft was edited back to the identical sent text, keep it.
  */
-function removeSentText(current: string, sent: string): string {
+function removeSentText(current: string, sent: string, edited: boolean): string {
   if (!sent) return current;
-  if (current === sent) return "";
+  if (current === sent) return edited ? current : "";
   if (current.startsWith(sent)) return current.slice(sent.length);
   if (current.endsWith(sent)) return current.slice(0, current.length - sent.length);
   const direct = current.indexOf(sent);
@@ -312,69 +322,32 @@ function removeSentText(current: string, sent: string): string {
 
   const m = sent.length;
   const n = current.length;
-  // For very large edited buffers fall back to a bounded prefix/suffix trim.
-  if (m * n > 4_000_000) {
-    let prefix = 0;
-    while (prefix < m && prefix < n && sent[prefix] === current[prefix]) prefix++;
-    let suffix = 0;
-    while (
-      suffix < m - prefix &&
-      suffix < n - prefix &&
-      sent[m - 1 - suffix] === current[n - 1 - suffix]
-    ) {
-      suffix++;
-    }
-    return current.slice(prefix, n - suffix);
+  let prefix = 0;
+  while (prefix < m && prefix < n && sent[prefix] === current[prefix]) prefix++;
+  let suffix = 0;
+  while (
+    suffix < m - prefix &&
+    suffix < n - prefix &&
+    sent[m - 1 - suffix] === current[n - 1 - suffix]
+  ) {
+    suffix++;
   }
-  const width = n + 1;
-  const dp = new Uint16Array((m + 1) * width);
-  for (let i = 1; i <= m; i++) {
-    const row = i * width;
-    const prevRow = (i - 1) * width;
-    const sc = sent.charCodeAt(i - 1);
-    for (let j = 1; j <= n; j++) {
-      if (sc === current.charCodeAt(j - 1)) {
-        dp[row + j] = dp[prevRow + j - 1]! + 1;
-      } else {
-        const up = dp[prevRow + j]!;
-        const left = dp[row + j - 1]!;
-        dp[row + j] = up >= left ? up : left;
-      }
-    }
-  }
-  const matched = new Uint8Array(n);
-  let i = m;
-  let j = n;
-  while (i > 0 && j > 0) {
-    if (sent.charCodeAt(i - 1) === current.charCodeAt(j - 1)) {
-      matched[j - 1] = 1;
-      i--;
-      j--;
-    } else if (dp[(i - 1) * width + j]! >= dp[i * width + j - 1]!) {
-      i--;
-    } else {
-      j--;
-    }
-  }
-  let out = "";
-  for (let k = 0; k < n; k++) if (!matched[k]) out += current[k];
-  return out;
+  const sentMiddle = sent.slice(prefix, m - suffix);
+  const currentMiddle = current.slice(prefix, n - suffix);
+  // Pure insertion inside the sent text: keep exactly the inserted text.
+  if (sentMiddle.length === 0) return currentMiddle;
+  // Pure deletion from the sent text: nothing user-typed remains.
+  if (currentMiddle.length === 0) return "";
+  // Substitution / unrelated edit: preserve the user's current buffer.
+  return current;
 }
 
 function cleanupText(current: string, record: SentDraftRecord, remainingPastes: PasteBlock[]): string {
+  void remainingPastes;
   if (!current) return "";
-  let next = removeSentText(current, record.text);
-  // Safety net for sent placeholders referenced by the record that were not
-  // already removed with the sent text. Never remove a placeholder still
-  // owned by a staged block.
-  const labels = [...new Set(record.pasteBlocks.map((p) => p.placeholder))];
-  for (const label of labels) {
-    const remainingCount = remainingPastes.filter((b) => pasteLabel(b) === label).length;
-    const sentCount = record.pasteBlocks.filter((p) => p.placeholder === label).length;
-    const excess = Math.min(sentCount, Math.max(0, countOccurrences(next, label) - remainingCount));
-    for (let i = 0; i < excess; i++) next = removeFirstOccurrence(next, label);
-  }
-  return next;
+  const baseRevision = textRevisions.get(record.sessionID) ?? 0;
+  const edited = record.textRevision !== undefined && baseRevision !== record.textRevision;
+  return removeSentText(current, record.text, edited);
 }
 
 function removePickedFiles(

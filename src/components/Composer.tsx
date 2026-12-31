@@ -92,10 +92,14 @@ import {
 import {
   bindPreparedSentDraft,
   confirmSentDraft,
+  findUploadSession,
   forgetSentDraft,
   getDraft,
   recordSentDraft,
   recordSentText,
+  setDraftPickedFilesFor,
+  setDraftTextFor,
+  setDraftUploadsFor,
   useComposerDraft,
 } from "../lib/draftStore";
 import { STREAM_MODE_SHORT, getPrefs, nextStreamMode, setPref, subscribePrefs, type Prefs } from "../prefs";
@@ -291,6 +295,11 @@ function placeCaretEnd(el: HTMLTextAreaElement) {
   el.setSelectionRange(len, len);
 }
 
+// Upload runs survive composer remounts (draft -> real session commit) so a
+// file started during the first send still lands in the committed session.
+const activeUploadRuns = new Map<string, Promise<UploadResult | null>>();
+const activeUploadAborts = new Map<string, () => void>();
+
 export interface ComposerProps {
   sessionID: string;
   /** DOM id suffix — every split pane mounts its own composer. */
@@ -318,7 +327,6 @@ export function Composer({
     setPickedFiles,
     setAttachments,
     setPasteBlocks,
-    setUploads,
   } = useComposerDraft(sessionID);
   const [busy, setBusy] = useState(false);
   // Mobile keyboard: while a text entry owns focus (keyboard open) only the
@@ -337,8 +345,6 @@ export function Composer({
   const [dragDepth, setDragDepth] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [shellMode, setShellMode] = useState(false);
-  const uploadRunsRef = useRef(new Map<string, Promise<UploadResult | null>>());
-  const uploadAbortsRef = useRef(new Map<string, () => void>());
   const applyPasteRef = useRef<((payload: ComposerPastePayload) => boolean) | null>(null);
   const [btw, setBtw] = useState<BtwState | null>(null);
   const btwSeqRef = useRef(0);
@@ -1072,7 +1078,8 @@ export function Composer({
       file,
     };
     const current = getDraft(sessionID).uploads;
-    setUploads(
+    setDraftUploadsFor(
+      sessionID,
       current.some((u) => u.id === id)
         ? current.map((u) => (u.id === id ? entry : u))
         : [...current, entry],
@@ -1082,14 +1089,18 @@ export function Composer({
       isDraftSession(sessionID) ? undefined : sessionID,
       (loaded, total) => {
         const progress = total > 0 ? Math.min(1, loaded / total) : 0;
-        setUploads((prev) => prev.map((u) => (u.id === id ? { ...u, progress } : u)));
+        const target = findUploadSession(id) ?? sessionID;
+        setDraftUploadsFor(target, (prev) =>
+          prev.map((u) => (u.id === id ? { ...u, progress } : u)),
+        );
       },
     );
-    uploadAbortsRef.current.set(id, handle.abort);
+    activeUploadAborts.set(id, handle.abort);
     let run: Promise<UploadResult | null> = Promise.resolve(null);
     run = handle.promise
       .then((res): UploadResult | null => {
-        setUploads((prev) =>
+        const target = findUploadSession(id) ?? sessionID;
+        setDraftUploadsFor(target, (prev) =>
           prev.map((u) =>
             u.id === id
               ? {
@@ -1105,12 +1116,13 @@ export function Composer({
               : u,
           ),
         );
-        insertUploadMention(res.path);
+        insertUploadMention(res.path, id, target);
         return res;
       })
       .catch((err: unknown): null => {
         if ((err as { name?: string } | null)?.name === "AbortError") return null;
-        setUploads((prev) =>
+        const target = findUploadSession(id) ?? sessionID;
+        setDraftUploadsFor(target, (prev) =>
           prev.map((u) =>
             u.id === id
               ? {
@@ -1124,10 +1136,10 @@ export function Composer({
         return null;
       })
       .finally(() => {
-        if (uploadRunsRef.current.get(id) === run) uploadRunsRef.current.delete(id);
-        if (uploadAbortsRef.current.get(id) === handle.abort) uploadAbortsRef.current.delete(id);
+        if (activeUploadRuns.get(id) === run) activeUploadRuns.delete(id);
+        if (activeUploadAborts.get(id) === handle.abort) activeUploadAborts.delete(id);
       });
-    uploadRunsRef.current.set(id, run);
+    activeUploadRuns.set(id, run);
     void run;
     return id;
   }
@@ -1142,10 +1154,10 @@ export function Composer({
   function removeUpload(id: string) {
     const entry = getDraft(sessionID).uploads.find((u) => u.id === id);
     if (!entry) return;
-    const abort = uploadAbortsRef.current.get(id);
-    uploadAbortsRef.current.delete(id);
+    const abort = activeUploadAborts.get(id);
+    activeUploadAborts.delete(id);
     abort?.();
-    setUploads(getDraft(sessionID).uploads.filter((u) => u.id !== id));
+    setDraftUploadsFor(sessionID, (prev) => prev.filter((u) => u.id !== id));
     if (entry.path) {
       void deleteUpload(entry.path).catch((err) =>
         notify({
@@ -1171,17 +1183,19 @@ export function Composer({
     );
   }
 
-  function insertUploadMention(path: string) {
+  function insertUploadMention(path: string, uploadID?: string, knownTarget?: string) {
+    const target = knownTarget ?? (uploadID ? findUploadSession(uploadID) : null) ?? sessionID;
     const token = `@${path}`;
-    setText((prev) => {
+    setDraftTextFor(target, (prev) => {
       if (prev.includes(token)) return prev;
       const base = prev.replace(/[ \t]+$/, "");
       const sep = !base ? "" : base.endsWith("\n") ? "" : " ";
       return `${base}${sep}${token} `;
     });
-    setPickedFiles((prev) =>
+    setDraftPickedFilesFor(target, (prev) =>
       prev.some((f) => f.path === path) ? prev : [...prev, { path }],
     );
+    if (target !== sessionID) return;
     requestAnimationFrame(() => {
       const el = textareaRef.current;
       if (!el) return;
@@ -1457,10 +1471,13 @@ export function Composer({
     if (busy) return;
     // Sending waits for in-flight uploads so their landed paths are mentioned
     // in the snapshot below (and carried in the prompt's files list).
-    if (uploadRunsRef.current.size > 0) {
+    const waiting = [...activeUploadRuns.entries()]
+      .filter(([id]) => (findUploadSession(id) ?? sessionID) === sessionID)
+      .map(([, p]) => p);
+    if (waiting.length > 0) {
       setBusy(true);
       try {
-        await Promise.all([...uploadRunsRef.current.values()]);
+        await Promise.all(waiting);
       } finally {
         setBusy(false);
       }

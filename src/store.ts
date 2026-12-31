@@ -5494,7 +5494,7 @@ export function closeOtherSessionTabs(sessionID: string) {
   const before = state.tabs.open;
   const next = closeOtherTabs(state.tabs, sessionID);
   if (next !== state.tabs) {
-    for (const id of before) if (id !== sessionID) releaseDraftMemory(id);
+    for (const id of before) if (!next.open.includes(id)) releaseDraftMemory(id);
     setTabs(next);
   }
 }
@@ -5503,7 +5503,7 @@ export function closeAllSessionTabs() {
   const before = state.tabs.open;
   const next = closeAllTabs(state.tabs);
   if (next !== state.tabs) {
-    for (const id of before) releaseDraftMemory(id);
+    for (const id of before) if (!next.open.includes(id)) releaseDraftMemory(id);
     setTabs(next);
   }
 }
