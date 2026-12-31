@@ -1444,12 +1444,43 @@ export async function loadMoreSessions() {
   );
 }
 
-// Unpairing removes the machine's cached rows and its tabs/links promptly.
-setUnpairHook((id) => {
+// Unpairing removes the machine's cached rows, queues and details promptly.
+setUnpairHook((id, affectedSessionIDs) => {
+  const dropped = new Set(affectedSessionIDs);
+  for (const row of sessionsByMachine.get(id) ?? []) dropped.add(row.id);
   sessionsByMachine.delete(id);
   sessionCursorsByMachine.delete(id);
   activeByMachine.delete(id);
   machineRefreshInFlight.delete(id);
+  saveMachineSessionCache();
+  if (dropped.size > 0) {
+    const details = { ...state.sessionDetails };
+    let detailsChanged = false;
+    for (const sid of dropped) {
+      if (sid in details) {
+        delete details[sid];
+        detailsChanged = true;
+      }
+    }
+    const permissions = state.permissions.filter((r) => !dropped.has(r.sessionID));
+    const questions = state.questions.filter((r) => !dropped.has(r.sessionID));
+    const forms = state.forms.filter((r) => !dropped.has(r.sessionID));
+    const tabsChanged = state.tabs.open.some((sid) => dropped.has(sid));
+    const nextTabs = tabsChanged
+      ? pruneTabSlice(
+          state.tabs,
+          (sid) => !dropped.has(sid),
+        )
+      : state.tabs;
+    setState({
+      ...(detailsChanged ? { sessionDetails: details } : {}),
+      ...(permissions.length !== state.permissions.length ? { permissions } : {}),
+      ...(questions.length !== state.questions.length ? { questions } : {}),
+      ...(forms.length !== state.forms.length ? { forms } : {}),
+      ...(tabsChanged ? { tabs: nextTabs } : {}),
+    });
+    if (tabsChanged) saveTabs();
+  }
   applyMergedSessions();
   recomputeActiveState();
 });

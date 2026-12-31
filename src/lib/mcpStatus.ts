@@ -82,11 +82,20 @@ export function refreshMcpStatus(machine?: string | null): Promise<void> {
  * Idempotent global setup: warms the cache and starts ONE poller for the app
  * lifetime. Safe to call from anywhere (boot + every indicator mount).
  */
-// Focus changes repaint the per-machine snapshot; before the first one, start
-// on the current focused machine.
+// Focus changes repaint the per-machine snapshot; only a real machine change
+// refreshes (and only when that machine's snapshot is missing/stale). With no
+// paired machines the resolved key never changes, so no extra request fires.
+let lastFocusKey = keyFor();
 subscribeMachineFocus(() => {
   emit();
-  if (started) void refreshMcpStatus();
+  const key = keyFor();
+  if (key === lastFocusKey) return;
+  lastFocusKey = key;
+  if (!started) return;
+  const snap = snapshots.get(key);
+  if (!snap || snap.updatedAt === 0 || Date.now() - snap.updatedAt > STALE_MS) {
+    void refreshMcpStatus();
+  }
 });
 
 export function ensureMcpStatus(): void {
