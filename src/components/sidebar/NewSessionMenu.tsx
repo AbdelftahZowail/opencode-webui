@@ -244,6 +244,7 @@ export function NewSessionMenu({
       {pickerOpen && (
         <Target
           id="directory.picker"
+          machine={machine}
           location={(workspaceForSelected ?? currentDirectory) ?? undefined}
           home={home}
           project={(workspaceForSelected ?? currentDirectory) ?? undefined}

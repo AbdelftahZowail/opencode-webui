@@ -10,6 +10,7 @@ import {
   useStore,
 } from "../store";
 import { Spinner, timeAgo } from "./ui";
+import { machineOfSession, newSessionMachine } from "../lib/machines";
 
 /**
  * The "open a session in a split" dialog (VS Code split-editor parity).
@@ -82,7 +83,13 @@ function SplitPickerDialog() {
 
   useEffect(() => setHi(0), [q]);
 
+  const currentSessionID = useStore((s) => s.currentSessionID);
   const focusedDir = focusedSession?.location?.directory;
+  const focusedMachine = focusedSession
+    ? (focusedSession.machine ?? machineOfSession(focusedSession.id) ?? null)
+    : isDraftSession(currentSessionID)
+      ? newSessionMachine()
+      : null;
 
   // Workspace list is fetched ONCE per dialog open, on first need — same
   // data/pattern as WorkspacePicker's refresh().
@@ -92,7 +99,7 @@ function SplitPickerDialog() {
     if (wsLoadedRef.current) return;
     wsLoadedRef.current = true;
     setWsLoading(true);
-    void Promise.all([api.locationInfo(), api.projectList()])
+    void Promise.all([api.locationInfo(focusedMachine), api.projectList(focusedMachine)])
       .then(([loc, list]) => {
         setLocation(loc);
         setProjects(list);
@@ -117,7 +124,7 @@ function SplitPickerDialog() {
     setBusyKey(key);
     setError(null);
     try {
-      const sid = await createRealSession(directory);
+      const sid = await createRealSession(directory, focusedMachine);
       const ok = await addSplitPane(sid);
       if (!ok) setError("No free split slots");
     } catch (err) {

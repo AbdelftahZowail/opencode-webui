@@ -35,6 +35,8 @@ export interface DirectoryPickerProps {
   home?: string;
   /** Per-project recents key (the session workspace). */
   project?: string;
+  /** Explicit target machine (null = local, absent = focus) for every call. */
+  machine?: string | null;
   currentDirectory?: string;
   onPick: (directory: string) => void;
   onClose: () => void;
@@ -44,12 +46,13 @@ export function DirectoryPicker({
   location,
   home,
   project,
+  machine,
   currentDirectory,
   onPick,
   onClose,
 }: DirectoryPickerProps) {
   const [query, setQuery] = useState("");
-  const [recents, setRecents] = useState<string[]>(() => loadDirRecents(project));
+  const [recents, setRecents] = useState<string[]>(() => loadDirRecents(project, machine));
   const [suggested, setSuggested] = useState<string[]>([]);
   const [completions, setCompletions] = useState<string[]>([]);
   const [selected, setSelected] = useState(0);
@@ -63,8 +66,8 @@ export function DirectoryPicker({
     void (async () => {
       try {
         const [projects, loc] = await Promise.all([
-          api.projectList().catch(() => [] as ProjectInfo[]),
-          api.location().catch(() => null as LocationInfo | null),
+          api.projectList(machine).catch(() => [] as ProjectInfo[]),
+          api.location(machine).catch(() => null as LocationInfo | null),
         ]);
         if (cancelled) return;
         const set = new Set<string>();
@@ -79,7 +82,7 @@ export function DirectoryPicker({
     return () => {
       cancelled = true;
     };
-  }, [currentDirectory]);
+  }, [currentDirectory, machine]);
 
   // Engine-side completions for the typed prefix (debounced). The engine lists
   // absolute AND relative paths and returns entry paths relative to the
@@ -90,7 +93,7 @@ export function DirectoryPicker({
     let cancelled = false;
     const timer = setTimeout(() => {
       void api
-        .fsList({ location, path: listPath || undefined })
+        .fsList({ location, path: listPath || undefined, machine })
         .then((res) => {
           if (cancelled) return;
           const dirs = res.data
@@ -106,7 +109,7 @@ export function DirectoryPicker({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query, location, home]);
+  }, [query, location, home, machine]);
 
   const rows = useMemo(
     () => rankDirectories(query, { recents, candidates: [...suggested, ...completions], home }),
@@ -133,7 +136,7 @@ export function DirectoryPicker({
   function choose(dir: string) {
     const resolved = resolveDirectory(dir, { home, base: location });
     if (!resolved) return;
-    recordDirRecent(project, resolved);
+    recordDirRecent(project, resolved, machine);
     onPick(resolved);
   }
 
@@ -174,7 +177,7 @@ export function DirectoryPicker({
       // Destructive clear: arm, then a second ctrl+d confirms.
       e.preventDefault();
       if (clearArmed) {
-        clearDirRecents(project);
+        clearDirRecents(project, machine);
         setRecents([]);
         setClearArmed(false);
         notify({ title: "Directory recents cleared" });

@@ -7719,8 +7719,11 @@ let materializing = false;
  * the resolved default). Shared by draft materialization and the split
  * picker's "start a new session" flow.
  */
-export async function createRealSession(directory: string | null): Promise<string> {
-  const targetMachine = rememberedNewSessionMachine();
+export async function createRealSession(
+  directory: string | null,
+  machine?: string | null,
+): Promise<string> {
+  const targetMachine = machine === undefined ? rememberedNewSessionMachine() : machine;
   const model = await resolveDefaultModel(targetMachine);
   const res = await api.createSession(
     {
