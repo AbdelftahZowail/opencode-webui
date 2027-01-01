@@ -1434,7 +1434,7 @@ if (engineEndpoint) ENGINE_LINE = `[webui] engine: opencode service at ${engineE
 async function handleRequest(
   req: Request,
   bunServer: Server<Record<string, unknown>>,
-  opts: { trusted?: boolean } = {},
+  opts: { trusted?: boolean; peer?: { id: string; encrypted: boolean } } = {},
 ): Promise<Response | undefined> {
     // A malformed Host that passes the loopback guard can still make
     // `new URL(req.url)` throw (e.g. `localhost:99999`); an unhandled throw
@@ -1487,7 +1487,7 @@ async function handleRequest(
     }
 
     if (machines) {
-      const machineRes = await machines.handleAuthedRoute(req, url, bunServer, trusted);
+      const machineRes = await machines.handleAuthedRoute(req, url, bunServer, trusted, opts.peer);
       if (machineRes !== null) return machineRes;
     }
 

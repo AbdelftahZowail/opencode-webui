@@ -486,9 +486,14 @@ async function splitSessionExportResponse(
   return { info: info as Record<string, unknown>, messagesBytes };
 }
 
+export interface RequestPeer {
+  id: string;
+  encrypted: boolean;
+}
+
 export interface MovesManager {
   handlePublicRoute: (req: Request, url: URL, srv: { requestIP(req: Request): { address: string } | null }) => Promise<Response | null>;
-  handleAuthedRoute: (req: Request, url: URL, srv: unknown, trusted: boolean) => Promise<Response | null>;
+  handleAuthedRoute: (req: Request, url: URL, srv: unknown, trusted: boolean, peer?: RequestPeer) => Promise<Response | null>;
 }
 
 export function createMoves(deps: MoveDeps): MovesManager {
@@ -4195,12 +4200,29 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  async function handlePeerBringBack(req: Request): Promise<Response> {
+  async function handlePeerBringBack(req: Request, peer?: RequestPeer): Promise<Response> {
+    if (!peer) {
+      return Response.json({ error: "bring-back is only available over a paired machine link" }, { status: 403 });
+    }
     const body = await readJsonBody(req);
     const sessionID = typeof body.sessionID === "string" ? body.sessionID : "";
     const to = typeof body.to === "string" ? body.to : "";
-    if (!/^ses/.test(sessionID) || !to) {
-      return Response.json({ error: "sessionID and to required" }, { status: 400 });
+    if (!/^ses/.test(sessionID)) {
+      return Response.json({ error: "sessionID required" }, { status: 400 });
+    }
+    if (to !== peer.id) {
+      return Response.json({ error: "bring-back destination must be the asking machine" }, { status: 403 });
+    }
+    const mark = marksFile.marks[sessionID];
+    if (mark?.movedFrom !== peer.id) {
+      return Response.json({ error: "session was not moved from the asking machine" }, { status: 409 });
+    }
+    const running = [...activeMoves.values()].find((a) => a.record.sessionID === sessionID);
+    if (running) {
+      return Response.json(
+        { error: "a move for this session is already in progress", moveID: running.record.moveID },
+        { status: 409 },
+      );
     }
     const res = await startMove({ sessionID, to, continue: false, by: "user" });
     const waiting = await isSessionActive(sessionID);
@@ -4214,6 +4236,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     url: URL,
     _srv: unknown,
     _trusted: boolean,
+    peer?: RequestPeer,
   ): Promise<Response | null> {
     const path = url.pathname;
     const method = req.method.toUpperCase();
@@ -4368,7 +4391,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
             }
             const status = r.status >= 400 && r.status < 500 ? r.status : 502;
             return Response.json(
-              { error: `could not bring the session back from ${destName}: ${r.error}` },
+              {
+                error: `could not bring the session back from ${destName}: ${r.error}`,
+                ...(typeof r.body.moveID === "string" ? { moveID: r.body.moveID } : {}),
+              },
               { status },
             );
           }
@@ -4419,7 +4445,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       // Source file collection for machine_get_files.
       if (path === "/api/webui/move/peer/files-info" && method === "POST") return await peerFiles.handlePeerFilesInfo(await readJsonBody(req));
       if (path === "/api/webui/move/peer/files-archive" && method === "POST") return await peerFiles.handlePeerFilesArchive(await readJsonBody(req));
-      if (path === "/api/webui/move/peer/bring-back" && method === "POST") return await handlePeerBringBack(req);
+      if (path === "/api/webui/move/peer/bring-back" && method === "POST") return await handlePeerBringBack(req, peer);
     } catch (err) {
       return errorResponse(err);
     }

@@ -22,7 +22,7 @@ import {
   recordAuthFailure,
 } from "../auth";
 import { INVITE_TTL_MS, PROTOCOL_VERSION } from "./constants";
-import { createMoves, type MovesManager } from "./move";
+import { createMoves, type MovesManager, type RequestPeer } from "./move";
 import {
   Link,
   type IncomingHttpRequest,
@@ -67,7 +67,7 @@ export interface MachinesDeps {
   handleRequest: (
     req: Request,
     server: BunServer,
-    opts: { trusted: boolean },
+    opts: { trusted: boolean; peer?: RequestPeer },
   ) => Promise<Response | undefined> | Response | undefined;
   openEngineWebSocket: (path: string, headers: Record<string, string>) => Promise<WebSocket>;
   emitEvent: (event: { type: string; data?: unknown }) => void;
@@ -82,6 +82,7 @@ export interface MachinesManager {
     url: URL,
     server: BunServer,
     trusted: boolean,
+    peer?: RequestPeer,
   ) => Promise<Response | undefined | null> | Response | undefined | null;
   onLinkOpen: (ws: BunWs) => void;
   onLinkMessage: (ws: BunWs, data: unknown) => void;
@@ -890,10 +891,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       })();
       return;
     }
-    void handleLocalLinkHttp(incoming);
+    void handleLocalLinkHttp(incoming, link);
   }
 
-  async function handleLocalLinkHttp(incoming: IncomingHttpRequest): Promise<void> {
+  async function handleLocalLinkHttp(incoming: IncomingHttpRequest, link: Link): Promise<void> {
     if (!server) {
       incoming.respondJson(503, { error: "server not ready" });
       return;
@@ -913,7 +914,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         (init as RequestInit & { duplex?: string }).duplex = "half";
       }
       const req = new Request(url, init);
-      const res = await deps.handleRequest(req, server, { trusted: true });
+      const peer: RequestPeer = { id: link.peerId, encrypted: state.peers[link.peerId]?.encrypted === true };
+      const res = await deps.handleRequest(req, server, { trusted: true, peer });
       if (!res) {
         incoming.respondJson(500, { error: "no response" });
         return;
@@ -1681,6 +1683,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     url: URL,
     srv: BunServer,
     trusted: boolean,
+    peer?: RequestPeer,
   ): Promise<Response | undefined | null> {
     const path = url.pathname;
     const method = req.method.toUpperCase();
@@ -1694,7 +1697,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         method !== "GET" &&
         method !== "HEAD");
     if (moves && movePath) {
-      const moveRes = await moves.handleAuthedRoute(req, url, srv, trusted);
+      const moveRes = await moves.handleAuthedRoute(req, url, srv, trusted, peer);
       if (moveRes !== null) return moveRes;
     }
     if (path === "/api/webui/machines") {
