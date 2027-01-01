@@ -115,6 +115,7 @@ import { sharedSettingsPath } from "./sharedSettings/store";
 import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager } from "./readState";
 import { createSessionFlags, parseFlagsBody, sessionFlagsPath, type SessionFlagsManager } from "./sessionFlags";
 import { readBodyLimited } from "./machines/transport";
+import { redactResponseForPath, sanitizeCredentialPatchRequest } from "./credentialRedaction";
 import { xdgConfigHome, xdgStateHome } from "./xdg";
 import { packageVersion } from "./version";
 
@@ -1490,7 +1491,12 @@ async function handleRequest(
 
     if (machines) {
       const machineRes = await machines.handleAuthedRoute(req, url, bunServer, { trusted, peer });
-      if (machineRes !== null) return machineRes;
+      if (machineRes !== null) {
+        if (machineRes && (path === "/api/webui/m" || path.startsWith("/api/webui/m/"))) {
+          return await redactResponseForPath(machineRes, path);
+        }
+        return machineRes;
+      }
     }
     if (sharedSettings) {
       const sharedRes = await sharedSettings.handleRequest(req, url, { trusted, ...(peer ? { peer } : {}) });
@@ -1846,6 +1852,8 @@ async function handleRequest(
         const extRewrite = await runExtRequestMiddleware(req);
         if (extRewrite instanceof Response) return extRewrite;
         if (extRewrite instanceof Request) activeReq = extRewrite;
+        // A PATCH must never write a redacted credential value back over the real key.
+        activeReq = await sanitizeCredentialPatchRequest(activeReq, path);
         // Event stream: serve from the shared recorder subscription instead of
         // opening a per-client engine passthrough (see the fan-out block at the
         // recorder). Still runs through response middleware so the proxy-stratum
@@ -1904,7 +1912,10 @@ async function handleRequest(
           }),
           req,
         );
-        return await maybeCompressJson(req, proxied, { skip: compressionSkipFor(req, bunServer) });
+        // Only the listed secret-carrying routes are buffered and redacted;
+        // streams and large answers of every other route pass through.
+        const safe = await redactResponseForPath(proxied, path);
+        return await maybeCompressJson(req, safe, { skip: compressionSkipFor(req, bunServer) });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         // A client disconnect is not an engine failure — the memo stays valid.
