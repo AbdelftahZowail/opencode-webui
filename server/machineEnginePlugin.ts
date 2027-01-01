@@ -302,7 +302,6 @@ async function setup(api) {
   var timer = setInterval(function () {
     applyPairing(false).catch(function () {});
     if (stopped) return;
-    if (!hasPairedMachines()) { NOTES_HINT = ""; return; }
     void refreshNotesHint();
   }, 750);
   if (timer && typeof timer.unref === "function") timer.unref();

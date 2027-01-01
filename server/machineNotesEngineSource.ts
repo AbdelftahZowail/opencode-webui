@@ -9,9 +9,7 @@ var NOTES_HINT = "";
 function refreshNotesHint() {
   return call("GET", "/api/webui/move/agent/notes/hint")
     .then(function (data) {
-      if (data && typeof data.output === "string" && data.output.trim() !== "") {
-        NOTES_HINT = data.output.trim();
-      }
+      NOTES_HINT = data && typeof data.output === "string" ? data.output.trim() : "";
     })
     .catch(function () {});
 }
@@ -21,7 +19,7 @@ async function installNotesHint(api) {
     if (api && api.session && typeof api.session.hook === "function") {
       await api.session.hook("context", function (m) {
         try {
-          if (m && Array.isArray(m.system) && NOTES_HINT && hasPairedMachines()) {
+          if (m && Array.isArray(m.system) && NOTES_HINT) {
             m.system.push({ type: "text", text: NOTES_HINT });
           }
         } catch (err) { /* hint is best-effort */ }

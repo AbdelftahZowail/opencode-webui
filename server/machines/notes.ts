@@ -1224,21 +1224,38 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
     };
   }
 
+  function hintSnippet(raw: string, max = 120): string {
+    const s = raw.replace(/\s+/g, " ").trim();
+    if (s.length <= max) return s;
+    return s.slice(0, Math.max(0, max - 1)) + "…";
+  }
+
   function hintText(): string {
     const self = deps.self();
     const selfSnap = localSnapshot();
-    const doNot = firstSummaryLine(selfSnap.sections, "Do not");
-    const others = deps
-      .machines()
-      .filter((m) => m.id !== self.id && m.self !== true && m.online);
+    const doNot = hintSnippet(firstSummaryLine(selfSnap.sections, "Do not"));
+    const all = deps.machines();
+    const peers = all.filter((m) => m.id !== self.id && m.self !== true);
+    const hasGuidance = refreshLocalGuidance(true).some((g) => g.exists);
+    const guidanceLine = hasGuidance ? ` Read ${GUIDANCE_PATH} before working on this machine.` : "";
+    if (peers.length === 0) {
+      const lines: string[] = [];
+      if (hasGuidance) lines.push(`Read ${GUIDANCE_PATH} before working on this machine.`);
+      if (doNot) lines.push(`Do not (this machine): ${doNot}.`);
+      return lines.slice(0, 2).join("\n");
+    }
+    const connected = peers.filter((m) => m.online);
     const lines: string[] = [];
-    lines.push(`Machine notes: you are on ${self.name} (${self.id}).`);
-    if (others.length === 0) {
+    lines.push(`Machine notes: you are on ${hintSnippet(self.name, 80)} (${self.id}).${guidanceLine}`);
+    if (connected.length === 0) {
       lines.push("Other connected machines: none.");
     } else {
-      const items = others.map((m) => {
+      const items = connected.map((m) => {
+        const name = hintSnippet(m.name, 40);
+        if (!m.encrypted) return `${name} (${m.id}): Good for — connect encrypted to see notes`;
         const sum = summaryFor(m.id);
-        return `${m.name} (${m.id}): Good for ${sum.goodFor || "not noted"}`;
+        const good = hintSnippet(sum.goodFor) || "not noted";
+        return `${name} (${m.id}): Good for — noted there: ${good}`;
       });
       lines.push(`Other connected machines — ${items.join("; ")}.`);
     }
