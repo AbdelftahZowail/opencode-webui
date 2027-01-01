@@ -285,13 +285,13 @@ export function describeMove(move: Move, ctx: MoveCardContext): MoveDescription 
 // ---- closed/finished card state (this browser) ----------------------------
 // The server list has no per-device dismissal, so closing a result is stored
 // in this browser and survives reloads.
-const CLOSED_KEY = "webui.moveCard.closed.v1";
+export const MOVE_CLOSED_STORAGE_KEY = "webui.moveCard.closed.v1";
 const CLOSED_CAP = 500;
 
 export function loadClosedMoveIDs(): Set<string> {
   try {
     if (typeof localStorage === "undefined") return new Set();
-    const raw = localStorage.getItem(CLOSED_KEY);
+    const raw = localStorage.getItem(MOVE_CLOSED_STORAGE_KEY);
     if (!raw) return new Set();
     const parsed: unknown = JSON.parse(raw);
     const ids = new Set<string>();
@@ -317,7 +317,7 @@ export function saveClosedMoveIDs(ids: Set<string>): void {
     const entries = [...ids]
       .slice(-CLOSED_CAP)
       .map((id) => [id, now] as const);
-    localStorage.setItem(CLOSED_KEY, JSON.stringify(Object.fromEntries(entries)));
+    localStorage.setItem(MOVE_CLOSED_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
   } catch {
     /* private mode / storage unavailable */
   }

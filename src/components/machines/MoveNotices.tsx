@@ -7,6 +7,7 @@ import {
   finishedMovesLabel,
   formatMoveBytes,
   loadClosedMoveIDs,
+  MOVE_CLOSED_STORAGE_KEY,
   machineDisplayName,
   resultStays,
   saveClosedMoveIDs,
@@ -38,7 +39,7 @@ export function MoveNotices() {
   const [retrying, setRetrying] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState("");
   const lastSpoken = useRef("");
-  const [, setTick] = useState(0);
+  const [tick, setTick] = useState(0);
   const sessions = useStore((s) => s.sessions);
   const sessionDetails = useStore((s) => s.sessionDetails);
 
@@ -48,6 +49,14 @@ export function MoveNotices() {
     onChange();
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === MOVE_CLOSED_STORAGE_KEY) setClosed(loadClosedMoveIDs());
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
   }, []);
 
   const names = useMemo(() => {
@@ -107,7 +116,7 @@ export function MoveNotices() {
     const timer = setTimeout(() => setTick((n) => n + 1), Math.max(50, earliest - now + 25));
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [moves, closed]);
+  }, [moves, closed, tick]);
 
   const now = Date.now();
   const active = moves
@@ -432,7 +441,7 @@ export function MoveNotices() {
       <div className="mx-auto flex w-full max-w-3xl justify-end">
         <div
           data-oc-move-card
-          className="w-[min(24rem,100%)] rounded-lg border border-[var(--border-base)] bg-[var(--surface-float-base)] p-2 text-sm text-[var(--text-base)] shadow-lg"
+          className="max-h-[min(60vh,30rem)] w-[min(24rem,100%)] overflow-y-auto rounded-lg border border-[var(--border-base)] bg-[var(--surface-float-base)] p-2 text-sm text-[var(--text-base)] shadow-lg"
         >
           {!showList ? (
             <div className="space-y-2">
