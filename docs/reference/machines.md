@@ -380,8 +380,8 @@ Steps are `waiting` → `preflight` (destination online, protocol version,
 destination engine reachable, disk space) → `files` → `session` → `mark` →
 `continue` → `done` (or `failed` / `cancelled`). Before transferring files the
 move estimates the tree and checks free space on both machines: source needs
-the staging copy, destination needs the staging copy plus the in-place reuse
-backup (estimated tree plus a small margin); failure is reported clearly with
+the staging copy, destination needs the staging copy plus any in-place
+bring-back backup (estimated tree plus a small margin); failure is reported clearly with
 the needed and free bytes. Any failure leaves the source
 fully usable and unmarked and removes only what this move created on the
 destination (new worktrees/new repos/non-git directories, imported sessions
@@ -393,7 +393,7 @@ from its path-scoped backup
 manifest instead of clearing the checkout, and an interrupted reuse is
 restored from that manifest on the next proxy start; the backup directory
 itself is retained for 7 days. Every file or symlink written into a destination
-checkout (reuse, fast-forward, worktree, and rollback restores) goes through a
+checkout (bring-back reuse, worktree, and rollback restores) goes through a
 sibling temp file named with the move id, created exclusively (`wx` or
 `symlink`), recorded in the journal before it is created and again with its
 device+inode after a successful create, fsynced, then renamed into place. A
@@ -441,8 +441,8 @@ lock and a failure thrown inside the lock both release it. Rollback removes only
 (recorded with their expected content before writing) whose content still
 matches; a path the user changed meanwhile is never overwritten or deleted, and
 in-place updates use the same content/mode-checked rollback. There is one
-way of writing into an existing checkout: fast-forward and return-to-original
-both go through the path-scoped reuse manifest, backup and rollback. Move
+way of writing into an existing checkout: return-to-original, through the
+path-scoped reuse manifest, backup and rollback. Move
 protocol version is `2` (independent of the link protocol
 version).
 
@@ -494,13 +494,14 @@ When the session directory is inside a git repository:
   creation uses normal delta compression (a thin pack may use a real
   prerequisite as its base) and times out only when `--progress` output stops,
   not at a fixed total duration.
-- If the matching destination checkout is clean, on the same branch, and its
-  HEAD is an ancestor of or equal to the source's HEAD, the checkout is
-  updated in place through the reuse manifest/backup/rollback path (the
-  original checkout is backed up first, every changed/untracked path is
-  journaled, and the branch ref is updated last with its expected old value).
-  Otherwise a new git worktree is created beside it as
-  `<repo>-<branch>-<short id>`. A worktree never advances an existing branch:
+- A forward move never writes into an existing checkout. When the matching
+  destination checkout exists, a new git worktree is created beside it as
+  `<repo>-<branch>-<short id>`; otherwise a new repository is created. The
+  only in-place write is bringing a chat back into the folder named by this
+  machine's own departure record, through the reuse
+  manifest/backup/rollback path (the original checkout is backed up first,
+  every changed/untracked path is journaled, and the branch ref is updated
+  last with its expected old value). A worktree never advances an existing branch:
   an existing branch with the source branch's name is used only when it
   already points at the source commit; otherwise the worktree gets a new
   branch `<branch>-from-<source machine name>` (suffixed `-2`, `-3`, ... on

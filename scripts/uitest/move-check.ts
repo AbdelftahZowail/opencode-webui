@@ -880,7 +880,7 @@ async function run(): Promise<void> {
     );
   }
 
-  // ---- Scenario 1: dirty repo + ff destination + continue + notes ---------
+  // ---- Scenario 1: dirty repo + existing clone destination -> worktree + continue + notes
   const session1 = "ses_move_dirty_1";
   let repoA1 = "";
   let repoB1 = "";
@@ -890,6 +890,9 @@ async function run(): Promise<void> {
     repoB1 = join(B.home, "work", "app");
     const base = makeDirtyRepo(repoA1, { commitAhead: true });
     cloneAtBase(repoB1, repoA1, base.baseHead);
+    const destCloneHeadBefore = runGit(repoB1, ["rev-parse", "HEAD"]);
+    const destCloneStatusBefore = runGit(repoB1, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    const destCloneTreeBefore = hashTree(repoB1, { excludeGit: true });
     engA.createSession(session1, repoA1);
     const child1 = "ses_move_dirty_1_child";
     engA.createSession(child1, repoA1, session1);
@@ -902,7 +905,6 @@ async function run(): Promise<void> {
     const srcTreeBefore = hashTree(repoA1);
     const srcWorkBefore = hashTree(repoA1, { excludeGit: true });
     const expectedDestWork = { ...srcWorkBefore };
-    const destHeadBefore = runGit(repoB1, ["rev-parse", "HEAD"]);
     const statusLines = srcStatus.split("\n");
     const hasLine = (code: string, name: string): boolean => statusLines.some((l) => l.startsWith(code) && l.endsWith(` ${name}`));
     check(
@@ -919,9 +921,20 @@ async function run(): Promise<void> {
       done?.step === "done" && done.progress === 100 && done.error === undefined,
       JSON.stringify(done),
     );
-    const destStatus = runGit(repoB1, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
-    const destTree = hashTree(repoB1, { excludeGit: true });
+    const destLoc1 = String((engB.sessions.get(session1)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    const destStatus = destLoc1 ? runGit(destLoc1, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]) : "";
+    const destTree = destLoc1 ? hashTree(destLoc1, { excludeGit: true }) : {};
     const srcTreeAfter = hashTree(repoA1);
+    check(
+      "existing clean clone on destination: never written, new worktree beside it gets the files",
+      done?.step === "done" &&
+        destLoc1 !== repoB1 &&
+        destLoc1.startsWith(join(B.home, "work", "app-main-")) &&
+        runGit(repoB1, ["rev-parse", "HEAD"]) === destCloneHeadBefore &&
+        runGit(repoB1, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]) === destCloneStatusBefore &&
+        mapsEqual(hashTree(repoB1, { excludeGit: true }), destCloneTreeBefore),
+      `step=${done?.step} err=${done?.error ?? ""} loc=${destLoc1} cloneStatus=${runGit(repoB1, ["status", "--porcelain"]).replace(/\n/g, " | ")}`,
+    );
     check(
       "dirty repo move: destination git status matches source (all ignored files included)",
       destStatus === expectedDestStatus,
@@ -938,7 +951,7 @@ async function run(): Promise<void> {
       mapDiff(srcTreeAfter, srcTreeBefore),
     );
     revA1 = runGit(repoA1, ["rev-parse", "HEAD"]);
-    check("dirty repo move: destination head equals source head", runGit(repoB1, ["rev-parse", "HEAD"]) === revA1 && revA1 !== destHeadBefore, `dest=${runGit(repoB1, ["rev-parse", "HEAD"])} src=${revA1}`);
+    check("dirty repo move: destination worktree head equals source head", destLoc1 !== "" && runGit(destLoc1, ["rev-parse", "HEAD"]) === revA1 && runGit(repoB1, ["rev-parse", "HEAD"]) === destCloneHeadBefore, `dest=${destLoc1 ? runGit(destLoc1, ["rev-parse", "HEAD"]) : ""} src=${revA1}`);
     // Session copied with child + notes.
     const destExists = engB.hasSession(session1) && engB.hasSession("ses_move_dirty_1_child");
     const destMsgs = engB.cloneMessages(session1);
@@ -946,17 +959,17 @@ async function run(): Promise<void> {
     const destPrompt = (engB.prompts.get(session1) ?? []).slice(-1)[0] ?? "";
     const srcNoteMsgs = engA.synthetics.get(session1) ?? [];
     const srcNote = srcNoteMsgs.join("\n");
-    const destLoc = String((engB.sessions.get(session1)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    const destLoc = destLoc1;
     check(
-      "session move: destination got session and child, session rehomed to destination repo",
-      destExists && destLoc === repoB1 && destMsgs.some((m) => String(m.text ?? "").includes("before move")),
+      "session move: destination got session and child, session rehomed to destination worktree",
+      destExists && destLoc === destLoc1 && destLoc !== repoB1 && destMsgs.some((m) => String(m.text ?? "").includes("before move")),
       `exists=${destExists} loc=${destLoc}`,
     );
     const ignoredMismatches: string[] = [];
     for (const size of REALISTIC_SIZES) {
       const name = `ignored-${size}.bin`;
       try {
-        if (!readFileSync(join(repoB1, name)).equals(patterned(size, size))) ignoredMismatches.push(`${name}: differs`);
+        if (!readFileSync(join(destLoc, name)).equals(patterned(size, size))) ignoredMismatches.push(`${name}: differs`);
       } catch (e) {
         ignoredMismatches.push(`${name}: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -964,8 +977,8 @@ async function run(): Promise<void> {
     check(
       "ignored files: realistic 0..3 MB sizes arrive byte-for-byte (no size limit)",
       ignoredMismatches.length === 0 &&
-        existsSync(join(repoB1, skippedIgnored)) &&
-        readFileSync(join(repoB1, skippedIgnored)).equals(patterned(3 * 1024 * 1024, 3 * 1024 * 1024)),
+        existsSync(join(destLoc, skippedIgnored)) &&
+        readFileSync(join(destLoc, skippedIgnored)).equals(patterned(3 * 1024 * 1024, 3 * 1024 * 1024)),
       ignoredMismatches.join("; ") || destNote.slice(0, 200),
     );
     check(
@@ -974,7 +987,7 @@ async function run(): Promise<void> {
         destNote.includes(idA) &&
         destNote.includes(idB) &&
         destNote.includes("by user") &&
-        destNote.includes(repoB1) &&
+        destNote.includes(destLoc) &&
         destNote.includes("Transferred:") &&
         destNote.includes("Not transferred:") &&
         destNote.includes("belong to the previous machine") &&
@@ -988,7 +1001,7 @@ async function run(): Promise<void> {
       srcNote.includes("moved from") &&
         srcNote.includes(idB) &&
         srcNote.includes("by user") &&
-        srcNote.includes(repoB1) &&
+        srcNote.includes(destLoc) &&
         srcNote.includes("Transferred:") &&
         srcNote.includes("Not transferred:") &&
         srcNote.includes(repoA1),
@@ -1090,7 +1103,7 @@ async function run(): Promise<void> {
     // ---- Move back updates the same session ------------------------------
     engB.appendMessage(session1, { id: "msg_b_work", time: { created: Date.now() }, type: "user", text: "work done on B" });
     // A's checkout still exactly matches what this session sent when it left, so move back reuses it in place.
-    const srcTreeB = hashTree(repoB1, { excludeGit: true });
+    const srcTreeB = hashTree(destLoc, { excludeGit: true });
     const resBack = await startMove(B.base, { sessionID: session1, to: idA, continue: true, by: "user" });
     check("move back: start accepted", resBack.status === 200 && typeof resBack.body.moveID === "string", JSON.stringify(resBack.body).slice(0, 120));
     const moveBackID = String(resBack.body.moveID ?? "");
@@ -1113,7 +1126,7 @@ async function run(): Promise<void> {
       JSON.stringify({ a: marksA2[session1], b: marksB2[session1] }),
     );
     check("move back: reuses A's unchanged checkout in place and runs default continue prompt", backLoc === repoA1 && pathExistsDir(backLoc) && backPrompt === "Briefly say what was in flight, then continue.", `loc=${backLoc} prompt=${backPrompt}`);
-    check("move back: source B worktree untouched byte-wise", mapsEqual(hashTree(repoB1, { excludeGit: true }), srcTreeB), mapDiff(hashTree(repoB1, { excludeGit: true }), srcTreeB));
+    check("move back: source B worktree untouched byte-wise", mapsEqual(hashTree(destLoc, { excludeGit: true }), srcTreeB), mapDiff(hashTree(destLoc, { excludeGit: true }), srcTreeB));
     const promptB = await jsonGet<{ error?: string; movedTo?: string }>(`${B.base}/api/session/${session1}/prompt`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -1145,6 +1158,63 @@ async function run(): Promise<void> {
         promptOnA.status === 409 &&
         promptOnA.body.movedTo === idB,
       JSON.stringify({ reclaim: reclaim.body, mb: marksAfterReclaimB[session1], ma: marksAfterReclaimA[session1], p: promptAfterReclaim.status, pa: promptOnA.status }),
+    );
+  }
+
+  // ---- Scenario 1b (R13-1): user changes destination clone during move ---
+  {
+    const sid = "ses_move_race_dest";
+    const repoA = join(A.home, "work", "race-dest");
+    const repoB = join(B.home, "work", "race-dest");
+    initRepo(repoA);
+    writeFileSync(join(repoA, "tracked.txt"), "base tracked\n");
+    const base = commitAll(repoA, "base");
+    cloneAtBase(repoB, repoA, base);
+    writeFileSync(join(repoA, "tracked.txt"), "source tracked\n");
+    writeFileSync(join(repoA, "ahead.txt"), "ahead\n");
+    commitAll(repoA, "ahead");
+    writeFileSync(join(repoA, "source-dirty.txt"), "source dirty\n");
+    engA.createSession(sid, repoA);
+    const shimDir = mkdtempSync(join(SCRATCH, "shim-race-"));
+    const realGit = new TextDecoder().decode(Bun.spawnSync(["which", "git"], { stdout: "pipe" }).stdout).trim();
+    const marker = join(shimDir, "acted");
+    const shim = join(shimDir, "git");
+    writeFileSync(
+      shim,
+      `#!/bin/sh\n${realGit} "$@"\nrc=$?\ncase "$*" in\n  *"worktree add"*)\n    if [ ! -f ${JSON.stringify(marker)} ]; then\n      printf "USER EDIT DURING MOVE\n" > ${JSON.stringify(join(repoB, "tracked.txt"))}\n      printf "USER FILE DURING MOVE\n" > ${JSON.stringify(join(repoB, "user-during-move.txt"))}\n      touch ${JSON.stringify(marker)}\n    fi;;\nesac\nexit $rc\n`,
+      { mode: 0o755 },
+    );
+    const cloneHeadBefore = runGit(repoB, ["rev-parse", "HEAD"]);
+    B = await restartProxy(B, { PATH: `${shimDir}:${process.env.PATH ?? ""}` });
+    const online = await pollUntil(async () => {
+      const la = await machines(A.base);
+      const lb = await machines(B.base);
+      return la.machines.some((m) => m.id === idB && m.online === true) && lb.machines.some((m) => m.id === idA && m.online === true);
+    }, 20_000, 100);
+    if (!online) throw new Error("A/B did not reconnect for race-dest test");
+    const res = await startMove(A.base, { sessionID: sid, to: idB, continue: false, by: "user" });
+    const done = await waitStep(A.base, String(res.body.moveID ?? ""), (m) => m.step === "done" || m.step === "failed", 40_000);
+    B = await restartProxy(B, { PATH: process.env.PATH });
+    const onlineAfter = await pollUntil(async () => {
+      const la = await machines(A.base);
+      const lb = await machines(B.base);
+      return la.machines.some((m) => m.id === idB && m.online === true) && lb.machines.some((m) => m.id === idA && m.online === true);
+    }, 20_000, 100);
+    if (!onlineAfter) throw new Error("A/B did not reconnect after race-dest test");
+    const loc = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    check(
+      "R13-1: clean destination clone is never written; user edit/new file during the move stay there and the worktree gets only the source",
+      done?.step === "done" &&
+        existsSync(marker) &&
+        loc.startsWith(join(B.home, "work", "race-dest-main-")) &&
+        loc !== repoB &&
+        runGit(repoB, ["rev-parse", "HEAD"]) === cloneHeadBefore &&
+        readFileSync(join(repoB, "tracked.txt"), "utf8") === "USER EDIT DURING MOVE\n" &&
+        readFileSync(join(repoB, "user-during-move.txt"), "utf8") === "USER FILE DURING MOVE\n" &&
+        readFileSync(join(loc, "tracked.txt"), "utf8") === "source tracked\n" &&
+        !existsSync(join(loc, "user-during-move.txt")) &&
+        readFileSync(join(loc, "source-dirty.txt"), "utf8") === "source dirty\n",
+      `step=${done?.step} err=${done?.error ?? ""} marker=${existsSync(marker)} loc=${loc} cloneTracked=${readFileSync(join(repoB, "tracked.txt"), "utf8").trim()}`,
     );
   }
 
@@ -1370,7 +1440,6 @@ async function run(): Promise<void> {
     writeFileSync(join(repoA, "tracked.txt"), "base\n");
     writeFileSync(join(repoA, ".gitignore"), ".env\nignored.log\n");
     const base = commitAll(repoA, "base");
-    cloneAtBase(repoB, repoA, base);
     writeFileSync(join(repoA, "tracked.txt"), "dirty A\n");
     writeFileSync(join(repoA, "new.txt"), "untracked A\n");
     writeFileSync(join(repoA, ".env"), "ENV=A\n");
@@ -1433,8 +1502,7 @@ async function run(): Promise<void> {
     initRepo(repoA2);
     writeFileSync(join(repoA2, "tracked.txt"), "base\n");
     writeFileSync(join(repoA2, ".gitignore"), ".env\n");
-    const base2 = commitAll(repoA2, "base");
-    cloneAtBase(repoB2, repoA2, base2);
+    commitAll(repoA2, "base");
     writeFileSync(join(repoA2, "tracked.txt"), "session dirty A\n");
     writeFileSync(join(repoA2, "session-only.txt"), "session file\n");
     writeFileSync(join(repoA2, ".env"), "SESSION_ENV=1\n");
@@ -1485,8 +1553,7 @@ async function run(): Promise<void> {
     initRepo(repoA3);
     writeFileSync(join(repoA3, "tracked.txt"), "base\n");
     writeFileSync(join(repoA3, ".gitignore"), ".env\n");
-    const base3 = commitAll(repoA3, "base");
-    cloneAtBase(repoB3, repoA3, base3);
+    commitAll(repoA3, "base");
     writeFileSync(join(repoA3, "tracked.txt"), "dirty A3\n");
     runGit(repoA3, ["add", "tracked.txt"]);
     writeFileSync(join(repoA3, "tracked.txt"), "staged+unstaged A3\n");
@@ -1859,8 +1926,7 @@ async function run(): Promise<void> {
       initRepo(repoA);
       writeFileSync(join(repoA, ".gitignore"), ".env\nignored-*.bin\nescape-link\n");
       writeFileSync(join(repoA, "tracked.txt"), "base\n");
-      const base = commitAll(repoA, "base");
-      cloneAtBase(repoB, repoA, base);
+      commitAll(repoA, "base");
       writeFileSync(join(repoA, "tracked.txt"), "dirty A\n");
       writeFileSync(join(repoA, ".env"), "SAFE_ENV=A\n");
       const bigBytes = patterned(3 * 1024 * 1024, 13);
@@ -1968,8 +2034,7 @@ async function run(): Promise<void> {
       initRepo(repoA);
       writeFileSync(join(repoA, ".gitignore"), ".env\nignored.log\n");
       writeFileSync(join(repoA, "tracked.txt"), "base\n");
-      const base = commitAll(repoA, "base");
-      cloneAtBase(repoB, repoA, base);
+      commitAll(repoA, "base");
       writeFileSync(join(repoA, "tracked.txt"), "dirty unenc\n");
       writeFileSync(join(repoA, ".env"), "ENV=A\n");
       writeFileSync(join(repoA, "ignored.log"), "log A\n");
@@ -2038,8 +2103,7 @@ async function run(): Promise<void> {
       const repoB = join(B.home, "work", "reuse-nested");
       initRepo(repoA);
       writeFileSync(join(repoA, "tracked.txt"), "base\n");
-      const base = commitAll(repoA, "base");
-      cloneAtBase(repoB, repoA, base);
+      commitAll(repoA, "base");
       writeFileSync(join(repoA, "tracked.txt"), "dirty nested parent\n");
       const nested = join(repoA, "nested");
       mkdirSync(nested, { recursive: true });
@@ -2077,8 +2141,7 @@ async function run(): Promise<void> {
       const repoB = join(B.home, "work", "reuse-late");
       initRepo(repoA);
       writeFileSync(join(repoA, "tracked.txt"), "base\n");
-      const base = commitAll(repoA, "base");
-      cloneAtBase(repoB, repoA, base);
+      commitAll(repoA, "base");
       writeFileSync(join(repoA, "tracked.txt"), "dirty late A\n");
       engA.createSession(sid, repoA);
       engB.projects.add(repoB);
@@ -2128,8 +2191,7 @@ async function run(): Promise<void> {
       writeFileSync(join(repoA, ".gitignore"), "ignored.log\nignored-*.bin\n");
       writeFileSync(join(repoA, "tracked.txt"), "base\n");
       writeFileSync(join(repoA, "delete-me.txt"), "delete base\n");
-      const base = commitAll(repoA, "base");
-      cloneAtBase(repoB, repoA, base);
+      commitAll(repoA, "base");
       writeFileSync(join(repoA, "tracked.txt"), "dirty deleted case\n");
       writeFileSync(join(repoA, "untracked-del.txt"), "delete untracked\n");
       writeFileSync(join(repoA, "ignored.log"), "delete ignored\n");
@@ -2170,8 +2232,7 @@ async function run(): Promise<void> {
       writeFileSync(join(repoA, "tracked.txt"), "base\n");
       writeFileSync(join(repoA, "staged.txt"), "base staged\n");
       writeFileSync(join(repoA, "old.txt"), "old base\n");
-      const base = commitAll(repoA, "base");
-      cloneAtBase(repoB, repoA, base);
+      commitAll(repoA, "base");
       writeFileSync(join(repoA, "tracked.txt"), "dirty before kill\n");
       writeFileSync(join(repoA, "staged.txt"), "staged before kill\n");
       runGit(repoA, ["add", "staged.txt"]);
@@ -2234,66 +2295,6 @@ async function run(): Promise<void> {
           afterStaged === beforeStaged &&
           existsSync(backupFile),
         `ready=${ready} killed=${killed} first=${first.done?.step}/${first.done?.error ?? ""} hookFiles=${existsSync(hookDir) ? readdirSync(hookDir).join(",") : "none"} diff=${mapDiff(afterTree, beforeTree)} status=${afterStatus.replace(/\n/g, " | ")} head=${afterHead === beforeHead} branch=${afterBranch === beforeBranch} staged=${afterStaged === beforeStaged} backup=${existsSync(backupFile)}`,
-      );
-    }
-
-    // 5c-7: killed proxy at each write phase of a fresh fast-forward (the
-    // one in-place path) restores the destination checkout and removes new files.
-    for (const phase of ["after-backup", "half-write", "before-commit"]) {
-      const sid = `ses_ff_kill_${phase.replace(/-/g, "_")}`;
-      const repoA = join(A.home, "work", `ff-kill-${phase}`);
-      const repoB = join(B.home, "work", `ff-kill-${phase}`);
-      initRepo(repoB);
-      writeFileSync(join(repoB, "base.txt"), "base\n");
-      writeFileSync(join(repoB, "tracked.txt"), "base tracked\n");
-      const base = commitAll(repoB, "base");
-      cloneAtBase(repoA, repoB, base);
-      writeFileSync(join(repoB, "tracked.txt"), "source tracked\n");
-      writeFileSync(join(repoB, "ahead.txt"), "ahead\n");
-      commitAll(repoB, "ahead");
-      writeFileSync(join(repoB, "dirty-ff.txt"), "dirty ff\n");
-      writeFileSync(join(repoB, "untracked-ff.txt"), "untracked ff\n");
-      engB.createSession(sid, repoB);
-      engA.projects.add(repoA);
-      const beforeTree = hashTree(repoA, { excludeGit: true });
-      const beforeStatus = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
-      const beforeHead = runGit(repoA, ["rev-parse", "HEAD"]);
-      const beforeBranch = runGit(repoA, ["symbolic-ref", "--short", "HEAD"]);
-      const hookDir = mkdtempSync(join(SCRATCH, `hook-ff-kill-${phase}-`));
-      A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: hookDir });
-      if (!(await waitOnline())) throw new Error(`A/B did not reconnect for ff kill test ${phase}`);
-      if (phase === "half-write" || phase === "before-commit") releaseHook(hookDir, "after-backup");
-      if (phase === "before-commit") releaseHook(hookDir, "half-write");
-      const start = await startMove(B.base, { sessionID: sid, to: idA, continue: false, by: "user" });
-      const moveID = String(start.body.moveID ?? "");
-      const ready = await waitHook(hookDir, phase);
-      let killed = false;
-      if (ready) {
-        await crashProxy(A);
-        killed = true;
-        A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: undefined });
-        if (!(await waitOnline())) throw new Error(`A/B did not reconnect after ff kill restore ${phase}`);
-      } else {
-        A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: undefined });
-        if (!(await waitOnline())) throw new Error(`A/B did not reconnect without hook ${phase}`);
-      }
-      await waitStep(B.base, moveID, (m) => m.step === "done" || m.step === "failed", 15_000);
-      const afterTree = hashTree(repoA, { excludeGit: true });
-      const afterStatus = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
-      const afterHead = runGit(repoA, ["rev-parse", "HEAD"]);
-      const afterBranch = runGit(repoA, ["symbolic-ref", "--short", "HEAD"]);
-      const backupFile = join(A.env.XDG_STATE_HOME!, "opencode-webui", "move-backups", moveID, "backup.json");
-      check(
-        `fast-forward kill at ${phase}: next start restores clean checkout and removes source untracked file`,
-        ready &&
-          killed &&
-          mapsEqual(afterTree, beforeTree) &&
-          afterStatus === beforeStatus &&
-          afterHead === beforeHead &&
-          afterBranch === beforeBranch &&
-          !existsSync(join(repoA, "untracked-ff.txt")) &&
-          existsSync(backupFile),
-        `ready=${ready} killed=${killed} hookFiles=${existsSync(hookDir) ? readdirSync(hookDir).join(",") : "none"} diff=${mapDiff(afterTree, beforeTree)} status=${afterStatus.replace(/\n/g, " | ")} head=${afterHead === beforeHead} branch=${afterBranch === beforeBranch} backup=${existsSync(backupFile)}`,
       );
     }
   }
@@ -2547,7 +2548,7 @@ async function run(): Promise<void> {
       JSON.stringify({ step: failedMove?.step, err: failedMove?.error, p: promptOk.status }),
     );
     check(
-      "failure midway: destination files rolled back (ff head/status/tree byte-equal, no staged leftovers)",
+      "failure midway: destination files rolled back (head/status/tree byte-equal, no staged leftovers)",
       destHeadAfter === destHeadBefore && destStatusAfter === destStatusBefore && mapsEqual(destTreeAfter, destBefore) && stagingLeft.length === 0,
       `head=${destHeadAfter}/${destHeadBefore} status=${destStatusAfter} staging=${stagingLeft.join(",")} diff=${mapDiff(destTreeAfter, destBefore)}`,
     );
@@ -2767,16 +2768,14 @@ async function run(): Promise<void> {
     const repoB = join(B.home, "work", "weirdnames");
     initRepo(repoA);
     writeFileSync(join(repoA, "base.txt"), "base\n");
-    const base = commitAll(repoA, "base");
+    commitAll(repoA, "base");
     const spacedName = "  spaced exec  ";
     const weirdName = 'سري\n"quote" 😀.secret';
     writeFileSync(join(repoA, spacedName), "#!/bin/sh\necho exec\n");
     chmodSync(join(repoA, spacedName), 0o750);
     writeFileSync(join(repoA, weirdName), "secret\n");
     chmodSync(join(repoA, weirdName), 0o600);
-    cloneAtBase(repoB, repoA, base);
     engA.createSession(sid, repoA);
-    engB.projects.add(repoB);
     const res = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
     const moveID = String(res.body.moveID ?? "");
     const done = await waitStep(A.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);

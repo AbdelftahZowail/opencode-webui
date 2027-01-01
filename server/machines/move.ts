@@ -68,20 +68,16 @@ import {
 } from "./moveNotes";
 import {
   buildGitEnv,
-  buildDepartureRecord,
   buildGitSnapshot,
   chooseNewBranchName,
   chooseWorktreePath,
   checkoutMatchesDeparture,
   deleteTempRef,
   fetchBundleToTempRef,
-  fingerprintCheckout,
   findSensitiveBundlePaths,
   gitBlobSha256,
   gitCommonDir,
-  gitHeadExists,
   gitIndexPath,
-  gitIsAncestor,
   gitListTreeEntries,
   gitObjectExists,
   gitReadBlob,
@@ -226,7 +222,6 @@ interface Journal {
 interface IncomingPlan {
   fileKind: "none" | "non-git" | "git";
   gitMode?: "worktree" | "create" | "reuse";
-  expectedHead?: string | null;
   repoRoot?: string;
   worktreePath?: string | null;
   branchName?: string | null;
@@ -2327,41 +2322,19 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  async function decideRepoChoice(
+  function decideRepoChoice(
     gitInfo: GitSourceInfo,
     match: RepoInspection & { branchRef?: { exists: boolean; head: string | null; checkedOut: boolean } },
-  ): Promise<{ strategy: "reuse" | "worktree"; branchAction: string; expectedHead: string | null; expectedBranchRefHead: string | null }> {
-    const destHeadIsAncestor =
-      match.head !== null &&
-      (match.head === gitInfo.head ||
-        ((await gitHeadExists(gitInfo.repoRoot, match.head)) && (await gitIsAncestor(gitInfo.repoRoot, match.head, gitInfo.head))));
-    const canFf = match.clean && gitInfo.branch !== null && match.branch === gitInfo.branch && destHeadIsAncestor;
+  ): { branchAction: string; expectedBranchRefHead: string | null } {
     const branchRef = match.branchRef ?? { exists: false, head: null, checkedOut: false };
-    if (canFf) {
-      return {
-        strategy: "reuse",
-        branchAction: "fast-forward",
-        expectedHead: match.head,
-        expectedBranchRefHead: branchRef.head,
-      };
-    }
     let branchAction: string;
     if (!gitInfo.branch) branchAction = "detached";
     else if (branchRef.exists) {
       if (branchRef.checkedOut) branchAction = "new-branch";
-      else if (
-        branchRef.head &&
-        branchRef.head === gitInfo.head
-      ) {
-        branchAction = "existing-branch";
-      } else branchAction = "new-branch";
+      else if (branchRef.head && branchRef.head === gitInfo.head) branchAction = "existing-branch";
+      else branchAction = "new-branch";
     } else branchAction = "create-branch";
-    return {
-      strategy: "worktree",
-      branchAction,
-      expectedHead: match.head,
-      expectedBranchRefHead: branchRef.head,
-    };
+    return { branchAction, expectedBranchRefHead: branchRef.head };
   }
 
   function recordOriginRepo(rec: MoveRecord, repoRoot: string, rootCommit: string): void {
@@ -2872,13 +2845,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const exactPath = destHome && gitInfo.repoRelHome !== null ? resolve(destHome, gitInfo.repoRelHome) : null;
         const chosen = matches.find((c) => exactPath !== null && resolve(c.repoRoot) === exactPath) ?? matches[0];
         if (chosen) {
-          const decision = await decideRepoChoice(gitInfo, chosen);
+          const decision = decideRepoChoice(gitInfo, chosen);
           repoChoice = {
             kind: "existing",
             repoRoot: chosen.repoRoot,
-            strategy: decision.strategy,
             branchAction: decision.branchAction,
-            expectedHead: decision.expectedHead,
             expectedBranchRefHead: decision.expectedBranchRefHead,
           };
           knownShas = [chosen.head, chosen.branchRef?.head ?? null].filter(
@@ -3371,43 +3342,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
           });
           return null;
         }
-        const expectedHead = typeof repoChoice.expectedHead === "string" ? repoChoice.expectedHead : null;
-        const wantsFastForward =
-          repoChoice.branchAction === "fast-forward" || repoChoice.strategy === "ff";
         const branchRef = await inspectBranchRef(repoRoot, sourceBranch);
         const departure = departures[sessionID];
         const canReuse =
-          !wantsFastForward &&
           !!departure &&
           resolve(departure.repoRoot) === resolve(repoRoot) &&
           !(await hasUnsupportedReuseCheckout(repoRoot)) &&
           (await checkoutMatchesDeparture(repoRoot, departure));
-        if (wantsFastForward) {
-          if (!inspection.clean || inspection.branch !== sourceBranch || (expectedHead && inspection.head !== expectedHead)) {
-            return Response.json(
-              { error: "destination repository changed during planning; refusing to overwrite it" },
-              { status: 409 },
-            );
-          }
-          knownShas = [inspection.head ?? "", expectedHead ?? ""].filter(Boolean);
-          const target = join(repoRoot, sessionRelInRepo);
-          if (!isInside(repoRoot, target)) return Response.json({ error: "invalid session path in repository" }, { status: 400 });
-          targetSessionDir = target;
-          Object.assign(incomingPlan, {
-            fileKind: "git",
-            gitMode: "reuse",
-            expectedHead: inspection.head,
-            repoRoot,
-            worktreePath: null,
-            branchName: sourceBranch,
-            branchAction: "fast-forward",
-            sourceBranch,
-            sourceHead,
-            sessionRelInRepo,
-            targetSessionDir,
-            targetRepoRoot: repoRoot,
-          });
-        } else if (canReuse) {
+        if (canReuse) {
           const target = join(repoRoot, sessionRelInRepo);
           if (!isInside(repoRoot, target)) return Response.json({ error: "invalid session path in repository" }, { status: 400 });
           targetSessionDir = target;
@@ -3415,7 +3357,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
           Object.assign(incomingPlan, {
             fileKind: "git",
             gitMode: "reuse",
-            expectedHead: null,
             repoRoot,
             worktreePath: null,
             branchName: null,
@@ -5803,37 +5744,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
     let reuseDep: DepartureRecord | undefined;
     if (mode === "reuse") {
-      const fresh = plan.branchAction === "fast-forward";
-      if (fresh) {
-        const inspection = await inspectDestinationRepo(repoRoot);
-        const expected = plan.expectedHead ?? incoming.knownShas[0] ?? null;
-        if (
-          inspection &&
-          inspection.clean &&
-          inspection.branch === plan.sourceBranch &&
-          (!expected || inspection.head === expected) &&
-          !(await hasUnsupportedReuseCheckout(repoRoot))
-        ) {
-          const fp = await fingerprintCheckout(repoRoot);
-          reuseDep = await buildDepartureRecord(
-            repoRoot,
-            incoming.sessionID,
-            plan.sessionRelInRepo ?? "",
-            { head: fp.head, branch: fp.branch, stagedTree: fp.stagedTree, workTree: fp.workTree },
-            [],
-            { signal: gitSignal },
-          );
-        }
-      } else {
-        const depRaw = departures[incoming.sessionID];
-        const dep = depRaw ? await loadDepartureRecord(depRaw, { signal: gitSignal }) : undefined;
-        if (
-          dep &&
-          !(await hasUnsupportedReuseCheckout(repoRoot)) &&
-          (await checkoutMatchesDeparture(repoRoot, dep, { signal: gitSignal }))
-        ) {
-          reuseDep = dep;
-        }
+      const depRaw = departures[incoming.sessionID];
+      const dep = depRaw ? await loadDepartureRecord(depRaw, { signal: gitSignal }) : undefined;
+      if (
+        dep &&
+        resolve(dep.repoRoot) === resolve(repoRoot) &&
+        !(await hasUnsupportedReuseCheckout(repoRoot)) &&
+        (await checkoutMatchesDeparture(repoRoot, dep, { signal: gitSignal }))
+      ) {
+        reuseDep = dep;
       }
       let reusable = !!reuseDep;
       if (reusable && plan.sourceBranch && reuseDep && plan.sourceBranch !== reuseDep.branch) {
@@ -5938,9 +5857,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
           !(await gitObjectExists(repoRoot, stagedTree))
         ) {
           throw new Error("bundle did not contain the expected source snapshot");
-        }
-        if (plan.branchAction === "fast-forward" && !(await gitIsAncestor(repoRoot, dep.head, sourceHead))) {
-          throw new ReuseConflictError("source commit is not a fast-forward of the destination checkout");
         }
         const reusePlan = await buildReusePlan(repoRoot, dep, workCommit, stageDir, notSent);
         tempExtractDir = reusePlan.extractDir;
