@@ -115,6 +115,7 @@ import { sharedSettingsPath } from "./sharedSettings/store";
 import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager } from "./readState";
 import { createSessionFlags, parseFlagsBody, sessionFlagsPath, type SessionFlagsManager } from "./sessionFlags";
 import { readBodyLimited } from "./machines/transport";
+import { redactResponseForPath, sanitizeCredentialPatchRequest } from "./credentialRedaction";
 import { xdgConfigHome, xdgStateHome } from "./xdg";
 import { packageVersion } from "./version";
 
@@ -1490,7 +1491,12 @@ async function handleRequest(
 
     if (machines) {
       const machineRes = await machines.handleAuthedRoute(req, url, bunServer, { trusted, peer });
-      if (machineRes !== null) return machineRes;
+      if (machineRes !== null) {
+        if (machineRes && (path === "/api/webui/m" || path.startsWith("/api/webui/m/"))) {
+          return await redactResponseForPath(machineRes, path);
+        }
+        return machineRes;
+      }
     }
     if (sharedSettings) {
       const sharedRes = await sharedSettings.handleRequest(req, url, { trusted, ...(peer ? { peer } : {}) });
@@ -1846,6 +1852,8 @@ async function handleRequest(
         const extRewrite = await runExtRequestMiddleware(req);
         if (extRewrite instanceof Response) return extRewrite;
         if (extRewrite instanceof Request) activeReq = extRewrite;
+        // A PATCH must never write a redacted credential value back over the real key.
+        activeReq = await sanitizeCredentialPatchRequest(activeReq, path);
         // Event stream: serve from the shared recorder subscription instead of
         // opening a per-client engine passthrough (see the fan-out block at the
         // recorder). Still runs through response middleware so the proxy-stratum
@@ -1904,7 +1912,10 @@ async function handleRequest(
           }),
           req,
         );
-        return await maybeCompressJson(req, proxied, { skip: compressionSkipFor(req, bunServer) });
+        // Only the listed secret-carrying routes are buffered and redacted;
+        // streams and large answers of every other route pass through.
+        const safe = await redactResponseForPath(proxied, path);
+        return await maybeCompressJson(req, safe, { skip: compressionSkipFor(req, bunServer) });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         // A client disconnect is not an engine failure — the memo stays valid.
@@ -2026,6 +2037,32 @@ machines = createMachines({
   onPeerClose: (peerId) => sharedSettings?.onPeerClose(peerId),
   onPeerRemoved: (peerId) => sharedSettings?.onPeerRemoved(peerId),
 });
+const opencodeConfigDir = process.env.WEBUI_OPENCODE_CONFIG_DIR ||
+  (SANDBOX() ? join(stateBaseDir(), "opencode-webui", "sandbox-config") : join(xdgConfigHome(), "opencode"));
+let engineModelsCache: { at: number; keys: Set<string> } | null = null;
+async function engineModelAvailable(ref: { providerID: string; modelID: string }): Promise<boolean | "unknown"> {
+  if (!engineModelsCache || Date.now() - engineModelsCache.at > 30_000) {
+    try {
+      const ep = await serviceEndpoint();
+      const res = await fetch(`${ep.url}/api/model`, { headers: Service.headers(ep) });
+      if (!res.ok) return "unknown";
+      const json = (await res.json()) as { data?: unknown };
+      if (!json || typeof json !== "object" || !Array.isArray(json.data)) return "unknown";
+      const keys = new Set<string>();
+      let validCount = 0;
+      for (const raw of json.data) {
+        const m = raw && typeof raw === "object" ? raw as { providerID?: unknown; modelID?: unknown } : null;
+        if (m && typeof m.providerID === "string" && typeof m.modelID === "string") {
+          keys.add(`${m.providerID}/${m.modelID}`);
+          validCount++;
+        }
+      }
+      if (json.data.length > 0 && validCount === 0) return "unknown";
+      engineModelsCache = { at: Date.now(), keys };
+    } catch { return "unknown"; }
+  }
+  return engineModelsCache.keys.has(`${ref.providerID}/${ref.modelID}`);
+}
 sharedSettings = createSharedSettings({
   stateFile: sharedSettingsPath(SANDBOX(), PROXY_PORT),
   selfId: () => machines!.getSelfIdentity().id,
@@ -2034,19 +2071,19 @@ sharedSettings = createSharedSettings({
   getPeerLinkInfo: (peerId) => machines!.getPeerLinkInfo(peerId),
   peerRequest: (peerId, method, path, body) => machines!.peerRequest(peerId, method, path, body),
   emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
+  extensionManifests: () => discoverUserUIEntries(),
   fileConfig: {
-    configDir:
-      process.env.WEBUI_OPENCODE_CONFIG_DIR ||
-      (SANDBOX()
-        ? join(stateBaseDir(), "opencode-webui", "sandbox-config")
-        : join(xdgConfigHome(), "opencode")),
+    configDir: opencodeConfigDir,
     extensionDir: globalUserExtensionsDir(),
     applyExtensionEnabled: async (extId, enabled) => {
       const result = setExtensionDisabled(extId, !enabled);
       if (result.ok) await checkExtensionManifest(true);
     },
   },
-  extensionManifests: () => discoverUserUIEntries(),
+  engineConfig: {
+    configDir: opencodeConfigDir,
+    isModelAvailable: engineModelAvailable,
+  },
 });
 readState = createReadState({ stateFile: readStatePath(SANDBOX(), PROXY_PORT) });
 sessionFlags = createSessionFlags({ stateFile: sessionFlagsPath(SANDBOX(), PROXY_PORT) });

@@ -129,6 +129,174 @@ export function parseExtEnabledItemId(id: string): { extId: string } | null {
   return m ? { extId: m[1]! } : null;
 }
 
+
+export type EngineItemKind = "model" | "small_model" | "permission" | "agent" | "agent-permission" | "mcp" | "plugin";
+export interface EngineItemParts { kind: EngineItemKind; name?: string }
+const ENGINE_SIMPLE_RE = /^engine\.(model|small_model|permission)$/;
+const ENGINE_NAMED_RE = /^engine\.(agent|mcp)\.([A-Za-z0-9][A-Za-z0-9_.-]{0,99})$/;
+const ENGINE_AGENT_PERMISSION_RE = /^engine\.agent-permission\.([A-Za-z0-9][A-Za-z0-9_.-]{0,99})$/;
+const ENGINE_PLUGIN_RE = /^engine\.plugin\.([A-Za-z0-9_.:-]{1,181})$/;
+export function parseEngineItemId(id: string): EngineItemParts | null {
+  const simple = ENGINE_SIMPLE_RE.exec(id);
+  if (simple) return { kind: simple[1] as EngineItemKind };
+  const agentPermission = ENGINE_AGENT_PERMISSION_RE.exec(id);
+  if (agentPermission) return { kind: "agent-permission", name: agentPermission[1]! };
+  const named = ENGINE_NAMED_RE.exec(id);
+  if (named) return { kind: named[1] as "agent" | "mcp", name: named[2]! };
+  const plugin = ENGINE_PLUGIN_RE.exec(id);
+  return plugin ? { kind: "plugin", name: decodeEnginePluginName(plugin[1]!) } : null;
+}
+export const isEngineItemId = (id: string): boolean => parseEngineItemId(id) !== null;
+export function encodeEnginePluginName(pkg: string): string {
+  if (/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(pkg)) return pkg;
+  return encodeURIComponent(pkg)
+    .replace(/[!'()*~]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)
+    .replace(/%/g, ":");
+}
+function decodeEnginePluginName(encoded: string): string {
+  if (!encoded.includes(":")) return encoded;
+  try { return decodeURIComponent(encoded.replace(/:/g, "%")); } catch { return encoded; }
+}
+export function engineItemId(kind: EngineItemKind, nameOrPackage?: string): string {
+  if (kind === "agent-permission") return `engine.agent-permission.${nameOrPackage}`;
+  if (kind === "plugin") return `engine.plugin.${encodeEnginePluginName(nameOrPackage ?? "")}`;
+  return kind === "agent" || kind === "mcp" ? `engine.${kind}.${nameOrPackage}` : `engine.${kind}`;
+}
+export interface EngineItemValue { kind: EngineItemKind; config: unknown; needsKey?: boolean; name?: string; package?: string }
+export interface EnginePermissionRule { action: string; resource: string; effect: "allow" | "deny" | "ask" }
+/** Kinds that can run code or loosen a rule: always offered, only written by a click here. */
+export function isEngineOfferedKind(kind: EngineItemKind): boolean {
+  return kind === "agent" || kind === "agent-permission" || kind === "plugin" || kind === "permission" || kind === "mcp";
+}
+export const ENGINE_BUILTIN_AGENTS = ["build", "general", "explore", "compaction", "title", "summary", "plan"] as const;
+function decodePunycodeLabel(encoded: string): string {
+  const base = 36, tmin = 1, tmax = 26, skew = 38, damp = 700, initialBias = 72, initialN = 128;
+  const output: string[] = [];
+  const basic = encoded.indexOf("-");
+  let n = initialN, i = 0, bias = initialBias, index = 0;
+  if (basic > 0) {
+    for (let j = 0; j < basic; j++) {
+      const c = encoded.charCodeAt(j);
+      if (c >= 128) throw new Error("bad punycode");
+      output.push(String.fromCharCode(c));
+    }
+    index = basic + 1;
+  }
+  const adapt = (delta: number, numPoints: number, firstTime: boolean): number => {
+    let k = 0;
+    delta = firstTime ? Math.floor(delta / damp) : delta >> 1;
+    delta += Math.floor(delta / numPoints);
+    for (; delta > ((base - tmin) * tmax) >> 1; k += base) delta = Math.floor(delta / (base - tmin));
+    return Math.floor(k + ((base - tmin + 1) * delta) / (delta + skew));
+  };
+  while (index < encoded.length) {
+    const oldi = i;
+    let w = 1;
+    for (let k = base; ; k += base) {
+      if (index >= encoded.length) throw new Error("bad punycode");
+      const c = encoded.charCodeAt(index++);
+      const digit = c >= 48 && c <= 57 ? c - 22 : c >= 65 && c <= 90 ? c - 65 : c >= 97 && c <= 122 ? c - 97 : -1;
+      if (digit < 0) throw new Error("bad punycode");
+      i += digit * w;
+      const t = k <= bias ? tmin : k >= bias + tmax ? tmax : k - bias;
+      if (digit < t) break;
+      w *= base - t;
+      if (i > 0x7fffffff || w > 0x7fffffff) throw new Error("bad punycode");
+    }
+    const outLen = output.length + 1;
+    bias = adapt(i - oldi, outLen, oldi === 0);
+    n += Math.floor(i / outLen);
+    i %= outLen;
+    if (n > 0x10ffff) throw new Error("bad punycode");
+    output.splice(i, 0, String.fromCodePoint(n));
+    i++;
+  }
+  return output.join("");
+}
+export function decodePunycodeHost(host: string): string {
+  return host.split(".").map((label) => {
+    const low = label.toLowerCase();
+    if (!low.startsWith("xn--")) return label;
+    try { return decodePunycodeLabel(low.slice(4)); } catch { return label; }
+  }).join(".");
+}
+export function mcpAddressLabel(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const rawHost = u.hostname;
+    const decoded = decodePunycodeHost(rawHost);
+    const shown = decoded !== rawHost ? `${decoded} (${rawHost})` : rawHost;
+    const port = u.port && u.port !== "443" ? `:${u.port}` : "";
+    return `${shown}${port}`;
+  } catch { return raw; }
+}
+export function engineItemSummary(kind: EngineItemKind, config: unknown): string {
+  const obj = config && typeof config === "object" && !Array.isArray(config) ? (config as Record<string, unknown>) : null;
+  const modelText = (v: unknown): string => {
+    if (typeof v === "string") return v;
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const m = v as Record<string, unknown>;
+      if (typeof m.providerID === "string" && typeof m.model === "string") {
+        return `${m.providerID}/${m.model}${typeof m.variant === "string" ? `#${m.variant}` : ""}`;
+      }
+    }
+    return "(unsupported)";
+  };
+  if (kind === "model") return `default model ${modelText(config)}`;
+  if (kind === "small_model") return `small model ${modelText(config)}`;
+  if (kind === "mcp") return obj && typeof obj.url === "string" ? `gives agents new tools from ${mcpAddressLabel(obj.url)}` : "remote MCP server";
+  if (kind === "plugin") {
+    const pkg = obj && typeof obj.package === "string" ? obj.package : "";
+    return `runs code from npm${pkg ? ` (${pkg})` : ""}`;
+  }
+  if (kind === "permission" || kind === "agent-permission") {
+    if (!Array.isArray(config)) return "permission rules (not supported)";
+    const groups: Record<string, string[]> = { allow: [], ask: [], deny: [] };
+    for (const raw of config) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const r = raw as Record<string, unknown>;
+      if (typeof r.action !== "string" || typeof r.effect !== "string" || !(r.effect in groups)) continue;
+      const action = r.action;
+      if (!groups[r.effect]!.includes(action)) groups[r.effect]!.push(action);
+    }
+    const parts: string[] = [];
+    if (groups.allow!.length) parts.push(`allows: ${groups.allow!.join(", ")}`);
+    if (groups.ask!.length) parts.push(`asks: ${groups.ask!.join(", ")}`);
+    if (groups.deny!.length) parts.push(`denies: ${groups.deny!.join(", ")}`);
+    return parts.length ? parts.join("; ") : "no permission rules";
+  }
+  const bits: string[] = [];
+  if (obj) {
+    if (typeof obj.system === "string" && obj.system.trim()) bits.push("sets a system prompt");
+    if (typeof obj.description === "string" && obj.description.trim()) bits.push("sets a description");
+    if (obj.model !== undefined) bits.push(`model ${modelText(obj.model)}`);
+    if (typeof obj.mode === "string") bits.push(`mode ${obj.mode}`);
+    if (typeof obj.steps === "number") bits.push(`steps ${obj.steps}`);
+    if (obj.hidden === true) bits.push("hidden");
+    if (obj.disabled === true) bits.push("disabled");
+  }
+  return bits.length ? bits.join(", ") : "empty agent";
+}
+export interface EngineItemStatus {
+  id: string; kind: EngineItemKind; name: string | null; offered: boolean; localOnly: boolean; kept: boolean;
+  fromName: string | null; summary: string; differs: boolean; offerPending: boolean;
+  replacesLocal?: boolean;
+  replacesNote?: string;
+  cannotAdd?: boolean;
+  notAvailableModel?: string; localReasons: string[]; restartNeeded: boolean; error?: string;
+}
+export interface EngineSettingsStatus { file: string | null; error?: string; machineName?: string; entries: Record<string, EngineItemStatus> }
+export function validateEngineItemValue(id: string, value: unknown): value is EngineItemValue {
+  const parsed = parseEngineItemId(id);
+  if (!parsed || !value || typeof value !== "object" || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  if (v.kind !== parsed.kind || !Object.prototype.hasOwnProperty.call(v, "config") || v.config === undefined) return false;
+  if (v.needsKey !== undefined && typeof v.needsKey !== "boolean") return false;
+  if (v.name !== undefined && typeof v.name !== "string") return false;
+  if (v.package !== undefined && typeof v.package !== "string") return false;
+  return true;
+}
+
 export interface FileItemEntry {
   path: string;
   sha256: string;
@@ -425,7 +593,7 @@ export function isSharedIdShape(id: unknown): id is string {
 export function isSharedItemId(id: string): boolean {
   if (!isSharedIdShape(id)) return false;
   if (FIXED_IDS.has(id)) return true;
-  if (FILE_ITEM_RE.test(id) || EXT_ENABLED_RE.test(id)) return true;
+  if (FILE_ITEM_RE.test(id) || EXT_ENABLED_RE.test(id) || parseEngineItemId(id) !== null) return true;
   const ext = parseExtItemId(id);
   if (ext) return isSharedExtensionItemKnown(ext.extId, ext.key);
   return parsedPrefixType(id) !== null;
@@ -566,6 +734,7 @@ export function validateSharedItemValue(id: string, value: unknown): boolean {
   const extFile = parseExtFileItemId(id);
   if (extFile) return validateFileItemValue(extFile.kind, extFile.name, value);
   if (parseExtEnabledItemId(id)) return typeof value === "boolean";
+  if (parseEngineItemId(id)) return validateEngineItemValue(id, value);
   const registered = parsedPrefixType(id);
   if (registered) {
     try {

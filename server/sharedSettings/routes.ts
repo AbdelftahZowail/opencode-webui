@@ -32,6 +32,9 @@ export interface SharedSettingsRoutesTarget {
   setFileConfig?: (replaceGit: boolean) => unknown | Promise<unknown>;
   installFileDeps?: (id: string) => unknown | Promise<unknown>;
   applyFileItem?: (id: string) => unknown | Promise<unknown>;
+  getEngineStatus?: () => unknown;
+  scanEngine?: () => unknown | Promise<unknown>;
+  applyEngineItem?: (id: string) => unknown | Promise<unknown>;
   resolveGoneFiles?: (removeEverywhere: boolean) => unknown | Promise<unknown>;
 }
 
@@ -129,6 +132,19 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
       if (path === "/api/webui/shared-settings/files" && method === "GET") {
         if (!target.getFilesStatus) return Response.json({ error: "not found" }, { status: 404 });
         return Response.json(target.getFilesStatus());
+      }
+      if (path === "/api/webui/shared-settings/engine" && method === "GET") {
+        return target.getEngineStatus ? Response.json(target.getEngineStatus()) : Response.json({ error: "not found" }, { status: 404 });
+      }
+      if (path === "/api/webui/shared-settings/engine/scan" && method === "POST") {
+        return target.scanEngine ? Response.json({ ok: true, engine: await target.scanEngine() }) : Response.json({ error: "not found" }, { status: 404 });
+      }
+      if (path === "/api/webui/shared-settings/engine/apply" && method === "POST") {
+        if (!target.applyEngineItem) return Response.json({ error: "not found" }, { status: 404 });
+        const body = await readJsonLimited(req, 16 * 1024);
+        if (!body.ok) return body.response;
+        const b = body.value && typeof body.value === "object" ? (body.value as Record<string, unknown>) : null;
+        return b && typeof b.id === "string" ? Response.json(await target.applyEngineItem(b.id)) : Response.json({ error: "id required" }, { status: 400 });
       }
       if (path === "/api/webui/shared-settings/files/scan" && method === "POST") {
         if (!target.scanFiles) return Response.json({ error: "not found" }, { status: 404 });
