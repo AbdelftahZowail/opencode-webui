@@ -8,7 +8,7 @@
  * while a machine is paired or a route was recently asked, at most every 10 s.
  */
 
-import { readdirSync, readFileSync, statfsSync } from "node:fs";
+import { readFileSync, statfsSync } from "node:fs";
 import { cpus, freemem, homedir, loadavg, totalmem } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { MACHINE_ID_RE } from "./state";
@@ -46,9 +46,6 @@ export interface MachineLoadSnapshot {
   homeTotalBytes: number | null;
   chatsRunning: number | null;
   subagentsRunning: number | null;
-  /** true = running on battery, false = plugged in/charging, null = no battery/unknown. */
-  onBattery: boolean | null;
-  batteryPct: number | null;
 }
 
 export interface LoadEnvelope {
@@ -73,7 +70,6 @@ export const LOAD_STALE_MS = 30_000;
 export const LOAD_UNKNOWN_MS = 120_000;
 export const RESERVATION_TTL_MS = 3 * 60_000;
 export const MIN_AVAILABLE_MEMORY_BYTES = 1.5 * 1024 * 1024 * 1024;
-export const LOW_BATTERY_PCT = 30;
 export const MEMORY_PRESSURE_SOME_PCT = 10;
 export const MEMORY_PRESSURE_FULL_PCT = 1;
 /**
@@ -87,7 +83,6 @@ export const AGENT_CPU_BUSY_PCT = 90;
 
 export interface LoadSamplerOptions {
   procRoot?: string;
-  sysRoot?: string;
   home?: string;
   platform?: string;
   activeChats?: () => Promise<{ chats: number; subagents: number } | null> | { chats: number; subagents: number } | null;
@@ -213,48 +208,6 @@ function readPressureFile(procRoot: string, kind: "cpu" | "memory" | "io"): Pres
   }
 }
 
-function readBattery(sysRoot: string): { onBattery: boolean | null; batteryPct: number | null } {
-  try {
-    const base = join(sysRoot, "class", "power_supply");
-    const entries = readdirSync(base, { withFileTypes: true });
-    const statuses: string[] = [];
-    const capacities: number[] = [];
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const dir = join(base, entry.name);
-      let type = "";
-      try {
-        type = readFileSync(join(dir, "type"), "utf8").trim();
-      } catch {
-        continue;
-      }
-      if (type.toLowerCase() !== "battery") continue;
-      try {
-        statuses.push(readFileSync(join(dir, "status"), "utf8").trim().toLowerCase());
-      } catch {
-        /* status unknown */
-      }
-      try {
-        const cap = Number(readFileSync(join(dir, "capacity"), "utf8").trim());
-        if (Number.isFinite(cap) && cap >= 0 && cap <= 100) capacities.push(cap);
-      } catch {
-        /* capacity unknown */
-      }
-    }
-    if (statuses.length === 0 && capacities.length === 0) return { onBattery: null, batteryPct: null };
-    let onBattery: boolean | null = null;
-    if (statuses.includes("discharging")) onBattery = true;
-    else if (statuses.length > 0 && statuses.every((s) => s === "charging" || s === "full" || s === "not charging")) {
-      onBattery = false;
-    }
-    const batteryPct =
-      capacities.length > 0 ? Math.round(capacities.reduce((sum, n) => sum + n, 0) / capacities.length) : null;
-    return { onBattery, batteryPct };
-  } catch {
-    return { onBattery: null, batteryPct: null };
-  }
-}
-
 function readHomeSpace(home: string): { freeBytes: number | null; totalBytes: number | null } {
   try {
     const st = statfsSync(home);
@@ -292,7 +245,6 @@ export function createLoadSampler(options: LoadSamplerOptions = {}): LoadSampler
   const nowFn = options.now ?? Date.now;
   const platform = options.platform ?? process.platform;
   const procRoot = options.procRoot ?? envRoot("WEBUI_LOAD_PROC_ROOT", "/proc");
-  const sysRoot = options.sysRoot ?? envRoot("WEBUI_LOAD_SYS_ROOT", "/sys");
   const home = options.home ?? homedir();
   const minInterval = Math.max(0, options.minSampleIntervalMs ?? LOAD_SAMPLE_INTERVAL_MS);
   const cpuHistory: Array<{ at: number; total: number; idle: number }> = [];
@@ -360,7 +312,6 @@ export function createLoadSampler(options: LoadSamplerOptions = {}): LoadSampler
     }
 
     const disk = readHomeSpace(home);
-    const battery = platform === "linux" ? readBattery(sysRoot) : { onBattery: null, batteryPct: null };
 
     let chatsRunning: number | null = null;
     let subagentsRunning: number | null = null;
@@ -397,8 +348,6 @@ export function createLoadSampler(options: LoadSamplerOptions = {}): LoadSampler
       homeTotalBytes: disk.totalBytes,
       chatsRunning,
       subagentsRunning,
-      onBattery: battery.onBattery,
-      batteryPct: battery.batteryPct,
     };
     lastSnapshot = snapshot;
     lastSampleAt = at;
@@ -479,8 +428,6 @@ export function sanitizeLoadSnapshot(raw: unknown): MachineLoadSnapshot | null {
   const pressureRaw = r.pressure && typeof r.pressure === "object" && !Array.isArray(r.pressure)
     ? (r.pressure as Record<string, unknown>)
     : {};
-  const onBattery = typeof r.onBattery === "boolean" ? r.onBattery : null;
-  const batteryRaw = numberOrNull(r.batteryPct);
   return {
     at,
     platform,
@@ -500,8 +447,6 @@ export function sanitizeLoadSnapshot(raw: unknown): MachineLoadSnapshot | null {
     homeTotalBytes: numberOrNull(r.homeTotalBytes),
     chatsRunning: nonNegIntOrNull(r.chatsRunning),
     subagentsRunning: nonNegIntOrNull(r.subagentsRunning),
-    onBattery,
-    batteryPct: batteryRaw === null ? null : Math.min(100, batteryRaw),
   };
 }
 
@@ -593,8 +538,6 @@ export function formatMachineLine(m: MachineLineInput): string {
       const sub = l.subagentsRunning !== null && l.subagentsRunning > 0 ? ` (${l.subagentsRunning} subagents)` : "";
       parts.push(`${l.chatsRunning} chats running${sub}`);
     }
-    if (l.onBattery === true) parts.push(`on battery${l.batteryPct !== null ? ` ${l.batteryPct} %` : ""}`);
-    else if (l.onBattery === false) parts.push(`plugged in${l.batteryPct !== null ? ` ${l.batteryPct} %` : ""}`);
     if (l.cpuPct !== null || l.memAvailableBytes !== null) {
       parts.push(machineMemoryLow(l) || (l.cpuPct !== null && l.cpuPct >= 70) ? "busy" : "idle");
     }
@@ -680,36 +623,27 @@ export interface RankResult {
  *
  * 1. Memory first: a machine with under 1.5 GB available or high memory
  *    pressure is never first; offline/unknown-load machines are not chosen.
- * 2. A laptop below 30 % on battery goes last.
- * 3. The machine that already has the project wins unless it is busy
+ * 2. The machine that already has the project wins unless it is busy
  *    (reserved, low memory, high CPU/load). For "agent" many helpers fit:
  *    reservations do not make it busy, busy is memory-low, CPU >= 90 %, or
  *    chats+subagents+reservations over agentCapacity() (28 MB each measured
  *    from the engine, after keeping the 1.5 GB memory floor).
- * 4. Active reservations count next, so several picks spread out.
- * 5. Then free cores; for "files" a slow/relayed link loses first.
+ * 3. Active reservations count next, so several picks spread out.
+ * 4. Then free cores; for "files" a slow/relayed link loses first.
  */
 export function rankMachines(candidates: RankCandidate[], opts: { for?: LoadPurpose | null } = {}): RankResult {
   const purpose = opts.for ?? null;
   const rows = candidates.map((c) => {
     const load = c.unknown ? null : c.load;
     const memoryLow = c.online && !!load && machineMemoryLow(load);
-    const lowBattery =
-      c.online &&
-      !!load &&
-      load.onBattery === true &&
-      load.batteryPct !== null &&
-      load.batteryPct < LOW_BATTERY_PCT;
     const offlineOrUnknown = !c.online || c.unknown || !load;
     const reservations = c.reservationCount ?? 0;
-    const agent = purpose === "agent";
     const busy = machineIsBusy(load, reservations, purpose);
     const projectWin =
       c.hasProject === true &&
       !offlineOrUnknown &&
       !memoryLow &&
-      !busy &&
-      (agent || !lowBattery);
+      !busy;
     const free = machineFreeCores(load);
     const slowForFiles = purpose === "files" && c.linkSlow === true;
 
@@ -720,8 +654,7 @@ export function rankMachines(candidates: RankCandidate[], opts: { for?: LoadPurp
       if (load.memAvailableBytes !== null && load.memAvailableBytes < MIN_AVAILABLE_MEMORY_BYTES) {
         reason = `only ${gb(load.memAvailableBytes)} GB memory available (under 1.5 GB), so it is never first`;
       } else reason = "memory pressure is high, so it is never first";
-    } else if (lowBattery) reason = `battery is ${load.batteryPct} % on battery (under 30 %), so it goes last`;
-    else if (c.hasProject === true && projectWin) reason = "already has the project and is not busy";
+    } else if (c.hasProject === true && projectWin) reason = "already has the project and is not busy";
     else if (c.hasProject === true && busy) reason = "has the project but is busy right now";
     else if (reservations > 0) reason = `has ${reservations} active reservation${reservations === 1 ? "" : "s"}`;
     else if (slowForFiles) reason = "slow link makes it a poor choice for files";
@@ -732,7 +665,6 @@ export function rankMachines(candidates: RankCandidate[], opts: { for?: LoadPurp
       ...c,
       load,
       memoryLow,
-      lowBattery,
       offlineOrUnknown,
       projectWin,
       reservations,
@@ -743,19 +675,15 @@ export function rankMachines(candidates: RankCandidate[], opts: { for?: LoadPurp
   });
 
   rows.sort((a, b) => {
-    const key = (r: typeof a): [number, number, number, number, number, number, number, number, string] => {
+    const key = (r: typeof a): [number, number, number, number, number, number, number, string] => {
       const head = [
         r.offlineOrUnknown ? 1 : 0,
         r.memoryLow ? 1 : 0,
       ];
       const projectRank = r.projectWin ? 0 : r.hasProject ? 2 : 1;
-      const middle =
-        purpose === "agent"
-          ? [projectRank, r.lowBattery ? 1 : 0]
-          : [r.lowBattery ? 1 : 0, projectRank];
       return [
         ...(head as [number, number]),
-        ...(middle as [number, number]),
+        projectRank,
         r.reservations,
         r.slowForFiles ? 1 : 0,
         r.free === null ? 1 : 0,
@@ -798,10 +726,7 @@ export function rankMachines(candidates: RankCandidate[], opts: { for?: LoadPurp
     reason: r.reason,
   }));
   const first = rows[0];
-  const pickable = first && !first.offlineOrUnknown && !first.memoryLow &&
-    !(purpose !== null && first.lowBattery && rows.some((r) => !r.lowBattery && !r.offlineOrUnknown && !r.memoryLow))
-    ? first
-    : null;
+  const pickable = first && !first.offlineOrUnknown && !first.memoryLow ? first : null;
   const recommended = pickable ? pickable.id : null;
   const summary = purpose
     ? recommended

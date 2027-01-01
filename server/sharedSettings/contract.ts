@@ -31,6 +31,55 @@ export const SHARED_ITEM_IDS = [
 
 const FIXED_IDS = new Set<string>(SHARED_ITEM_IDS);
 const EXT_ITEM_RE = /^ext\.([A-Za-z0-9_-]+)\.settings\.([A-Za-z0-9_.-]+)$/;
+const EXT_ID_RE = /^[A-Za-z0-9_-]+$/;
+
+export interface SharedExtensionFieldSchema {
+  key: string;
+  secret?: boolean;
+}
+
+const extensionSchemas = new Map<string, Map<string, SharedExtensionFieldSchema>>();
+
+function parseExtensionFields(settings: unknown): Map<string, SharedExtensionFieldSchema> {
+  const fields = new Map<string, SharedExtensionFieldSchema>();
+  if (!Array.isArray(settings)) return fields;
+  for (const raw of settings) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const r = raw as Record<string, unknown>;
+    const key = typeof r.key === "string" ? r.key.trim() : "";
+    if (!key || !/^[A-Za-z0-9_.-]+$/.test(key)) continue;
+    fields.set(key, { key, ...(r.secret === true ? { secret: true } : {}) });
+  }
+  return fields;
+}
+
+/** Register one extension's known manifest settings schema (browser and proxy). */
+export function registerSharedExtensionSchema(extId: string, settings: unknown): void {
+  if (typeof extId !== "string" || !EXT_ID_RE.test(extId)) return;
+  if (settings === undefined) {
+    extensionSchemas.delete(extId);
+    return;
+  }
+  extensionSchemas.set(extId, parseExtensionFields(settings));
+}
+
+/** Replace the known extension manifests (server-side discovery snapshot). */
+export function setSharedExtensionSchemas(
+  manifests: ReadonlyArray<{ id?: unknown; settings?: unknown }>,
+): void {
+  extensionSchemas.clear();
+  for (const manifest of manifests) {
+    if (!manifest || typeof manifest !== "object") continue;
+    const id = typeof manifest.id === "string" ? manifest.id : "";
+    if (!id || !EXT_ID_RE.test(id)) continue;
+    extensionSchemas.set(id, parseExtensionFields(manifest.settings));
+  }
+}
+
+export function isSharedExtensionItemKnown(extId: string, key: string): boolean {
+  const fields = extensionSchemas.get(extId);
+  return !!fields && fields.has(key);
+}
 
 export interface ExtItemParts {
   extId: string;
@@ -100,10 +149,13 @@ export function isSharedIdShape(id: unknown): id is string {
   );
 }
 
-/** An item id this app knows: fixed, extension settings, or a registered prefix. */
+/** An item id this app knows: fixed, a declared extension setting, or a registered prefix. */
 export function isSharedItemId(id: string): boolean {
   if (!isSharedIdShape(id)) return false;
-  return FIXED_IDS.has(id) || EXT_ITEM_RE.test(id) || parsedPrefixType(id) !== null;
+  if (FIXED_IDS.has(id)) return true;
+  const ext = parseExtItemId(id);
+  if (ext) return isSharedExtensionItemKnown(ext.extId, ext.key);
+  return parsedPrefixType(id) !== null;
 }
 
 const SECRET_SUBSTR_RE = /(?:secret|token|password|passwd|credential|apikey|api_key|privatekey)/i;
@@ -266,7 +318,11 @@ export function defaultLocalOnlyForItem(
   if (hasLocalOnlyHint(id, hints)) return true;
   if (id === "pref.autoAcceptPermissions") return true;
   const ext = parseExtItemId(id);
-  if (ext) return looksSecretOrPathKey(ext.key);
+  if (ext) {
+    if (looksSecretOrPathKey(ext.key)) return true;
+    const fields = extensionSchemas.get(ext.extId);
+    return fields?.get(ext.key)?.secret === true;
+  }
   const registered = parsedPrefixType(id);
   if (registered) return registered.type.defaultLocalOnly === true;
   return false;

@@ -2055,6 +2055,7 @@ sharedSettings = createSharedSettings({
   peerRequest: (peerId, method, path, body) => machines!.peerRequest(peerId, method, path, body),
   emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
   onChange: (detail) => accounts?.onSharedChange(detail),
+  extensionManifests: () => discoverUserUIEntries(),
 });
 async function accountsEngineRequest(path: string, init: RequestInit = {}): Promise<Response> {
   const ep = await serviceEndpoint();

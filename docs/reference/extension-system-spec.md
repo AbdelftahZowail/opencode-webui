@@ -182,6 +182,20 @@ Additive contract extension for the composer round-3 work (no registry shape or
     same single text node while it is clamped — the full text appears in the
     DOM once, never as a hidden duplicate).
 
+### 5.7 Addendum — store facade actions + page badge (2026-12-31)
+
+Additive contract extension for the Complaints extension (no registry kind or
+item shape removed; existing v3 code keeps working):
+
+- **`EXT_API_VERSION` 4** — `store` facade actions:
+  - `setHighlightMessage(sessionID, messageID, query?)` — highlight/scroll to
+    a message (the same action search uses).
+  - `prepareNewChat(text)` — open the free draft (`/new-session`) with `text`
+    already in the composer; never sends it.
+- **`pages` item** gains optional `badge?: number` — a quiet count rendered
+  beside the page entry in the sidebar More menu when positive; re-registering
+  the page id updates it (no pop-up).
+
 ## 6. Hot paths — no refreshes, no restarts
 
 - **Browser extensions (external dirs):** the proxy watches all three sources, rebuilds

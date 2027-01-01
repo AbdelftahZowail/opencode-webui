@@ -15,6 +15,7 @@
 
 import * as store from "../store";
 import type { State } from "../store";
+import { setDraftText } from "./draftStore";
 
 /** Same shallow-equality contract as the store's `useStore` selector cache. */
 function shallowEqual(a: unknown, b: unknown): boolean {
@@ -83,6 +84,13 @@ export const storeFacade = {
   navigateFocused: store.navigateFocused,
   newSession: store.newSession,
   materializeDraft: store.materializeDraft,
+  /** Highlight + scroll to one message after/while selecting its session. */
+  setHighlightMessage: store.setHighlightMessage,
+  /** Open a fresh draft chat with prepared text in the composer; never sends it. */
+  prepareNewChat: (text: string): void => {
+    store.startDraftSession(null);
+    setDraftText(store.DRAFT_SESSION_ID, text);
+  },
   replyPermission: store.replyPermission,
   replyForm: store.replyForm,
   replyQuestion: store.replyQuestion,

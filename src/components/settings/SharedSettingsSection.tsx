@@ -9,6 +9,7 @@ import {
   deleteSharedItem,
   formatSharedValue,
   hasPairedSharedPeer,
+  isSharedItemId,
   parseExtSharedItemId,
   restoreSharedBackup,
   reviewSharedSettings,
@@ -594,7 +595,7 @@ export function SharedSettingsSection({ embedded = false }: { embedded?: boolean
               const localOnly = item?.localOnly ?? false;
               const compat = snap.compat[id] ?? null;
               const note = compatText(compat);
-              const unknown = !ITEM_LABELS[id] && !parseExtSharedItemId(id);
+              const unknown = !isSharedItemId(id);
               return (
                 <div
                   key={id}
