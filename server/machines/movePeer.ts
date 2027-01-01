@@ -30,14 +30,18 @@ import { gitCheckIgnored, gitIsTracked, gitRepoRoot } from "./moveGit";
 export interface PeerFilesDeps {
   self: () => { id: string; name: string; home: string };
   machineList: () => { machines: Array<Record<string, unknown>> };
-  machineEncrypted: (machineId: string) => boolean;
   peerFetch: (machineId: string, path: string, init?: RequestInit) => Promise<Response>;
   sessionDirectory: (sessionID: string) => Promise<string>;
 }
 
+export interface PeerRequester {
+  id: string;
+  encrypted: boolean;
+}
+
 export interface PeerFilesApi {
-  handlePeerFilesInfo: (body: Record<string, unknown>) => Promise<Response>;
-  handlePeerFilesArchive: (body: Record<string, unknown>) => Promise<Response>;
+  handlePeerFilesInfo: (body: Record<string, unknown>, peer: PeerRequester) => Promise<Response>;
+  handlePeerFilesArchive: (body: Record<string, unknown>, peer: PeerRequester) => Promise<Response>;
   agentGetFiles: (body: Record<string, unknown>) => Promise<{ output: string }>;
 }
 
@@ -50,14 +54,19 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
     archiveRelPaths: Array<{ rel: string; abs: string; kind: "file" | "dir" | "symlink" }>;
   }
 
-  async function prepareCollectFiles(body: Record<string, unknown>): Promise<CollectPlan> {
+  async function prepareCollectFiles(body: Record<string, unknown>, peer: PeerRequester): Promise<CollectPlan> {
     const requesterId = typeof body.requesterId === "string" ? body.requesterId : "";
     const self = deps.self();
-    if (!requesterId || requesterId === self.id) throw new MoveHttpError(400, "invalid requesterId");
+    if (!peer || typeof peer.id !== "string" || peer.id.length === 0 || peer.id === self.id) {
+      throw new MoveHttpError(403, "peer identity is required");
+    }
+    if (requesterId !== peer.id) {
+      throw new MoveHttpError(403, "requester does not match the authenticated peer");
+    }
     const list = deps.machineList();
     const requester = list.machines.find((m) => m.id === requesterId);
     if (!requester) throw new MoveHttpError(404, "unknown requester machine");
-    const encrypted = deps.machineEncrypted(requesterId);
+    const encrypted = peer.encrypted === true;
     const rawPaths = Array.isArray(body.paths) ? body.paths : null;
     if (!rawPaths || rawPaths.length === 0 || !rawPaths.every((p) => typeof p === "string" && p.length > 0)) {
       throw new MoveHttpError(400, "paths must be a non-empty array of strings");
@@ -198,8 +207,8 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
     return { mode, files, totalBytes, skipped, archiveRelPaths: archiveEntries };
   }
 
-  async function handlePeerFilesInfo(body: Record<string, unknown>): Promise<Response> {
-    const plan = await prepareCollectFiles(body);
+  async function handlePeerFilesInfo(body: Record<string, unknown>, peer: PeerRequester): Promise<Response> {
+    const plan = await prepareCollectFiles(body, peer);
     return Response.json({
       ok: true,
       mode: plan.mode,
@@ -209,8 +218,8 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
     });
   }
 
-  async function handlePeerFilesArchive(body: Record<string, unknown>): Promise<Response> {
-    const plan = await prepareCollectFiles(body);
+  async function handlePeerFilesArchive(body: Record<string, unknown>, peer: PeerRequester): Promise<Response> {
+    const plan = await prepareCollectFiles(body, peer);
     const tempDir = mkdtempSync(join(tmpdir(), "webui-move-getfiles-"));
     const tarPath = join(tempDir, "files.tar");
     try {

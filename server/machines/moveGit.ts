@@ -4,6 +4,7 @@
  * destination restore primitives (fast-forward or worktree).
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, copyFileSync, rmSync, statSync, chmodSync } from "node:fs";
 import { open, readdir, lstat, rm, readlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -402,13 +403,6 @@ export async function buildGitSnapshot(
   // An unencrypted link must never carry untracked .env* working-tree content.
   const excludedEnvPaths: string[] = [];
   if (opts.encrypted === false) {
-    const headTreeEarly = await gitRun(["ls-tree", "-r", "-z", "HEAD"], { cwd: repoRoot });
-    const headPaths = new Set<string>();
-    for (const rec of text(headTreeEarly).split("\0")) {
-      if (!rec) continue;
-      const tab = rec.indexOf("\t");
-      if (tab >= 0) headPaths.add(rec.slice(tab + 1));
-    }
     for (const idxPath of [stagedIndex, workIndex]) {
       const envCfg = { ...baseEnv, GIT_INDEX_FILE: idxPath };
       const listed = await gitRun(["ls-files", "-z"], { cwd: repoRoot, env: envCfg, allowFail: true });
@@ -416,13 +410,9 @@ export async function buildGitSnapshot(
         .split("\0")
         .filter((p) => p !== "" && basename(p).startsWith(".env"));
       for (const rel of sensitive) {
-        if (headPaths.has(rel)) {
-          // Keep only the already-committed HEAD version (never a modified secret)
-          // and list the path as not sent so the destination never resets it.
-          await gitRun(["reset", "-q", "HEAD", "--", rel], { cwd: repoRoot, env: envCfg, allowFail: true });
-        } else {
-          await gitRun(["update-index", "--force-remove", "--", rel], { cwd: repoRoot, env: envCfg, allowFail: true });
-        }
+        // Never put working-tree .env* content in either synthetic snapshot,
+        // and list the path as not sent so the destination never resets it.
+        await gitRun(["update-index", "--force-remove", "--", rel], { cwd: repoRoot, env: envCfg, allowFail: true });
         if (!excludedEnvPaths.includes(rel)) excludedEnvPaths.push(rel);
       }
     }
@@ -1305,6 +1295,33 @@ export async function gitReadBlob(repoRoot: string, sha: string): Promise<Uint8A
 }
 
 /** Stream a git blob directly to a file (constant memory, for large files). */
+/** Streaming SHA-256 of a git blob (constant memory). */
+export async function gitBlobSha256(repoRoot: string, sha: string): Promise<string> {
+  const proc = Bun.spawn(["git", "-c", "core.hooksPath=/dev/null", "cat-file", "blob", sha], {
+    cwd: repoRoot,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const hash = createHash("sha256");
+  let stderrText = "";
+  try {
+    const reader = proc.stdout.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) hash.update(value);
+      await yieldEventLoop();
+    }
+  } finally {
+    stderrText = await new Response(proc.stderr).text().catch(() => "");
+  }
+  const code = await proc.exited;
+  if (code !== 0) throw new Error(`git cat-file blob failed (${code}): ${stderrText.trim().slice(0, 200)}`);
+  return hash.digest("hex");
+}
+
 export async function gitStreamBlobToFile(
   repoRoot: string,
   sha: string,

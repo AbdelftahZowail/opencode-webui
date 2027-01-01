@@ -60,6 +60,7 @@ import {
   deleteTempRef,
   fetchBundleToTempRef,
   generateUncommittedPatch,
+  gitBlobSha256,
   gitHeadExists,
   gitIndexPath,
   gitIsAncestor,
@@ -206,6 +207,13 @@ export interface ReuseBackupEntry {
   backupFile: string;
 }
 
+export interface ReuseCreatedEntry {
+  path: string;
+  kind: "file" | "symlink";
+  sha256?: string;
+  link?: string;
+}
+
 export interface ReuseBackupManifest {
   version: 1;
   moveID: string;
@@ -221,6 +229,8 @@ export interface ReuseBackupManifest {
   indexMode?: number;
   entries: ReuseBackupEntry[];
   createdPaths: string[];
+  /** Expected content of paths this apply creates, recorded before writing. */
+  createdEntries?: ReuseCreatedEntry[];
   createdDirs: string[];
 }
 
@@ -486,9 +496,24 @@ async function splitSessionExportResponse(
   return { info: info as Record<string, unknown>, messagesBytes };
 }
 
+export interface PeerIdentity {
+  id: string;
+  encrypted: boolean;
+}
+
+export interface MoveAuthedOpts {
+  peer?: PeerIdentity;
+}
+
 export interface MovesManager {
   handlePublicRoute: (req: Request, url: URL, srv: { requestIP(req: Request): { address: string } | null }) => Promise<Response | null>;
-  handleAuthedRoute: (req: Request, url: URL, srv: unknown, trusted: boolean) => Promise<Response | null>;
+  handleAuthedRoute: (
+    req: Request,
+    url: URL,
+    srv: unknown,
+    trustedOrOpts: boolean | ({ trusted?: boolean } & MoveAuthedOpts),
+    opts?: MoveAuthedOpts,
+  ) => Promise<Response | null>;
 }
 
 export function createMoves(deps: MoveDeps): MovesManager {
@@ -509,7 +534,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
   const peerFiles: PeerFilesApi = createPeerFiles({
     self: deps.self,
     machineList: deps.machineList,
-    machineEncrypted: deps.machineEncrypted,
     peerFetch: deps.peerFetch,
     sessionDirectory: (sessionID) => sessionDirectory(sessionID),
   });
@@ -1839,8 +1863,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  async function handleDestPreflight(req: Request): Promise<Response> {
-    const body = await readJsonBody(req);
+  async function handleDestPreflight(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
+    const body = preBody ?? (await readJsonBody(req));
     const protocol = body.protocolVersion;
     if (protocol !== PROTOCOL_VERSION) {
       return Response.json(
@@ -1944,8 +1968,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     });
   }
 
-  async function handleDestPlan(req: Request): Promise<Response> {
-    const body = await readJsonBody(req);
+  async function handleDestPlan(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
+    const body = preBody ?? (await readJsonBody(req));
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const sessionID = typeof body.sessionID === "string" ? body.sessionID : "";
     const fromRaw = body.from && typeof body.from === "object" ? (body.from as Record<string, unknown>) : null;
@@ -2782,6 +2806,32 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     }
 
+    const workByPath = new Map(plan.work.map((w) => [w.path, w]));
+    const ignoredByPath = new Map(plan.ignored.map((g) => [g.path, g]));
+    const createdEntries: ReuseCreatedEntry[] = [];
+    for (const rel of createdPaths) {
+      const w = workByPath.get(rel);
+      const ig = ignoredByPath.get(rel);
+      if (w) {
+        if (w.kind === "symlink") {
+          const link = new TextDecoder().decode(await gitReadBlob(repoRoot, w.sha));
+          createdEntries.push({ path: rel, kind: "symlink", link });
+        } else {
+          const digest = await gitBlobSha256(repoRoot, w.sha);
+          createdEntries.push({ path: rel, kind: "file", sha256: digest });
+        }
+      } else if (ig) {
+        if (ig.kind === "symlink") {
+          createdEntries.push({ path: rel, kind: "symlink", link: ig.link ?? "" });
+        } else {
+          const digest = await hashFile(ig.srcAbs);
+          createdEntries.push({ path: rel, kind: "file", sha256: digest });
+        }
+      } else {
+        throw new ReuseConflictError(`cannot record expected content for created path ${rel}`);
+      }
+    }
+
     const indexPath = await gitIndexPath(repoRoot);
     const indexExisted = existsSync(indexPath);
     let indexBackup: string | null = null;
@@ -2811,6 +2861,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       ...(indexMode !== undefined ? { indexMode } : {}),
       entries,
       createdPaths,
+      createdEntries,
       createdDirs,
     };
     const manifestTmp = join(backupDir, `backup.json.${process.pid}.tmp`);
@@ -2929,6 +2980,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     const createdPaths = (m.createdPaths as unknown[]).filter((v): v is string => typeof v === "string");
     const createdDirs = (m.createdDirs as unknown[]).filter((v): v is string => typeof v === "string");
+    let createdEntries: ReuseCreatedEntry[] | undefined;
+    if (m.createdEntries !== undefined) {
+      if (!Array.isArray(m.createdEntries)) return null;
+      createdEntries = [];
+      for (const item of m.createdEntries as unknown[]) {
+        if (!item || typeof item !== "object") return null;
+        const e = item as Record<string, unknown>;
+        if (typeof e.path !== "string" || (e.kind !== "file" && e.kind !== "symlink")) return null;
+        if (e.kind === "file" && typeof e.sha256 !== "string") return null;
+        if (e.kind === "symlink" && typeof e.link !== "string") return null;
+        createdEntries.push({
+          path: e.path,
+          kind: e.kind,
+          ...(typeof e.sha256 === "string" ? { sha256: e.sha256 } : {}),
+          ...(typeof e.link === "string" ? { link: e.link } : {}),
+        });
+      }
+    }
     let branchChange: ReuseBackupManifest["branchChange"];
     if (m.branchChange && typeof m.branchChange === "object" && !Array.isArray(m.branchChange)) {
       const b = m.branchChange as Record<string, unknown>;
@@ -2955,6 +3024,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       ...(typeof m.indexMode === "number" ? { indexMode: m.indexMode } : {}),
       entries,
       createdPaths,
+      ...(createdEntries ? { createdEntries } : {}),
       createdDirs,
     };
   }
@@ -2968,16 +3038,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
   function restoreReuseManifest(backupDir: string, manifest: ReuseBackupManifest): void {
     const root = resolve(manifest.repoRoot);
-    // Remove only paths this reuse created (never unrelated entries).
-    for (const rel of manifest.createdPaths) {
-      const abs = resolve(root, rel);
+    // Remove only paths this apply created whose content still equals what it
+    // wrote; never remove a file the user changed or created meanwhile.
+    for (const entry of manifest.createdEntries ?? []) {
+      const abs = resolve(root, entry.path);
       if (!isInside(root, abs) || abs === root) continue;
       try {
         const st = lstatSync(abs);
-        if (st.isDirectory()) rmdirSync(abs);
-        else unlinkSync(abs);
+        if (entry.kind === "file") {
+          if (!st.isFile() || !entry.sha256) continue;
+          if (sha256FileSync(abs) !== entry.sha256) continue;
+          unlinkSync(abs);
+        } else if (entry.kind === "symlink") {
+          if (!st.isSymbolicLink()) continue;
+          if (readlinkSync(abs) !== (entry.link ?? "")) continue;
+          unlinkSync(abs);
+        }
       } catch {
-        /* absent or non-empty directory */
+        /* absent or unreadable */
       }
     }
     // Restore every file/symlink that was replaced or deleted from its backup.
@@ -3223,10 +3301,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (mode === "reuse") {
       const depRaw = departures[incoming.sessionID];
       const dep = depRaw ? await loadDepartureRecord(depRaw, { signal: gitSignal }) : undefined;
-      const earlyNotSent = await loadNotSentFromStage(stageDir, git);
       let reusable =
         !!dep &&
-        earlyNotSent.complete &&
         !(await hasUnsupportedReuseCheckout(repoRoot)) &&
         (await checkoutMatchesDeparture(repoRoot, dep, { signal: gitSignal }));
       if (reusable && plan.sourceBranch && dep && plan.sourceBranch !== dep.branch) {
@@ -3248,6 +3324,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       if (incoming.knownShas[0] && inspection.head !== incoming.knownShas[0]) {
         throw new Error("destination repository moved after planning");
+      }
+      const ffNotSent = await loadNotSentFromStage(stageDir, git);
+      if (ffNotSent.complete && ffNotSent.paths.some((p) => pathExists(join(repoRoot, p)))) {
+        await switchPlanToWorktree(incoming, sourceHead);
+        return await applyGitFiles(incoming, git, gitSignal);
       }
       const tempRef = await fetchBundleToTempRef(repoRoot, bundlePath, incoming.moveID);
       j.tempRef = { repoRoot, ref: tempRef };
@@ -3358,9 +3439,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
           branchChange = { branch: sourceBranch, existed: ref.exists, oldHead: ref.head };
         }
         const notSent = await loadNotSentFromStage(stageDir, git);
-        if (!notSent.complete) throw new ReuseConflictError("returning not-sent list is missing");
-        const protectedIndexPaths = notSent.paths;
-        const savedProtectedIndex = await captureIndexEntriesForPaths(repoRoot, protectedIndexPaths);
         const tempRef = await fetchBundleToTempRef(repoRoot, bundlePath, incoming.moveID);
         j.tempRef = { repoRoot, ref: tempRef };
         saveMoves();
@@ -3373,6 +3451,30 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
         const reusePlan = await buildReusePlan(repoRoot, dep, workCommit, stageDir, notSent);
         tempExtractDir = reusePlan.extractDir;
+        // With a complete list protect listed paths; without one (older peer)
+        // protect every original index entry the returning snapshot would drop.
+        let savedProtectedIndex: string[];
+        if (notSent.complete) {
+          savedProtectedIndex = await captureIndexEntriesForPaths(repoRoot, notSent.paths);
+        } else {
+          const all = await gitRun(["ls-files", "-s", "-z"], { cwd: repoRoot, allowFail: true });
+          savedProtectedIndex = [];
+          if (all.code === 0) {
+            for (const raw of new TextDecoder().decode(all.stdout).split("\0")) {
+              if (!raw) continue;
+              const tab = raw.indexOf("\t");
+              if (tab < 0) continue;
+              const p = raw.slice(tab + 1);
+              if (!reusePlan.returning.has(p)) savedProtectedIndex.push(raw);
+            }
+          }
+        }
+        const protectedIndexPaths = savedProtectedIndex
+          .map((raw) => {
+            const tab = raw.indexOf("\t");
+            return tab >= 0 ? raw.slice(tab + 1) : "";
+          })
+          .filter((p) => p.length > 0);
         await validateReusePlan(repoRoot, dep, reusePlan);
         if (await hasUnsupportedReuseCheckout(repoRoot)) {
           throw new ReuseConflictError("checkout contains submodules or nested repositories");
@@ -3654,8 +3756,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  async function handleDestApplyFiles(req: Request): Promise<Response> {
-    const body = await readJsonBody(req);
+  async function handleDestApplyFiles(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
+    const body = preBody ?? (await readJsonBody(req));
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
@@ -3756,8 +3858,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return errors.length > 0 ? errors.join("; ") : null;
   }
 
-  async function handleDestImport(req: Request): Promise<Response> {
-    const body = await readJsonBody(req);
+  async function handleDestImport(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
+    const body = preBody ?? (await readJsonBody(req));
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
@@ -3925,8 +4027,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return Response.json({ ok: true });
   }
 
-  async function handleDestMark(req: Request): Promise<Response> {
-    const body = await readJsonBody(req);
+  async function handleDestMark(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
+    const body = preBody ?? (await readJsonBody(req));
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
@@ -3997,8 +4099,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return Response.json({ ok: true });
   }
 
-  async function handleDestContinue(req: Request): Promise<Response> {
-    const body = await readJsonBody(req);
+  async function handleDestContinue(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
+    const body = preBody ?? (await readJsonBody(req));
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
@@ -4014,8 +4116,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return Response.json({ ok: true });
   }
 
-  async function handleDestFinish(req: Request): Promise<Response> {
-    const body = await readJsonBody(req);
+  async function handleDestFinish(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
+    const body = preBody ?? (await readJsonBody(req));
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const incoming = incomingMap[moveID];
     if (incoming) {
@@ -4034,8 +4136,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return Response.json({ ok: true });
   }
 
-  async function handleDestReclaimMark(req: Request): Promise<Response> {
-    const body = await readJsonBody(req);
+  async function handleDestReclaimMark(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
+    const body = preBody ?? (await readJsonBody(req));
     const sessionID = typeof body.sessionID === "string" ? body.sessionID : "";
     const movedTo = typeof body.movedTo === "string" ? body.movedTo : "";
     if (!/^ses/.test(sessionID) || !movedTo) return Response.json({ error: "sessionID and movedTo required" }, { status: 400 });
@@ -4167,8 +4269,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  async function handleDestCleanup(req: Request): Promise<Response> {
-    const body = await readJsonBody(req);
+  async function handleDestCleanup(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
+    const body = preBody ?? (await readJsonBody(req));
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ ok: true, removed: false });
@@ -4281,10 +4383,28 @@ export function createMoves(deps: MoveDeps): MovesManager {
     req: Request,
     url: URL,
     _srv: unknown,
-    _trusted: boolean,
+    trustedOrOpts: boolean | ({ trusted?: boolean } & MoveAuthedOpts),
+    opts?: MoveAuthedOpts,
   ): Promise<Response | null> {
     const path = url.pathname;
     const method = req.method.toUpperCase();
+    const requestPeer: PeerIdentity | undefined =
+      typeof trustedOrOpts === "boolean" ? opts?.peer : trustedOrOpts?.peer ?? opts?.peer;
+    const isPeerRoute =
+      path.startsWith("/api/webui/move/dest/") || path.startsWith("/api/webui/move/peer/");
+    if (isPeerRoute && (!requestPeer || typeof requestPeer.id !== "string" || requestPeer.id.length === 0)) {
+      return Response.json({ error: "peer identity is required" }, { status: 403 });
+    }
+    const peer = requestPeer as PeerIdentity;
+    const requireBodyPeer = (actual: unknown, field: string): Response | null => {
+      if (typeof actual !== "string" || actual.length === 0) {
+        return Response.json({ error: `${field} is required` }, { status: 400 });
+      }
+      if (actual !== peer.id) {
+        return Response.json({ error: `${field} does not match the authenticated peer` }, { status: 403 });
+      }
+      return null;
+    };
 
     // Block every non-read session route on a session marked as moved away.
     // Reading (GET/HEAD) stays allowed; view/wait are read-like markers and
@@ -4421,21 +4541,60 @@ export function createMoves(deps: MoveDeps): MovesManager {
         return Response.json({ ok: true, reclaimed: true, movedTo: destId, destinationUpdated });
       }
 
-      // Destination protocol.
-      if (path === "/api/webui/move/dest/preflight" && method === "POST") return await handleDestPreflight(req);
-      if (path === "/api/webui/move/dest/plan" && method === "POST") return await handleDestPlan(req);
-      if (path === "/api/webui/move/dest/stage" && method === "POST") return await handleDestStage(req, url);
-      if (path === "/api/webui/move/dest/apply-files" && method === "POST") return await handleDestApplyFiles(req);
-      if (path === "/api/webui/move/dest/import-session" && method === "POST") return await handleDestImport(req);
-      if (path === "/api/webui/move/dest/mark" && method === "POST") return await handleDestMark(req);
-      if (path === "/api/webui/move/dest/continue" && method === "POST") return await handleDestContinue(req);
-      if (path === "/api/webui/move/dest/finish" && method === "POST") return await handleDestFinish(req);
-      if (path === "/api/webui/move/dest/cleanup" && method === "POST") return await handleDestCleanup(req);
-      if (path === "/api/webui/move/dest/reclaim-mark" && method === "POST") return await handleDestReclaimMark(req);
+      // Destination protocol (only reachable over an authenticated peer link).
+      if (path.startsWith("/api/webui/move/dest/")) {
+        if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+        if (path === "/api/webui/move/dest/preflight") {
+          const body = await readJsonBody(req);
+          const from = body.from && typeof body.from === "object" ? (body.from as Record<string, unknown>) : null;
+          const bad = requireBodyPeer(from?.id, "from.id");
+          if (bad) return bad;
+          return await handleDestPreflight(req, body);
+        }
+        if (path === "/api/webui/move/dest/plan") {
+          const body = await readJsonBody(req);
+          const from = body.from && typeof body.from === "object" ? (body.from as Record<string, unknown>) : null;
+          const bad = requireBodyPeer(from?.id, "from.id");
+          if (bad) return bad;
+          return await handleDestPlan(req, body);
+        }
+        if (path === "/api/webui/move/dest/stage") {
+          const moveID = url.searchParams.get("moveID") ?? "";
+          const incoming = incomingMap[moveID];
+          if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
+          if (incoming.fromId !== peer.id) return Response.json({ error: "move belongs to another peer" }, { status: 403 });
+          return await handleDestStage(req, url);
+        }
+        if (path === "/api/webui/move/dest/reclaim-mark") {
+          const body = await readJsonBody(req);
+          const bad = requireBodyPeer(body.movedTo, "movedTo");
+          if (bad) return bad;
+          return await handleDestReclaimMark(req, body);
+        }
+        const body = await readJsonBody(req);
+        const moveID = typeof body.moveID === "string" ? body.moveID : "";
+        const incoming = incomingMap[moveID];
+        if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
+        if (incoming.fromId !== peer.id) return Response.json({ error: "move belongs to another peer" }, { status: 403 });
+        if (typeof body.fromId === "string" && body.fromId.length > 0 && body.fromId !== peer.id) {
+          return Response.json({ error: "fromId does not match the authenticated peer" }, { status: 403 });
+        }
+        if (path === "/api/webui/move/dest/apply-files") return await handleDestApplyFiles(req, body);
+        if (path === "/api/webui/move/dest/import-session") return await handleDestImport(req, body);
+        if (path === "/api/webui/move/dest/mark") return await handleDestMark(req, body);
+        if (path === "/api/webui/move/dest/continue") return await handleDestContinue(req, body);
+        if (path === "/api/webui/move/dest/finish") return await handleDestFinish(req, body);
+        if (path === "/api/webui/move/dest/cleanup") return await handleDestCleanup(req, body);
+        return Response.json({ error: "unknown move route" }, { status: 404 });
+      }
 
       // Source file collection for machine_get_files.
-      if (path === "/api/webui/move/peer/files-info" && method === "POST") return await peerFiles.handlePeerFilesInfo(await readJsonBody(req));
-      if (path === "/api/webui/move/peer/files-archive" && method === "POST") return await peerFiles.handlePeerFilesArchive(await readJsonBody(req));
+      if (path === "/api/webui/move/peer/files-info" && method === "POST") {
+        return await peerFiles.handlePeerFilesInfo(await readJsonBody(req), peer);
+      }
+      if (path === "/api/webui/move/peer/files-archive" && method === "POST") {
+        return await peerFiles.handlePeerFilesArchive(await readJsonBody(req), peer);
+      }
     } catch (err) {
       return errorResponse(err);
     }
