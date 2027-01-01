@@ -24,6 +24,9 @@ import { errorDiagnostics, extractDiagnostics, type ToolDiagnostic } from "../li
 import { subscribeEvents } from "../lib/eventBus";
 import {
   acquireShellOutput,
+  collapseText,
+  COLLAPSE_CHAR_BUDGET,
+  EXECUTE_COLLAPSE_LINES,
   extractShellRef,
   getShellOutput,
   subscribeShellOutput,
@@ -586,18 +589,6 @@ function ToolDetailHeader({
   );
 }
 
-interface ToolDetailCall {
-  tool: string;
-  server?: string;
-  status?: string;
-  duration?: string;
-  running?: boolean;
-  request?: unknown;
-  result?: unknown;
-  error?: DetailError;
-  emptyResultText?: string;
-}
-
 interface ToolDetailProps {
   server?: string;
   tool: string;
@@ -611,11 +602,11 @@ interface ToolDetailProps {
   emptyResultText?: string;
   code?: string;
   codeLang?: string;
-  calls?: ToolDetailCall[];
-  stateKey?: string;
+  /** Optional content placed after the code and before the Result section. */
+  middle?: ReactNode;
 }
 
-/** One shared detail view: Result first, then Request; execute adds Code + Calls above. */
+/** One shared detail view: Result first, then Request; execute adds Code + calls + Result. */
 const ToolDetail = memo(function ToolDetail({
   server,
   tool,
@@ -629,8 +620,7 @@ const ToolDetail = memo(function ToolDetail({
   emptyResultText,
   code,
   codeLang,
-  calls,
-  stateKey,
+  middle,
 }: ToolDetailProps) {
   const formattedResult = useMemo(
     () => (running ? undefined : formatPayload(result)),
@@ -643,7 +633,6 @@ const ToolDetail = memo(function ToolDetail({
     : [errorString, formattedResult?.text].filter(Boolean).join("\n\n");
   const requestCopyText = formattedRequest?.text ?? "";
   const resultTone = status === "error" || errorString ? "error" : "default";
-  const callList = Array.isArray(calls) ? calls : [];
   const hasCode = typeof code === "string" && code.length > 0;
   return (
     <div
@@ -662,16 +651,7 @@ const ToolDetail = memo(function ToolDetail({
           </div>
         </section>
       )}
-      {callList.length > 0 && (
-        <section data-oc-tool-calls className="border-t border-[var(--border-weak-base)] py-1">
-          <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--text-weak)]">
-            Calls <span className="font-normal text-[var(--text-weaker)]">({callList.length})</span>
-          </div>
-          {callList.map((call, index) => (
-            <ToolCallRow key={index} call={call} index={index} parentKey={stateKey} />
-          ))}
-        </section>
-      )}
+      {middle}
       <DetailSection label="Result" copyText={resultCopyText} dataOc="result">
         {running ? (
           <div
@@ -710,7 +690,7 @@ const ToolCallRow = memo(function ToolCallRow({
   index,
   parentKey,
 }: {
-  call: ToolDetailCall;
+  call: ExecuteCall;
   index: number;
   parentKey?: string;
 }) {
@@ -722,12 +702,16 @@ const ToolCallRow = memo(function ToolCallRow({
       if (key) rememberToolDisclosure(key, next);
       return next;
     });
-  const mcp = parseMcpName(call.tool);
-  const toolLabel = mcp ? mcp.tool : call.tool;
-  const server = call.server ?? mcp?.server;
-  const running = call.running ?? (call.status === "running" || call.status === "streaming");
+  const toolName = str(call.tool) ?? "tool";
+  const mcp = parseMcpName(toolName);
+  const toolLabel = mcp ? mcp.tool : toolName;
+  const server = mcp?.server;
+  const status = str(call.status);
+  const duration = executeCallDuration(call);
+  const running = status === "running" || status === "streaming";
+  const preview = executeArgPreview(call.input);
   const statusClass =
-    call.status === "error"
+    status === "error"
       ? "text-[color:var(--surface-critical-strong)]"
       : "text-[var(--text-weaker)]";
   return (
@@ -752,14 +736,17 @@ const ToolCallRow = memo(function ToolCallRow({
           ) : (
             <span>{toolLabel}</span>
           )}
+          {preview && <span className="font-mono text-[var(--text-weaker)]">{preview}</span>}
         </span>
-        {call.duration && (
+        {duration && (
           <span className="shrink-0 font-mono text-[10px] text-[var(--text-weaker)]">
-            {call.duration}
+            {duration}
           </span>
         )}
-        {call.status && (
-          <span className={`shrink-0 font-mono text-[10px] ${statusClass}`}>{call.status}</span>
+        {status && (
+          <span className={`shrink-0 font-mono text-[10px] ${statusClass}`}>
+            {status === "error" ? "(failed)" : status}
+          </span>
         )}
       </button>
       {open && (
@@ -767,14 +754,14 @@ const ToolCallRow = memo(function ToolCallRow({
           <ToolDetail
             server={server}
             tool={toolLabel}
-            status={call.status}
-            duration={call.duration}
+            status={status}
+            duration={duration}
             running={running}
-            result={call.result}
-            error={call.error}
-            request={call.request}
+            result={executeValue(call.output ?? call.result)}
+            error={executeCallError(call.error)}
+            request={call.input}
             showRequest
-            emptyResultText={call.emptyResultText ?? "not recorded"}
+            emptyResultText="not recorded"
           />
         </div>
       )}
@@ -822,6 +809,8 @@ const shellRuntimeStatus = new Map<string, string>();
 const shellStatusListeners = new Set<() => void>();
 const shellStatusLoadedLocations = new Set<string>();
 const shellStatusLoads = new Map<string, Promise<void>>();
+const shellStatusLocationById = new Map<string, string>();
+const shellStatusLocationsInUse = new Map<string, number>();
 let shellEventBridgeReady = false;
 
 function notifyShellStatus(): void {
@@ -834,10 +823,22 @@ function setShellRuntimeStatus(id: string, status: string): void {
   notifyShellStatus();
 }
 
+function retainShellLocation(location: string): () => void {
+  shellStatusLocationsInUse.set(location, (shellStatusLocationsInUse.get(location) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const remaining = (shellStatusLocationsInUse.get(location) ?? 1) - 1;
+    if (remaining <= 0) shellStatusLocationsInUse.delete(location);
+    else shellStatusLocationsInUse.set(location, remaining);
+  };
+}
+
 function ensureShellEventBridge(): void {
   if (shellEventBridgeReady || typeof window === "undefined") return;
   shellEventBridgeReady = true;
-  const onEvent = (payload: unknown) => {
+  const onEvent = (name: string, payload: unknown) => {
     if (!payload || typeof payload !== "object") return;
     const p = payload as Record<string, unknown>;
     const shell =
@@ -847,7 +848,9 @@ function ensureShellEventBridge(): void {
     const id = str(p.id) ?? str(shell?.id) ?? str(info?.id);
     const status = str(p.status) ?? str(shell?.status) ?? str(info?.status);
     if (!id) return;
-    setShellRuntimeStatus(id, status ?? "exited");
+    const fallback =
+      name === "shell.created" || name === "session.shell.started" ? "running" : "exited";
+    setShellRuntimeStatus(id, status ?? fallback);
   };
   for (const name of [
     "shell.created",
@@ -856,31 +859,45 @@ function ensureShellEventBridge(): void {
     "session.shell.started",
     "session.shell.ended",
   ]) {
-    subscribeEvents(name, (event) => onEvent(event.payload));
+    subscribeEvents(name, (event) => onEvent(name, event.payload));
   }
 }
 
 function loadShellStatuses(location: string): void {
   ensureShellEventBridge();
-  if (shellStatusLoadedLocations.has(location) || shellStatusLoads.has(location)) return;
+  if (shellStatusLoads.has(location)) return;
   const request = api
     .shellList({ directory: location })
     .then((res) => {
+      const seen = new Set<string>();
       for (const shell of res.data ?? []) {
         if (shell && typeof shell.id === "string" && typeof shell.status === "string") {
+          seen.add(shell.id);
           shellRuntimeStatus.set(shell.id, shell.status);
+          shellStatusLocationById.set(shell.id, location);
         }
       }
+      for (const [id, loc] of shellStatusLocationById) {
+        if (loc === location && !seen.has(id)) shellRuntimeStatus.set(id, "exited");
+      }
+      shellStatusLoadedLocations.add(location);
     })
     .catch(() => {
-      /* keep optimistic running state when the list is unavailable */
+      /* keep optimistic running state when the list is unavailable; retry next mount/reconnect */
     })
     .finally(() => {
-      shellStatusLoadedLocations.add(location);
       shellStatusLoads.delete(location);
       notifyShellStatus();
     });
   shellStatusLoads.set(location, request);
+}
+
+function refreshShellStatusesInUse(): void {
+  ensureShellEventBridge();
+  for (const location of shellStatusLocationsInUse.keys()) {
+    shellStatusLoadedLocations.delete(location);
+    loadShellStatuses(location);
+  }
 }
 
 function useShellRuntimeStatus(
@@ -889,14 +906,28 @@ function useShellRuntimeStatus(
   location: string | undefined,
 ): { status?: string; known: boolean } {
   const [, force] = useState(0);
+  const connected = useStore((s) => s.connected);
+  const wasConnected = useRef(connected);
+  useEffect(() => {
+    const was = wasConnected.current;
+    wasConnected.current = connected;
+    if (was || !connected) return;
+    refreshShellStatusesInUse();
+  }, [connected]);
   useEffect(() => {
     if (!active || !id) return;
     ensureShellEventBridge();
     const listener = () => force((value) => value + 1);
     shellStatusListeners.add(listener);
-    if (location && !shellRuntimeStatus.has(id)) loadShellStatuses(location);
+    let releaseLocation: (() => void) | undefined;
+    if (location) {
+      shellStatusLocationById.set(id, location);
+      releaseLocation = retainShellLocation(location);
+      if (!shellStatusLoadedLocations.has(location)) loadShellStatuses(location);
+    }
     return () => {
       shellStatusListeners.delete(listener);
+      releaseLocation?.();
     };
   }, [active, id, location]);
   const status = id ? shellRuntimeStatus.get(id) : undefined;
@@ -1699,23 +1730,31 @@ function executeCallDuration(call: ExecuteCall): string | undefined {
   return undefined;
 }
 
-function executeDetailCalls(raw: unknown[]): ToolDetailCall[] {
-  return raw.map((entry) => {
-    const call = (entry && typeof entry === "object" ? entry : {}) as ExecuteCall;
-    const name = str(call.tool) ?? "tool";
-    const mcp = parseMcpName(name);
-    return {
-      tool: mcp ? mcp.tool : name,
-      server: mcp?.server,
-      status: str(call.status),
-      duration: executeCallDuration(call),
-      running: call.status === "running" || call.status === "streaming",
-      request: call.input,
-      result: executeValue(call.output ?? call.result),
-      error: executeCallError(call.error),
-      emptyResultText: "not recorded",
-    };
-  });
+/** Cheap ` [k=short(v)]…` argument preview (max 3 values, never pretty-printed). */
+function executeArgPreview(input: unknown): string {
+  if (input == null) return "";
+  const entries: [string, unknown][] =
+    typeof input === "object" && !Array.isArray(input)
+      ? Object.entries(input as Record<string, unknown>)
+      : [["input", input]];
+  const pairs: string[] = [];
+  for (const [key, value] of entries) {
+    if (pairs.length >= 3) break;
+    if (value === undefined || value === null || value === "") continue;
+    const raw =
+      typeof value === "string"
+        ? value
+        : (() => {
+            try {
+              return JSON.stringify(value) ?? String(value);
+            } catch {
+              return String(value);
+            }
+          })();
+    if (!raw || raw === "{}" || raw === "[]") continue;
+    pairs.push(`[${key}=${oneLine(raw, 80)}]`);
+  }
+  return pairs.length > 0 ? ` ${pairs.join(" ")}` : "";
 }
 
 function ExecuteTool(props: ToolProps) {
@@ -1735,8 +1774,19 @@ function ExecuteTool(props: ToolProps) {
         ? `${metaError.type}: ${metaError.message}`
         : metaError.message
       : undefined;
-  const rawCalls = Array.isArray(props.meta.toolCalls) ? (props.meta.toolCalls as unknown[]) : [];
-  const calls = useMemo(() => (open ? executeDetailCalls(rawCalls) : []), [open, rawCalls]);
+  const rawCalls = Array.isArray(props.meta.toolCalls)
+    ? (props.meta.toolCalls as ExecuteCall[])
+    : [];
+  const rows = rawCalls.map((call, index) => (
+    <ToolCallRow key={index} call={call} index={index} parentKey={props.stateKey} />
+  ));
+  const collapsedOutput =
+    !open && hasError && props.output
+      ? collapseText(props.output, {
+          maxLines: EXECUTE_COLLAPSE_LINES,
+          maxChars: COLLAPSE_CHAR_BUDGET,
+        })
+      : undefined;
   const code =
     str(props.input.code) ??
     (props.state.status === "streaming" ? str(props.streamingText) : undefined);
@@ -1748,11 +1798,10 @@ function ExecuteTool(props: ToolProps) {
       running={running}
       code={code}
       codeLang="javascript"
-      calls={calls}
+      middle={rows}
       result={props.output}
       error={errorDetail}
       showRequest={false}
-      stateKey={props.stateKey}
       emptyResultText="(no result)"
     />
   );
@@ -1782,6 +1831,18 @@ function ExecuteTool(props: ToolProps) {
           className={`size-3 shrink-0 text-[var(--text-weaker)] transition-transform ${open ? "rotate-90" : ""}`}
         />
       </button>
+      {!open && rows}
+      {!open && errorDetail && (
+        <pre className="ml-5 mt-1 max-h-24 overflow-auto whitespace-pre-wrap font-mono text-[10px] text-[color:var(--surface-critical-strong)]">
+          {errorDetail}
+        </pre>
+      )}
+      {!open && collapsedOutput && errorDetail === undefined && (
+        <pre className="ml-5 mt-1 max-h-24 overflow-auto whitespace-pre-wrap font-mono text-[10px] text-[color:var(--surface-critical-strong)]">
+          {collapsedOutput.text}
+          {collapsedOutput.collapsed ? "\n…" : ""}
+        </pre>
+      )}
       {open && <div className="ml-5">{detail}</div>}
     </div>
   );
