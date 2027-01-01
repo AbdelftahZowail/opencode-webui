@@ -22,7 +22,7 @@ import {
 } from "../../server/machineEnginePlugin";
 import { AGENT_MEMORY_COST_BYTES } from "../../server/machines/load";
 import { CONFIRM_TTL_MS, createConfirmations } from "../../server/machines/remoteAgentConfirm";
-import { createRemoteAgentPeer } from "../../server/machines/remoteAgentPeer";
+import { createRemoteAgentPeer, PROMPT_GONE_NOTE, STATUS_LOOK_TIME_MS } from "../../server/machines/remoteAgentPeer";
 import { capResultText, MAX_RESULT_CHARS } from "../../server/machines/remoteAgentState";
 
 const EVIDENCE_DIR = process.env.REMOTE_AGENTS_EVIDENCE ?? join(ROOT, ".uitest-remote-agents");
@@ -248,6 +248,47 @@ async function messageList(h: TestkitHandle, sessionID: string): Promise<Array<R
   const r = await j(`${h.proxy.url}/api/session/${encodeURIComponent(sessionID)}/message?limit=100&order=asc`);
   return Array.isArray(r.body.data) ? (r.body.data as Array<Record<string, unknown>>) : [];
 }
+async function injectSynth(h: TestkitHandle, sessionID: string, tag: string, count: number): Promise<number> {
+  const batch = 16;
+  let ok = 0;
+  for (let start = 0; start < count; start += batch) {
+    const ps: Array<Promise<{ status: number }>> = [];
+    for (let i = start; i < Math.min(count, start + batch); i++) {
+      ps.push(
+        post(`${h.proxy.url}/api/session/${encodeURIComponent(sessionID)}/synthetic`, {
+          id: `msg_ra_fill_${tag}_${i}`,
+          text: `fill ${tag} ${i}`,
+          description: "fill",
+          metadata: { fill: tag, i },
+          resume: false,
+        }),
+      );
+    }
+    const rs = await Promise.all(ps);
+    ok += rs.filter((r) => r.status === 200 || r.status === 201).length;
+  }
+  return ok;
+}
+function requestMessages(req: Record<string, unknown> | undefined): Array<Record<string, unknown>> {
+  const raw = req?.messages;
+  return Array.isArray(raw)
+    ? raw.filter((m): m is Record<string, unknown> => !!m && typeof m === "object" && !Array.isArray(m))
+    : [];
+}
+function systemPromptText(req: Record<string, unknown> | undefined): string {
+  return requestMessages(req)
+    .filter((m) => m.role === "system")
+    .map((m) => JSON.stringify(m))
+    .join("\n");
+}
+function latestSystemUpdateText(req: Record<string, unknown> | undefined): string {
+  const msgs = requestMessages(req);
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const text = JSON.stringify(msgs[i]);
+    if (text.includes("<system-update>")) return text;
+  }
+  return "";
+}
 
 const extraProcs = new Set<number>();
 const extraLogs = new Map<number, string>();
@@ -343,6 +384,9 @@ try {
       !MACHINE_ENGINE_PLUGIN_SOURCE.includes("installAskRules") &&
       !MACHINE_ENGINE_PLUGIN_SOURCE.includes("/agent/lookup") &&
       !MACHINE_ENGINE_PLUGIN_SOURCE.includes("setInterval"),);
+  check("plugin: exactly one fs.watch on the state folder and no polling timer",
+    (MACHINE_ENGINE_PLUGIN_SOURCE.match(/fs\.watch\(/g) ?? []).length === 1 &&
+      !MACHINE_ENGINE_PLUGIN_SOURCE.includes("setInterval"),);
   check("capacity: helper cost is 300 MB", AGENT_MEMORY_COST_BYTES === 300 * 1024 * 1024, String(AGENT_MEMORY_COST_BYTES));
   // Confirmation expiry unit (10 min, expired cannot be approved).
   {
@@ -397,6 +441,31 @@ try {
     check("confirmations: same open request returns existing; max 10 per chat and 30 total with clear refusal",
       first.id === again.id && store.listPending().length === 30 && perChatRefusal.includes("max 10") && totalRefusal.includes("max 30"),
       `same=${first.id === again.id} pending=${store.listPending().length} chat=${perChatRefusal.slice(0, 40)} total=${totalRefusal.slice(0, 40)}`);
+    const execDir = join(SCRATCH, "confirm-exec");
+    mkdirSync(execDir, { recursive: true });
+    const execStore = createConfirmations(join(execDir, "machines.json"));
+    const execFirst = execStore.ask(mk("ses_exec", "EXEC"));
+    let releaseExec: () => void = () => {};
+    const execGate = new Promise<void>((resolve) => { releaseExec = resolve; });
+    let execStarted = false;
+    const execDeciding = execStore.decide(execFirst.id, "approve", async () => {
+      execStarted = true;
+      await execGate;
+      return { ok: true, output: "ran" };
+    });
+    await pollUntil(() => execStarted, 1000, 5);
+    const execDuring = execStore.get(execFirst.id);
+    const execDuringStatus = execDuring?.status;
+    const execDuringExecuting = execDuring?.executing === true;
+    const execAgain = execStore.ask(mk("ses_exec", "EXEC"));
+    const execPending = execStore.listPending().length;
+    const execRaw = JSON.parse(readFileSync(join(execDir, "remote-agent-confirmations.json"), "utf8")) as { records: Record<string, unknown> };
+    releaseExec();
+    const execDecided = await execDeciding;
+    check("confirmations: same request while first is approved+executing returns existing",
+      execAgain.id === execFirst.id && execDuringStatus === "approved" && execDuringExecuting &&
+        execPending === 0 && Object.keys(execRaw.records).length === 1 && execStarted && execDecided.ok,
+      `same=${execAgain.id === execFirst.id} pending=${execPending} records=${Object.keys(execRaw.records).length}`);
     const crashDir = join(SCRATCH, "confirm-crash");
     mkdirSync(crashDir, { recursive: true });
     const crashFile = join(crashDir, "machines.json"), crashJson = join(crashDir, "remote-agent-confirmations.json");
@@ -412,7 +481,7 @@ try {
         reloaded.listPending().length === 0 && reloaded.listUnclear().length === 1 && !replay.ok && replay.status === 409 && executed === 0,
       `status=${String(got?.status)} pending=${reloaded.listPending().length} executed=${executed}`);
   }
-  // L1 unit: >250 messages, newest-backwards cursors, complete window; cut window never finalizes.
+  // L1 unit: >250 messages, newest-backwards cursors, complete window; gone prompt delivers with note.
   {
     const asc = Array.from({ length: 260 }, (_, i) => ({ id: i === 0 ? "msg_prompt" : "msg_" + i, type: i === 1 || i === 259 ? "assistant" : "user", ...(i === 1 ? { text: "EARLY" } : i === 259 ? { text: "FINAL" } : { text: "fill" }) }));
     let pages = 0, cut = false;
@@ -436,9 +505,63 @@ try {
     cut = true;
     const truncated = await peer.status("mch_C", { callerId: "mch_C", requestId: "req2", helperSessionID: "ses_cut", turns: ["start"] });
     const turn2 = (truncated.body.turns as Json).start as Json;
-    check("L1: newest-backwards pages past 200 messages to prompt; final text from complete window; cut window stays running",
-      full.status === 200 && fullPages === 2 && turn1.state === "completed" && turn1.finalText === "FINAL" && turn2.state === "running",
-      `pages=${fullPages} final=${String(turn1.finalText)} cut=${String(turn2.state)}`);
+    check("L1: newest-backwards pages past 200 messages to prompt; final text from complete window; gone prompt delivers last answer with note",
+      full.status === 200 && fullPages === 2 && turn1.state === "completed" && turn1.finalText === "FINAL" &&
+        turn2.state === "completed" && String(turn2.finalText ?? "").includes("FINAL") &&
+        String(turn2.finalText ?? "").includes(PROMPT_GONE_NOTE),
+      `pages=${fullPages} final=${String(turn1.finalText)} gone=${String(turn2.finalText)}`);
+  }
+  // L1b unit: active status reads no messages; idle scan is time-limited and resumes the saved cursor.
+  {
+    const long = Array.from({ length: 1600 }, (_, i) => ({
+      id: i === 0 ? "msg_prompt" : i === 1599 ? "msg_final" : "msg_" + i,
+      type: i === 0 ? "user" : i === 1599 ? "assistant" : "synthetic",
+      ...(i === 1599 ? { text: "BIG_FINAL" } : {}),
+    }));
+    const req = (id: string, prompt: string) => ({
+      requestId: id, callerId: "mch_C", sessionID: "ses_big", agent: "general", description: "d", model: "m",
+      folder: "/tmp", parentRemoteLevel: 0, remoteLevel: 1,
+      turns: { start: { promptMessageId: prompt, posted: true, createdAt: 1 } }, createdAt: 1, updatedAt: 1,
+    });
+    const state = { version: 1 as const, outbound: {}, inbound: { "mch_C:req_big": req("req_big", "msg_prompt") } };
+    let active = true;
+    const cursors: Array<string | null> = [];
+    const peer = createRemoteAgentPeer({
+      deps: { self: () => ({ id: "mch_X", name: "X", home: "/tmp" }) } as never,
+      engine: {
+        sessionInfo: async (sid: string) => ({ id: sid }),
+        activeIds: async () => (active ? new Set(["ses_big"]) : new Set<string>()),
+        messagePage: async (_sid: string, cursor?: string | null) => {
+          cursors.push(cursor ?? null);
+          await sleep(150);
+          const end = cursor ? Number(cursor) : long.length;
+          const start = Math.max(0, end - 200);
+          return { ok: true, messages: long.slice(start, end).reverse(), next: start > 0 ? String(start) : null };
+        },
+      } as never,
+      state: state as never, save: () => {}, inboundBySession: new Map(), markOf: () => null,
+    });
+    const activeRes = await peer.status("mch_C", { callerId: "mch_C", requestId: "req_big", helperSessionID: "ses_big", turns: ["start"] });
+    const activeTurn = (activeRes.body.turns as Json).start as Json;
+    const activePages = cursors.length;
+    active = false;
+    const firstIdle = await peer.status("mch_C", { callerId: "mch_C", requestId: "req_big", helperSessionID: "ses_big", turns: ["start"] });
+    const firstTurn = (firstIdle.body.turns as Json).start as Json;
+    const firstPages = cursors.length;
+    const savedCursor = (state.inbound["mch_C:req_big"] as unknown as { scanCursor?: string }).scanCursor;
+    const callsBeforeSecond = cursors.length;
+    const secondIdle = await peer.status("mch_C", { callerId: "mch_C", requestId: "req_big", helperSessionID: "ses_big", turns: ["start"] });
+    const secondTurn = (secondIdle.body.turns as Json).start as Json;
+    const secondFirstCursor = cursors[callsBeforeSecond] ?? null;
+    const totalPages = cursors.length;
+    const uniquePages = new Set(cursors.map((c) => String(c))).size;
+    check("L1: active status reads no messages; idle scan is time-limited, resumes saved cursor and finishes",
+      activeTurn.state === "running" && activePages === 0 &&
+        firstTurn.state === "running" && firstPages > 0 && firstPages < 8 &&
+        typeof savedCursor === "string" && secondFirstCursor === savedCursor &&
+        secondTurn.state === "completed" && String(secondTurn.finalText ?? "").includes("BIG_FINAL") &&
+        totalPages >= 8 && uniquePages === 8,
+      `activePages=${activePages} first=${String(firstTurn.state)}/${firstPages} total=${totalPages} unique=${uniquePages} saved=${String(savedCursor)} next=${String(secondFirstCursor)} budget=${STATUS_LOOK_TIME_MS}`);
   }
   // Bounded records unit.
   {
@@ -490,6 +613,8 @@ try {
     chunkSize: 64,
     chunkDelayMs: 0,
     turns: [
+      [{ text: "B_TOOL_PAIR_EXISTING_DONE" }],
+      [{ text: "B_TOOL_PAIR_NEW_DONE" }],
       [{ text: "B_CHILD_ONE_DONE" }],
       [{ text: "B_CHILD_FOLLOWUP_DONE" }],
       [{ text: "B_IDEM_DONE" }],
@@ -509,6 +634,21 @@ try {
   hB = await startIsolated(B_ROOT, join(EVIDENCE_DIR, "artifacts-B"), B_SCRIPT, procB);
   const a = hA;
   const b = hB;
+  const nonAuxB = () =>
+    ((b.mockModel?.requests() ?? []) as unknown as Array<Record<string, unknown>>).filter((r) => r.auxiliary !== true);
+  const setBTurnsFromNow = (...turns: MockTurn[]): void => {
+    const at = nonAuxB().length;
+    const filler: MockTurn = [{ text: "B_FILLER" }];
+    const next: MockTurn[] = Array.from({ length: at }, () => filler);
+    next.push(...turns);
+    B_SCRIPT.turns.splice(0, B_SCRIPT.turns.length, ...next);
+  };
+  const waitBIdle = async (sessionID: string): Promise<boolean> =>
+    pollUntil(async () => {
+      const act = await j(`${b.proxy.url}/api/session/active`);
+      const data = act.body.data && typeof act.body.data === "object" ? (act.body.data as Json) : {};
+      return typeof data[sessionID] === "undefined";
+    }, 20_000, 100);
   check("two isolated proxies and engines boot", (await a.client.ready()).ok === true && (await b.client.ready()).ok === true);
 
   writeNormalBridge(A_ROOT, a.proxy.port);
@@ -516,11 +656,38 @@ try {
   const pluginA = await installMachinePlugin(a, A_ROOT);
   const pluginB = await installMachinePlugin(b, B_ROOT);
   check("machine plugin active on both engines", pluginA && pluginB);
+  mkdirSync(join(B_ROOT, "work", "app"), { recursive: true });
+  const pairProbeExistingSid = String(
+    (await b.client.createSession({ location: { directory: join(B_ROOT, "work", "app") }, title: "tool probe existing" })).id,
+  );
 
   const { idA, idB } = await pairProxies(a, b);
   idBHolder.id = idB;
   check("two isolated proxies pair and link both ways", idA.startsWith("mch_") && idB.startsWith("mch_"), `${idA} ${idB}`);
   await sleep(1200);
+
+  // ---- B6: plugin activated unpaired, paired later (real engine) -----------
+  const pairedTools = ["machines_list", "session_move", "machine_notes", "machine_get_files"];
+  const beforePairExisting = nonAuxB().length;
+  const pairExistingPrompt = await post(`${b.proxy.url}/api/session/${encodeURIComponent(pairProbeExistingSid)}/prompt`, { text: "B_TOOL_PROBE_PAIR" });
+  const pairExistingSeen = await pollUntil(() => nonAuxB().length > beforePairExisting, 15_000, 100);
+  await sleep(150);
+  const pairExistingUpdate = latestSystemUpdateText(nonAuxB().at(-1) as Record<string, unknown> | undefined);
+  const pairExistingAdded = pairedTools.every((n) => pairExistingUpdate.includes("- tools." + n));
+  await waitBIdle(pairProbeExistingSid);
+  const pairNewSession = await b.client.createSession({ location: { directory: join(B_ROOT, "work", "app") }, title: "tool probe new" });
+  const pairNewSid = String(pairNewSession.id);
+  const beforePairNew = nonAuxB().length;
+  const pairNewPrompt = await post(`${b.proxy.url}/api/session/${encodeURIComponent(pairNewSid)}/prompt`, { text: "B_TOOL_PROBE_NEW" });
+  const pairNewSeen = await pollUntil(() => nonAuxB().length > beforePairNew, 15_000, 100);
+  await sleep(150);
+  const pairNewSystem = systemPromptText(nonAuxB().at(-1) as Record<string, unknown> | undefined);
+  const pairNewHas = pairedTools.every((n) => pairNewSystem.includes("- tools." + n));
+  await waitBIdle(pairNewSid);
+  check("B6: pairing after plugin activation adds paired tools to an existing and a new chat (real engine)",
+    pluginA && pluginB && pairExistingPrompt.status === 200 && pairExistingSeen && pairExistingAdded &&
+      pairNewPrompt.status === 200 && pairNewSeen && pairNewHas,
+    `existing=${pairExistingAdded} new=${pairNewHas} statuses=${pairExistingPrompt.status}/${pairNewPrompt.status}`);
 
   for (const turn of A_SCRIPT.turns) {
     for (const step of turn) {
@@ -1130,13 +1297,82 @@ try {
 
   // ---- 17. Omitted agent uses X's default (brother patch must not hardcode build)
   const defParent = await a.client.createSession({ location: { directory: repoA }, title: "default agent parent" });
+  const defParentID = String(defParent.id);
+  const beforeDefB = nonAuxB().length;
   const defStart = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", {
-    sessionID: String(defParent.id), requestId: "default-agent-1", machine: idB,
+    sessionID: defParentID, requestId: "default-agent-1", machine: idB,
     description: "default agent child", prompt: "default agent task", model: "mock/scripted",
   });
   check("remote start without an agent argument uses X's default agent",
     defStart.status === 200 && String(defStart.body.sessionID ?? "").startsWith("ses_") && String(defStart.body.machineId ?? "") === idB,
     `status=${defStart.status}`,);
+  const defSid = String(defStart.body.sessionID ?? "");
+  await pollUntil(() => nonAuxB().length > beforeDefB, 15_000, 100);
+  if (defSid) await waitBIdle(defSid);
+
+  // ---- 18. >2,000 messages after the prompt (real engine) -------------------
+  const longParent = await a.client.createSession({ location: { directory: repoA }, title: "2100 message parent" });
+  const longParentID = String(longParent.id);
+  setBTurnsFromNow(
+    [{ text: "B_LONG_2100_FIRST", delay: 6000 }],
+    [{ text: "B_LONG_2100_FINAL", delay: 4000 }],
+  );
+  const longStart = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", {
+    sessionID: longParentID, requestId: "long-2100-1", machine: idB, agent: "general",
+    description: "2100 message helper", prompt: "long single turn beyond 2000 messages", model: "mock/scripted",
+  });
+  const longChildID = String(longStart.body.sessionID ?? "");
+  const longInjected = longChildID ? await injectSynth(b, longChildID, "long2100", 2100) : 0;
+  const longDone = await pollUntil(async () => {
+    const exp = await getExport(a, longParentID);
+    return remoteResults(exp.messages).some((m) => String(m.text ?? "").includes("B_LONG_2100_FINAL"));
+  }, 70_000, 300);
+  const longStatus = longChildID
+    ? await agentCall(A_ROOT, a.proxy.port, "GET", `/api/webui/remote-agent/agent/status?sessionID=${encodeURIComponent(longChildID)}`)
+    : null;
+  const longTurn = (((longStatus?.body.helper as Json | undefined)?.turns as Array<Record<string, unknown>> | undefined)?.[0]) ?? {};
+  const longExp = longChildID ? await getExport(b, longChildID) : { status: 0, info: null, messages: [] };
+  const longFinal = String(longTurn.finalText ?? "");
+  check("L2: >2,000 messages after the prompt still finds the prompt and delivers the final answer",
+    longStart.status === 200 && !!longChildID && longInjected === 2100 && longExp.messages.length >= 2100 &&
+      longDone && longTurn.state === "completed" && longTurn.delivered === true &&
+      longFinal.includes("B_LONG_2100_FINAL") && !longFinal.includes(PROMPT_GONE_NOTE),
+    `injected=${longInjected} messages=${longExp.messages.length} state=${String(longTurn.state)} delivered=${String(longTurn.delivered)}`);
+
+  // ---- 19. Unpair after activation removes paired tools (real engine) ------
+  setBTurnsFromNow(
+    [{ text: "B_TOOL_UNPAIR_EXISTING_DONE" }],
+    [{ text: "B_TOOL_UNPAIR_NEW_DONE" }],
+  );
+  const unpairDel = await j(`${a.proxy.url}/api/webui/machines/${encodeURIComponent(idB)}`, { method: "DELETE" });
+  const unpairOff = await pollUntil(async () => {
+    const y = await j(`${b.proxy.url}/api/webui/machines`);
+    const ms = Array.isArray(y.body.machines) ? (y.body.machines as Array<Record<string, unknown>>) : [];
+    return !ms.some((m) => m.id === idA);
+  }, 10_000, 150);
+  await sleep(800);
+  const beforeUnpairExisting = nonAuxB().length;
+  const unpairExistingPrompt = await post(`${b.proxy.url}/api/session/${encodeURIComponent(pairProbeExistingSid)}/prompt`, { text: "B_TOOL_PROBE_UNPAIR" });
+  const unpairExistingSeen = await pollUntil(() => nonAuxB().length > beforeUnpairExisting, 15_000, 100);
+  await sleep(150);
+  const unpairExistingUpdate = latestSystemUpdateText(nonAuxB().at(-1) as Record<string, unknown> | undefined);
+  const unpairExistingRemoved = unpairExistingUpdate.includes("No longer listed") &&
+    pairedTools.every((n) => unpairExistingUpdate.includes("tools." + n));
+  await waitBIdle(pairProbeExistingSid);
+  const unpairNewSession = await b.client.createSession({ location: { directory: join(B_ROOT, "work", "app") }, title: "tool probe after unpair" });
+  const unpairNewSid = String(unpairNewSession.id);
+  const beforeUnpairNew = nonAuxB().length;
+  const unpairNewPrompt = await post(`${b.proxy.url}/api/session/${encodeURIComponent(unpairNewSid)}/prompt`, { text: "B_TOOL_PROBE_UNPAIR_NEW" });
+  const unpairNewSeen = await pollUntil(() => nonAuxB().length > beforeUnpairNew, 15_000, 100);
+  await sleep(150);
+  const unpairNewSystem = systemPromptText(nonAuxB().at(-1) as Record<string, unknown> | undefined);
+  const unpairNewGone = pairedTools.every((n) => !unpairNewSystem.includes("tools." + n));
+  const unpairInviteKept = unpairNewSystem.includes("tools.machine_invite");
+  await waitBIdle(unpairNewSid);
+  check("B6: unpairing after activation removes paired tools (existing chat gets No longer listed, new chat has none; config tools kept)",
+    unpairDel.status === 200 && unpairOff && unpairExistingPrompt.status === 200 && unpairExistingSeen &&
+      unpairExistingRemoved && unpairNewPrompt.status === 200 && unpairNewSeen && unpairNewGone && unpairInviteKept,
+    `del=${unpairDel.status} off=${unpairOff} existingRemoved=${unpairExistingRemoved} newGone=${unpairNewGone} invite=${unpairInviteKept}`);
 
   console.log(`\nEVIDENCE=${EVIDENCE_DIR} shots=${shots.length}`);
 } catch (err) {

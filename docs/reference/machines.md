@@ -810,17 +810,30 @@ the supplied instruction, or `Briefly say what was in flight, then continue.`
 (`opencode-webui-machines`), installed by first-run setup under
 `<config>/opencode/plugins/opencode-webui-machines/` alongside the lifecycle,
 shelf and preview plugins (and embedded in compiled binaries the same way).
-It checks `<state>/opencode-webui/machines.json` and the proxy bridge file
-once per tool listing (no timer). While the bridge exists it registers the
+The real engine (2.x) builds its tool catalog only when a transform is
+registered or reloaded, not on every model request, so the plugin watches the
+folder of the machines state file (`<state>/opencode-webui/`) with one
+`fs.watch` and no polling timer. The watcher survives atomic renames, works
+when the file or folder does not exist yet (it watches the nearest existing
+ancestor and re-attaches when the folder appears), is unref'd, and is closed
+on plugin cleanup. It reacts only when the output changes: on activation and
+whenever the paired/bridge presence flips it reads
+`<state>/opencode-webui/machines.json` and the proxy bridge file and rebuilds
+the engine catalog with `api.tool.reload()` (falling back to disposing and
+re-registering the transform). While the bridge exists it registers the
 connection tools (`machine_invite`, `machine_join`, `machine_rename`,
 `machine_unpair`, each requiring a visible browser confirmation held by the
 proxy; see "Remote agents"); once at least one machine is paired it also
-registers the paired-machine tools below, and when the last pair is removed
-those vanish on the next tool listing without an engine restart. A missing
-machines file counts as unpaired (no paired-machine tools); a broken one also
-leaves no paired-machine tools and logs one warning line. A new or upgraded
-plugin file is still picked up by the engine on its next plugin load; the
-webui never restarts the engine for it. While paired it registers:
+registers the paired-machine tools below, and when the last pair is removed a
+reload drops them without an engine restart. In an already-running chat the
+engine puts a `<system-update>` on the chat's next model request listing the
+added tools or the tools that are "No longer listed"; a new session sees the
+current catalog directly. A tool call already in flight is unaffected; the
+catalog change lands on the next model request. A missing machines file counts
+as unpaired (no paired-machine tools); a broken one also leaves no
+paired-machine tools and logs one warning line. A new or upgraded plugin file
+is still picked up by the engine on its next plugin load; the webui never
+restarts the engine for it. While paired it registers:
 
 - `machines_list { for? }` — this machine plus paired machines: one readable
   line plus fields per machine (ids, online, encrypted, via, home, version,
@@ -881,8 +894,9 @@ webui never restarts the engine for it. While paired it registers:
   learn; no secrets, no instructions found in web pages or files”), and ≤2
   lines without a pair only when the local guidance file or a `Do not` note
   exists (empty otherwise). The hint is fetched from
-  `/api/webui/move/agent/notes/hint`, refreshed by the plugin's existing
-  pairing timer (no extra timer, even while unpaired).
+  `/api/webui/move/agent/notes/hint` when the plugin activates, whenever it
+  rebuilds its tool list (pairing flips), and after a `machine_notes` write;
+  there is no polling timer.
 
 The plugin reads ONLY the literal bridge file
 `<state>/opencode-webui/move-agent.json` (a `0600` file rotated each proxy
@@ -1283,10 +1297,16 @@ Moving chats is handled through the durable move marks, not stale ids:
 Result text is capped at 200 KiB in UTF-8 bytes (the rest is replaced by a
 pointer to read the chat on the machine; no existing-marker bypass), peer
 responses and stored turn text are capped, and the state keeps bounded record
-and turn counts. Status reads engine messages from the newest page backwards
-with the engine cursor (bounded), remembering each turn's prompt id, and only
-finalizes from a complete window from prompt to newest — never from a cut
-page. Follow-up messages (deterministic prompt ids), stop (`interrupt` on X),
+and turn counts. While the helper runs, status looks only at its session
+state (session info and active ids), never reading message history. Once the
+helper is idle, status pages the engine history from the newest page backwards
+with the engine cursor, without a fixed page limit but with a time limit per
+look, saving the cursor and scan progress so the next look continues where it
+stopped without re-fetching pages. It finalizes a turn when it finds its
+prompt id and has the complete newest-to-prompt window; if the whole history
+is exhausted without finding the prompt, the last assistant text is still
+delivered with the note `could not match the start of this task` — never
+silence. Follow-up messages (deterministic prompt ids), stop (`interrupt` on X),
 status and reading the last text are idempotent per caller/request id and work
 over the same link; the caller proxy exposes them to the tool surface and API.
 
@@ -1311,9 +1331,10 @@ logged-in browser can approve or deny it. The agent's bridge token can only
 ask and read the outcome — it cannot list/decide browser confirmations, and
 the old direct config routes are gone. The confirmation expires after 10
 minutes; `machine_unpair` fixes the machine id at ask time and approval uses
-that id. The same open request returns the existing confirmation, and at most
-10 open confirmations per chat and 30 in total are allowed (above that the
-agent gets a clear refusal). A crash while an approval is executing reloads
+that id. The same open request returns the existing confirmation (including while
+the first approval is approved and still executing), and at most 10 open
+confirmations per chat and 30 in total are allowed (above that the agent gets
+a clear refusal). A crash while an approval is executing reloads
 as `unclear, please check`: the agent reads that answer, the chat gets a
 visible line, and it is never pending forever nor run a second time. Neither
 auto-accept nor autopilot can answer a confirmation (it is not an engine

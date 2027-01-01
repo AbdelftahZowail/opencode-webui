@@ -171,7 +171,7 @@ export function createConfirmations(stateFile: string, emit?: (event: { type: st
 
   function ask(input: Omit<ConfirmationRecord, "id" | "status" | "createdAt" | "expiresAt">): ConfirmationRecord {
     expireDue();
-    const existing = Object.values(records).find((r) => r.status === "pending" && sameRequest(r, input));
+    const existing = Object.values(records).find((r) => isOpen(r) && sameRequest(r, input));
     if (existing) return existing;
     const open = Object.values(records).filter(isOpen);
     if (open.filter((r) => r.sessionID === input.sessionID).length >= MAX_OPEN_PER_CHAT) {

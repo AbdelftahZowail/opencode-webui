@@ -111,6 +111,20 @@ function hasPairedMachines() {
   return Object.keys(peers).length > 0;
 }
 
+function hasBridge() {
+  try { return !!readBridge(); } catch (err) { return false; }
+}
+
+function nearestDir(dir) {
+  var cur = dir;
+  for (;;) {
+    try { if (fs.statSync(cur).isDirectory()) return cur; } catch (err) {}
+    var parent = path.dirname(cur);
+    if (!parent || parent === cur) return cur;
+    cur = parent;
+  }
+}
+
 async function call(method, route, body, signal) {
   var info = agentInfo();
   var res = await fetch(info.url + route, {
@@ -466,22 +480,93 @@ async function setup(api) {
   var stopped = false;
   await installNotesHint(api);
   await refreshNotesHint();
-  // No timer: the transform runs on every tool listing and looks once at the
-  // bridge/state then, so paired tools appear and vanish with pairing.
-  var reg = await api.tool.transform(function (tools) {
+  var builtSignature = "";
+  function addMachineTools(tools) {
     if (stopped) return;
-    try { if (!readBridge()) return; } catch (err) { return; }
+    var hasB = false;
+    try { hasB = !!readBridge(); } catch (err) { hasB = false; }
+    if (!hasB) { builtSignature = "--"; return; }
     addConfigTools(tools);
-    if (hasPairedMachines()) {
+    var paired = hasPairedMachines();
+    if (paired) {
       addTools(tools);
       addSubagentMachine(tools);
     }
+    builtSignature = "b" + (paired ? "p" : "-");
     void refreshNotesHint();
-  });
+  }
+  // The engine builds the tool list when a transform is registered/reloaded;
+  // it does not re-run transforms per model request.
+  var registration = await api.tool.transform(addMachineTools);
+  var watcher = null;
+  var watched = "";
+  var signature = builtSignature || "";
+  var rebuilding = false;
+  var pending = false;
+  var dir = path.dirname(bridgeFile());
+  function currentSignature() {
+    return (hasBridge() ? "b" : "-") + (hasPairedMachines() ? "p" : "-");
+  }
+  async function rebuild() {
+    if (stopped) return;
+    if (rebuilding) { pending = true; return; }
+    rebuilding = true;
+    try {
+      if (typeof api.tool.reload === "function") {
+        await api.tool.reload();
+      } else {
+        if (registration && typeof registration.dispose === "function") {
+          try { await registration.dispose(); } catch (err) {}
+        }
+        if (!stopped) registration = await api.tool.transform(addMachineTools);
+      }
+    } catch (err) {
+      console.warn("[opencode-webui-machines] tool reload failed:", err && err.message ? err.message : err);
+    } finally {
+      rebuilding = false;
+      if (pending && !stopped) { pending = false; void rebuild(); }
+    }
+  }
+  function checkPairing() {
+    if (stopped) return;
+    var next = currentSignature();
+    if (next === signature) return;
+    signature = next;
+    void rebuild();
+  }
+  function watchFolder() {
+    if (stopped) return;
+    var target = nearestDir(dir);
+    if (watcher && watched === target) return;
+    if (watcher) { try { watcher.close(); } catch (err) {} watcher = null; }
+    watched = target;
+    try {
+      watcher = fs.watch(target, function () {
+        if (stopped) return;
+        if (nearestDir(dir) !== watched) watchFolder();
+        checkPairing();
+      });
+      if (watcher && typeof watcher.on === "function") {
+        watcher.on("error", function () {
+          if (watcher) { try { watcher.close(); } catch (err) {} watcher = null; }
+          watched = "";
+          if (!stopped) watchFolder();
+        });
+      }
+      if (watcher && typeof watcher.unref === "function") watcher.unref();
+    } catch (err) {
+      watcher = null;
+      watched = "";
+    }
+  }
+  watchFolder();
+  if (!signature) signature = currentSignature();
+  checkPairing();
   return async function cleanup() {
     stopped = true;
-    if (reg && typeof reg.dispose === "function") {
-      try { await reg.dispose(); } catch (err) {}
+    if (watcher) { try { watcher.close(); } catch (err) {} watcher = null; }
+    if (registration && typeof registration.dispose === "function") {
+      try { await registration.dispose(); } catch (err) {}
     }
   };
 }

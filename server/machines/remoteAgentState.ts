@@ -130,6 +130,10 @@ export interface InboundTurn {
   finalText?: string;
   finalError?: string;
   finalAt?: number;
+  /** Incremental idle scan progress (newest-backwards; cleared on finalization). */
+  scanHasAssistant?: boolean;
+  scanText?: string;
+  scanError?: string;
 }
 
 export interface InboundRecord {
@@ -147,6 +151,11 @@ export interface InboundRecord {
   turns: Record<string, InboundTurn>;
   stopRequestedAt?: number;
   git?: GitState | null;
+  /** Saved newest-backwards message cursor for an unfinished idle result scan. */
+  scanCursor?: string;
+  lastText?: string;
+  lastAssistantId?: string;
+  messageCount?: number;
   /** Created on a machine the helper chat was moved to. */
   adopted?: boolean;
   createdAt: number;
@@ -337,6 +346,9 @@ function validInbound(raw: unknown): InboundRecord | null {
         ...(typeof tv.finalText === "string" ? { finalText: tv.finalText.slice(0, MAX_RESULT_CHARS + 200) } : {}),
         ...(typeof tv.finalError === "string" ? { finalError: tv.finalError.slice(0, 2000) } : {}),
         ...(typeof tv.finalAt === "number" ? { finalAt: tv.finalAt } : {}),
+        ...(tv.scanHasAssistant === true ? { scanHasAssistant: true } : {}),
+        ...(typeof tv.scanText === "string" ? { scanText: tv.scanText.slice(0, MAX_RESULT_CHARS + 200) } : {}),
+        ...(typeof tv.scanError === "string" ? { scanError: tv.scanError.slice(0, 2000) } : {}),
       };
     }
   }
@@ -356,6 +368,12 @@ function validInbound(raw: unknown): InboundRecord | null {
     turns,
     ...(typeof r.stopRequestedAt === "number" ? { stopRequestedAt: r.stopRequestedAt } : {}),
     ...(git !== undefined ? { git } : {}),
+    ...(typeof r.scanCursor === "string" && r.scanCursor ? { scanCursor: r.scanCursor.slice(0, 4000) } : {}),
+    ...(typeof r.lastText === "string" ? { lastText: r.lastText.slice(0, MAX_RESULT_CHARS + 200) } : {}),
+    ...(typeof r.lastAssistantId === "string" ? { lastAssistantId: r.lastAssistantId.slice(0, 200) } : {}),
+    ...(typeof r.messageCount === "number" && Number.isFinite(r.messageCount)
+      ? { messageCount: Math.max(0, Math.floor(r.messageCount)) }
+      : {}),
     ...(r.adopted === true ? { adopted: true } : {}),
     createdAt: typeof r.createdAt === "number" ? r.createdAt : Date.now(),
     updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : Date.now(),

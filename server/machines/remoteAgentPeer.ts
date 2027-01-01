@@ -48,7 +48,8 @@ export interface PeerContext {
 }
 
 const START_QUEUE_TIMEOUT_MS = 30_000;
-const MAX_STATUS_PAGES = 10;
+export const STATUS_LOOK_TIME_MS = 750;
+export const PROMPT_GONE_NOTE = "could not match the start of this task";
 
 function movedToOf(data: unknown): string {
   if (!data || typeof data !== "object" || Array.isArray(data)) return "";
@@ -80,6 +81,18 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
     if (list.self.id === id) return list.self.name;
     const row = list.machines.find((m) => String(m.id) === id);
     return row && typeof row.name === "string" ? row.name : id;
+  }
+
+  function clearTurnScan(turn: InboundTurn): void {
+    delete turn.scanHasAssistant;
+    delete turn.scanText;
+    delete turn.scanError;
+  }
+
+  function resetScan(rec: InboundRecord): void {
+    delete rec.scanCursor;
+    delete rec.messageCount;
+    for (const turn of Object.values(rec.turns)) if (!turn.finalState) clearTurnScan(turn);
   }
 
   function callerMatches(peerId: string, body: Record<string, unknown>): string | null {
@@ -317,6 +330,7 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
         createdAt: now,
       };
       rec.turns[turnId] = turn;
+      resetScan(rec);
       rec.updatedAt = now;
       save();
     }
@@ -689,6 +703,7 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
       }
     }
     if (turnsChanged) {
+      resetScan(rec);
       rec.updatedAt = Date.now();
       save();
     }
@@ -697,66 +712,134 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
     if (!info) return jsonResult(404, { error: "remote helper session not found on " + selfName() });
     const activeIds = await engine.activeIds();
     const active = activeIds.has(rec.sessionID);
-    const promptIds = new Set(Object.values(rec.turns).filter((turn) => !turn.finalState).map((turn) => turn.promptMessageId));
-    const messages: Array<Record<string, unknown>> = [];
-    let cursor: string | null = null;
-    for (let pageNo = 0; pageNo < MAX_STATUS_PAGES; pageNo++) {
-      const page = await engine.messagePage(rec.sessionID, pageNo === 0 ? null : cursor);
-      if (!page.ok) break;
-      messages.unshift(...page.messages.slice().reverse());
-      for (const m of page.messages) if (typeof m.id === "string") promptIds.delete(m.id);
-      cursor = page.next;
-      if (promptIds.size === 0 || !cursor || page.messages.length === 0) break;
-    }
     const outcome = typeof info.outcome === "string" ? info.outcome : undefined;
-    let lastText = "";
-    let lastAssistantId = "";
-    for (const m of messages) {
-      if (m.type !== "assistant") continue;
-      if (typeof m.id === "string") lastAssistantId = m.id;
-      const t = assistantMessageText(m);
-      if (t) lastText = t;
-    }
-    lastText = capResultText(lastText, selfName(), rec.sessionID);
-
+    const openTurns = Object.entries(rec.turns).filter(([, turn]) => !turn.finalState);
     let changed = false;
-    const turnResults: Record<string, Record<string, unknown>> = {};
-    for (const [turnId, turn] of Object.entries(rec.turns)) {
-      if (!turn.finalState) {
-        let promptIndex = -1;
-        for (let i = 0; i < messages.length; i++) {
-          if (messages[i]!.id === turn.promptMessageId) {
-            promptIndex = i;
-            break;
+    let scanChanged = false;
+    const sessionID = rec.sessionID;
+    function finalizeTurn(
+      turn: InboundTurn,
+      finalState: "completed" | "error" | "interrupted",
+      text: string,
+      finalError?: string,
+    ): void {
+      turn.finalState = finalState;
+      turn.finalText = text ? capResultText(text, selfName(), sessionID) : "";
+      if (finalError) turn.finalError = finalError;
+      turn.finalAt = Date.now();
+      clearTurnScan(turn);
+    }
+
+    // While the helper runs, look only at its state (session info + active
+    // ids), never at its messages. Once idle, page newest-backwards with the
+    // saved cursor until every open turn's prompt is found (no fixed page
+    // limit, but a per-look time budget); resume from the cursor next look.
+    if (!active && openTurns.length > 0) {
+      const lookStart = Date.now();
+      let exhausted = false;
+      let resetNeeded = false;
+      for (;;) {
+        if (openTurns.every(([, turn]) => !!turn.finalState)) break;
+        const remaining = STATUS_LOOK_TIME_MS - (Date.now() - lookStart);
+        if (remaining <= 0) break;
+        let pageTimer: ReturnType<typeof setTimeout> | null = null;
+        const page = await Promise.race([
+          engine.messagePage(rec.sessionID, rec.scanCursor ?? null),
+          new Promise<null>((resolve) => {
+            pageTimer = setTimeout(() => resolve(null), remaining);
+          }),
+        ]);
+        if (pageTimer) clearTimeout(pageTimer);
+        if (!page || !page.ok) break;
+        scanChanged = true;
+        rec.messageCount = (rec.messageCount ?? 0) + page.messages.length;
+        for (const m of page.messages) {
+          const messageId = typeof m.id === "string" ? m.id : "";
+          const messageType = m.type;
+          let assistantText: string | null = null;
+          let assistantError: string | null = null;
+          for (const [, turn] of openTurns) {
+            if (turn.finalState) continue;
+            if (messageId && messageId === turn.promptMessageId) {
+              if (outcome === "interrupted") {
+                finalizeTurn(turn, "interrupted", turn.scanText ?? "", "remote helper was stopped");
+                changed = true;
+              } else if (outcome === "failed" || turn.scanError) {
+                finalizeTurn(turn, "error", turn.scanText ?? "", turn.scanError || "remote helper failed");
+                changed = true;
+              } else if (turn.scanHasAssistant === true) {
+                finalizeTurn(turn, "completed", turn.scanText ?? "");
+                changed = true;
+              } else {
+                resetNeeded = true;
+              }
+              continue;
+            }
+            if (messageType === "assistant") {
+              if (turn.scanText === undefined) {
+                if (assistantText === null) assistantText = assistantMessageText(m);
+                if (assistantText) {
+                  turn.scanText = capResultText(assistantText, selfName(), rec.sessionID);
+                  rec.lastText = turn.scanText;
+                  if (messageId) rec.lastAssistantId = messageId;
+                } else if (turn.scanHasAssistant !== true && messageId) {
+                  rec.lastAssistantId = messageId;
+                }
+              }
+              if (turn.scanError === undefined) {
+                if (assistantError === null) assistantError = assistantErrorMessage(m);
+                if (assistantError) turn.scanError = assistantError;
+              }
+              if (turn.scanHasAssistant !== true) {
+                turn.scanHasAssistant = true;
+                scanChanged = true;
+              }
+            }
           }
+          if (resetNeeded) break;
         }
-        if (promptIndex >= 0 && !active) {
-          const after = messages.slice(promptIndex + 1);
-          const assistants = after.filter((m) => m.type === "assistant");
-          const idleAfter = after.some((m) => m.type === "idle");
-          if (assistants.length > 0 || idleAfter || outcome === "failed" || outcome === "interrupted") {
-            const assistantText = [...assistants].reverse().map((m) => assistantMessageText(m)).find((t) => t.length > 0);
-            const assistantError = [...assistants].reverse().map((m) => assistantErrorMessage(m)).find((e) => e.length > 0);
-            if (outcome === "interrupted") {
-              turn.finalState = "interrupted";
-              turn.finalError = "remote helper was stopped";
-              turn.finalText = assistantText ?? "";
-            } else if (outcome === "failed" || assistantError) {
-              turn.finalState = "error";
-              turn.finalError = assistantError || "remote helper failed";
-              turn.finalText = assistantText ?? "";
-            } else if (assistants.length > 0) {
-              turn.finalState = "completed";
-              turn.finalText = assistantText ?? "";
-            }
-            if (turn.finalState) {
-              if (turn.finalText) turn.finalText = capResultText(turn.finalText, selfName(), rec.sessionID);
-              turn.finalAt = Date.now();
-              changed = true;
-            }
-          }
+        if (resetNeeded) break;
+        const next = page.next;
+        if (next) rec.scanCursor = next;
+        else {
+          exhausted = true;
+          break;
+        }
+        if (page.messages.length === 0) {
+          exhausted = true;
+          break;
         }
       }
+      if (resetNeeded) {
+        resetScan(rec);
+        scanChanged = true;
+      } else if (exhausted) {
+        for (const [, turn] of openTurns) {
+          if (turn.finalState) continue;
+          const answer = turn.scanText ?? rec.lastText ?? "";
+          finalizeTurn(turn, "completed", (answer ? answer + "\n\n" : "") + "Note: " + PROMPT_GONE_NOTE);
+          changed = true;
+        }
+        delete rec.scanCursor;
+        delete rec.messageCount;
+        scanChanged = true;
+      } else if (openTurns.every(([, turn]) => !!turn.finalState)) {
+        delete rec.scanCursor;
+        delete rec.messageCount;
+        scanChanged = true;
+      }
+    } else if (
+      active &&
+      openTurns.length > 0 &&
+      (rec.scanCursor !== undefined || rec.messageCount !== undefined)
+    ) {
+      resetScan(rec);
+      scanChanged = true;
+    }
+
+    const lastText = rec.lastText ? capResultText(rec.lastText, selfName(), rec.sessionID) : "";
+    const turnResults: Record<string, Record<string, unknown>> = {};
+    for (const [turnId, turn] of Object.entries(rec.turns)) {
       if (turn.finalState) {
         turnResults[turnId] = {
           state: turn.finalState,
@@ -772,15 +855,9 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
         };
       }
     }
-    let git = rec.git;
-    if (changed && git === undefined) {
-      git = await computeGitState(rec.folder);
-      rec.git = git;
-    }
-    if (changed) {
-      rec.updatedAt = Date.now();
-      save();
-    }
+    if (changed || scanChanged) rec.updatedAt = Date.now();
+    if (changed && rec.git === undefined) rec.git = await computeGitState(rec.folder);
+    if (changed || scanChanged) save();
     return jsonResult(200, {
       ok: true,
       requestId: rec.requestId,
@@ -795,9 +872,9 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
       active,
       outcome: outcome ?? null,
       lastText,
-      lastAssistantId,
-      messageCount: messages.length,
-      git: rec.git ?? git ?? null,
+      lastAssistantId: rec.lastAssistantId ?? "",
+      messageCount: rec.messageCount ?? 0,
+      git: rec.git ?? null,
       turns: turnResults,
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
