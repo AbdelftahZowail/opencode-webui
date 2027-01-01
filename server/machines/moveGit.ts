@@ -406,7 +406,6 @@ export async function isShallowRepository(repoRoot: string): Promise<boolean> {
  */
 export async function computeBundlePrerequisites(
   repoRoot: string,
-  sourceHead: string,
   destinationKnownShas: string[],
 ): Promise<string[]> {
   const candidates = new Set<string>();
@@ -550,7 +549,7 @@ export async function buildGitSnapshot(
     }),
   );
 
-  const prereqs = await computeBundlePrerequisites(repoRoot, sourceHead, destinationKnownShas);
+  const prereqs = await computeBundlePrerequisites(repoRoot, destinationKnownShas);
   const modesResult = await gitRun(
     ["diff-tree", "-r", "--no-renames", "--name-only", "-z", sourceHead, workCommit],
     { cwd: repoRoot, env: baseEnv },
@@ -732,7 +731,7 @@ export async function findSensitiveBundlePaths(
   opts: { signal?: AbortSignal } = {},
 ): Promise<string[]> {
   if (!/^[0-9a-f]{40,64}$/i.test(sourceHead)) return [];
-  const prereqs = await computeBundlePrerequisites(repoRoot, sourceHead, destinationKnownShas);
+  const prereqs = await computeBundlePrerequisites(repoRoot, destinationKnownShas);
   return await findSensitivePathsInCommits(repoRoot, [sourceHead], prereqs, { signal: opts.signal });
 }
 
