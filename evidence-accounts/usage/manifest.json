@@ -1,0 +1,9 @@
+{
+  "id": "usage",
+  "name": "Usage",
+  "version": "1.0.0",
+  "description": "One merged usage widget: OpenCode Go limits for the engine's ACTIVE account (follows switches at once, same numbers on every machine) plus Claude limits per machine, in the right rail.",
+  "requires": {
+    "api": 2
+  }
+}
