@@ -711,16 +711,17 @@ to a later change.
 - `move.notices` — no props. Rendered in normal flow above the focused pane's
   composer (never over the composer, Send/Stop or header; works with split view
   and the runs panel open). One card only: running moves first, finished
-  results grouped behind a count ("3 finished moves") whose toggle opens the
-  list. Successful results hide themselves after 8 seconds unless files stayed
-  behind; failures stay until closed. Closing a result is remembered in this
+  results grouped behind counts ("1 finished, 3 failed") whose toggle opens
+  the list (failed results first). Successful results hide themselves after 8
+  seconds unless files stayed behind; failures stay until closed. Closing a result is remembered in this
   browser (localStorage), so it survives reloads; the server has no per-device
   dismiss state. Phone width shows one slim line above the message box
   (`Moving '<title>' to <machine> · 42 %`) and tapping it opens a bottom sheet
   with the same list. All card wording comes from one helper: the chat title is
   always named, machines use names (never ids), restarts/link drops read
   `was interrupted: the chat and files are still on <machine>` with `Try
-  again`, `was refused` is used only for real refusals (for example committed
+  again`, `was refused` is used only for real refusals; the progress percent
+  and the byte line come from the same byte numbers when bytes are shown (for example committed
   secrets over an unencrypted link or an occupied destination), phases are
   plain words (packing, sending, unpacking, finishing), and the raw server
   error sits behind `Details`. Files that stayed on the source machine and

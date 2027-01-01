@@ -323,8 +323,37 @@ export function saveClosedMoveIDs(ids: Set<string>): void {
   }
 }
 
-export function finishedMovesLabel(count: number): string {
-  return count === 1 ? "1 finished move" : `${count} finished moves`;
+/** Percent derived from the same byte numbers shown on the card when present. */
+export function movePercent(m: Pick<Move, "progress" | "bytesDone" | "bytesTotal">): number {
+  const total = typeof m.bytesTotal === "number" && Number.isFinite(m.bytesTotal) && m.bytesTotal > 0 ? m.bytesTotal : 0;
+  if (total > 0) {
+    const done = typeof m.bytesDone === "number" && Number.isFinite(m.bytesDone) ? Math.max(0, m.bytesDone) : 0;
+    return Math.max(0, Math.min(100, (done / total) * 100));
+  }
+  const p = typeof m.progress === "number" && Number.isFinite(m.progress) ? m.progress : 0;
+  return Math.max(0, Math.min(100, p));
+}
+
+export function resultCountsLabel(results: Array<Pick<Move, "step">>): string {
+  let finished = 0;
+  let failed = 0;
+  let cancelled = 0;
+  for (const r of results) {
+    if (r.step === "done") finished++;
+    else if (r.step === "failed") failed++;
+    else if (r.step === "cancelled") cancelled++;
+  }
+  const parts: string[] = [];
+  if (finished > 0) parts.push(`${finished} finished`);
+  if (failed > 0) parts.push(`${failed} failed`);
+  if (cancelled > 0) parts.push(`${cancelled} cancelled`);
+  return parts.join(", ");
+}
+
+export function resultPriority(r: Pick<Move, "step">): number {
+  if (r.step === "failed") return 0;
+  if (r.step === "cancelled") return 1;
+  return 2;
 }
 
 /** Results that stay until the user closes them (not auto-hidden successes). */

@@ -4,11 +4,13 @@ import { autoRegister } from "../../extensions/registry";
 import { cancelMove, startMove, useMachines, useMoves, type Move } from "../../lib/machines";
 import {
   describeMove,
-  finishedMovesLabel,
   formatMoveBytes,
   loadClosedMoveIDs,
   MOVE_CLOSED_STORAGE_KEY,
   machineDisplayName,
+  movePercent,
+  resultCountsLabel,
+  resultPriority,
   resultStays,
   saveClosedMoveIDs,
   type MoveCardContext,
@@ -132,11 +134,16 @@ export function MoveNotices() {
       return true;
     })
     .slice()
-    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.moveID.localeCompare(b.moveID));
+    .sort(
+      (a, b) =>
+        resultPriority(a) - resultPriority(b) ||
+        (b.updatedAt ?? 0) - (a.updatedAt ?? 0) ||
+        a.moveID.localeCompare(b.moveID),
+    );
 
   const firstActive = active[0];
   const firstActiveInfo = firstActive ? infoFor(firstActive) : null;
-  const firstActivePct = firstActive ? Math.max(0, Math.min(100, firstActive.progress ?? 0)) : 0;
+  const firstActivePct = firstActive ? movePercent(firstActive) : 0;
   const firstActiveBucket = Math.floor(firstActivePct / 25);
   const firstActiveTitle = firstActiveInfo?.title ?? "";
   const firstActivePhase = firstActiveInfo?.phase ?? "";
@@ -211,7 +218,7 @@ export function MoveNotices() {
 
   const renderRunning = (m: Move) => {
     const info = infoFor(m);
-    const pct = Math.max(0, Math.min(100, typeof m.progress === "number" ? m.progress : 0));
+    const pct = movePercent(m);
     const bytes =
       typeof m.bytesTotal === "number" && m.bytesTotal > 0
         ? `${formatMoveBytes(m.bytesDone ?? 0)} / ${formatMoveBytes(m.bytesTotal)}`
@@ -358,7 +365,7 @@ export function MoveNotices() {
   );
 
   const showList = expanded;
-  const summaryLabel = finishedMovesLabel(finished.length);
+  const summaryLabel = resultCountsLabel(finished);
 
   const finishedList = (
     <div className="space-y-2">
@@ -372,7 +379,7 @@ export function MoveNotices() {
           <button
             type="button"
             data-oc-move-dismiss-all
-            aria-label="Close finished move results"
+            aria-label="Close move results"
             onClick={() => closeMoves(finished.map((m) => m.moveID))}
             className="cursor-pointer rounded-md px-2 py-1 text-sm text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]"
           >
@@ -385,7 +392,7 @@ export function MoveNotices() {
 
   if (phone) {
     const lineText = firstActive
-      ? `${infoFor(firstActive).title} · ${Math.round(Math.max(0, Math.min(100, firstActive.progress ?? 0)))} %`
+      ? `${infoFor(firstActive).title} · ${Math.round(movePercent(firstActive))} %`
       : summaryLabel;
     return (
       <div data-oc-move-notices role="region" aria-label="Moves" className="shrink-0 px-3 pb-1.5 pt-1">
@@ -425,7 +432,7 @@ export function MoveNotices() {
             <SheetHeader className="p-0 pr-8">
               <SheetTitle className="text-sm">Moves</SheetTitle>
               <SheetDescription className="text-sm text-[var(--text-base)]">
-                Move progress and finished moves
+                Move progress and results
               </SheetDescription>
             </SheetHeader>
             {finishedList}
@@ -485,8 +492,8 @@ export function MoveNotices() {
                   <button
                     type="button"
                     data-oc-move-dismiss-all
-                    aria-label="Close finished move results"
-                    title="Close finished moves"
+                    aria-label="Close move results"
+                    title="Close results"
                     onClick={() => closeMoves(finished.map((m) => m.moveID))}
                     className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]"
                   >
@@ -504,8 +511,8 @@ export function MoveNotices() {
                     <button
                       type="button"
                       data-oc-move-dismiss-all
-                      aria-label="Close finished move results"
-                      title="Close finished moves"
+                      aria-label="Close move results"
+                      title="Close results"
                       onClick={() => closeMoves(finished.map((m) => m.moveID))}
                       className="flex size-8 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]"
                     >
