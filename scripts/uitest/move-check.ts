@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -33,6 +34,7 @@ import {
   MOVE_PROTOCOL_VERSION,
   createMoves,
   moveDiskRequirements,
+  withRepoLock,
   type MoveAuthedOpts,
   type MovesManager,
 } from "../../server/machines/move";
@@ -3218,7 +3220,22 @@ async function run(): Promise<void> {
       eng: FakeMoveEngine;
       manager: MovesManager;
       movesPath: string;
+      port: number;
     }
+    const makeDirectManager = (home: string, eng: FakeMoveEngine, port: number): MovesManager =>
+      createMoves({
+        sandbox: true,
+        port,
+        self: () => ({ id: "mB", name: "B", home }),
+        machineList: () => ({
+          self: { id: "mB", name: "B", version: "1", platform: "linux", home },
+          machines: [{ id: "mA", name: "A" }],
+        }),
+        machineEncrypted: () => true,
+        localRequest: (path, init) => fetch(eng.url + path, init),
+        peerFetch: async () => new Response("{}"),
+        emitEvent: () => undefined,
+      });
     const directRaw = async (
       manager: MovesManager,
       path: string,
@@ -3286,7 +3303,12 @@ async function run(): Promise<void> {
       const body = res ? ((await res.json().catch(() => ({}))) as Record<string, unknown>) : {};
       return { status: res?.status ?? 0, body };
     };
-    const directUploadSession = async (ctx: DirectCtx, moveID: string, sessionID: string): Promise<void> => {
+    const directUploadSession = async (
+      ctx: DirectCtx,
+      moveID: string,
+      sessionID: string,
+      messages: Array<Record<string, unknown>> = directBaseMsgs,
+    ): Promise<void> => {
       const sessionsJson = {
         version: 2,
         sessions: [
@@ -3297,7 +3319,7 @@ async function run(): Promise<void> {
         ],
       };
       const a = await directUpload(ctx, moveID, "sessions.json", JSON.stringify(sessionsJson));
-      const b = await directUpload(ctx, moveID, "sess-0.messages.json", JSON.stringify(directBaseMsgs));
+      const b = await directUpload(ctx, moveID, "sess-0.messages.json", JSON.stringify(messages));
       if (a.status !== 200 || b.status !== 200) {
         throw new Error(`direct upload session failed: ${a.status}/${b.status}`);
       }
@@ -3319,7 +3341,11 @@ async function run(): Promise<void> {
         incoming: Record<string, unknown>;
       };
     let directPort = 49_100;
-    const withDirect = async (name: string, fn: (ctx: DirectCtx) => Promise<void>): Promise<void> => {
+    const withDirect = async (
+      name: string,
+      fn: (ctx: DirectCtx) => Promise<void>,
+      prepare?: (paths: { stateRoot: string; movesPath: string; marksPath: string }) => void,
+    ): Promise<void> => {
       const base = mkdtempSync(join(SCRATCH, `direct-${name}-`));
       const home = join(base, "home");
       mkdirSync(join(home, "work"), { recursive: true });
@@ -3329,24 +3355,14 @@ async function run(): Promise<void> {
       const stateRoot = join(base, "state", "opencode-webui");
       mkdirSync(stateRoot, { recursive: true });
       const movesPath = join(stateRoot, `moves.sandbox-${port}.json`);
+      const marksPath = join(stateRoot, `moved.sandbox-${port}.json`);
       writeFileSync(movesPath, JSON.stringify({ version: 1, moves: [], incoming: {}, departures: {} }));
-      writeFileSync(join(stateRoot, `moved.sandbox-${port}.json`), JSON.stringify({ version: 1, marks: {} }));
+      writeFileSync(marksPath, JSON.stringify({ version: 1, marks: {} }));
+      prepare?.({ stateRoot, movesPath, marksPath });
       const eng = new FakeMoveEngine(`direct-${name}`);
-      const manager = createMoves({
-        sandbox: true,
-        port,
-        self: () => ({ id: "mB", name: "B", home }),
-        machineList: () => ({
-          self: { id: "mB", name: "B", version: "1", platform: "linux", home },
-          machines: [{ id: "mA", name: "A" }],
-        }),
-        machineEncrypted: () => true,
-        localRequest: (path, init) => fetch(eng.url + path, init),
-        peerFetch: async () => new Response("{}"),
-        emitEvent: () => undefined,
-      });
+      const manager = makeDirectManager(home, eng, port);
       try {
-        await fn({ base, home, eng, manager, movesPath });
+        await fn({ base, home, eng, manager, movesPath, port });
       } finally {
         eng.stop();
         try {
@@ -3359,6 +3375,58 @@ async function run(): Promise<void> {
       }
     };
 
+    const directApply = (ctx: DirectCtx, moveID: string, extra: Record<string, unknown> = {}) =>
+      directRaw(
+        ctx.manager,
+        "/api/webui/move/dest/apply-files",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ moveID, nonGit: false, ...extra }),
+        },
+        { peer: { id: "mA", encrypted: true } },
+      );
+    const directMark = (ctx: DirectCtx, moveID: string, sessionID: string) =>
+      directRaw(
+        ctx.manager,
+        "/api/webui/move/dest/mark",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            moveID,
+            sessionID,
+            fromId: "mA",
+            fromName: "mA",
+            at: Date.now(),
+            by: "user",
+            report: { transferred: [], notTransferred: [], notTransferredCount: 0 },
+          }),
+        },
+        { peer: { id: "mA", encrypted: true } },
+      );
+    const directFinish = (ctx: DirectCtx, moveID: string) =>
+      directRaw(
+        ctx.manager,
+        "/api/webui/move/dest/finish",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ moveID }),
+        },
+        { peer: { id: "mA", encrypted: true } },
+      );
+    const directCleanup = (ctx: DirectCtx, moveID: string) =>
+      directRaw(
+        ctx.manager,
+        "/api/webui/move/dest/cleanup",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ moveID, error: "old cleanup" }),
+        },
+        { peer: { id: "mA", encrypted: true } },
+      );
     // R17 retireImported: a new plan must leave an already imported chat alone.
     await withDirect("retire-imported", async (ctx) => {
       const sid = "ses_r17_retire_imported";
@@ -3480,6 +3548,7 @@ async function run(): Promise<void> {
           return false;
         }
       }, 5000, 5);
+      const planDuring = await directPlan(ctx, "mov_R17CLOCKNEW1", sid);
       const realNow = Date.now;
       let getStatus = 0;
       Date.now = () => realNow() + 3 * 24 * 60 * 60 * 1000;
@@ -3505,6 +3574,8 @@ async function run(): Promise<void> {
         "R17 clockJump: a forward clock jump and GET /moves never retire a live upload",
         p1.status === 200 &&
           partSeen &&
+          planDuring.status === 409 &&
+          /still sending files/i.test(String(planDuring.body.error ?? "")) &&
           getStatus === 200 &&
           mid.incoming[moveID] !== undefined &&
           midRec?.step !== "failed" &&
@@ -3512,9 +3583,374 @@ async function run(): Promise<void> {
           upload.status === 200 &&
           existsSync(finalFile) &&
           statSync(finalFile).size > 0,
-        `p1=${p1.status} part=${partSeen} get=${getStatus} incoming=${mid.incoming[moveID] !== undefined} rec=${String(midRec?.step ?? "")}/${String(midRec?.error ?? "")} stage=${stageStill} upload=${upload.status}/${String(upload.body.error ?? "")}`,
+        `p1=${p1.status} part=${partSeen} planDuring=${planDuring.status}/${String(planDuring.body.error ?? "")} get=${getStatus} incoming=${mid.incoming[moveID] !== undefined} rec=${String(midRec?.step ?? "")}/${String(midRec?.error ?? "")} stage=${stageStill} upload=${upload.status}/${String(upload.body.error ?? "")}`,
       );
     });
+
+    // R18 live apply marker: new plan is refused while old apply is waiting before any journal write.
+    await withDirect(
+      "r18-live-apply",
+      async (ctx) => {
+        const sid = "ses_r18_live_apply";
+        const oldID = "mov_R18APPLYOLD1";
+        const newID = "mov_R18APPLYNEW1";
+        const repo = join(ctx.base, "r18-live-apply");
+        let acquired = false;
+        let releaseLock!: () => void;
+        const lockGate = new Promise<void>((res) => {
+          releaseLock = res;
+        });
+        const holdDone = withRepoLock(repo, undefined, async () => {
+          acquired = true;
+          await lockGate;
+        });
+        const acquiredOk = await pollUntil(() => acquired, 5000, 5);
+        const applyP = directApply(ctx, oldID);
+        const started = await pollUntil(() => {
+          const st = readDirectMoves(ctx);
+          const rec = st.moves.find((m) => m.moveID === oldID) as Record<string, unknown> | undefined;
+          return rec?.step === "files" && rec?.progress === 30;
+        }, 5000, 5);
+        const duringPlan = await directPlan(ctx, newID, sid);
+        const mid = readDirectMoves(ctx);
+        const oldMid = mid.incoming[oldID] as { supersededBy?: string } | undefined;
+        releaseLock();
+        await holdDone;
+        const applyRes = await applyP;
+        const after = readDirectMoves(ctx);
+        const oldRecAfter = after.moves.find((m) => m.moveID === oldID) as Record<string, unknown> | undefined;
+        const endPlan = await directPlan(ctx, newID, sid);
+        const final = readDirectMoves(ctx);
+        check(
+          "R18 live apply: new plan refused during apply before first journal write; after it fails the new plan succeeds",
+          acquiredOk &&
+            started &&
+            duringPlan.status === 409 &&
+            /still applying files/.test(String(duringPlan.body.error ?? "")) &&
+            oldMid !== undefined &&
+            !oldMid.supersededBy &&
+            mid.incoming[newID] === undefined &&
+            applyRes.status === 400 &&
+            after.incoming[oldID] === undefined &&
+            oldRecAfter?.step === "failed" &&
+            endPlan.status === 200 &&
+            final.incoming[newID] !== undefined,
+          `acquired=${acquiredOk} started=${started} during=${duringPlan.status}/${String(duringPlan.body.error ?? "")} oldMid=${oldMid !== undefined} sup=${String(oldMid?.supersededBy ?? "")} apply=${applyRes.status}/${String(applyRes.body.error ?? "")} oldAfter=${after.incoming[oldID] !== undefined} end=${endPlan.status}/${String(endPlan.body.error ?? "")}`,
+        );
+      },
+      ({ stateRoot, movesPath }) => {
+        const oldID = "mov_R18APPLYOLD1";
+        const repoRoot = join(stateRoot, "..", "..", "r18-live-apply");
+        initRepo(repoRoot);
+        writeFileSync(join(repoRoot, "f.txt"), "x\n");
+        commitAll(repoRoot, "base");
+        const incoming = {
+          moveID: oldID,
+          sessionID: "ses_r18_live_apply",
+          fromId: "mA",
+          fromName: "mA",
+          fromHome: "/src",
+          sourceSessionDir: "/src",
+          sourceHome: "/src",
+          sessionRelHome: null,
+          targetSessionDir: repoRoot,
+          noFiles: false,
+          by: "user",
+          continue: false,
+          createdAt: Date.now(),
+          plan: { fileKind: "git", gitMode: "reuse", repoRoot, targetSessionDir: repoRoot, sessionRelInRepo: "" },
+          knownShas: [],
+          journal: { stagedFiles: [], createdPaths: [] },
+          ownerPid: 4000000,
+          ownerStart: "1",
+        };
+        const rec = {
+          moveID: oldID,
+          sessionID: "ses_r18_live_apply",
+          from: "mA",
+          to: "mB",
+          fromName: "mA",
+          toName: "B",
+          by: "user",
+          continue: false,
+          step: "preflight",
+          progress: 10,
+          role: "destination",
+          startedAt: Date.now(),
+          updatedAt: Date.now(),
+          ownerPid: 4000000,
+          ownerStart: "1",
+        };
+        writeFileSync(movesPath, JSON.stringify({ version: 1, moves: [rec], incoming: { [oldID]: incoming }, departures: {} }));
+      },
+    );
+
+    // R18 half-done reuse success: rollback runs before superseding and clears reuse.
+    await withDirect(
+      "r18-reuse-success",
+      async (ctx) => {
+        const sid = "ses_r18_reuse_ok";
+        const oldID = "mov_R18REUSEOKOLD";
+        const newID = "mov_R18REUSEOKNEW";
+        const repo = join(ctx.base, "r18-reuse-ok");
+        const p = await directPlan(ctx, newID, sid);
+        const st = readDirectMoves(ctx);
+        const oldInc = st.incoming[oldID] as { supersededBy?: string; journal?: { reuse?: unknown } } | undefined;
+        const oldRec = st.moves.find((m) => m.moveID === oldID) as Record<string, unknown> | undefined;
+        const head = repo ? runGit(repo, ["symbolic-ref", "--short", "HEAD"], true) : "";
+        check(
+          "R18 half-done reuse success: rollback completes before supersede and new plan is accepted",
+          p.status === 200 &&
+            oldInc?.supersededBy === newID &&
+            oldInc?.journal?.reuse === undefined &&
+            st.incoming[newID] !== undefined &&
+            repo !== "" &&
+            head === "main" &&
+            existsSync(join(repo, ".git", "index")) &&
+            String(oldRec?.error ?? "").includes("checkout restored from backup before the newer move"),
+          `plan=${p.status}/${String(p.body.error ?? "")} sup=${String(oldInc?.supersededBy ?? "")} reuse=${String(oldInc?.journal?.reuse !== undefined)} newIn=${st.incoming[newID] !== undefined} head=${head} idx=${repo ? existsSync(join(repo, ".git", "index")) : false} rec=${String(oldRec?.error ?? "")}`,
+        );
+      },
+      ({ stateRoot, movesPath }) => {
+        const oldID = "mov_R18REUSEOKOLD";
+        const repoRoot = join(stateRoot, "..", "..", "r18-reuse-ok");
+        initRepo(repoRoot);
+        writeFileSync(join(repoRoot, "f.txt"), "kept\n");
+        const head = commitAll(repoRoot, "base");
+        const backupDir = join(stateRoot, "reuse-backup-ok");
+        mkdirSync(backupDir, { recursive: true });
+        const indexPath = join(repoRoot, ".git", "index");
+        copyFileSync(indexPath, join(backupDir, "index"));
+        const manifest = {
+          version: 1,
+          moveID: oldID,
+          sessionID: "ses_r18_reuse_ok",
+          repoRoot,
+          createdAt: Date.now(),
+          depHead: head,
+          depBranch: "main",
+          indexPath,
+          indexExisted: true,
+          indexBackup: "index",
+          entries: [],
+          createdPaths: [],
+          createdDirs: [],
+          end: { kind: "end", count: 0 },
+        };
+        writeFileSync(join(backupDir, "backup.json"), JSON.stringify(manifest));
+        const incoming = {
+          moveID: oldID,
+          sessionID: "ses_r18_reuse_ok",
+          fromId: "mA",
+          fromName: "mA",
+          fromHome: "/src",
+          sourceSessionDir: "/src",
+          sourceHome: "/src",
+          sessionRelHome: null,
+          targetSessionDir: repoRoot,
+          noFiles: false,
+          by: "user",
+          continue: false,
+          createdAt: Date.now(),
+          plan: { fileKind: "git", gitMode: "reuse", repoRoot, targetSessionDir: repoRoot, sessionRelInRepo: "" },
+          knownShas: [],
+          journal: {
+            stagedFiles: [],
+            createdPaths: [],
+            reuse: { repoRoot, backupDir, depHead: head, depBranch: "main" },
+          },
+          ownerPid: process.pid,
+        };
+        const rec = {
+          moveID: oldID,
+          sessionID: "ses_r18_reuse_ok",
+          from: "mA",
+          to: "mB",
+          fromName: "mA",
+          toName: "B",
+          by: "user",
+          continue: false,
+          step: "files",
+          progress: 50,
+          role: "destination",
+          startedAt: Date.now(),
+          updatedAt: Date.now(),
+          ownerPid: process.pid,
+        };
+        writeFileSync(movesPath, JSON.stringify({ version: 1, moves: [rec], incoming: { [oldID]: incoming }, departures: {} }));
+      },
+    );
+
+    // R18 half-done reuse: refuse new plan naming backup folder when rollback fails.
+    await withDirect(
+      "r18-reuse-refuse",
+      async (ctx) => {
+        const sid = "ses_r18_reuse_half";
+        const oldID = "mov_R18REUSEOLD1";
+        const newID = "mov_R18REUSENEW1";
+        const p = await directPlan(ctx, newID, sid);
+        const st = readDirectMoves(ctx);
+        const oldInc = st.incoming[oldID] as { supersededBy?: string } | undefined;
+        check(
+          "R18 half-done reuse: new plan refused with clear sentence naming the backup folder",
+          p.status === 409 &&
+            /half-done in-place checkout/.test(String(p.body.error ?? "")) &&
+            String(p.body.error ?? "").includes(join(ctx.base, "missing-backup")) &&
+            oldInc !== undefined &&
+            !oldInc.supersededBy &&
+            st.incoming[newID] === undefined,
+          `plan=${p.status}/${String(p.body.error ?? "")} oldIncoming=${oldInc !== undefined} superseded=${String(oldInc?.supersededBy ?? "")}`,
+        );
+      },
+      ({ stateRoot, movesPath }) => {
+        const oldID = "mov_R18REUSEOLD1";
+        const backupDir = join(stateRoot, "..", "..", "missing-backup");
+        // realpath-like join base/missing-backup matches ctx.base/missing-backup
+        const repoRoot = join(stateRoot, "..", "..", "reuse-half");
+        const incoming = {
+          moveID: oldID,
+          sessionID: "ses_r18_reuse_half",
+          fromId: "mA",
+          fromName: "mA",
+          fromHome: "/src",
+          sourceSessionDir: "/src",
+          sourceHome: "/src",
+          sessionRelHome: null,
+          targetSessionDir: repoRoot,
+          noFiles: false,
+          by: "user",
+          continue: false,
+          createdAt: Date.now(),
+          plan: { fileKind: "git", gitMode: "reuse", repoRoot, targetSessionDir: repoRoot, sessionRelInRepo: "" },
+          knownShas: [],
+          journal: {
+            stagedFiles: [],
+            createdPaths: [],
+            reuse: { repoRoot, backupDir, depHead: "a".repeat(40), depBranch: "main" },
+          },
+          ownerPid: 4000000,
+          ownerStart: "1",
+        };
+        const rec = {
+          moveID: oldID,
+          sessionID: "ses_r18_reuse_half",
+          from: "mA",
+          to: "mB",
+          fromName: "mA",
+          toName: "B",
+          by: "user",
+          continue: false,
+          step: "files",
+          progress: 50,
+          role: "destination",
+          startedAt: Date.now(),
+          updatedAt: Date.now(),
+          ownerPid: 4000000,
+          ownerStart: "1",
+        };
+        writeFileSync(movesPath, JSON.stringify({ version: 1, moves: [rec], incoming: { [oldID]: incoming }, departures: {} }));
+      },
+    );
+
+    // R18 phases: superseded old records + boot/direct cleanup preserve the new chat.
+    {
+      const cases: Array<{ phase: "uploaded" | "applied" | "imported" | "importedMarked"; action: "boot" | "cleanup"; idx: number }> = [
+        { phase: "uploaded", action: "boot", idx: 1 },
+        { phase: "applied", action: "cleanup", idx: 2 },
+        { phase: "applied", action: "boot", idx: 3 },
+        { phase: "imported", action: "boot", idx: 4 },
+        { phase: "importedMarked", action: "cleanup", idx: 5 },
+        { phase: "importedMarked", action: "boot", idx: 6 },
+      ];
+      for (const tc of cases) {
+        await withDirect(`r18-phase-${tc.phase}-${tc.action}-${tc.idx}`, async (ctx) => {
+          const sid = `ses_r18_phase_${tc.idx}`;
+          const oldID = `mov_R18OLDPH${tc.idx}X`;
+          const newID = `mov_R18NEWPH${tc.idx}X`;
+          const p1 = await directPlan(ctx, oldID, sid);
+          await directUploadSession(ctx, oldID, sid);
+          if (tc.phase === "applied") {
+            const ap = await directApply(ctx, oldID);
+            if (ap.status !== 200) throw new Error(`old apply failed ${ap.status}/${String(ap.body.error ?? "")}`);
+          } else if (tc.phase === "imported" || tc.phase === "importedMarked") {
+            const imp = await directImport(ctx, oldID);
+            if (imp.status !== 200) throw new Error(`old import failed ${imp.status}/${String(imp.body.error ?? "")}`);
+            if (tc.phase === "importedMarked") await directMark(ctx, oldID, sid);
+            ctx.eng.appendMessage(sid, { id: `msg_after_old_${tc.idx}`, type: "user", text: "AFTER OLD IMPORT", time: { created: 7 } });
+          }
+          const p2 = await directPlan(ctx, newID, sid);
+          const afterPlan = readDirectMoves(ctx);
+          const oldIncAfterPlan = afterPlan.incoming[oldID] as { supersededBy?: string } | undefined;
+          const newMessages = [...directBaseMsgs, { id: "msg_new_source", type: "user", text: "NEW SOURCE", time: { created: 3 } }];
+          await directUploadSession(ctx, newID, sid, newMessages);
+          const imp2 = await directImport(ctx, newID);
+          const fin2 = imp2.status === 200 ? await (async () => {
+            await directMark(ctx, newID, sid);
+            return await directFinish(ctx, newID);
+          })() : { status: 0, body: {} };
+          ctx.eng.appendMessage(sid, { id: `msg_later_${tc.idx}`, type: "user", text: "LATER MESSAGE", time: { created: 9 } });
+          let cleanupRes: { status: number; body: Record<string, unknown> } | null = null;
+          if (tc.action === "cleanup") {
+            cleanupRes = await directCleanup(ctx, oldID);
+          } else {
+            const st = readDirectMoves(ctx);
+            const oldIncRaw = st.incoming[oldID] as Record<string, unknown> | undefined;
+            if (oldIncRaw) {
+              oldIncRaw.ownerPid = 4_000_000;
+              oldIncRaw.ownerStart = "1";
+            }
+            const oldRecRaw = st.moves.find((m) => m.moveID === oldID);
+            if (oldRecRaw) {
+              oldRecRaw.ownerPid = 4_000_000;
+              oldRecRaw.ownerStart = "1";
+            }
+            writeFileSync(ctx.movesPath, JSON.stringify(st));
+            const mgr2 = makeDirectManager(ctx.home, ctx.eng, ctx.port);
+            void mgr2;
+          }
+          const final = readDirectMoves(ctx);
+          const oldRecFinal = final.moves.find((m) => m.moveID === oldID) as Record<string, unknown> | undefined;
+          const chat = ctx.eng.cloneMessages(sid);
+          const allTexts = [...ctx.eng.sessions.values()].flatMap((sess) => sess.messages.map((m) => String(m.text ?? "")));
+          const keptNew = chat.some((m) => m.text === "NEW SOURCE") && chat.some((m) => m.text === "LATER MESSAGE");
+          const keptOld = tc.phase === "imported" || tc.phase === "importedMarked" ? allTexts.includes("AFTER OLD IMPORT") : true;
+          const oldGone = final.incoming[oldID] === undefined;
+          if (tc.phase === "uploaded") {
+            check(
+              `R18 phases (${tc.phase}/${tc.action}): old uploaded record retired; new chat and later message stay`,
+              p1.status === 200 &&
+                p2.status === 200 &&
+                oldIncAfterPlan === undefined &&
+                imp2.status === 200 &&
+                fin2.status === 200 &&
+                oldGone &&
+                String(oldRecFinal?.error ?? "").includes("superseded") &&
+                keptNew &&
+                ctx.eng.hasSession(sid) &&
+                (cleanupRes === null || cleanupRes.body.removed === false),
+              `p2=${p2.status} oldSup=${String(oldIncAfterPlan?.supersededBy ?? "")} imp2=${imp2.status} fin2=${fin2.status} oldGone=${oldGone} oldErr=${String(oldRecFinal?.error ?? "")} keptNew=${keptNew} cleanup=${JSON.stringify(cleanupRes?.body ?? null)}`,
+            );
+          } else {
+            check(
+              `R18 phases (${tc.phase}/${tc.action}): old superseded record leaves new chat, later message and old copy`,
+              p1.status === 200 &&
+                p2.status === 200 &&
+                oldIncAfterPlan?.supersededBy === newID &&
+                imp2.status === 200 &&
+                fin2.status === 200 &&
+                oldGone &&
+                String(oldRecFinal?.error ?? "").includes("superseded by newer move") &&
+                String(oldRecFinal?.error ?? "").includes("left") &&
+                keptNew &&
+                keptOld &&
+                ctx.eng.hasSession(sid) &&
+                (cleanupRes === null || (cleanupRes.status === 200 && cleanupRes.body.removed === true)),
+              `p2=${p2.status}/${String(p2.body.error ?? "")} sup=${String(oldIncAfterPlan?.supersededBy ?? "")} imp2=${imp2.status}/${String(imp2.body.error ?? "")} fin2=${fin2.status} oldGone=${oldGone} oldErr=${String(oldRecFinal?.error ?? "")} keptNew=${keptNew} keptOld=${keptOld} cleanup=${JSON.stringify(cleanupRes?.body ?? null)}`,
+            );
+          }
+        });
+      }
+    }
 
     // R17 disk estimate: modified-history compressible file exceeds the old check.
     {

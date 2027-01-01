@@ -289,6 +289,8 @@ interface IncomingRecord {
   olderCopies?: OlderCopyInfo[];
   ownerPid?: number;
   ownerStart?: string;
+  /** Set when a newer plan for the same chat was accepted; removes destructive rights. */
+  supersededBy?: string;
 }
 
 export interface ReuseAppliedExpectation {
@@ -952,6 +954,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
   // stale by the clock.
   const liveTransfers = new Map<string, number>();
   const liveImports = new Set<string>();
+  const liveApplies = new Set<string>();
   function beginLiveTransfer(moveID: string): void {
     liveTransfers.set(moveID, (liveTransfers.get(moveID) ?? 0) + 1);
   }
@@ -3166,24 +3169,31 @@ export function createMoves(deps: MoveDeps): MovesManager {
     for (const [oldID, oldRaw] of Object.entries(incomingMap)) {
       const old = oldRaw as IncomingRecord;
       if (!old || old.sessionID !== sessionID) continue;
-      if (!liveImports.has(oldID)) continue;
-      return Response.json(
-        {
-          error: `an earlier move${old.fromName ? ` from ${old.fromName}` : ""} is still importing this chat on the destination; try again when that import has finished`,
-        },
-        { status: 409 },
-      );
+      if (liveImports.has(oldID)) {
+        return Response.json(
+          {
+            error: `an earlier move${old.fromName ? ` from ${old.fromName}` : ""} is still importing this chat on the destination; try again when that import has finished`,
+          },
+          { status: 409 },
+        );
+      }
+      if (liveApplies.has(oldID)) {
+        return Response.json(
+          {
+            error: `an earlier move${old.fromName ? ` from ${old.fromName}` : ""} is still applying files for this chat on the destination; try again when that finishes`,
+          },
+          { status: 409 },
+        );
+      }
+      if ((liveTransfers.get(oldID) ?? 0) > 0) {
+        return Response.json(
+          {
+            error: `an earlier move${old.fromName ? ` from ${old.fromName}` : ""} is still sending files for this chat to the destination; try again when that transfer has finished`,
+          },
+          { status: 409 },
+        );
+      }
     }
-    let retiredUpload = false;
-    for (const [oldID, oldRaw] of [...Object.entries(incomingMap)]) {
-      if (oldID === moveID) continue;
-      const old = oldRaw as IncomingRecord;
-      if (!old || old.sessionID !== sessionID || old.fromId !== fromId) continue;
-      if (!incomingCanRetire(oldID, old)) continue;
-      retireUploadRecord(oldID, old, "superseded by a newer move of this chat from the same machine", Date.now());
-      retiredUpload = true;
-    }
-    if (retiredUpload) saveMoves();
     const self = deps.self();
     const destHome = self.home;
     const list = deps.machineList();
@@ -3201,12 +3211,61 @@ export function createMoves(deps: MoveDeps): MovesManager {
       return Response.json({ error: sessionConflict.error }, { status: sessionConflict.status });
     }
 
-    // A new move of this chat proves an earlier unfinished one is dead: stop
-    // keeping git locked for it. Its files stay as they are.
-    for (const old of Object.values(incomingMap) as IncomingRecord[]) {
-      if (old.sessionID === sessionID && old.fromId === fromId) releaseIndexLock(old.journal.indexLock);
+    type OldPlan = { oldID: string; old: IncomingRecord; retire: boolean; supersede: boolean };
+    const oldPlans: OldPlan[] = [];
+    const restoredIds: string[] = [];
+    for (const [oldID, oldRaw] of [...Object.entries(incomingMap)]) {
+      if (oldID === moveID) continue;
+      const old = oldRaw as IncomingRecord;
+      if (!old || old.sessionID !== sessionID) continue;
+      if (old.fromId === fromId && incomingCanRetire(oldID, old)) {
+        oldPlans.push({ oldID, old, retire: true, supersede: false });
+        continue;
+      }
+      if (incomingCanRetire(oldID, old)) continue;
+      if (!isSupersededRecord(old) && old.journal.reuse) {
+        const backupDir = old.journal.reuse.backupDir;
+        const rollbackNote = rollbackReuse(old.journal, old);
+        if (rollbackNote !== null || old.journal.reuse) {
+          for (const id of restoredIds) {
+            appendRecordNote(findMoveRecord(id), "checkout restored from backup before the newer move");
+          }
+          if (restoredIds.length > 0) saveMoves();
+          return Response.json(
+            {
+              error: `an earlier move of this chat left a half-done in-place checkout that could not be restored now; its backup folder is ${backupDir}; restore or finish that checkout before trying again`,
+            },
+            { status: 409 },
+          );
+        }
+        restoredIds.push(oldID);
+      }
+      oldPlans.push({ oldID, old, retire: false, supersede: true });
     }
-
+    let oldRecordsChanged = false;
+    for (const plan of oldPlans) {
+      if (plan.retire) {
+        retireUploadRecord(plan.oldID, plan.old, "superseded by a newer move of this chat from the same machine", Date.now());
+        oldRecordsChanged = true;
+        continue;
+      }
+      if (!plan.supersede) continue;
+      plan.old.supersededBy = moveID;
+      if (restoredIds.includes(plan.oldID)) {
+        appendRecordNote(findMoveRecord(plan.oldID), "checkout restored from backup before the newer move");
+      }
+      appendRecordNote(
+        findMoveRecord(plan.oldID),
+        `superseded by newer move ${moveID}; remaining chats, marks, repositories, worktrees and checkouts are left untouched`,
+      );
+      oldRecordsChanged = true;
+    }
+    if (oldRecordsChanged) saveMoves();
+    // A superseded or older same-chat record may still release its own proven index lock.
+    for (const old of Object.values(incomingMap) as IncomingRecord[]) {
+      if (old.sessionID !== sessionID) continue;
+      if (old.supersededBy || old.fromId === fromId) releaseIndexLock(old.journal.indexLock);
+    }
     const noFiles = body.noFiles === true;
     const sessionDir = typeof body.sessionDir === "string" ? body.sessionDir : "";
     const sourceHome = typeof body.sourceHome === "string" ? body.sourceHome : "";
@@ -3693,7 +3752,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  function appendRecordNote(rec: MoveRecord | undefined, note: string): void {
+  function appendRecordNote(rec: MoveRecord | null | undefined, note: string): void {
     if (!rec) return;
     if (rec.error && rec.error.includes(note)) return;
     rec.error = rec.error ? `${rec.error}; ${note}` : note;
@@ -4535,7 +4594,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return manifest;
   }
 
-  function restoreReuseManifest(backupDir: string, manifest: ReuseBackupManifest, hooks: SyncTempHooks): void {
+  function restoreReuseManifest(backupDir: string, manifest: ReuseBackupManifest, hooks: SyncTempHooks): string[] {
+    const errors: string[] = [];
     const root = resolve(manifest.repoRoot);
     // Make every folder involved in the rollback owner-writable first.
     const preDirModes = new Map<string, number>();
@@ -4592,6 +4652,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       try {
         if (entry.kind === "file" && sha256FileSync(backupAbs) !== entry.sha256) {
           console.error(`[webui] reuse rollback backup hash mismatch for ${entry.path}`);
+          errors.push(`backup hash mismatch for ${entry.path}`);
           continue;
         }
         let st = null;
@@ -4637,6 +4698,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           `[webui] reuse rollback could not restore ${entry.path}:`,
           err instanceof Error ? err.message : String(err),
         );
+        errors.push(`could not restore ${entry.path}`);
       }
     }
     // Remove only created directories that are still empty, deepest first.
@@ -4664,6 +4726,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     } catch (err) {
       console.error("[webui] reuse rollback could not restore index:", err instanceof Error ? err.message : String(err));
+      errors.push("could not restore index");
     }
     // Restore refs and HEAD to the departure checkout state. When the manifest
     // records what was applied, move a ref only while it still equals that
@@ -4687,7 +4750,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
           const r = existed && oldHead
             ? gitSync(["update-ref", ref, oldHead, appliedHead], root)
             : gitSync(["update-ref", "-d", ref, appliedHead], root);
-          if (r.code !== 0) console.error("[webui] reuse rollback ref restore failed:", r.stderr.trim().slice(0, 200));
+          if (r.code !== 0) {
+            console.error("[webui] reuse rollback ref restore failed:", r.stderr.trim().slice(0, 200));
+            errors.push(`could not restore branch ${branch}`);
+          }
           return r.code === 0;
         }
         if (existed && oldHead) gitSync(["update-ref", ref, oldHead], root);
@@ -4697,13 +4763,19 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const restoreHeadSym = (): void => {
         if (!manifest.depBranch) return;
         const r = gitSync(["symbolic-ref", "HEAD", `refs/heads/${manifest.depBranch}`], root);
-        if (r.code !== 0) console.error("[webui] reuse rollback symbolic-ref failed:", r.stderr.trim().slice(0, 200));
+        if (r.code !== 0) {
+          console.error("[webui] reuse rollback symbolic-ref failed:", r.stderr.trim().slice(0, 200));
+          errors.push("could not restore HEAD branch");
+        }
       };
       const restoreHeadDetached = (expectedOld?: string): void => {
         const args = ["update-ref", "--no-deref", "HEAD", manifest.depHead];
         if (expectedOld) args.push(expectedOld);
         const r = gitSync(args, root);
-        if (r.code !== 0) console.error("[webui] reuse rollback detach HEAD failed:", r.stderr.trim().slice(0, 200));
+        if (r.code !== 0) {
+          console.error("[webui] reuse rollback detach HEAD failed:", r.stderr.trim().slice(0, 200));
+          errors.push("could not restore detached HEAD");
+        }
       };
       if (!appliedHead || appliedBranch === undefined) {
         // Legacy manifests without recorded ref targets: restore the old state.
@@ -4749,6 +4821,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     } catch (err) {
       console.error("[webui] reuse rollback could not restore refs:", err instanceof Error ? err.message : String(err));
+      errors.push("could not restore refs");
     }
     // Restore directory modes at the very end, deepest first.
     const preSorted = [...preDirModes.entries()].sort(
@@ -4772,6 +4845,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         /* absent */
       }
     }
+    return errors;
   }
 
   interface BootCreatedManifest {
@@ -4823,7 +4897,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return { root, entries };
   }
 
-  function removeManifestCreatedSync(manifestPath: string): void {
+  function removeManifestCreatedSync(manifestPath: string, incoming?: IncomingRecord): void {
+    if (incoming && isSupersededRecord(incoming)) return;
     const manifest = readCreatedManifestSync(manifestPath);
     if (!manifest) return;
     const root = manifest.root;
@@ -4860,8 +4935,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  function removeEmptyCreatedDirSync(abs: string, inode?: { dev: number; ino: number }): void {
+  function removeEmptyCreatedDirSync(abs: string, inode?: { dev: number; ino: number }, incoming?: IncomingRecord): void {
     if (!inode) return;
+    if (incoming && isSupersededRecord(incoming)) return;
     try {
       const st = lstatSync(abs);
       if (!st.isDirectory() || st.isSymbolicLink()) return;
@@ -5075,10 +5151,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
   }
 
   function cleanupCreatedRepoSync(
+    incoming: IncomingRecord,
     created: NonNullable<Journal["createdRepo"]>,
     manifestPath: string | undefined,
     stageDir: string | undefined,
   ): { removed: boolean; reason?: string } {
+    if (isSupersededRecord(incoming)) {
+      return { removed: false, reason: `superseded by newer move ${incoming.supersededBy}` };
+    }
     let st;
     try {
       st = lstatSync(created.path);
@@ -5143,6 +5223,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
       note: `worktree left at ${wtPath} (${reason})`,
     });
     if (!attempt || !attempt.sourceHead || !attempt.workCommit) return leave("missing recorded worktree state");
+    if (isSupersededRecord(incoming)) {
+      return wtPath
+        ? leave(`superseded by newer move ${incoming.supersededBy}`)
+        : { note: `worktree rollback skipped (superseded by newer move ${incoming.supersededBy})` };
+    }
     // Only refs this move created are removed, and only while they still
     // point at the source commit; an existing branch is never advanced or
     // rewritten by a worktree move.
@@ -5194,6 +5279,94 @@ export function createMoves(deps: MoveDeps): MovesManager {
   }
 
   const INCOMING_SILENT_RETENTION_MS = 24 * 60 * 60 * 1000;
+
+  function isSupersededRecord(incoming: IncomingRecord | null | undefined): boolean {
+    return !!incoming && typeof incoming.supersededBy === "string" && incoming.supersededBy.length > 0;
+  }
+
+  function supersededLeftSummary(incoming: IncomingRecord): { note: string; leftAt?: string } {
+    const j = incoming.journal;
+    const parts: string[] = [];
+    let leftAt: string | undefined;
+    const add = (text: string, path?: string): void => {
+      if (!parts.includes(text)) parts.push(text);
+      if (!leftAt && path) leftAt = path;
+    };
+    const imp = j.imported;
+    if (imp) {
+      const ids = [...new Set([...imp.createdIds, ...imp.replacedIds, ...imp.backups.map((b) => b.id), ...(imp.olderCopyIds ?? [])])];
+      add(`chat${ids.length === 1 ? "" : "s"} ${ids.join(", ") || "(unnamed)"}`);
+      if (imp.markSet) add("destination mark");
+    }
+    if (j.reuse) add(`checkout at ${j.reuse.repoRoot} (backup at ${j.reuse.backupDir})`, j.reuse.repoRoot);
+    if (incoming.backupPath && !j.reuse) add(`backup at ${incoming.backupPath}`, incoming.backupPath);
+    if (j.tempRef) add(`ref ${j.tempRef.ref} in ${j.tempRef.repoRoot}`);
+    if (j.worktreeAttempt || j.worktree) {
+      const p = j.worktreeAttempt?.path ?? j.worktree?.path ?? "";
+      add(`worktree at ${p}`, p);
+    }
+    if (j.createdRepo) add(`repository at ${j.createdRepo.path}`, j.createdRepo.path);
+    if (j.createdRootTemp) add(`temp folder at ${j.createdRootTemp.path}`, j.createdRootTemp.path);
+    if (j.createdRoot) add(`folder at ${j.createdRoot}`, j.createdRoot);
+    if (j.createdManifestPath) add(`created-paths manifest at ${j.createdManifestPath}`);
+    if (j.createdPathsFile) add(`created-paths list at ${j.createdPathsFile}`);
+    if (Array.isArray(j.createdPaths) && j.createdPaths.length > 0) add(`created path${j.createdPaths.length === 1 ? "" : "s"} ${j.createdPaths.join(", ")}`, j.createdPaths[0]);
+    if (j.createdDirInodes) {
+      const keys = Object.keys(j.createdDirInodes);
+      if (keys.length > 0) add(`created folder${keys.length === 1 ? "" : "s"} ${keys.join(", ")}`, keys[0]);
+    }
+    return { note: parts.join("; "), leftAt };
+  }
+
+  /** Remove only what a superseded record may still remove: staging, own temp files, own lock. */
+  function stripSupersededOwnArtifacts(incoming: IncomingRecord, boot: boolean): string[] {
+    const moveID = incoming.moveID;
+    const j = incoming.journal;
+    const notes: string[] = [];
+    const stageNote = removeOwnStagingDir(moveID, incoming);
+    if (stageNote) notes.push(stageNote);
+    for (const p of j.tempFiles ?? []) removeRecordedTemp(moveID, p);
+    j.tempFiles = [];
+    if (j.indexLock) {
+      const lockPath = j.indexLock.path;
+      if (boot) {
+        const n = releaseIndexLockForBoot(j.indexLock);
+        if (n) notes.push(n);
+      } else {
+        const state = indexLockOwnership(j.indexLock, false);
+        if (state === "ours") releaseIndexLock(j.indexLock);
+        else if (state !== "absent") notes.push(`git lock at ${lockPath} left untouched`);
+      }
+      j.indexLock = undefined;
+    }
+    delete incomingMap[moveID];
+    releaseImportGates(moveID);
+    return notes;
+  }
+
+  function finishSupersededCleanup(incoming: IncomingRecord, boot: boolean, extra?: string, updateRecord = true): void {
+    const summary = supersededLeftSummary(incoming);
+    const notes = stripSupersededOwnArtifacts(incoming, boot);
+    const rec = findMoveRecord(incoming.moveID);
+    if (!updateRecord) {
+      if (rec && summary.leftAt) rec.leftAt = summary.leftAt;
+      saveMoves();
+      return;
+    }
+    if (rec && rec.step !== "done") {
+      rec.step = "failed";
+      rec.reason = "interrupted";
+      const left = summary.note ? `left ${summary.note} untouched` : "left external resources untouched";
+      appendRecordNote(rec, `superseded by newer move ${incoming.supersededBy}; ${left}${extra ? `; ${extra}` : ""}${notes.length ? `; ${notes.join("; ")}` : ""}`);
+      if (summary.leftAt) rec.leftAt = summary.leftAt;
+      rec.updatedAt = Date.now();
+    } else if (rec) {
+      const left = summary.note ? `left ${summary.note} untouched` : "";
+      appendRecordNote(rec, `superseded by newer move ${incoming.supersededBy}${left ? `; ${left}` : ""}`);
+      if (summary.leftAt) rec.leftAt = summary.leftAt;
+    }
+    saveMoves();
+  }
 
   /** Strict upload/plan phase only: anything past it is never retired by this path. */
   function incomingCanRetire(moveID: string, incoming: IncomingRecord | null | undefined): boolean {
@@ -5365,6 +5538,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (activeMoves.has(moveID)) continue;
       if (!incomingOwnerProvablyDead(moveID, incoming)) continue;
       releaseImportGates(moveID);
+      if (isSupersededRecord(incoming)) {
+        finishSupersededCleanup(incoming, true, "interrupted by proxy restart");
+        touched = true;
+        continue;
+      }
       let changed = false;
       // Remove exactly the temp paths this move recorded before making them.
       if (Array.isArray(j.tempFiles) && j.tempFiles.length > 0) {
@@ -5414,7 +5592,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       // A move interrupted after files were applied (for example during
       // session import): roll back what we can and remove staging files.
       const hadReuse = !!j.reuse;
-      const leftNote = rollbackReuse(j);
+      const leftNote = rollbackReuse(j, incoming);
       const rollbackPending = !!j.reuse;
       for (const p of j.tempFiles ?? []) removeRecordedTemp(moveID, p);
       j.tempFiles = [];
@@ -5447,7 +5625,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (j.createdRoot) {
           if (j.createdManifestPath && existsSync(j.createdManifestPath)) {
             try {
-              removeManifestCreatedSync(j.createdManifestPath);
+              removeManifestCreatedSync(j.createdManifestPath, incoming);
             } catch {
               /* best effort */
             }
@@ -5476,14 +5654,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (incoming.plan.fileKind === "git") {
         if (j.createdManifestPath && existsSync(j.createdManifestPath) && !j.createdRepo && !leaveCheckout) {
           try {
-            removeManifestCreatedSync(j.createdManifestPath);
+            removeManifestCreatedSync(j.createdManifestPath, incoming);
           } catch {
             /* best effort */
           }
         }
         if (j.createdRepo) {
           try {
-            const res = cleanupCreatedRepoSync(j.createdRepo, j.createdManifestPath, j.stageDir);
+            const res = cleanupCreatedRepoSync(incoming, j.createdRepo, j.createdManifestPath, j.stageDir);
             if (!res.removed) {
               leftAtPath = j.createdRepo.path;
               leftoverNotes.push(`repository left at ${j.createdRepo.path} (${res.reason ?? "changed after the move"})`);
@@ -5495,7 +5673,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
         if (!leaveCheckout) {
           for (const p of j.createdPaths ?? []) {
-            removeEmptyCreatedDirSync(p, j.createdDirInodes?.[p]);
+            removeEmptyCreatedDirSync(p, j.createdDirInodes?.[p], incoming);
           }
         }
       }
@@ -5570,9 +5748,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
    * Put an in-place update back from its backup. Without our lock, git may have
    * been used in the checkout since: leave it and return a note saying so.
    */
-  function rollbackReuse(j: Journal): string | null {
+  function rollbackReuse(j: Journal, incoming: IncomingRecord): string | null {
     const r = j.reuse;
     if (!r) return null;
+    if (isSupersededRecord(incoming)) {
+      return `checkout at ${r.repoRoot} and backup at ${r.backupDir} left untouched (superseded by newer move ${incoming.supersededBy})`;
+    }
     if (j.indexLock && !lockAllowsRestore(j.indexLock)) {
       const state = indexLockOwnership(j.indexLock, true);
       j.reuse = undefined;
@@ -5584,7 +5765,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
     try {
       // Keep j.reuse in the journal while restoring: temp-hook saves during
       // the restore must not drop it, so a kill at any point can repeat it.
-      restoreReuseManifest(r.backupDir, readReuseManifest(r.backupDir), journalTempHooks(j));
+      const restoreErrors = restoreReuseManifest(r.backupDir, readReuseManifest(r.backupDir), journalTempHooks(j));
+      if (restoreErrors.length > 0) {
+        console.error("[webui] reuse rollback incomplete:", restoreErrors.join("; "));
+        return `checkout at ${r.repoRoot} could not be fully restored (${restoreErrors.join("; ")}); the earlier files are in ${r.backupDir}`;
+      }
     } catch (err) {
       console.error("[webui] reuse rollback failed:", err instanceof Error ? err.message : String(err));
       return `checkout at ${r.repoRoot} could not be fully restored; the earlier files are in ${r.backupDir}`;
@@ -6322,7 +6507,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       } catch (err) {
         if (err instanceof ReuseConflictError) {
           if (mutated && j.reuse) {
-            rollbackReuse(j);
+            rollbackReuse(j, incoming);
           } else {
             if (tempExtractDir) {
               try {
@@ -6483,6 +6668,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
   async function handleDestApplyFiles(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
     const body = preBody ?? (await readJsonBody(req));
+    const moveID = typeof body.moveID === "string" ? body.moveID : "";
+    const incoming = incomingMap[moveID];
+    if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
+    if (isSupersededRecord(incoming)) {
+      return Response.json(
+        { error: `this move was superseded by newer move ${incoming.supersededBy}; it can no longer apply files` },
+        { status: 409 },
+      );
+    }
+    liveApplies.add(moveID);
+    try {
+      return await handleDestApplyFilesRun(req, body);
+    } finally {
+      liveApplies.delete(moveID);
+    }
+  }
+
+  async function handleDestApplyFilesRun(req: Request, body: Record<string, unknown>): Promise<Response> {
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
@@ -6796,6 +6999,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
   async function rollbackImported(incoming: IncomingRecord): Promise<string | null> {
     const imp = incoming.journal.imported;
     if (!imp) return null;
+    if (isSupersededRecord(incoming)) {
+      const ids = [...new Set([...imp.createdIds, ...imp.replacedIds, ...imp.backups.map((b) => b.id), ...(imp.olderCopyIds ?? [])])];
+      appendRecordNote(
+        findMoveRecord(incoming.moveID),
+        `left destination chat${ids.length === 1 ? "" : "s"} ${ids.join(", ") || "(unnamed)"} untouched (superseded by newer move ${incoming.supersededBy})`,
+      );
+      saveMoves();
+      return null;
+    }
     const errors: string[] = [];
     const deleteIds = new Set<string>([
       ...imp.createdIds,
@@ -6858,7 +7070,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
   async function handleDestImport(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
     const body = preBody ?? (await readJsonBody(req));
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
-    if (!incomingMap[moveID]) return Response.json({ error: "unknown move" }, { status: 404 });
+    const incoming = incomingMap[moveID];
+    if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
+    if (isSupersededRecord(incoming)) {
+      return Response.json(
+        { error: `this move was superseded by newer move ${incoming.supersededBy}; it can no longer import sessions` },
+        { status: 409 },
+      );
+    }
     liveImports.add(moveID);
     try {
       return await handleDestImportRun(body);
@@ -7226,6 +7445,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
+    if (isSupersededRecord(incoming)) {
+      return Response.json(
+        { error: `this move was superseded by newer move ${incoming.supersededBy}; it can no longer mark the chat` },
+        { status: 409 },
+      );
+    }
     const sessionID = typeof body.sessionID === "string" ? body.sessionID : incoming.sessionID;
     const at = typeof body.at === "number" ? body.at : Date.now();
     const by = body.by === "agent" ? "agent" : "user";
@@ -7302,6 +7527,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
+    if (isSupersededRecord(incoming)) {
+      return Response.json(
+        { error: `this move was superseded by newer move ${incoming.supersededBy}; it can no longer continue the chat` },
+        { status: 409 },
+      );
+    }
     const sessionID = typeof body.sessionID === "string" ? body.sessionID : incoming.sessionID;
     const instruction = typeof body.instruction === "string" && body.instruction.trim() !== "" ? body.instruction : AGENT_DEFAULT_PROMPT;
     try {
@@ -7320,6 +7551,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
     releaseImportGates(moveID);
     const incoming = incomingMap[moveID];
     const rec = findMoveRecord(moveID);
+    if (incoming && isSupersededRecord(incoming)) {
+      finishSupersededCleanup(incoming, false, "finish ignored");
+      return Response.json({ ok: true, superseded: true });
+    }
     if (incoming) {
       if (incoming.journal.stageDir) {
         rmSync(incoming.journal.stageDir, { recursive: true, force: true });
@@ -7400,7 +7635,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  async function removeRecordedCreated(manifestPath: string): Promise<void> {
+  async function removeRecordedCreated(manifestPath: string, incoming?: IncomingRecord): Promise<void> {
+    if (incoming && isSupersededRecord(incoming)) return;
     let root = "";
     let sawMeta = false;
     let sawEnd = false;
@@ -7573,6 +7809,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
     lockHeld = false,
     reason?: MoveRecord["reason"],
   ): Promise<void> {
+    if (isSupersededRecord(incoming)) {
+      finishSupersededCleanup(incoming, false, error ? `cleanup: ${error}` : undefined, updateRecord);
+      return;
+    }
     if (incoming.plan.fileKind === "git" && !lockHeld) {
       const j0 = incoming.journal;
       const lockRepo =
@@ -7609,7 +7849,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (incoming.plan.fileKind === "non-git" && j.createdRoot) {
       if (existsSync(j.createdRoot)) makeTreeDirsWritable(j.createdRoot);
       if (j.createdManifestPath && existsSync(j.createdManifestPath)) {
-        await removeRecordedCreated(j.createdManifestPath).catch(() => undefined);
+        await removeRecordedCreated(j.createdManifestPath, incoming).catch(() => undefined);
       }
       try {
         // Only removes the directory when it is now empty (user files stay).
@@ -7620,7 +7860,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (existsSync(j.createdRoot)) leftAtPath = j.createdRoot;
     }
     if (incoming.plan.fileKind === "git") {
-      const leftNote = rollbackReuse(j);
+      const leftNote = rollbackReuse(j, incoming);
       if (leftNote) {
         leftAtPath = incoming.plan.repoRoot;
         error = error ? `${error}; ${leftNote}` : leftNote;
@@ -7694,7 +7934,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
       }
       if (j.createdManifestPath && existsSync(j.createdManifestPath)) {
-        await removeRecordedCreated(j.createdManifestPath).catch(() => undefined);
+        await removeRecordedCreated(j.createdManifestPath, incoming).catch(() => undefined);
       }
       if (j.createdPathsFile && existsSync(j.createdPathsFile)) {
         try {
