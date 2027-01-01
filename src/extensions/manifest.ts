@@ -48,6 +48,8 @@ export interface SettingField {
   options?: string[];
   /** string only */
   placeholder?: string;
+  /** secret: starts as "only this machine" when settings are shared. */
+  secret?: boolean;
 }
 
 /** References the extension depends on; core checks each and warns on a miss. */
@@ -108,6 +110,7 @@ function parseField(raw: unknown, problems: string[]): SettingField | undefined 
     if (typeof raw.step === "number") field.step = raw.step;
   }
   if (type === "string" && typeof raw.placeholder === "string") field.placeholder = raw.placeholder;
+  if (raw.secret === true) field.secret = true;
   if (type === "enum") {
     const options = stringArray(raw.options);
     if (!options || options.length === 0) {

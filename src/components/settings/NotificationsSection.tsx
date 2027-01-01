@@ -8,6 +8,7 @@ import {
   subscribeAttention,
   type AttentionConfig,
 } from "../../lib/attention";
+import { SharedItemControls } from "./SharedSettingsSection";
 
 /**
  * Settings › Notifications (R5). Binds the `attention` config in the prefs
@@ -71,6 +72,7 @@ export function NotificationsSection() {
                 ? "On — cues fire for finished turns, errors, permissions and questions."
                 : "Off — nothing fires until you enable this."}
             </p>
+            <SharedItemControls itemId="pref.attention.enabled" />
           </div>
           <Switch checked={cfg.enabled} title="Enable attention" onCheckedChange={(v) => void toggleEnabled(v)} />
         </div>
@@ -92,6 +94,7 @@ export function NotificationsSection() {
                     ? "Blocked by the browser — allow notifications in site settings."
                     : "Turns on once you grant the browser permission."}
             </p>
+            <SharedItemControls itemId="pref.attention.notifications" />
           </div>
           <Switch
             checked={cfg.notifications}
@@ -107,6 +110,7 @@ export function NotificationsSection() {
             <p className="mt-0.5 text-[11px] text-[var(--text-weaker)]">
               A short synthesized cue per event.
             </p>
+            <SharedItemControls itemId="pref.attention.sound" />
           </div>
           <Switch
             checked={cfg.sound}
@@ -121,6 +125,7 @@ export function NotificationsSection() {
             <p className="mt-0.5 text-[11px] text-[var(--text-weaker)]">
               {Math.round(cfg.volume * 100)}%
             </p>
+            <SharedItemControls itemId="pref.attention.volume" />
           </div>
           <input
             type="range"

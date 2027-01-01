@@ -8,7 +8,7 @@
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { start } from "../testkit/harness";
+import { putSharedSetting, start } from "../testkit/harness";
 
 const EVIDENCE = "/tmp/opencode/evidence/sidebar";
 mkdirSync(EVIDENCE, { recursive: true });
@@ -155,6 +155,17 @@ try {
   await h.ui.start();
   const appUrl = h.ui.appUrl;
   if (!appUrl) throw new Error("app URL unavailable");
+  // Theme is a shared setting now: set it through the item API, never via a
+  // localStorage mirror (the server snapshot wins on boot).
+  await putSharedSetting(h.proxy.url, "theme.id", "opencode");
+  await putSharedSetting(h.proxy.url, "theme.mode", "dark");
+  const setSharedTheme = (mode: "dark" | "light") => putSharedSetting(h.proxy.url, "theme.mode", mode);
+  const waitForTheme = (page: import("playwright-core").Page, mode: "dark" | "light") =>
+    page.waitForFunction(
+      (dark) => document.documentElement.classList.contains("dark") === dark,
+      mode === "dark",
+      { timeout: 20_000 },
+    );
   const { chromium } = await import("playwright-core");
   const browser = await chromium.launch({
     headless: true,
@@ -163,13 +174,11 @@ try {
   });
 
   const shots: string[] = [];
-  const newContext = async (width: number, height: number, mode: "dark" | "light") => {
+  const newContext = async (width: number, height: number) => {
     const context = await browser.newContext({ viewport: { width, height } });
     await context.addInitScript(
-      ([pinned, themeMode, readState]) => {
+      ([pinned, readState]) => {
         try {
-          localStorage.setItem("webui.theme.mode", themeMode as string);
-          localStorage.setItem("webui.theme", "opencode");
           localStorage.setItem(
             "webui.tabs",
             JSON.stringify({ open: [], closed: [], pins: [pinned as string], enabled: true }),
@@ -182,7 +191,7 @@ try {
           /* ignore */
         }
       },
-      [pinnedID, mode, opened] as const,
+      [pinnedID, opened] as const,
     );
     return context;
   };
@@ -202,7 +211,7 @@ try {
     const entry = { contexts: [] as import("playwright-core").BrowserContext[] } as unknown as SidebarPageSet;
     // Desktop base + states.
     {
-      const context = await newContext(1200, 800, mode);
+      const context = await newContext(1200, 800);
       entry.contexts.push(context);
       const page = await context.newPage();
       await page.goto(`${appUrl}/session/${active1}`);
@@ -211,7 +220,7 @@ try {
     }
     // Narrow (240px)
     {
-      const context = await newContext(1000, 800, mode);
+      const context = await newContext(1000, 800);
       entry.contexts.push(context);
       const page = await context.newPage();
       await page.goto(`${appUrl}/session/${active1}`);
@@ -231,7 +240,7 @@ try {
     }
     // Collapsed rail (56px)
     {
-      const context = await newContext(1000, 800, mode);
+      const context = await newContext(1000, 800);
       entry.contexts.push(context);
       const page = await context.newPage();
       await page.goto(`${appUrl}/session/${active1}`);
@@ -240,7 +249,7 @@ try {
     }
     // Phone drawer (390px) base + states.
     {
-      const context = await newContext(390, 800, mode);
+      const context = await newContext(390, 800);
       entry.contexts.push(context);
       const page = await context.newPage();
       await page.goto(`${appUrl}/`);
@@ -254,7 +263,7 @@ try {
     }
     // Desktop hover state.
     {
-      const context = await newContext(1200, 800, mode);
+      const context = await newContext(1200, 800);
       entry.contexts.push(context);
       const page = await context.newPage();
       await page.goto(`${appUrl}/session/${active1}`);
@@ -279,7 +288,8 @@ try {
   await h.client.prompt(waitingID, "Rotate the production credentials");
   await waitForPermission(waitingID);
 
-  const waitStates = async (page: import("playwright-core").Page) => {
+  const waitStates = async (page: import("playwright-core").Page, mode: "dark" | "light") => {
+    await waitForTheme(page, mode);
     await page.waitForSelector(
       `[data-oc-session-row][data-oc-session-id="${runningID}"] [data-oc-session-run-state="running"]`,
       { timeout: 25_000 },
@@ -304,11 +314,12 @@ try {
   };
 
   for (const mode of ["dark", "light"] as const) {
+    if (mode === "light") await setSharedTheme("light");
     const entry = pages[mode];
     // Desktop base + states (settled-open).
     {
       const page = entry.desktop;
-      await waitStates(page);
+      await waitStates(page, mode);
       await page.waitForTimeout(500);
       const path = join(EVIDENCE, `sidebar-desktop-${mode}.png`);
       await page.screenshot({ path });
@@ -324,7 +335,7 @@ try {
     // Narrow (240px)
     {
       const page = entry.narrow;
-      await waitStates(page);
+      await waitStates(page, mode);
       await page.waitForTimeout(300);
       const path = join(EVIDENCE, `sidebar-narrow-${mode}.png`);
       await page.screenshot({ path });
@@ -333,7 +344,7 @@ try {
     // Collapsed rail (56px)
     {
       const page = entry.collapsed;
-      await waitStates(page);
+      await waitStates(page, mode);
       await page.locator('[data-oc-sidebar] button[title="Collapse sidebar"]').click();
       await page.waitForSelector("[data-oc-collapsed-rail]", { timeout: 5_000 });
       await page.waitForTimeout(300);
@@ -344,7 +355,7 @@ try {
     // Phone drawer (390px) base + states (settled-open).
     {
       const page = entry.phone;
-      await waitStates(page);
+      await waitStates(page, mode);
       await page.waitForTimeout(400);
       const path = join(EVIDENCE, `sidebar-phone-${mode}.png`);
       await page.screenshot({ path });
@@ -360,7 +371,7 @@ try {
     // Desktop hover state: action buttons replace the time on the title line.
     {
       const page = entry.hover;
-      await waitStates(page);
+      await waitStates(page, mode);
       const row = page.locator(`[data-oc-session-row][data-oc-session-id="${refactorID}"]`);
       await row.hover();
       await page.waitForSelector(
@@ -379,12 +390,14 @@ try {
   // only after the sidebar captures so its test buttons don't appear there.
   await h.install(join(import.meta.dir, "fixtures/sidebar-header-ext"));
   for (const mode of ["dark", "light"] as const) {
+    await setSharedTheme(mode);
     // Extensions index + page
     {
-      const context = await newContext(1200, 800, mode);
+      const context = await newContext(1200, 800);
       const page = await context.newPage();
       await page.goto(appUrl);
       await page.waitForSelector("[data-oc-sidebar]", { timeout: 25_000 });
+      await waitForTheme(page, mode);
       await page.evaluate(() => {
         const b = Array.from(document.querySelectorAll("[data-oc-sidebar] button")).find(
           (x) => x.textContent?.trim() === "Settings",

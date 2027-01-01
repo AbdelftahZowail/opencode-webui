@@ -10,7 +10,7 @@
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { Reporter, expect, start, type TestkitHandle } from "../testkit/harness";
+import { Reporter, expect, putSharedSetting, start, type TestkitHandle } from "../testkit/harness";
 
 const EVIDENCE = "/tmp/opencode/evidence/sidebar";
 mkdirSync(EVIDENCE, { recursive: true });
@@ -986,7 +986,8 @@ try {
       await seedOrder(midID, "Order mid workspace session", dirs[1]!, now + 2, now + 20);
       await seedOrder(recentID, "Order recent workspace session", dirs[2]!, now + 3, now + 5_000_000);
 
-      await h!.ui.evaluate(`localStorage.setItem("webui.sidebarPrefs", JSON.stringify({ layout: "sessions", autoSettleDays: 7 }))`);
+      await putSharedSetting(h!.proxy.url, "sidebar.layout", "sessions");
+      await putSharedSetting(h!.proxy.url, "sidebar.autoSettleDays", 7);
       await h!.ui.goto("/");
       await h!.ui.waitFor(`document.querySelector('[data-oc-sidebar]')?.innerText.includes('Order recent workspace session')`, {
         timeoutMs: 20_000,
@@ -1014,14 +1015,14 @@ try {
       }).catch(() => undefined);
 
       // Workspaces layout: first session row belongs to the most recent session.
-      await h!.ui.evaluate(`localStorage.setItem("webui.sidebarPrefs", JSON.stringify({ layout: "workspaces", autoSettleDays: 7 }))`);
+      await putSharedSetting(h!.proxy.url, "sidebar.layout", "workspaces");
       await h!.ui.goto("/");
       await h!.ui.waitForSelector(`[data-oc-workspace]`, { timeoutMs: 20_000 });
       const firstWorkspaceRow = await h!.ui.evaluate<string>(
         `document.querySelector('[data-oc-sidebar] [data-oc-session-row]')?.getAttribute('data-oc-session-id') || ''`,
       );
       expect(firstWorkspaceRow, "Workspaces newest session first").toBe(recentID);
-      await h!.ui.evaluate(`localStorage.setItem("webui.sidebarPrefs", JSON.stringify({ layout: "sessions", autoSettleDays: 7 }))`);
+      await putSharedSetting(h!.proxy.url, "sidebar.layout", "sessions");
     });
 
     // --- review item 2: manifest settings/requires/capabilities reach pages --
@@ -1326,12 +1327,12 @@ try {
         const sessionListJson = (await sessionListRes.json()) as { data?: { id?: string }[] };
         const pinnedID = sessionListJson.data?.find((s) => typeof s.id === "string")?.id ?? "";
         if (!pinnedID) throw new Error("no session available to pin");
+        await putSharedSetting(h!.proxy.url, "theme.id", "opencode");
+        await putSharedSetting(h!.proxy.url, "theme.mode", "light");
         const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
         await context.addInitScript(
           ([pinID]) => {
             try {
-              localStorage.setItem("webui.theme.mode", "light");
-              localStorage.setItem("webui.theme", "opencode");
               localStorage.setItem(
                 "webui.tabs",
                 JSON.stringify({ open: [], closed: [], pins: [pinID], enabled: true }),
@@ -1346,6 +1347,11 @@ try {
         await page.goto(base);
         await page.waitForSelector("[data-oc-session-row]", { timeout: 20_000 });
         await page.waitForSelector("[data-oc-footer]", { timeout: 10_000 });
+        await page.waitForFunction(
+          () => getComputedStyle(document.body).backgroundColor === "rgb(255, 255, 255)",
+          undefined,
+          { timeout: 20_000 },
+        );
         const contrast = async () =>
           page.evaluate(() => {
             const parse = (value: string) => {
@@ -1444,6 +1450,7 @@ try {
           expect((extContrast[name] ?? 0) >= 4.5, `${name} contrast ${extContrast[name]} >= 4.5`).toBe(true);
         }
         await context.close();
+        await putSharedSetting(h!.proxy.url, "theme.mode", "dark");
       }
     });
 

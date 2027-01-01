@@ -14,7 +14,7 @@
 
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { Reporter, expect, sleep, start, waitFor, type TestkitHandle } from "../testkit/harness";
+import { Reporter, expect, putSharedSetting, sleep, start, waitFor, type TestkitHandle } from "../testkit/harness";
 import type { MockModelScript } from "../testkit/mockModel";
 
 const EVIDENCE = "/tmp/opencode/evidence/transcript/stream-stability";
@@ -126,14 +126,16 @@ try {
     // turns already completed makes the proxy replay those finished turns,
     // reviving transient live projections that are not persisted rows.
     await h.ui.goto("/");
-    await h.ui.evaluate(
-      `(() => { const raw = localStorage.getItem("webui.prefs"); const p = raw ? JSON.parse(raw) : {}; p.showReasoning = false; localStorage.setItem("webui.prefs", JSON.stringify(p)); return true; })()`,
-    );
+    await putSharedSetting(h!.proxy.url, "pref.showReasoning", false);
     const session = await h.client.createSession({});
     const sid = String((session as { id?: string }).id ?? "");
     if (!sid) throw new Error("created session has no id");
     await h.ui.goto(`/session/${encodeURIComponent(sid)}`);
     await h.ui.waitFor(`!!document.querySelector('[data-oc-composer-input]')`, { timeoutMs: 30_000 });
+    await h.ui.waitFor(
+      `(async () => (await import("/src/prefs.ts")).getPrefs().showReasoning === false)()`,
+      { timeoutMs: 10_000 },
+    );
     await waitFor(
       async () =>
         await h!.ui.evaluate<boolean>(

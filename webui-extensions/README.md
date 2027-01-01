@@ -308,10 +308,15 @@ export function activate(ctx) {
 }
 ```
 
-Schema subset per field: `{ key, type, title, description?, default? }` where
-`type` is `boolean | number (min/max/step) | string (placeholder) | enum
+Schema subset per field: `{ key, type, title, description?, default?, secret? }`
+where `type` is `boolean | number (min/max/step) | string (placeholder) | enum
 (options: string[])`. That covers the common toggle/threshold/format option
-with no bespoke settings component or storage.
+with no bespoke settings component or storage. `"secret": true` marks a field
+that starts as "Only this machine" when shared settings sync runs (alongside
+keys that look like secrets, paths, addresses or commands), so a paired
+machine cannot change it; the proxy reads the manifest too and refuses
+settings for an extension whose manifest it does not know. `ask-user`'s
+`webhookUrl` is marked this way.
 
 **`requires`** — declare the references you depend on
 (`api` version, `targets`, `slots`, `services`). Core checks them every
