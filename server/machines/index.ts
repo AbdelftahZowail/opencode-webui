@@ -11,7 +11,9 @@
 
 import type { Server, ServerWebSocket } from "bun";
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
+import { dirname, join } from "node:path";
 import {
   SANDBOX,
   clearAuthFailures,
@@ -23,6 +25,21 @@ import {
   recordAuthFailure,
 } from "../auth";
 import { INVITE_TTL_MS, PROTOCOL_VERSION, REVOCATION_TTL_MS } from "./constants";
+import {
+  cachedLoadEnvelope,
+  createLoadSampler,
+  formatMachineLine,
+  parseLoadPurpose,
+  rankMachines,
+  sanitizeLoadSnapshot,
+  sanitizeReservations,
+  RESERVATION_TTL_MS,
+  type LoadEnvelope,
+  type LoadPurpose,
+  type LoadReservation,
+  type MachineLoadSnapshot,
+  type RankCandidate,
+} from "./load";
 import { createMoves, type MovesManager } from "./move";
 import {
   Link,
@@ -48,6 +65,7 @@ import {
   filterLinkHeaders,
   filterResponseHeaders,
   hashInviteCode,
+  isLoopbackHost,
   linkProof,
   proofEquals,
   readBodyLimited,
@@ -298,6 +316,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   const revocationLoops = new Set<string>();
   const pendingUnpairAcks = new Map<Link, () => void>();
   const remoteSubs = new Map<string, { controller: AbortController; link: Link; target?: string }>();
+  const peerLoads = new Map<string, { load: MachineLoadSnapshot; receivedAt: number }>();
+  const localReservations = new Map<string, LoadReservation>();
+  const peerReservations = new Map<string, LoadReservation[]>();
+  const sessionParents = new Map<string, string | null>();
   const browserWs = new Map<object, BrowserWsBridge>();
   let server: BunServer | null = null;
   let disposed = false;
@@ -487,6 +509,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
+    sendLoadToLink(link);
+    sendReservationsToLink(link);
     return link;
   }
 
@@ -524,6 +548,20 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       return;
     }
     if (linksByPeer.get(link.peerId) !== link) return;
+    if (t === "load.request") {
+      sendLoadToLink(link);
+      return;
+    }
+    if (t === "load") {
+      const snapshot = sanitizeLoadSnapshot(msg.load);
+      if (!snapshot) return;
+      peerLoads.set(link.peerId, { load: snapshot, receivedAt: Date.now() });
+      return;
+    }
+    if (t === "reservations") {
+      peerReservations.set(link.peerId, sanitizeReservations(msg.list, Date.now()));
+      return;
+    }
     if (t === "peers") {
       if (!Array.isArray(msg.list)) return;
       const next = new Map<string, RelayedPeer>();
@@ -579,6 +617,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     if (changed) save();
     relayedVia.delete(peerId);
+    peerLoads.delete(peerId);
+    peerReservations.delete(peerId);
+    if (dropLocalReservationsForMachine(peerId)) broadcastReservations();
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
@@ -626,6 +667,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     save();
     relayedVia.delete(peerId);
+    peerLoads.delete(peerId);
+    peerReservations.delete(peerId);
+    if (dropLocalReservationsForMachine(peerId)) broadcastReservations();
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
@@ -1941,6 +1985,341 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     );
   }
 
+  async function readRunningChats(): Promise<{ chats: number; subagents: number } | null> {
+    if (!server) return null;
+    try {
+      const res = await localRequest("/api/session/active", { signal: AbortSignal.timeout(1800) });
+      if (!res.ok) return null;
+      const body = (await res.json()) as unknown;
+      const root = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+      const dataRaw = root.data;
+      const map =
+        dataRaw && typeof dataRaw === "object" && !Array.isArray(dataRaw)
+          ? (dataRaw as Record<string, unknown>)
+          : root;
+      const ids = Object.keys(map).filter((id) => /^ses/.test(id));
+      if (ids.length === 0) return { chats: 0, subagents: 0 };
+      for (const id of ids) {
+        if (sessionParents.has(id)) continue;
+        try {
+          const infoRes = await localRequest(`/api/session/${encodeURIComponent(id)}`, {
+            signal: AbortSignal.timeout(1800),
+          });
+          if (!infoRes.ok) return null;
+          const infoBody = (await infoRes.json()) as unknown;
+          const infoRoot =
+            infoBody && typeof infoBody === "object" && !Array.isArray(infoBody)
+              ? (infoBody as Record<string, unknown>)
+              : {};
+          const info =
+            infoRoot.data && typeof infoRoot.data === "object" && !Array.isArray(infoRoot.data)
+              ? (infoRoot.data as Record<string, unknown>)
+              : infoRoot;
+          sessionParents.set(id, typeof info.parentID === "string" && info.parentID.length > 0 ? info.parentID : null);
+        } catch {
+          return null;
+        }
+      }
+      let chats = 0;
+      let subagents = 0;
+      for (const id of ids) {
+        if (sessionParents.get(id)) subagents++;
+        else chats++;
+      }
+      if (sessionParents.size > 2000) {
+        const active = new Set(ids);
+        for (const id of [...sessionParents.keys()]) {
+          if (!active.has(id)) sessionParents.delete(id);
+        }
+      }
+      return { chats, subagents };
+    } catch {
+      return null;
+    }
+  }
+
+  const loadSampler = createLoadSampler({
+    home: deps.selfInfo.home,
+    activeChats: readRunningChats,
+    isPaired: () => Object.keys(state.peers).length > 0,
+    onSample: (snapshot) => {
+      for (const link of linksByPeer.values()) link.sendControl({ t: "load", load: snapshot });
+    },
+  });
+
+  function sendLoadToLink(link: Link): void {
+    void loadSampler
+      .getLocalLoad(true)
+      .then((snapshot) => {
+        if (linksByPeer.get(link.peerId) !== link) return;
+        link.sendControl({ t: "load", load: snapshot });
+      })
+      .catch(() => undefined);
+  }
+
+  function pruneReservations(now = Date.now()): void {
+    let localChanged = false;
+    for (const [id, r] of localReservations) {
+      if (r.expiresAt <= now) {
+        localReservations.delete(id);
+        localChanged = true;
+      }
+    }
+    for (const [peer, list] of peerReservations) {
+      const next = list.filter((r) => r.expiresAt > now);
+      if (next.length !== list.length) peerReservations.set(peer, next);
+    }
+    if (localChanged && !disposed) broadcastReservations();
+  }
+
+  function allActiveReservations(now = Date.now()): LoadReservation[] {
+    pruneReservations(now);
+    const map = new Map<string, LoadReservation>();
+    for (const r of localReservations.values()) if (r.expiresAt > now) map.set(r.id, r);
+    for (const list of peerReservations.values()) {
+      for (const r of list) if (r.expiresAt > now) map.set(r.id, r);
+    }
+    return [...map.values()];
+  }
+
+  function dropLocalReservationsForMachine(machineId: string): boolean {
+    let changed = false;
+    for (const [id, r] of localReservations) {
+      if (r.machine === machineId) {
+        localReservations.delete(id);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function broadcastReservations(): void {
+    if (disposed) return;
+    const list = allActiveReservations();
+    for (const link of linksByPeer.values()) link.sendControl({ t: "reservations", list });
+  }
+
+  function sendReservationsToLink(link: Link): void {
+    link.sendControl({ t: "reservations", list: allActiveReservations() });
+  }
+
+  function releaseLocalReservations(by: string): number {
+    let released = 0;
+    for (const [id, r] of localReservations) {
+      if (r.by === by) {
+        localReservations.delete(id);
+        released++;
+      }
+    }
+    if (released > 0) broadcastReservations();
+    return released;
+  }
+
+  function selfLoadReport(selfSnap: MachineLoadSnapshot, now: number): {
+    id: string;
+    name: string;
+    online: true;
+    self: true;
+    encrypted: true;
+    load: MachineLoadSnapshot;
+    ageMs: number;
+    stale: boolean;
+    unknown: boolean;
+    reservationCount: number;
+    line: string;
+  } {
+    const ageMs = Math.max(0, now - selfSnap.at);
+    const stale = ageMs > 30_000;
+    const base = {
+      id: state.self.id,
+      name: state.self.name,
+      online: true as const,
+      self: true as const,
+      encrypted: true as const,
+      load: selfSnap,
+      ageMs,
+      stale,
+      unknown: false,
+      reservationCount: 0,
+    };
+    return { ...base, line: formatMachineLine(base) };
+  }
+
+  async function loadReport(purpose: LoadPurpose | null): Promise<Record<string, unknown>> {
+    const now = Date.now();
+    loadSampler.touch();
+    for (const link of linksByPeer.values()) link.sendControl({ t: "load.request" });
+    const selfSnap = await loadSampler.getLocalLoad(true);
+    const list = listPayload();
+    const active = allActiveReservations(now);
+    const reserved = (machineId: string): number => active.filter((r) => r.machine === machineId).length;
+    const selfBase = selfLoadReport(selfSnap, now);
+    const selfLineInput = { ...selfBase, reservationCount: reserved(state.self.id) };
+    const self = {
+      ...selfInfo(),
+      ...selfLineInput,
+      line: formatMachineLine(selfLineInput),
+    };
+    const machines = list.machines.map((m) => {
+      const id = String(m.id);
+      const online = m.online === true;
+      const env: LoadEnvelope = cachedLoadEnvelope(peerLoads.get(id) ?? null, online, now);
+      const lineInput = {
+        id,
+        name: String(m.name ?? id),
+        online,
+        self: false,
+        encrypted: m.encrypted === true,
+        load: env.load,
+        ageMs: env.ageMs,
+        stale: env.stale,
+        unknown: env.unknown,
+        reservationCount: reserved(id),
+      };
+      return { ...m, ...lineInput, line: formatMachineLine(lineInput) };
+    });
+    return { self, machines, at: now, for: purpose };
+  }
+
+  function linkIsSlow(machineId: string, via: unknown): boolean {
+    if (machineId === state.self.id) return false;
+    if (typeof via === "string" && via.length > 0) return true;
+    const link = linksByPeer.get(machineId);
+    const latency = link?.latencyMs ?? null;
+    return latency !== null && latency > 120;
+  }
+
+  function moveAgentBridgeFile(): string {
+    const sandbox = deps.stateFile.includes("machines.sandbox-");
+    return join(dirname(deps.stateFile), sandbox ? `move-agent.sandbox-${deps.port}.json` : "move-agent.json");
+  }
+
+  function verifyAgentRequest(req: Request, srv: BunServer): Response | null {
+    const addr = srv.requestIP(req)?.address ?? "";
+    if (!addr || !isLoopbackHost(addr)) {
+      return Response.json({ error: "agent endpoints are loopback-only" }, { status: 403 });
+    }
+    const auth = req.headers.get("authorization") ?? "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    let expected = "";
+    try {
+      const parsed = JSON.parse(readFileSync(moveAgentBridgeFile(), "utf8")) as { token?: unknown };
+      if (typeof parsed?.token === "string") expected = parsed.token;
+    } catch {
+      /* bridge not ready */
+    }
+    if (!token || !expected) return Response.json({ error: "invalid agent token" }, { status: 403 });
+    const a = Buffer.from(token, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      return Response.json({ error: "invalid agent token" }, { status: 403 });
+    }
+    return null;
+  }
+
+  async function agentMachinesReport(purpose: LoadPurpose | null, by: string): Promise<Record<string, unknown>> {
+    const report = (await loadReport(purpose)) as {
+      self: Record<string, unknown>;
+      machines: Array<Record<string, unknown>>;
+      at: number;
+    };
+    const selfRaw = report.self;
+    const peersRaw = report.machines;
+    const asCandidate = (m: Record<string, unknown>): RankCandidate => ({
+      id: String(m.id),
+      name: String(m.name ?? m.id),
+      online: m.online === true,
+      self: m.self === true,
+      encrypted: m.encrypted === true,
+      load: (m.load ?? null) as MachineLoadSnapshot | null,
+      ageMs: typeof m.ageMs === "number" ? m.ageMs : null,
+      stale: m.stale === true,
+      unknown: m.unknown === true,
+      reservationCount: typeof m.reservationCount === "number" ? m.reservationCount : 0,
+      hasProject: m.self === true,
+      linkSlow: linkIsSlow(String(m.id), m.via),
+    });
+
+    if (!purpose) {
+      const lines = [
+        String(selfRaw.line ?? ""),
+        ...peersRaw.map((m) => String(m.line ?? "")),
+        "",
+        "Agents mostly wait for the model, so many agents fit on a small machine; builds, tests and browsers are what fills a machine. Account limits (Go, Claude) belong to the account, not the machine: moving work does not save them.",
+      ];
+      return {
+        output: lines.join("\n"),
+        self: selfRaw,
+        machines: peersRaw,
+        for: null,
+      };
+    }
+
+    const ranked = rankMachines([asCandidate(selfRaw), ...peersRaw.map(asCandidate)], { for: purpose });
+    let reservation: LoadReservation | null = null;
+    if (ranked.recommended) {
+      const now = Date.now();
+      const created: LoadReservation = {
+        id: "rsv_" + randomBytes(9).toString("base64url"),
+        machine: ranked.recommended,
+        by: by.slice(0, 160) || "agent",
+        purpose,
+        createdAt: now,
+        expiresAt: now + RESERVATION_TTL_MS,
+      };
+      localReservations.set(created.id, created);
+      if (localReservations.size > 200) {
+        const oldest = [...localReservations.values()].sort((a, b) => a.createdAt - b.createdAt)[0];
+        if (oldest) localReservations.delete(oldest.id);
+      }
+      reservation = created;
+      broadcastReservations();
+    }
+    const byId = new Map(ranked.ordered.map((r) => [r.id, r]));
+    const enriched = (m: Record<string, unknown>) => {
+      const r = byId.get(String(m.id));
+      if (!r) return m;
+      const count = r.reservationCount ?? 0;
+      const countWithNew = reservation && reservation.machine === r.id ? count + 1 : count;
+      const lineInput = { ...r, reservationCount: countWithNew };
+      return {
+        ...m,
+        line: formatMachineLine(lineInput),
+        reason: r.reason,
+        recommended: r.id === ranked.recommended,
+        reservationCount: countWithNew,
+      };
+    };
+    const self = enriched(selfRaw);
+    const peers = peersRaw.map((m) => enriched(m));
+    const peerById = new Map(peers.map((m) => [String(m.id), m]));
+    const orderedPeers = ranked.ordered.filter((r) => !r.self).map((r) => peerById.get(r.id)).filter(Boolean);
+    const lines: string[] = [];
+    if (ranked.summary) lines.push(ranked.summary);
+    const chosen = ranked.ordered.find((r) => r.id === ranked.recommended);
+    for (const r of ranked.ordered) {
+      const count = r.reservationCount ?? 0;
+      const countWithNew = reservation && reservation.machine === r.id ? count + 1 : count;
+      lines.push(formatMachineLine({ ...r, reservationCount: countWithNew }));
+    }
+    if (reservation && chosen) {
+      lines.push(`Reserved ${chosen.name} (${reservation.machine}) for ${purpose} for 3 minutes.`);
+    }
+    lines.push(
+      "",
+      "Agents mostly wait for the model, so many agents fit on a small machine; builds, tests and browsers are what fills a machine. Account limits (Go, Claude) belong to the account, not the machine: moving work does not save them.",
+    );
+    return {
+      output: lines.join("\n"),
+      self,
+      machines: orderedPeers,
+      for: purpose,
+      recommended: ranked.recommended,
+      summary: ranked.summary,
+      ...(reservation ? { reservation } : {}),
+    };
+  }
+
   function machineEncrypted(machineId: string): boolean {
     return linksByPeer.get(machineId)?.encrypted === true;
   }
@@ -2060,6 +2439,38 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   // ---- Public + authed route entrypoints -----------------------------------
 
   async function handlePublicRoute(req: Request, url: URL, srv: BunServer): Promise<Response | undefined | null> {
+    if (url.pathname === "/api/webui/move/agent/machines") {
+      const denied = verifyAgentRequest(req, srv);
+      if (denied) return denied;
+      if (req.method.toUpperCase() !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const rawFor = url.searchParams.get("for");
+      let purpose: LoadPurpose | null = null;
+      if (rawFor !== null && rawFor.length > 0) {
+        purpose = parseLoadPurpose(rawFor);
+        if (!purpose) return Response.json({ error: "for must be build, agent, browser or files" }, { status: 400 });
+      }
+      const rawBy = url.searchParams.get("session") ?? url.searchParams.get("sessionID") ?? "";
+      const by = /^ses/.test(rawBy) ? rawBy.slice(0, 160) : "agent";
+      return Response.json(await agentMachinesReport(purpose, by));
+    }
+    if (url.pathname === "/api/webui/move/agent/reservations/release") {
+      const denied = verifyAgentRequest(req, srv);
+      if (denied) return denied;
+      if (req.method.toUpperCase() !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const body = await readBodyLimited(req, 4 * 1024);
+      let sessionID = "";
+      if (body.ok) {
+        try {
+          const parsed = JSON.parse(body.text) as { sessionID?: unknown };
+          if (typeof parsed?.sessionID === "string") sessionID = parsed.sessionID;
+        } catch {
+          /* empty body */
+        }
+      }
+      if (!/^ses/.test(sessionID)) return Response.json({ error: "sessionID is required" }, { status: 400 });
+      const released = releaseLocalReservations(sessionID.slice(0, 160));
+      return Response.json({ ok: true, released });
+    }
     if (moves && url.pathname.startsWith("/api/webui/move/agent/")) {
       const moveRes = await moves.handlePublicRoute(req, url, srv);
       if (moveRes !== null) return moveRes;
@@ -2104,7 +2515,20 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     if (path === "/api/webui/machines") {
       if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      loadSampler.touch();
       return Response.json(listPayload());
+    }
+    if (path === "/api/webui/machines/load") {
+      if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const rawFor = url.searchParams.get("for");
+      let purpose: LoadPurpose | null = null;
+      if (rawFor !== null && rawFor.length > 0) {
+        purpose = parseLoadPurpose(rawFor);
+        if (!purpose) {
+          return Response.json({ error: "for must be build, agent, browser or files" }, { status: 400 });
+        }
+      }
+      return Response.json(await loadReport(purpose));
     }
     if (path === "/api/webui/machines/invite") {
       if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });

@@ -264,12 +264,43 @@ Other browser-facing routes (cookie auth):
   current link with the current shared secret. Relayed machines cannot be
   unpaired here (409) — unpair at the machine they are directly paired
   with.
+- `GET /api/webui/machines/load?for=<build|agent|browser|files>` (cookie auth,
+  local only) → `{ self, machines, at, for }` where each entry carries `line`
+  (the same readable line the agent tool shows), `load` (cores, CPU % over
+  ~15 s, load average, memory total/available, swap, PSI pressure, home volume
+  free/total, running chats/subagents, battery state/charge, platform), and
+  `ageMs`, `stale`, `unknown`, `reservationCount`. A peer's cached reading is
+  marked `stale` when its link is offline and becomes `unknown` (load null)
+  after 2 minutes. Sampling runs on ONE unref'd server timer at most every
+  10 s, only while a machine is paired or a route was recently asked; Linux
+  reads `/proc` and `/sys` directly with no child processes, macOS/Windows use
+  node:os and leave missing values null. Only paired machines exchange load,
+  and the message contains no process names or chat titles. Checks can point
+  the readers at fake trees with `WEBUI_LOAD_PROC_ROOT` / `WEBUI_LOAD_SYS_ROOT`
+  (absolute paths; normal installs never set them).
 - `ANY /api/webui/m/<machineId>/<path...>` forwards to that machine. The path
   after the id is the target's own absolute path (`/api/…`), with the query
   string preserved. The self id loops back locally. Streaming, SSE, HEAD,
   cancellation and WebSocket upgrades all work. Unknown id → 404
   `{ error }`; paired-but-offline → 503 `{ error, offline: true }` immediately
   (without trying to connect).
+
+### Load and reservations over the link
+
+After the handshake each direct link exchanges small JSON control messages:
+`load` (a bounded/validated load snapshot), `load.request` (the peer replies
+with its current snapshot and marks sampling demand), and `reservations` (the
+active light reservations). Each side caches the peer's last snapshot with
+arrival time; on link loss the value stays with `stale: true` until two
+minutes pass, then reads as unknown. Reservations are in memory on the
+machine that made the pick, expire after 3 minutes, are re-broadcast on link
+open and on change, and are dropped for a machine that is unpaired. `for`
+picks from `machines_list` leave one `{ id, machine, by, purpose, createdAt,
+expiresAt }` reservation; `by` is the calling session id or `agent` (never a
+title). The plugin releases a session's reservations when `session_move`
+starts, and `POST /api/webui/move/agent/reservations/release { sessionID }`
+(with the same loopback + bearer-token rule) is the explicit “work starts”
+hook.
 
 ## Events
 
@@ -638,8 +669,25 @@ no tools and logs one warning line. A new or upgraded plugin file is still
 picked up by the engine on its next plugin load; the webui never restarts the
 engine for it. While paired it registers:
 
-- `machines_list` — this machine plus paired machines (ids, online, encrypted,
-  via, home, version).
+- `machines_list { for? }` — this machine plus paired machines: one readable
+  line plus fields per machine (ids, online, encrypted, via, home, version,
+  cores, CPU %, free memory, pressure, disk free, running chats and
+  subagents, battery, reservation count). `for` is optional and one of
+  `build` | `agent` | `browser` | `files`: it sorts the machines with one
+  sentence explaining the pick and leaves a light 3-minute reservation (see
+  above) so parallel agents spread out. The shared ranking rule is: memory
+  first (under 1.5 GB available or memory pressure is never first), then free
+  cores, battery below 30 % goes last, the machine that already has the
+  project wins unless busy, and for `files` a slow/relayed link counts
+  against it. For `agent` many helpers fit: reservations do not make a
+  machine busy, the project machine keeps winning until memory is low, CPU
+  reaches 90 %, or chats + subagents + reservations exceed the memory limit
+  (28 MB per active helper, measured from the engine v2.7.0, after keeping
+  the 1.5 GB free-memory floor); `build`/`browser`/`files` keep the stricter
+  rules. The tool text and output state the truth: agents mostly wait
+  for the model, so many fit on a small machine; builds, tests and browsers
+  fill a machine; account limits (Go, Claude) belong to the account, not the
+  machine, so moving work does not save them.
 - `session_move { to, instruction? }` — moves the calling session
   (`context.sessionID`) after its turn ends with `by: "agent"` and
   `continue: true`; never silently, both sides record it as agent-made.
@@ -661,7 +709,8 @@ checks only, the plugin also honors the absolute-path environment variable
 `WEBUI_MOVE_AGENT_BRIDGE` (read only by the plugin, never by the proxy) to
 point a test engine at a sandbox bridge file; normal installs never set it.
 It calls the agent routes
-under `/api/webui/move/agent/` — `machines`, `session-move`, `get-files` — which
+under `/api/webui/move/agent/` — `machines`, `session-move`, `get-files` and
+`reservations/release` — which
 are accepted only from loopback and only for those operations. Destination
 and source internals run over `/api/webui/move/dest/*` and
 `/api/webui/move/peer/*` over the paired link. `server/setup.ts` installs
@@ -687,7 +736,9 @@ to a later change.
 - `settings.machines` — no props. Settings › Machines section: rename this
   machine, list paired machines (online, direct/`via` relay, encrypted or not
   from the server's `encrypted` value, last seen, unpair with confirmation),
-  create an invite (copy + QR + 10-minute countdown) or join with one. After
+  create an invite (copy + QR + 10-minute countdown) or join with one. Each
+  machine also shows its quiet load line (the same text the agent tool uses),
+  refreshed only while the section is open; no new page. After
   unpairing, the notice follows the server's `notified` value: when false it
   says the other machine has not confirmed and will be told as soon as it is
   reachable. It states plainly that a paired machine gets full control.
@@ -725,7 +776,8 @@ to a later change.
 - Settings › Machines: `data-oc-machines-section`, `data-oc-machine-self`,
   `data-oc-machine-self-name`, `data-oc-machine-self-id`,
   `data-oc-machine-self-save`, `data-oc-machine-list`, `data-oc-machines-empty`,
-  `data-oc-machine-row` (`= id`), `data-oc-machine-name`,
+  `data-oc-machine-row` (`= id`), `data-oc-machine-load` (`= id`),
+  `data-oc-machine-name`,
   `data-oc-machine-status`, `data-oc-machine-online`, `data-oc-machine-via`,
   `data-oc-machine-encrypted`, `data-oc-machine-lastseen`,
   `data-oc-machine-unpair`, `data-oc-machine-unpair-confirm`,
@@ -759,3 +811,35 @@ to a later change.
   `data-oc-moved-from-banner`, `data-oc-moved-warning`,
   `data-oc-move-open-there`, `data-oc-move-bring-back`,
   `data-oc-move-use-old`, `data-oc-move-take-back`.
+
+
+## Remote agents (later step — design)
+
+Step 1 makes every machine's load visible, ranked and reservable; step 2 will
+let an agent start work on another machine using that information. A caller
+tool (for example `agent_start`) takes the agent type, prompt, optional working
+directory and `machine`: either a paired machine id or `auto`. `auto` calls the
+same ranking function with `for: "agent"` (or the caller's kind, e.g. `build`
+or `browser`), respects memory/cores/battery/busy rules, and leaves the same
+3-minute reservation so concurrent callers spread out. The caller's proxy then
+opens a child session on machine X through the existing authenticated link and
+starts it there with the same agent/prompt; the child runs on X's engine with
+X's model, provider login and account, not the caller's. That is deliberate:
+model and credentials stay on the machine that does the work, and account
+limits (Go, Claude) remain account limits — routing work elsewhere does not
+move or save them. The result streams back over the link as a normal subagent
+result (tool output plus final text, with bounded size) and is delivered to the
+caller as the child's result, so the caller continues with a compact answer
+rather than X's whole transcript. While the child runs, its machine's load and
+`chatsRunning` include it, and the reservation is released as soon as the child
+actually starts or after 3 minutes.
+
+If X goes away mid-run, the caller does not spawn a duplicate and does not
+silently fall back to another machine: X's session is durable on X, the caller
+marks the remote child `offline/pending`, keeps the remote session id, and
+warns the user. On reconnect the caller resumes waiting for/collecting the
+result; if X stays offline the user can cancel (best effort when X returns) or
+leave the child parked on X. Only an explicit user choice starts a local clone
+when X is lost, because a clone on another machine uses a different model,
+login and filesystem. Paired machines only; load/reservation messages never
+carry prompts, chat titles, process names or file contents.
