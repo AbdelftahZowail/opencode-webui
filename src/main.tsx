@@ -27,6 +27,7 @@ import { installExtensionBridge } from "./lib/extensionApi";
 import { startRuntimeExtensions } from "./lib/runtimeExtensions";
 import { loadCustomThemes } from "./lib/themeFiles";
 import { startAttention } from "./lib/attention";
+import { startSharedSettings } from "./lib/sharedSettings";
 
 type AnyProps = Record<string, unknown>;
 
@@ -102,7 +103,9 @@ function whenIdle(fn: () => void, timeout = 1500): void {
 // shipped extensions (via getExtensionApi()). Installed before the loader
 // starts so the object always exists when a bundle executes.
 installExtensionBridge();
-
+// Settings sharing bridge first: it seeds from localStorage and subscribes to
+// proxy changes; extension schemas that arrive later trigger their own seed.
+startSharedSettings();
 startRuntimeExtensions();
 
 startStore();

@@ -1,4 +1,12 @@
 import { normalizeAttentionConfig, type AttentionConfig } from "./lib/attention";
+import {
+  isApplyingSharedRemote,
+  registerSharedAdapter,
+  setSharedItem,
+  validateSharedItemValue,
+  type SharedApplyStatus,
+  type SharedItemView,
+} from "./lib/sharedSettings";
 
 /**
  * How often the transcript repaints while a run is streaming:
@@ -79,15 +87,117 @@ export function getPrefs(): Prefs {
   return { ...prefs };
 }
 
-export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]): void {
-  prefs = { ...prefs, [key]: value };
+function persist(): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
   } catch {
     void 0;
   }
+}
+
+function notify(): void {
   for (const fn of listeners) fn();
 }
+
+const PREF_FIELD_BY_ID: Record<string, Exclude<keyof Prefs, "attention">> = {
+  "pref.showReasoning": "showReasoning",
+  "pref.showToolDetails": "showToolDetails",
+  "pref.showTimestamps": "showTimestamps",
+  "pref.streamMode": "streamMode",
+  "pref.autoAcceptPermissions": "autoAcceptPermissions",
+  "pref.permissionFullscreen": "permissionFullscreen",
+  "pref.diffWrap": "diffWrap",
+};
+
+const PREF_ID_BY_FIELD: Record<string, string> = Object.fromEntries(
+  Object.entries(PREF_FIELD_BY_ID).map(([id, key]) => [key, id]),
+);
+
+type AttentionSharedKey = "enabled" | "notifications" | "sound" | "volume";
+const ATTENTION_FIELDS: readonly AttentionSharedKey[] = ["enabled", "notifications", "sound", "volume"];
+const ATTENTION_FIELD_BY_ID: Record<string, AttentionSharedKey> = {
+  "pref.attention.enabled": "enabled",
+  "pref.attention.notifications": "notifications",
+  "pref.attention.sound": "sound",
+  "pref.attention.volume": "volume",
+};
+
+export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]): void {
+  const prev = prefs;
+  prefs = { ...prefs, [key]: value };
+  persist();
+  notify();
+  if (isApplyingSharedRemote()) return;
+  if (key === "attention") {
+    const prevA = normalizeAttentionConfig(prev.attention);
+    const nextA = normalizeAttentionConfig(value);
+    for (const field of ATTENTION_FIELDS) {
+      if (Object.is(prevA[field], nextA[field])) continue;
+      const id = `pref.attention.${field}`;
+      if (validateSharedItemValue(id, nextA[field])) void setSharedItem(id, nextA[field]);
+    }
+    return;
+  }
+  const itemId = PREF_ID_BY_FIELD[key as string];
+  if (itemId && validateSharedItemValue(itemId, value)) {
+    void setSharedItem(itemId, value);
+  }
+}
+
+registerSharedAdapter({
+  id: "prefs",
+  owns: (id) => id.startsWith("pref."),
+  collectSeed: () => {
+    const out: Record<string, unknown> = {};
+    if (typeof localStorage === "undefined") return out;
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return out;
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return out;
+      const obj = parsed as Record<string, unknown>;
+      for (const [id, key] of Object.entries(PREF_FIELD_BY_ID)) {
+        if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+        if (validateSharedItemValue(id, obj[key])) out[id] = obj[key];
+      }
+      const att = obj.attention;
+      if (att && typeof att === "object" && !Array.isArray(att)) {
+        const a = att as Record<string, unknown>;
+        for (const field of ATTENTION_FIELDS) {
+          if (!Object.prototype.hasOwnProperty.call(a, field)) continue;
+          const id = `pref.attention.${field}`;
+          if (validateSharedItemValue(id, a[field])) out[id] = a[field];
+        }
+      }
+    } catch {
+      /* unreadable mirror — seed nothing */
+    }
+    return out;
+  },
+  localOnlyHints: () => ["pref.autoAcceptPermissions"],
+  applyItem: (id, item: SharedItemView): SharedApplyStatus | void => {
+    if (id.startsWith("pref.attention.")) {
+      const field = ATTENTION_FIELD_BY_ID[id];
+      if (!field) return;
+      const nextValue = item.deleted ? DEFAULTS.attention[field] : item.value;
+      if (!validateSharedItemValue(id, nextValue)) return "incompatible";
+      const current = normalizeAttentionConfig(prefs.attention);
+      if (Object.is(current[field], nextValue)) return;
+      prefs = { ...prefs, attention: { ...current, [field]: nextValue } };
+      persist();
+      notify();
+      return;
+    }
+    const key = PREF_FIELD_BY_ID[id];
+    if (!key) return;
+    const nextValue = item.deleted ? DEFAULTS[key] : item.value;
+    if (!validateSharedItemValue(id, nextValue)) return "incompatible";
+    if (Object.is(prefs[key], nextValue)) return;
+    prefs = { ...prefs, [key]: nextValue };
+    persist();
+    notify();
+  },
+});
 
 export function subscribePrefs(fn: () => void): () => void {
   listeners.add(fn);

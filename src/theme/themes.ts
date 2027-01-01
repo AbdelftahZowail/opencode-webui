@@ -26,6 +26,14 @@
  * light-mode override.
  */
 
+import {
+  isApplyingSharedRemote,
+  reapplySharedItems,
+  registerSharedAdapter,
+  setSharedItem,
+  validateSharedItemValue,
+} from "../lib/sharedSettings";
+
 export type ThemeScheme = "dark" | "light";
 /** `auto` = free (follow the mode); explicit values pin the theme's scheme. */
 export type ThemePinnedScheme = ThemeScheme | "auto";
@@ -534,6 +542,7 @@ export function registerCustomThemes(themes: Theme[]): void {
   // If the active theme is a custom one that just became available, repaint.
   applyActiveTheme();
   notifyThemeChange();
+  reapplySharedItems((id) => id === "theme.id");
 }
 
 /** Subscribe to theme-list / active-theme changes (for pickers). */
@@ -554,6 +563,16 @@ function readStoredId(): string | null {
   } catch {
     return null;
   }
+}
+
+/** The theme id requested/remembered here (may be a missing custom theme). */
+export function getRequestedThemeId(): string | null {
+  return readStoredId();
+}
+
+/** True when the theme id resolves to a built-in or a discovered custom theme. */
+export function isThemeInstalled(id: string): boolean {
+  return listAllThemes().some((t) => t.id === id);
 }
 
 function readStoredMode(): ThemeMode {
@@ -628,7 +647,7 @@ export function activeScheme(): ThemeScheme {
  * element of CSS vars and toggles the `.dark` class + `color-scheme`.
  * Keeps the pre-existing `applyTheme(id): Theme` contract.
  */
-export function applyTheme(id: string, mode?: ThemeMode): Theme {
+function applyThemeInternal(id: string, mode?: ThemeMode): Theme {
   const theme = findTheme(id) ?? THEMES[0]!;
   const scheme = themeScheme(theme, mode ?? getThemeMode());
   const vars = themeVars(theme, scheme);
@@ -649,23 +668,37 @@ export function applyTheme(id: string, mode?: ThemeMode): Theme {
   root.classList.toggle("dark", scheme === "dark");
   root.style.colorScheme = scheme;
 
+  // Keep the requested id even when its custom theme file is missing here:
+  // we still paint the dark default, but installing the file later resolves it.
   try {
-    localStorage.setItem(STORAGE_KEY, theme.id);
+    localStorage.setItem(STORAGE_KEY, id);
   } catch {
     void 0;
   }
   return theme;
 }
 
+export function applyTheme(id: string, mode?: ThemeMode): Theme {
+  const theme = applyThemeInternal(id, mode);
+  if (!isApplyingSharedRemote() && validateSharedItemValue("theme.id", id)) {
+    void setSharedItem("theme.id", id);
+  }
+  return theme;
+}
+
 /** Re-apply the stored theme under the stored mode. */
 export function applyActiveTheme(): Theme {
-  return applyTheme(getTheme().id, getThemeMode());
+  const requested = readStoredId();
+  return applyThemeInternal(requested ?? THEMES[0]!.id, getThemeMode());
 }
 
 /** Select a theme and notify subscribers (pickers call this). */
 export function selectTheme(id: string): Theme {
-  const theme = applyTheme(id, getThemeMode());
+  const theme = applyThemeInternal(id, getThemeMode());
   notifyThemeChange();
+  if (!isApplyingSharedRemote() && validateSharedItemValue("theme.id", id)) {
+    void setSharedItem("theme.id", id);
+  }
   return theme;
 }
 
@@ -678,6 +711,9 @@ export function setThemeMode(mode: ThemeMode): ThemeMode {
   }
   applyActiveTheme();
   notifyThemeChange();
+  if (!isApplyingSharedRemote() && validateSharedItemValue("theme.mode", mode)) {
+    void setSharedItem("theme.mode", mode);
+  }
   return mode;
 }
 
@@ -698,4 +734,46 @@ if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
 
 // Bootstrap: paint before React renders; a stored custom id resolves to the
 // dark default until `src/lib/themeFiles.ts` registers it (which re-applies).
-applyTheme(getTheme().id, getThemeMode());
+applyActiveTheme();
+
+registerSharedAdapter({
+  id: "theme",
+  owns: (id) => id === "theme.id" || id === "theme.mode",
+  collectSeed: () => {
+    const out: Record<string, unknown> = {};
+    if (typeof localStorage === "undefined") return out;
+    try {
+      const id = localStorage.getItem(STORAGE_KEY);
+      if (id !== null && validateSharedItemValue("theme.id", id)) out["theme.id"] = id;
+      const mode = localStorage.getItem(MODE_KEY);
+      if (mode !== null && validateSharedItemValue("theme.mode", mode)) out["theme.mode"] = mode;
+    } catch {
+      /* unreadable mirror */
+    }
+    return out;
+  },
+  applyItem: (id, item) => {
+    if (id === "theme.id") {
+      const next = item.deleted ? THEMES[0]!.id : item.value;
+      if (!validateSharedItemValue(id, next)) return "incompatible";
+      const nextId = next as string;
+      const changed = readStoredId() !== nextId;
+      applyThemeInternal(nextId, getThemeMode());
+      if (changed) notifyThemeChange();
+      return findTheme(nextId) ? undefined : "missing-theme";
+    }
+    if (id === "theme.mode") {
+      const next = item.deleted ? "dark" : item.value;
+      if (!validateSharedItemValue(id, next)) return "incompatible";
+      const mode = next as ThemeMode;
+      if (getThemeMode() === mode) return;
+      try {
+        localStorage.setItem(MODE_KEY, mode);
+      } catch {
+        void 0;
+      }
+      applyActiveTheme();
+      notifyThemeChange();
+    }
+  },
+});
