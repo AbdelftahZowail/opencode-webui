@@ -67,8 +67,17 @@ export interface Move {
   notTransferredPath?: string;
   notTransferredSummary?: string[];
   transferredSummary?: string[];
+  olderCopies?: OlderCopyInfo[];
   /** Alias for the not-sent summary used by the move worker (wt/move). */
   notSent?: string[];
+}
+
+export interface OlderCopyInfo {
+  sessionID: string;
+  originalID: string;
+  title: string;
+  location: string | null;
+  parentID?: string;
 }
 
 export type MovedMark = { movedTo?: string; movedFrom?: string; at: number };
@@ -722,6 +731,25 @@ function normalizeMove(raw: Partial<Move> & Record<string, unknown>): Move | nul
     ...(Array.isArray(raw.transferredSummary)
       ? { transferredSummary: (raw.transferredSummary as unknown[]).map(String) }
       : {}),
+    ...(Array.isArray(raw.olderCopies)
+      ? {
+          olderCopies: (raw.olderCopies as unknown[])
+            .map((item) => {
+              if (!item || typeof item !== "object") return null;
+              const o = item as Record<string, unknown>;
+              if (typeof o.sessionID !== "string" || typeof o.title !== "string") return null;
+              const info: OlderCopyInfo = {
+                sessionID: o.sessionID,
+                originalID: typeof o.originalID === "string" ? o.originalID : "",
+                title: o.title,
+                location: typeof o.location === "string" ? o.location : null,
+              };
+              if (typeof o.parentID === "string") info.parentID = o.parentID;
+              return info;
+            })
+            .filter((x): x is OlderCopyInfo => !!x),
+        }
+      : {}),
   };
 }
 
@@ -986,6 +1014,7 @@ export function handleMachineEvent(event: {
           ...(typeof data.notTransferredPath === "string"
             ? { notTransferredPath: data.notTransferredPath }
             : {}),
+          ...(Array.isArray(data.olderCopies) ? { olderCopies: data.olderCopies as OlderCopyInfo[] } : {}),
           updatedAt: Date.now(),
         };
         moves = [...moves.slice(0, idx), merged, ...moves.slice(idx + 1)];

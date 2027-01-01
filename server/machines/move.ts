@@ -108,7 +108,9 @@ import {
   type MoveRecord,
   type MoveStep,
   type MovesFile,
+  type OlderCopyInfo,
   type SentFileRecord,
+  type SessionStateSnapshot,
 } from "./moveState";
 
 
@@ -183,7 +185,16 @@ interface Journal {
     order: string[];
     createdIds: string[];
     replacedIds: string[];
-    backups: Array<{ id: string; path: string; location: string | null }>;
+    backups: Array<{
+      id: string;
+      path: string;
+      location: string | null;
+      title?: string;
+      parentID?: string | null;
+      messagesFile?: string;
+      stats?: ExportMessageStats;
+    }>;
+    olderCopyIds?: string[];
     markPrev: MoveMark | null;
     markSet: boolean;
     noteAdded: boolean;
@@ -223,6 +234,7 @@ interface IncomingRecord {
   knownShas: string[];
   journal: Journal;
   backupPath?: string;
+  olderCopies?: OlderCopyInfo[];
 }
 
 export interface ReuseAppliedExpectation {
@@ -477,15 +489,186 @@ class JsonCaptureParser {
   }
 }
 
+
+export interface ExportMessageStats {
+  /** Total messages in the export, including move notes. */
+  total: number;
+  /** Messages excluding move-generated synthetic notes. */
+  count: number;
+  lastMessageId: string | null;
+  updated: number;
+  lastAnyId: string | null;
+}
+
+class MessageStatsScanner {
+  private decoder = new TextDecoder("utf-8");
+  private stack: Array<{ kind: "obj" | "arr"; expectKey: boolean; currentKey?: string; parentKey?: string }> = [];
+  private inString = false;
+  private escaped = false;
+  private stringRaw = "";
+  private stringIsKey = false;
+  private scalar = "";
+  private elem: { id: string | null; type: string; textPrefix: string; time: number } | null = null;
+  private elemFrame: { kind: "obj" | "arr"; expectKey: boolean; currentKey?: string; parentKey?: string } | null = null;
+  total = 0;
+  count = 0;
+  lastMessageId: string | null = null;
+  updated = 0;
+  lastAnyId: string | null = null;
+
+  feed(chunk: Uint8Array): void {
+    const text = this.decoder.decode(chunk, { stream: true });
+    for (const ch of text) this.consume(ch);
+  }
+
+  finish(): void {
+    const rest = this.decoder.decode();
+    for (const ch of rest) this.consume(ch);
+    if (this.scalar) this.finishScalar();
+  }
+
+  private current() {
+    return this.stack[this.stack.length - 1];
+  }
+
+  private decodeString(raw: string): string {
+    try {
+      return JSON.parse(`"${raw}"`) as string;
+    } catch {
+      return raw;
+    }
+  }
+
+  private finishString(): void {
+    const value = this.decodeString(this.stringRaw);
+    this.stringRaw = "";
+    const top = this.current();
+    if (!top) return;
+    if (this.stringIsKey) {
+      if (top.kind === "obj") {
+        top.currentKey = value;
+        top.expectKey = false;
+      }
+      return;
+    }
+    if (top.kind !== "obj" || !top.currentKey) return;
+    if (top === this.elemFrame && this.elem) {
+      if (top.currentKey === "id") this.elem.id = value;
+      else if (top.currentKey === "type") this.elem.type = value;
+      else if (top.currentKey === "text") this.elem.textPrefix = value.slice(0, 64);
+    }
+  }
+
+  private finishScalar(): void {
+    const raw = this.scalar;
+    this.scalar = "";
+    if (!raw) return;
+    const top = this.current();
+    if (!top || top.kind !== "obj" || !top.currentKey) return;
+    if (this.stack.length === 3 && top.parentKey === "time" && this.elem && this.stack[1] === this.elemFrame) {
+      if (top.currentKey === "created" || top.currentKey === "updated") {
+        const n = Number(raw);
+        if (Number.isFinite(n) && n > this.elem.time) this.elem.time = n;
+      }
+    }
+  }
+
+  private finishElement(): void {
+    const elem = this.elem;
+    this.elem = null;
+    this.elemFrame = null;
+    if (!elem) return;
+    this.total++;
+    if (elem.id) this.lastAnyId = elem.id;
+    const moveNote = elem.type === "synthetic" && elem.textPrefix.includes("webui-move");
+    if (!moveNote) {
+      this.count++;
+      if (elem.id) this.lastMessageId = elem.id;
+      if (elem.time > this.updated) this.updated = elem.time;
+    }
+  }
+
+  private consume(ch: string): void {
+    if (this.inString) {
+      if (this.escaped) {
+        this.stringRaw += ch;
+        this.escaped = false;
+      } else if (ch === "\\") {
+        this.stringRaw += ch;
+        this.escaped = true;
+      } else if (ch === '"') {
+        this.inString = false;
+        this.finishString();
+      } else {
+        this.stringRaw += ch;
+      }
+      return;
+    }
+    if (this.scalar) {
+      if (
+        ch === " " || ch === "\n" || ch === "\r" || ch === "\t" || ch === "," || ch === "]" ||
+        ch === "}" || ch === ":" || ch === "{" || ch === "[" || ch === '"'
+      ) {
+        this.finishScalar();
+      } else {
+        this.scalar += ch;
+        return;
+      }
+    }
+    if (ch === " " || ch === "\n" || ch === "\r" || ch === "\t") return;
+    if (ch === '"') {
+      this.inString = true;
+      this.escaped = false;
+      this.stringRaw = "";
+      const top = this.current();
+      this.stringIsKey = !!(top && top.kind === "obj" && top.expectKey);
+      return;
+    }
+    if (ch === "{") {
+      const parent = this.current();
+      const parentKey = parent && parent.kind === "obj" ? parent.currentKey : undefined;
+      const frame = { kind: "obj" as const, expectKey: true, currentKey: undefined, parentKey };
+      this.stack.push(frame);
+      if (this.stack.length === 2 && this.stack[0]?.kind === "arr") {
+        this.elem = { id: null, type: "", textPrefix: "", time: 0 };
+        this.elemFrame = frame;
+      }
+      return;
+    }
+    if (ch === "[") {
+      const parent = this.current();
+      const parentKey = parent && parent.kind === "obj" ? parent.currentKey : undefined;
+      this.stack.push({ kind: "arr", expectKey: false, parentKey });
+      return;
+    }
+    if (ch === "}" || ch === "]") {
+      const popped = this.stack.pop();
+      if (ch === "}" && popped && popped === this.elemFrame) this.finishElement();
+      return;
+    }
+    if (ch === ",") {
+      const top = this.current();
+      if (top && top.kind === "obj") {
+        top.expectKey = true;
+        top.currentKey = undefined;
+      }
+      return;
+    }
+    if (ch === ":") return;
+    this.scalar = ch;
+  }
+}
+
 /** Stream an engine export response body, splitting info (small) and raw messages bytes to disk. */
 async function splitSessionExportResponse(
   res: Response,
   messagesOutPath: string,
   opts: { signal?: AbortSignal; onBytes?: (n: number) => void } = {},
-): Promise<{ info: Record<string, unknown>; messagesBytes: number }> {
+): Promise<{ info: Record<string, unknown>; messagesBytes: number; stats: ExportMessageStats }> {
   if (!res.body) throw new Error("session export response had no body");
   const fh = await open(messagesOutPath, "w", 0o600);
   const parser = new JsonCaptureParser();
+  const statsScanner = new MessageStatsScanner();
   const infoChunks: Uint8Array[] = [];
   let infoBytes = 0;
   let messagesBytes = 0;
@@ -504,6 +687,7 @@ async function splitSessionExportResponse(
           infoChunks.push(slice.slice());
           infoBytes += slice.byteLength;
         } else {
+          statsScanner.feed(slice);
           let off = 0;
           while (off < slice.byteLength) {
             const w = await fh.write(slice, off, slice.byteLength - off);
@@ -522,6 +706,7 @@ async function splitSessionExportResponse(
   }
   if (infoBytes === 0) throw new Error("session export had no info object");
   if (messagesBytes === 0) throw new Error("session export had no messages array");
+  statsScanner.finish();
   const infoRaw = Buffer.concat(infoChunks.map((c) => Buffer.from(c))).toString("utf8");
   let info: unknown;
   try {
@@ -530,7 +715,17 @@ async function splitSessionExportResponse(
     throw new Error("session export info was not valid JSON");
   }
   if (!info || typeof info !== "object" || Array.isArray(info)) throw new Error("session export info was not an object");
-  return { info: info as Record<string, unknown>, messagesBytes };
+  return {
+    info: info as Record<string, unknown>,
+    messagesBytes,
+    stats: {
+      total: statsScanner.total,
+      count: statsScanner.count,
+      lastMessageId: statsScanner.lastMessageId,
+      updated: statsScanner.updated,
+      lastAnyId: statsScanner.lastAnyId,
+    },
+  };
 }
 
 export interface PeerIdentity {
@@ -792,6 +987,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (rec.bytesTotal !== undefined) data.bytesTotal = rec.bytesTotal;
     if (rec.notTransferredPath !== undefined) data.notTransferredPath = rec.notTransferredPath;
     if (rec.backupPath !== undefined) data.backupPath = rec.backupPath;
+    if (rec.olderCopies && rec.olderCopies.length > 0) data.olderCopies = rec.olderCopies;
     deps.emitEvent({ type: "webui.move", data });
   }
 
@@ -1339,9 +1535,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
     rootID: string,
     tempDir: string,
     active: ActiveMove,
-  ): Promise<{ sessions: Array<{ info: Record<string, unknown>; messagesFile: string }>; bytes: number }> {
+  ): Promise<{ sessions: Array<{ info: Record<string, unknown>; messagesFile: string; stats: ExportMessageStats }>; bytes: number }> {
     const ids = await discoverSessionTreeIds(rootID, active.abort.signal);
-    const sessions: Array<{ info: Record<string, unknown>; messagesFile: string }> = [];
+    const sessions: Array<{ info: Record<string, unknown>; messagesFile: string; stats: ExportMessageStats }> = [];
     let totalBytes = 0;
     for (let idx = 0; idx < ids.length; idx++) {
       checkCancel(active);
@@ -1358,7 +1554,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         throw new Error(`could not export session ${id}: ${text.slice(0, 200) || `HTTP ${res.status}`}`);
       }
       const messagesFile = `session-${idx}.messages.json`;
-      const { info, messagesBytes } = await splitSessionExportResponse(
+      const { info, messagesBytes, stats } = await splitSessionExportResponse(
         res,
         join(tempDir, messagesFile),
         {
@@ -1372,7 +1568,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (typeof info.id !== "string" || info.id.length === 0) {
         throw new Error(`session export for ${id} had no id`);
       }
-      sessions.push({ info, messagesFile });
+      sessions.push({ info, messagesFile, stats });
       totalBytes += messagesBytes;
       await yieldEventLoop();
     }
@@ -1500,8 +1696,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
   // ---- Marks + notes ------------------------------------------------------
 
-  function setSourceMark(sessionID: string, movedTo: string, at: number): void {
-    marksFile.marks[sessionID] = { movedTo, at };
+  function setSourceMark(
+    sessionID: string,
+    movedTo: string,
+    at: number,
+    sessions?: Record<string, SessionStateSnapshot>,
+  ): void {
+    marksFile.marks[sessionID] = {
+      movedTo,
+      at,
+      ...(sessions && Object.keys(sessions).length > 0 ? { sessions } : {}),
+    };
     saveMarks();
   }
 
@@ -1934,6 +2139,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const rec = active.record;
     const self = deps.self();
     let errorMessage = "";
+    const departureStates: Record<string, SessionStateSnapshot> = {};
     try {
       await waitForIdle(active, rec.sessionID);
       checkCancel(active);
@@ -2146,6 +2352,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
       try {
         const exported = await exportSessionTreeToFiles(rec.sessionID, exportDir, active);
         checkCancel(active);
+        for (const sess of exported.sessions) {
+          const sid = String(sess.info.id);
+          departureStates[sid] = {
+            count: sess.stats.count,
+            lastMessageId: sess.stats.lastMessageId,
+            updated: sess.stats.updated,
+          };
+        }
         const indexData = {
           version: 2,
           sessions: exported.sessions.map((s) => ({ info: s.info, messagesFile: s.messagesFile })),
@@ -2186,6 +2400,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
         report,
       });
       if (!markRes.ok) throw new Error(markRes.error || "destination could not record the transfer");
+      const olderCopies = Array.isArray(markRes.body.olderCopies) ? markRes.body.olderCopies : undefined;
+      if (olderCopies && olderCopies.length > 0) {
+        updateMove(rec, { olderCopies: olderCopies as OlderCopyInfo[] }, false);
+      }
 
       // ---- Continue step --------------------------------------------------
       setStep(active, "continue", 88);
@@ -2210,7 +2428,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         report,
       );
       await postSyntheticNote(rec.sessionID, sourceNote);
-      setSourceMark(rec.sessionID, rec.to, at);
+      setSourceMark(rec.sessionID, rec.to, at, departureStates);
       active.finished = true;
       await peerJson(active, rec.to, "/api/webui/move/dest/finish", { moveID: rec.moveID }).catch(() => undefined);
       activeMoves.delete(rec.moveID);
@@ -4587,11 +4805,193 @@ export function createMoves(deps: MoveDeps): MovesManager {
       return Response.json({ error: msg }, { status: 400 });
     }
   }
+
+  function genSessionId(): string {
+    return `ses_${randomBytes(16).toString("hex")}`;
+  }
+
+  function genMessageId(): string {
+    return `msg_${randomBytes(12).toString("hex")}`;
+  }
+
+  function stripForTextCompare(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(stripForTextCompare);
+    if (value && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (k === "id" || k === "time") continue;
+        out[k] = stripForTextCompare(v);
+      }
+      return out;
+    }
+    return value;
+  }
+
+  function textSignature(messages: unknown[]): string {
+    return createHash("sha256").update(JSON.stringify(stripForTextCompare(messages))).digest("hex");
+  }
+
+  function olderCopyTitle(raw: unknown): string {
+    const base = typeof raw === "string" && raw.trim().length > 0 ? raw : "Untitled";
+    return `${base} (older copy from this machine)`;
+  }
+
+  async function deleteSessionBestEffort(id: string): Promise<void> {
+    try {
+      const res = await engineRequest(`/api/session/${encodeURIComponent(id)}`, { method: "DELETE" });
+      await res.text().catch(() => undefined);
+    } catch {
+      /* best effort */
+    }
+  }
+
+  async function renameSessionBestEffort(id: string, title: string): Promise<boolean> {
+    let res = await engineJson(`/api/session/${encodeURIComponent(id)}`, jsonRequestInit("PATCH", { title }));
+    if (!res.ok && (res.status === 404 || res.status === 405)) {
+      res = await engineJson(`/api/session/${encodeURIComponent(id)}/rename`, jsonRequestInit("POST", { title }));
+    }
+    return res.ok;
+  }
+
+  async function verifyOlderCopy(
+    newId: string,
+    backupMessagesPath: string,
+    expectedTotal: number | undefined,
+    stageDir: string,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const safe = newId.replace(/[^A-Za-z0-9_-]/g, "_");
+    const tmpPath = join(stageDir, `verify-${safe}.messages.json`);
+    try {
+      const res = await engineRequest(`/api/experimental/session/${encodeURIComponent(newId)}/export`);
+      if (!res.ok) {
+        await res.text().catch(() => undefined);
+        return { ok: false, reason: `export failed (HTTP ${res.status})` };
+      }
+      const split = await splitSessionExportResponse(res, tmpPath);
+      if (expectedTotal !== undefined && split.stats.total !== expectedTotal) {
+        return { ok: false, reason: "message count differs" };
+      }
+      const before: unknown = JSON.parse(readFileSync(backupMessagesPath, "utf8"));
+      const after: unknown = JSON.parse(readFileSync(tmpPath, "utf8"));
+      if (!Array.isArray(before) || !Array.isArray(after) || before.length !== after.length) {
+        return { ok: false, reason: "messages are unreadable" };
+      }
+      if (textSignature(before) !== textSignature(after)) {
+        return { ok: false, reason: "text differs" };
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    } finally {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  async function createOlderCopy(opts: {
+    oldId: string;
+    oldLocation: string | null;
+    title: string;
+    copyTitle: string;
+    expectedParentID: string | undefined;
+    backupInfo: Record<string, unknown>;
+    backupMessagesPath: string;
+    expectedTotal: number | undefined;
+    targetSessionDir: string;
+    stageDir: string;
+  }): Promise<string> {
+    // Prefer the engine's own fork when it preserves the complete text.
+    let forkId = "";
+    try {
+      let fres = await engineJson(
+        `/api/session/${encodeURIComponent(opts.oldId)}/fork`,
+        jsonRequestInit("POST", { before: null }),
+      );
+      if (!fres.ok && (fres.status === 400 || fres.status === 422)) {
+        fres = await engineJson(
+          `/api/session/${encodeURIComponent(opts.oldId)}/fork`,
+          jsonRequestInit("POST", { boundary: { type: "through" } }),
+        );
+      }
+      if (fres.ok) {
+        const root = fres.data && typeof fres.data === "object" ? (fres.data as Record<string, unknown>) : {};
+        const info = root.data && typeof root.data === "object" ? (root.data as Record<string, unknown>) : null;
+        forkId = info && typeof info.id === "string" ? info.id : "";
+        if (forkId) {
+          const gotParent = info && typeof info.parentID === "string" ? info.parentID : undefined;
+          if ((gotParent ?? undefined) !== (opts.expectedParentID ?? undefined)) {
+            await deleteSessionBestEffort(forkId);
+            forkId = "";
+          } else {
+            const verified = await verifyOlderCopy(forkId, opts.backupMessagesPath, opts.expectedTotal, opts.stageDir);
+            if (!verified.ok) {
+              await deleteSessionBestEffort(forkId);
+              forkId = "";
+            } else if (!(await renameSessionBestEffort(forkId, opts.copyTitle))) {
+              await deleteSessionBestEffort(forkId);
+              forkId = "";
+            }
+          }
+        }
+      }
+    } catch {
+      if (forkId) await deleteSessionBestEffort(forkId);
+      forkId = "";
+    }
+    if (forkId) return forkId;
+
+    // Fallback: import the backed-up transcript under new session and message ids.
+    let messages: unknown;
+    try {
+      messages = JSON.parse(readFileSync(opts.backupMessagesPath, "utf8"));
+    } catch (err) {
+      throw new Error(`backup messages could not be read (${err instanceof Error ? err.message : String(err)})`);
+    }
+    if (!Array.isArray(messages)) throw new Error("backup messages are not an array");
+    const remapped = messages.map((msg) => {
+      if (!msg || typeof msg !== "object" || Array.isArray(msg)) return msg;
+      const copy = { ...(msg as Record<string, unknown>) };
+      if (typeof copy.id === "string") copy.id = genMessageId();
+      return copy;
+    });
+    const newId = genSessionId();
+    const directory = opts.oldLocation ?? opts.targetSessionDir;
+    const info: Record<string, unknown> = {
+      ...opts.backupInfo,
+      id: newId,
+      title: opts.copyTitle,
+      location: { directory },
+    };
+    if (opts.expectedParentID) info.parentID = opts.expectedParentID;
+    else delete info.parentID;
+    const res = await engineJson(
+      "/api/experimental/session/import",
+      jsonRequestInit("POST", { info, messages: remapped, location: { directory } }),
+    );
+    if (!res.ok) {
+      throw new Error(`import failed (${errorTextOf(res)})`);
+    }
+    const verified = await verifyOlderCopy(newId, opts.backupMessagesPath, opts.expectedTotal, opts.stageDir);
+    if (!verified.ok) {
+      await deleteSessionBestEffort(newId);
+      throw new Error(`copy verification failed (${verified.reason})`);
+    }
+    return newId;
+  }
+
   async function rollbackImported(incoming: IncomingRecord): Promise<string | null> {
     const imp = incoming.journal.imported;
     if (!imp) return null;
     const errors: string[] = [];
-    const deleteIds = new Set<string>([...imp.createdIds, ...imp.replacedIds, ...imp.backups.map((b) => b.id)]);
+    const deleteIds = new Set<string>([
+      ...imp.createdIds,
+      ...imp.replacedIds,
+      ...imp.backups.map((b) => b.id),
+      ...(imp.olderCopyIds ?? []),
+    ]);
     const ordered = [...imp.order].reverse();
     for (const id of deleteIds) if (!ordered.includes(id)) ordered.unshift(id);
     for (const id of ordered) {
@@ -4633,7 +5033,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     }
     incoming.journal.imported = undefined;
-    saveMoves();
+    incoming.olderCopies = undefined;
+    const rec = findMoveRecord(incoming.moveID);
+    if (rec && rec.olderCopies) {
+      delete rec.olderCopies;
+      saveMoves();
+    } else {
+      saveMoves();
+    }
     return errors.length > 0 ? errors.join("; ") : null;
   }
 
@@ -4694,7 +5101,16 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
 
     // Existence/replacement rule for every exported session, before deleting anything.
-    const existing: Array<{ id: string; location: string | null }> = [];
+    const existing: Array<{
+      id: string;
+      location: string | null;
+      title: string;
+      parentID?: string;
+      stats?: ExportMessageStats;
+      backupPath?: string;
+      backupMessagesPath?: string;
+      messagesFile?: string;
+    }> = [];
     for (const s of sessions) {
       const id = s.info.id as string;
       const st = await engineJson(`/api/session/${encodeURIComponent(id)}`);
@@ -4716,10 +5132,23 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const root = st.data && typeof st.data === "object" ? (st.data as Record<string, unknown>) : {};
       const info = root.data && typeof root.data === "object" ? (root.data as Record<string, unknown>) : {};
       const loc = info.location && typeof info.location === "object" ? (info.location as Record<string, unknown>) : {};
-      existing.push({ id, location: typeof loc.directory === "string" ? loc.directory : null });
+      existing.push({
+        id,
+        location: typeof loc.directory === "string" ? loc.directory : null,
+        title: typeof info.title === "string" ? info.title : "",
+        ...(typeof info.parentID === "string" ? { parentID: info.parentID } : {}),
+      });
     }
 
-    const backups: Array<{ id: string; path: string; location: string | null }> = [];
+    const backups: Array<{
+      id: string;
+      path: string;
+      location: string | null;
+      title?: string;
+      parentID?: string | null;
+      messagesFile?: string;
+      stats?: ExportMessageStats;
+    }> = [];
     for (const ex of existing) {
       let exp: Response;
       try {
@@ -4740,9 +5169,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const safeId = ex.id.replace(/[^A-Za-z0-9_-]/g, "_");
       const msgFile = `backup-${safeId}.messages.json`;
       let backupInfo: Record<string, unknown>;
+      let backupStats: ExportMessageStats;
       try {
         const split = await splitSessionExportResponse(exp, join(stageDir, msgFile));
         backupInfo = split.info;
+        backupStats = split.stats;
       } catch (err) {
         return Response.json(
           { error: `could not back up destination session ${ex.id}: ${err instanceof Error ? err.message : String(err)}` },
@@ -4755,7 +5186,21 @@ export function createMoves(deps: MoveDeps): MovesManager {
         JSON.stringify({ version: 2, info: backupInfo, messagesFile: msgFile, location: ex.location }),
         { mode: 0o600 },
       );
-      backups.push({ id: ex.id, path: backupPath, location: ex.location });
+      ex.backupPath = backupPath;
+      ex.backupMessagesPath = join(stageDir, msgFile);
+      ex.messagesFile = msgFile;
+      ex.stats = backupStats;
+      if (!ex.title && typeof backupInfo.title === "string") ex.title = backupInfo.title;
+      if (ex.parentID === undefined && typeof backupInfo.parentID === "string") ex.parentID = backupInfo.parentID;
+      backups.push({
+        id: ex.id,
+        path: backupPath,
+        location: ex.location,
+        ...(ex.title ? { title: ex.title } : {}),
+        ...(ex.parentID !== undefined ? { parentID: ex.parentID } : {}),
+        messagesFile: msgFile,
+        stats: backupStats,
+      });
     }
 
     incoming.journal.imported = {
@@ -4763,11 +5208,90 @@ export function createMoves(deps: MoveDeps): MovesManager {
       createdIds: [],
       replacedIds: existing.map((e) => e.id),
       backups,
+      olderCopyIds: [],
       markPrev: marksFile.marks[incoming.sessionID] ?? null,
       markSet: false,
       noteAdded: false,
     };
     saveMoves();
+
+    // If any destination copy changed (or has no departure record), keep the
+    // old copy as its own chat before replacing the original id.
+    const rootMark = marksFile.marks[incoming.sessionID];
+    const needsOlderCopy = existing.some((ex) => {
+      const snap = marksFile.marks[ex.id]?.sessions?.[ex.id] ?? rootMark?.sessions?.[ex.id];
+      if (!snap || !ex.stats) return true;
+      return (
+        snap.count !== ex.stats.count ||
+        snap.lastMessageId !== ex.stats.lastMessageId ||
+        snap.updated !== ex.stats.updated
+      );
+    });
+    const olderCopies: OlderCopyInfo[] = [];
+    if (needsOlderCopy && existing.length > 0) {
+      const copyIdByOldId = new Map<string, string>();
+      try {
+        for (const ex of existing) {
+          if (!ex.backupPath || !ex.backupMessagesPath) throw new Error("destination backup is missing");
+          let backupInfo: Record<string, unknown> = {};
+          try {
+            const raw = JSON.parse(readFileSync(ex.backupPath, "utf8")) as Record<string, unknown>;
+            if (raw.info && typeof raw.info === "object" && !Array.isArray(raw.info)) {
+              backupInfo = raw.info as Record<string, unknown>;
+            }
+          } catch {
+            backupInfo = {};
+          }
+          const oldTitle = ex.title || (typeof backupInfo.title === "string" ? backupInfo.title : "");
+          const copyTitle = olderCopyTitle(oldTitle);
+          const expectedParentID = ex.parentID ? (copyIdByOldId.get(ex.parentID) ?? ex.parentID) : undefined;
+          let newId: string;
+          try {
+            newId = await createOlderCopy({
+              oldId: ex.id,
+              oldLocation: ex.location,
+              title: oldTitle,
+              copyTitle,
+              expectedParentID,
+              backupInfo,
+              backupMessagesPath: ex.backupMessagesPath,
+              expectedTotal: ex.stats?.total,
+              targetSessionDir: incoming.targetSessionDir,
+              stageDir,
+            });
+          } catch (err) {
+            throw new Error(
+              `could not keep the older copy of "${oldTitle || "Untitled"}": ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          copyIdByOldId.set(ex.id, newId);
+          incoming.journal.imported!.olderCopyIds!.push(newId);
+          saveMoves();
+          olderCopies.push({
+            sessionID: newId,
+            originalID: ex.id,
+            title: copyTitle,
+            location: ex.location ?? incoming.targetSessionDir,
+            ...(expectedParentID ? { parentID: expectedParentID } : {}),
+          });
+        }
+      } catch (err) {
+        for (const id of [...(incoming.journal.imported?.olderCopyIds ?? [])].reverse()) {
+          await deleteSessionBestEffort(id);
+        }
+        incoming.journal.imported = undefined;
+        incoming.olderCopies = undefined;
+        saveMoves();
+        const msg = err instanceof Error ? err.message : String(err);
+        return Response.json(
+          { error: `${msg}. The move stopped and nothing was changed.` },
+          { status: 409 },
+        );
+      }
+      incoming.olderCopies = olderCopies;
+      if (rec && olderCopies.length > 0) updateMove(rec, { olderCopies }, false);
+      saveMoves();
+    }
 
     try {
       for (const ex of [...existing].reverse()) {
@@ -4873,9 +5397,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
         transferredSummary: report.transferred,
         notTransferredSummary: report.notTransferred,
         ...(report.notTransferredPath ? { notTransferredPath: report.notTransferredPath } : {}),
+        ...(incoming.olderCopies && incoming.olderCopies.length > 0 ? { olderCopies: incoming.olderCopies } : {}),
       });
     }
-    return Response.json({ ok: true });
+    return Response.json({
+      ok: true,
+      ...(incoming.olderCopies && incoming.olderCopies.length > 0 ? { olderCopies: incoming.olderCopies } : {}),
+    });
   }
 
   async function handleDestContinue(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
@@ -5690,6 +6218,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             ...(m.notTransferredPath ? { notTransferredPath: m.notTransferredPath } : {}),
             ...(m.notTransferredSummary ? { notTransferredSummary: m.notTransferredSummary } : {}),
             ...(m.transferredSummary ? { transferredSummary: m.transferredSummary } : {}),
+            ...(m.olderCopies && m.olderCopies.length > 0 ? { olderCopies: m.olderCopies } : {}),
           }));
         return Response.json({ moves });
       }

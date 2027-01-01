@@ -25,6 +25,7 @@ type MoveView = {
   bytesDone?: number;
   bytesTotal?: number;
   notTransferredSummary?: unknown;
+  olderCopies?: Array<{ sessionID: string; originalID?: string; title: string; location: string | null; parentID?: string }>;
   notSent?: unknown;
 };
 
@@ -152,7 +153,8 @@ export function MoveNotices() {
       TERMINAL.has(m.step) &&
       !dismissed.has(m.moveID) &&
       Date.now() - (m.updatedAt ?? 0) < 10 * 60_000 &&
-      (m.step === "failed" || (m.step === "done" && stayedHomeLines(m).length > 0)),
+      (m.step === "failed" ||
+        (m.step === "done" && (stayedHomeLines(m).length > 0 || (m.olderCopies?.length ?? 0) > 0))),
   );
   const agentDone = moves.filter(
     (m) => m.by === "agent" && TERMINAL.has(m.step) && !dismissed.has(m.moveID) && Date.now() - (m.updatedAt ?? 0) < 10 * 60_000,
@@ -281,6 +283,19 @@ export function MoveNotices() {
                     <ul className="mt-0.5 list-disc pl-4">
                       {stayed.map((line, i) => (
                         <li key={i}>{line}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {(m.olderCopies?.length ?? 0) > 0 && (
+                  <div className="mt-1 text-[10px] text-[var(--text-weak)]" data-oc-move-outcome-older-copy>
+                    <p>The older copy had its own messages and was kept as its own chat:</p>
+                    <ul className="mt-0.5 list-disc pl-4">
+                      {m.olderCopies!.map((copy) => (
+                        <li key={copy.sessionID} data-oc-move-older-copy={copy.sessionID}>
+                          {copy.title} ({copy.sessionID})
+                          {copy.location ? ` — ${copy.location}` : ""}
+                        </li>
                       ))}
                     </ul>
                   </div>

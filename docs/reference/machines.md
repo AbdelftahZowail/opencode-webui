@@ -294,7 +294,10 @@ marked as moved-from. Existing repositories/checkouts are not overwritten or
 cleaned, except when moving a session back to a checkout that still exactly
 matches what it sent away (see Files); existing session copies are replaced
 only when they were previously marked as moved away to this machine, and an
-existing target directory is given a suffixed name instead.
+existing target directory is given a suffixed name instead. A destination chat
+that changed since it was left here (or has no departure record) is never
+lost: before replacement it is kept as its own chat titled
+`"<title> (older copy from this machine)"`.
 
 ### Browser API (cookie auth)
 
@@ -307,21 +310,26 @@ existing target directory is given a suffixed name instead.
   first, up to 50) with `moveID`, `sessionID`, `from`, `to`, `fromName`,
   `toName`, `step`, `progress`, `error?`, `by`, `continue`, `instruction?`,
   `startedAt`, `updatedAt`, `cancelable`, `role?`, and `backupPath?` when a
-  move-back reused a checkout in place (the durable backup directory). Move
-  progress also carries `bytesDone`, `bytesTotal`, and `phase` while bytes are
-  being scanned, archived, hashed, uploaded, received, applied, exported or
-  imported. When anything was not transferred, the result also carries
-  `transferredSummary`, `notTransferredSummary` (one readable line per reason
-  with a count and up to three example paths), and `notTransferredPath` (the
-  file containing the complete `path: reason` list).
+  move-back reused a checkout in place (the durable backup directory), and
+  `olderCopies` when a changed destination chat was kept as its own chat (each
+  entry has `sessionID`, `originalID`, `title`, `location`, and optional
+  `parentID`). Move progress also carries `bytesDone`, `bytesTotal`, and `phase`
+  while bytes are being scanned, archived, hashed, uploaded, received, applied,
+  exported or imported. When anything was not transferred, the result also
+  carries `transferredSummary`, `notTransferredSummary` (one readable line per
+  reason with a count and up to three example paths), and `notTransferredPath`
+  (the file containing the complete `path: reason` list).
 - `POST /api/webui/machines/moves/<moveID>/cancel` → `{ ok, canceling, moveID }`.
   Allowed through `waiting`, `preflight`, `files`, and before the destination
   import begins; once import has started it returns 409. Cancelling cleans up
   anything the move created on the destination and leaves the source usable
   and unmarked.
 - `GET /api/webui/machines/moved` → `{ moved: { <sessionID>: { movedTo?,
-  movedFrom?, at } } }` — the durable mark map. Source marks carry
-  `{ movedTo, at }`; destination marks carry `{ movedFrom, at }`. Marks are
+  movedFrom?, at, sessions? } } }` — the durable mark map. Source marks carry
+  `{ movedTo, at }` plus a `sessions` snapshot taken at departure: for the
+  chat and every child session, `{ count, lastMessageId, updated }`
+  (`count` excludes move-generated synthetic notes; `updated` is the latest
+  message time). Destination marks carry `{ movedFrom, at }`. Marks are
   stored in `moved.json` (or `moved.sandbox-<port>.json`) in the proxy state
   directory. Move records/journals live beside it in
   `moves.json` / `moves.sandbox-<port>.json` (which also holds the per-session
@@ -376,7 +384,10 @@ the needed and free bytes. Any failure leaves the source
 fully usable and unmarked and removes only what this move created on the
 destination (new worktrees/new repos/non-git directories, imported sessions
 and restored older copies, marks and notes on temporary destination records,
-staging files). An in-place reuse rolls back from its path-scoped backup
+staging files). An older-copy failure leaves the destination chat untouched
+before any replacement, and any later import failure removes the copies it
+created and restores the destination backups. An in-place reuse rolls back
+from its path-scoped backup
 manifest instead of clearing the checkout, and an interrupted reuse is
 restored from that manifest on the next proxy start; the backup directory
 itself is retained for 7 days. Every file or symlink written into a destination
@@ -556,6 +567,26 @@ session ids, it is replaced only when its copy is marked as moved away to the
 source machine (`{ movedTo: <source id> }`; a child of a moved root inherits
 that rule); otherwise the move fails with a clear 409 message.
 
+Before replacing an existing destination chat, the move compares the
+destination copy with the `sessions` snapshot taken when it left this machine
+(message count, last message id, last update; move-generated synthetic notes
+are ignored). An unchanged copy is replaced as before. A changed copy, or one
+with no departure record, is first preserved as its own chat: the move uses
+the engine's fork endpoint (`/api/session/<id>/fork`) when exporting the fork
+proves it has the complete text; if the fork fails, has a different parent, or
+does not match the backup, it is deleted and the move falls back to importing
+the backed-up transcript under a new session id and new message ids. The copy
+is titled `"<title> (older copy from this machine)"` and its complete text is
+verified before any original is deleted. When any existing session changed,
+all existing sessions in the tree are preserved; a child copy gets the new id
+of its preserved parent as `parentID`, so children stay with their parent copy.
+If the older copy cannot be made, the move stops with a plain error before the
+destination chat is changed (`"The move stopped and nothing was changed."`); a
+later failure rolls back created copies, imported ids and restored backups, so
+no half copy or repeated pile-up remains. The result carries `olderCopies` and
+the outcome card says the older copy had its own messages and shows its title,
+session id and location.
+
 At the mark step both sessions get a synthetic note (admitted through the
 engine's synthetic-message API with `resume: false`, so no turn is started):
 from where to where, when, who moved it (user or agent), the new directory,
@@ -661,8 +692,9 @@ to a later change.
   bytes, cancel; incoming moves read "Bringing session from <machine>"), a
   dismissible outcome card for a refused or failed move in plain words
   (including a repository refused over an unencrypted link because its history
-  contains committed secrets) and for files that stayed on the source machine,
-  and a dismissible notice for agent-made moves.
+  contains committed secrets), files that stayed on the source machine, and an
+  older copy kept as its own chat (its title, session id and location), and a
+  dismissible notice for agent-made moves.
 - `message.markdown` also takes `machine: string | null` so shelf links in
   remote transcripts resolve through `/api/webui/m/<id>/api/shelf/file/...`.
 
@@ -699,7 +731,9 @@ to a later change.
   `data-oc-move-step`, `data-oc-move-phase`, `data-oc-move-cancel`,
   `data-oc-move-outcome` (`= moveID`), `data-oc-move-outcome-step`,
   `data-oc-move-outcome-title`, `data-oc-move-outcome-error`,
-  `data-oc-move-outcome-stayed`, `data-oc-move-agent-notice`,
+  `data-oc-move-outcome-stayed`, `data-oc-move-outcome-older-copy`,
+  `data-oc-move-older-copy` (`= older copy session id`),
+  `data-oc-move-agent-notice`,
   `data-oc-move-notice-dismiss`, `data-oc-move-notice-open`,
   `data-oc-moved-banner`,
   `data-oc-moved-from-banner`, `data-oc-moved-warning`,

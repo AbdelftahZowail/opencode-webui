@@ -44,12 +44,28 @@ export interface MoveRecord {
   notTransferredPath?: string;
   notTransferredSummary?: string[];
   transferredSummary?: string[];
+  olderCopies?: OlderCopyInfo[];
+}
+
+export interface SessionStateSnapshot {
+  count: number;
+  lastMessageId: string | null;
+  updated: number;
+}
+
+export interface OlderCopyInfo {
+  sessionID: string;
+  originalID: string;
+  title: string;
+  location: string | null;
+  parentID?: string;
 }
 
 export interface MoveMark {
   movedTo?: string;
   movedFrom?: string;
   at: number;
+  sessions?: Record<string, SessionStateSnapshot>;
 }
 
 export interface SentFileRecord {
@@ -291,7 +307,33 @@ function validMoveRecord(raw: unknown): MoveRecord | null {
     ...(typeof m.notTransferredPath === "string" ? { notTransferredPath: m.notTransferredPath } : {}),
     ...(Array.isArray(m.notTransferredSummary) ? { notTransferredSummary: m.notTransferredSummary.map(String) } : {}),
     ...(Array.isArray(m.transferredSummary) ? { transferredSummary: m.transferredSummary.map(String) } : {}),
+    ...(() => {
+      if (!Array.isArray(m.olderCopies)) return {};
+      const olderCopies: OlderCopyInfo[] = [];
+      for (const raw of m.olderCopies) {
+        if (!raw || typeof raw !== "object") continue;
+        const o = raw as Record<string, unknown>;
+        if (typeof o.sessionID !== "string" || typeof o.originalID !== "string" || typeof o.title !== "string") continue;
+        olderCopies.push({
+          sessionID: o.sessionID,
+          originalID: o.originalID,
+          title: o.title,
+          location: typeof o.location === "string" ? o.location : null,
+          ...(typeof o.parentID === "string" ? { parentID: o.parentID } : {}),
+        });
+      }
+      return olderCopies.length > 0 ? { olderCopies } : {};
+    })(),
   };
+}
+
+function validSessionStateSnapshot(raw: unknown): SessionStateSnapshot | null {
+  if (!raw || typeof raw !== "object") return null;
+  const s = raw as Record<string, unknown>;
+  if (typeof s.count !== "number" || !Number.isFinite(s.count)) return null;
+  if (typeof s.updated !== "number" || !Number.isFinite(s.updated)) return null;
+  if (s.lastMessageId !== null && typeof s.lastMessageId !== "string") return null;
+  return { count: Math.max(0, Math.floor(s.count)), lastMessageId: s.lastMessageId, updated: s.updated };
 }
 
 export function loadMarksFile(path: string): MarksFile {
@@ -310,6 +352,14 @@ export function loadMarksFile(path: string): MarksFile {
       const mark: MoveMark = { at: typeof r.at === "number" ? r.at : Date.now() };
       if (typeof r.movedTo === "string" && r.movedTo.length > 0) mark.movedTo = r.movedTo;
       if (typeof r.movedFrom === "string" && r.movedFrom.length > 0) mark.movedFrom = r.movedFrom;
+      if (r.sessions && typeof r.sessions === "object" && !Array.isArray(r.sessions)) {
+        const sessions: Record<string, SessionStateSnapshot> = {};
+        for (const [sid, rawSnap] of Object.entries(r.sessions as Record<string, unknown>)) {
+          const snap = validSessionStateSnapshot(rawSnap);
+          if (snap) sessions[sid] = snap;
+        }
+        if (Object.keys(sessions).length > 0) mark.sessions = sessions;
+      }
       if (mark.movedTo || mark.movedFrom) marks[id] = mark;
     }
   }
