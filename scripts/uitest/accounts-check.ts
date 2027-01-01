@@ -6,7 +6,7 @@
  * from the live engine list; no merge, aliases, keyRev, retired ids or GC.
  */
 import { createHash, createHmac } from "node:crypto";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSharedSettings } from "../../server/sharedSettings/sync";
@@ -14,6 +14,7 @@ import { createAccounts, accountUid } from "../../server/accounts";
 import * as contract from "../../server/sharedSettings/contract";
 import * as accountContract from "../../server/accountsContract";
 import { emptySharedState, saveSharedState } from "../../server/sharedSettings/store";
+import { mergeIncomingWireItems } from "../../server/sharedSettings/merge";
 
 const SCRATCH = mkdtempSync(join(tmpdir(), "webui-accounts-check-"));
 let passed = 0;
@@ -54,6 +55,7 @@ interface Node {
   failNextCreate: number;
   engineCalls: string[];
   keyRequests: Array<{ to: string; body: any }>;
+  rawRequests: Array<{ to: string; path: string; body?: string }>;
   writes: number;
   engineWrites: number;
   engineHook?: (path: string, method: string, body: any, node: Node) => Promise<Response | "continue" | null>;
@@ -78,7 +80,7 @@ function addNode(id: string, opts: { seed?: (file: string) => void } = {}): Node
     accounts: null as unknown as Node["accounts"],
     peers: new Map(), creds: [], events: [], n: 0,
     engineMode: "normal", slowMs: 300, failNextCreate: 0,
-    engineCalls: [], keyRequests: [], writes: 0, engineWrites: 0,
+    engineCalls: [], keyRequests: [], rawRequests: [], writes: 0, engineWrites: 0,
   };
   const engineRequest = async (path: string, init: RequestInit = {}): Promise<Response> => {
     const method = (init.method ?? (init.body ? "POST" : "GET")).toUpperCase();
@@ -140,7 +142,8 @@ function addNode(id: string, opts: { seed?: (file: string) => void } = {}): Node
     }
     if (one && method === "DELETE") {
       const idx = node.creds.findIndex((c) => c.id === decodeURIComponent(one[1]!));
-      if (idx >= 0) node.creds.splice(idx, 1);
+      if (idx < 0) return Response.json({ error: "missing" }, { status: 404 });
+      node.creds.splice(idx, 1);
       return new Response(null, { status: 204 });
     }
     return Response.json({ error: "not found " + path }, { status: 404 });
@@ -149,6 +152,7 @@ function addNode(id: string, opts: { seed?: (file: string) => void } = {}): Node
     const target = nodes.get(peerId);
     const p = node.peers.get(peerId);
     if (!target || !p) return Response.json({ error: "unknown peer" }, { status: 404 });
+    node.rawRequests.push({ to: peerId, path, ...(body !== undefined ? { body } : {}) });
     if (!p.online) return Response.json({ error: "machine offline", offline: true }, { status: 503 });
     if (includeKeys && path.includes("/shared-accounts/peer/keys") && body) {
       try { node.keyRequests.push({ to: peerId, body: JSON.parse(body) }); } catch { /* ignore */ }
@@ -275,7 +279,7 @@ async function hmacFor(aId: string, bId: string, integrationID: string, key: str
 }
 const stateOf = (n: Node): any => JSON.parse(readFileSync(n.file, "utf8"));
 const localState = (n: Node): any => stateOf(n).local?.accounts ?? {};
-const pendingIds = (n: Node): string[] => (localState(n).pendingDeletes ?? []).map((p: any) => p.credentialID ?? `uid:${p.uid}`);
+const pendingIds = (n: Node): string[] => (localState(n).pendingDeletes ?? []).flatMap((p: any) => Array.isArray(p.credentialIDs) ? p.credentialIDs : p.credentialID ? [p.credentialID] : [`uid:${p.uid}`]);
 const accountItems = async (n: Node): Promise<Record<string, any>> => {
   const sh = await sharedOf(n);
   const out: Record<string, any> = {};
@@ -548,8 +552,11 @@ async function quiet(label: string, involved: Node[], waitMs = 30_000): Promise<
     `C=${labels(await accountsOf(C))} D=${labels(await accountsOf(D))}`,
   );
   D.engineMode = "normal";
-  await refresh(D);
-  check("B2: peer pending deletion finishes after engine returns and never resurrects", D.creds.length === 0 && pendingIds(D).length === 0 && (await accountsOf(D)).accounts.length === 0);
+  const dDrained = await waitFor("D pending deletion drained after engine returns", async () => {
+    await refresh(D);
+    return D.creds.length === 0 && pendingIds(D).length === 0 && (await accountsOf(D)).accounts.length === 0;
+  }, 4000);
+  check("B2: peer pending deletion finishes after engine returns and never resurrects", dDrained);
   await sleep(500);
   check("D tombstones: account tombstones are never dropped", (await tombstonesOf(C)).includes(`account.${uid2}`) && (await tombstonesOf(D)).includes(`account.${uid2}`) && !(await accountsOf(C)).warnings.length);
 
@@ -646,21 +653,23 @@ async function quiet(label: string, involved: Node[], waitMs = 30_000): Promise<
     `A=${labels(await accountsOf(T4A))} B=${labels(await accountsOf(T4B2))}`,
   );
 
-  // Removed key comes back when a person adds that very key again in the TUI (after pending finished).
+  // TUI re-add of a removed key is never automatic: the row explains it and offers Add back / Delete here.
   T4A.creds.push({ id: "cred_t4_again", integrationID: "opencode-go", label: "T4 Back", active: true, value: { type: "key", key: KEY_ONE } });
   T4A.accounts.onEngineEvent({ type: "credential.updated", data: {} });
-  const revived = await waitFor("TUI add of removed key becomes live again", async () => {
+  const leftoverShown = await waitFor("TUI re-add shows leftover row", async () => {
     const sa = await accountsOf(T4A);
-    return sa.accounts.length === 1 && sa.accounts[0].uid === t4Uid && T4A.creds.some((c) => c.value.key === KEY_ONE);
+    return sa.accounts.length === 0 && sa.leftoverKeys?.some((r: any) => r.uid === t4Uid && r.label === "T4 Gone" && r.suffix === "2222" && typeof r.machine === "string" && r.machine.length > 0) &&
+      T4A.creds.some((c) => c.value.key === KEY_ONE);
   }, 5000);
-  await sleep(500);
+  await sleep(400);
+  const t4Snap = await accountsOf(T4A); const t4BSnap = await accountsOf(T4B2);
   check(
-    "revive: a person adding the removed key again in the TUI makes it live again (and shares the live item)",
-    revived && (await accountsOf(T4A)).accounts[0]?.label.length > 0 && (await accountsOf(T4B2)).accounts.some((a: any) => a.uid === t4Uid),
-    `A=${labels(await accountsOf(T4A))} B=${labels(await accountsOf(T4B2))}`,
+    "TUI re-add after removal: stays removed and shows leftover row, never live/sent automatically",
+    leftoverShown && (await tombstonesOf(T4A)).includes(`account.${t4Uid}`) && t4Snap.accounts.length === 0 && t4BSnap.accounts.length === 0 && !T4B2.creds.some((c) => c.value.key === KEY_ONE),
+    `A=${labels(t4Snap)} leftovers=${JSON.stringify(t4Snap.leftoverKeys)}`,
   );
 
-  // Newer decision on the other machine wins after Apply (live rev > tombstone rev).
+  // Newer live metadata without an explicit restore never beats a tombstone (Rule A).
   const TNA = addNode("mch_TNA"); const TNB = addNode("mch_TNB"); case2.push(TNA, TNB);
   await pairReady(TNA, TNB);
   await addKey(TNA, KEY_ONE, "Old Name");
@@ -674,12 +683,13 @@ async function quiet(label: string, involved: Node[], waitMs = 30_000): Promise<
   await pair(TNA, TNB);
   await reviewSettingsBoth(TNA, TNB);
   await consentBoth(TNA, TNB);
-  const newerWins = await waitFor("newer live decision wins after Apply", async () => {
+  const newerLoses = await waitFor("tombstone beats newer live after Apply", async () => {
     const sa = await accountsOf(TNA); const sb = await accountsOf(TNB);
-    return sa.accounts.length === 1 && sb.accounts.length === 1 && sa.accounts[0].label === "Newer Name" && sb.accounts[0].label === "Newer Name" &&
-      TNA.creds.length === 1 && TNB.creds.length === 1;
+    return sa.accounts.length === 0 && sb.accounts.length === 0 &&
+      (await tombstonesOf(TNA)).includes(`account.${tnUid}`) && (await tombstonesOf(TNB)).includes(`account.${tnUid}`) &&
+      TNA.creds.length === 0 && TNB.creds.length === 0;
   }, 7000);
-  check("removed/newer: the newer decision counts after Apply and brings the account back", newerWins, `A=${labels(await accountsOf(TNA))} B=${labels(await accountsOf(TNB))}`);
+  check("Rule A: tombstone beats a newer relabel/live item without restoredAfter", newerLoses, `A=${labels(await accountsOf(TNA))} B=${labels(await accountsOf(TNB))}`);
 
   // T5-like: seeded tombstones are not capped or dropped.
   const CAP = addNode("mch_2CAP", { seed: (file) => {
@@ -708,9 +718,8 @@ async function quiet(label: string, involved: Node[], waitMs = 30_000): Promise<
   for (const u of pUids) await removeAcct(P, u, "here");
   const pendCount = pendingIds(P).length;
   P.engineMode = "normal";
-  await refresh(P);
-  await waitFor("pending drained", () => pendingIds(P).length === 0, 4000);
-  check("pending: all pending deletions persist without a dropping cap and finish cleanly", pendCount >= 20 && pendingIds(P).length === 0 && P.creds.length === 0);
+  const pDrained = await waitFor("pending drained", async () => { await refresh(P); return pendingIds(P).length === 0; }, 4000);
+  check("pending: all pending deletions persist without a dropping cap and finish cleanly", pendCount >= 20 && pDrained && pendingIds(P).length === 0 && P.creds.length === 0);
   await quiet("case 2 removal/tombstones", case2);
 }
 
@@ -1132,6 +1141,354 @@ async function quiet(label: string, involved: Node[], waitMs = 30_000): Promise<
         !/["a-f0-9]{64}/.test(itemText) && !JSON.stringify(snap).includes("fingerprint"),
     );
   }
+}
+
+// ===== CASE 5 — round-6 safe removal, leftovers, Add back, timers, race, limits =====
+{
+  const case5: Node[] = [];
+  // B1/B2/B3/B4 reviewer blockers and Remove here + empty list.
+  {
+    const A = addNode("mch_5B1A"); const B = addNode("mch_5B1B"); case5.push(A, B);
+    await pairReady(A, B);
+    await addKey(A, KEY_ONE, "GoneB1");
+    await waitFor("B1 B got key", () => B.creds.some((c) => c.value.key === KEY_ONE));
+    const uid = uidOf("opencode-go", KEY_ONE);
+    B.engineMode = "empty";
+    await removeAcct(A, uid, "everywhere");
+    const got = await waitFor("B1 B has tombstone+pending while list empty", async () => (await tombstonesOf(B)).includes(`account.${uid}`) && pendingIds(B).length > 0 && (await accountsOf(B)).accounts.length === 0, 6000);
+    const disk = JSON.parse(readFileSync(B.file, "utf8"));
+    const sameFile = !!disk.items[`account.${uid}`]?.deleted && (disk.local?.accounts?.pendingDeletes ?? []).length > 0;
+    await sleep(250);
+    const pendingWasKept = pendingIds(B).length > 0;
+    B.engineMode = "normal";
+    const settled = await waitFor("B1 B key deleted tombstone kept no revival", async () => {
+      await refresh(B);
+      const sa = await accountsOf(A); const sb = await accountsOf(B);
+      return B.creds.length === 0 && pendingIds(B).length === 0 && !A.creds.some((c) => c.value.key === KEY_ONE) &&
+        sa.accounts.length === 0 && sb.accounts.length === 0 && (await tombstonesOf(A)).includes(`account.${uid}`) && (await tombstonesOf(B)).includes(`account.${uid}`);
+    }, 6000);
+    check("B1: empty engine list keeps pending (same-file with tombstone) and never revives the removed key", got && sameFile && pendingWasKept && settled, `got=${got} sameFile=${sameFile} pk=${pendingWasKept}`);
+  }
+  {
+    const A = addNode("mch_5B2A"); const B = addNode("mch_5B2B"); case5.push(A, B);
+    await pairReady(A, B);
+    await addKey(A, KEY_ONE, "CrashGone");
+    await waitFor("B2 B got key", () => B.creds.some((c) => c.value.key === KEY_ONE));
+    const uid = uidOf("opencode-go", KEY_ONE);
+    const backupCreds: Cred[] = JSON.parse(JSON.stringify(B.creds));
+    B.engineMode = "down";
+    await removeAcct(A, uid, "everywhere");
+    const recv = await waitFor("B2 B stored tombstone+pending while down", async () => (await tombstonesOf(B)).includes(`account.${uid}`) && pendingIds(B).length > 0, 6000);
+    const st = JSON.parse(readFileSync(B.file, "utf8"));
+    st.local.accounts.pendingDeletes = []; st.local.accounts.removed = {};
+    writeFileSync(B.file, JSON.stringify(st, null, 2));
+    nodes.delete(B.id); case5.splice(case5.indexOf(B), 1);
+    const B2 = addNode(B.id); case5.push(B2);
+    B2.creds = backupCreds.map((c) => JSON.parse(JSON.stringify(c)));
+    link(A, B2); await sleep(150);
+    const row = await waitFor("B2 crash window shows leftover row not revival", async () => {
+      const sb = await accountsOf(B2); const sa = await accountsOf(A);
+      return sa.accounts.length === 0 && sb.accounts.length === 0 && sb.leftoverKeys?.some((r: any) => r.uid === uid && /CrashGone/.test(r.label)) &&
+        B2.creds.some((c) => c.value.key === KEY_ONE) && !A.creds.some((c) => c.value.key === KEY_ONE) && (await tombstonesOf(B2)).includes(`account.${uid}`);
+    }, 7000);
+    check("B2: tombstone without pending never revives; leftover row offers Add back/Delete here", recv && row, `recv=${recv} row=${row}`);
+  }
+  {
+    const A = addNode("mch_5B3A"); const B = addNode("mch_5B3B"); case5.push(A, B);
+    await pairReady(A, B);
+    await addKey(A, KEY_ONE, "EngRestore");
+    await waitFor("B3 B got key", () => B.creds.some((c) => c.value.key === KEY_ONE));
+    const uid = uidOf("opencode-go", KEY_ONE);
+    await removeAcct(A, uid, "everywhere");
+    const gone = await waitFor("B3 both gone", async () => {
+      await refresh(A); await refresh(B);
+      return A.creds.length === 0 && B.creds.length === 0 && pendingIds(A).length === 0 && pendingIds(B).length === 0 && (await accountsOf(A)).accounts.length === 0 && (await accountsOf(B)).accounts.length === 0;
+    }, 7000);
+    A.creds.push({ id: "cred_5B3_restored", integrationID: "opencode-go", label: "EngRestore", active: true, value: { type: "key", key: KEY_ONE } });
+    A.accounts.onEngineEvent({ type: "credential.updated", data: {} });
+    const row = await waitFor("B3 restored engine key shows leftover row only", async () => {
+      const sa = await accountsOf(A); const sb = await accountsOf(B);
+      return sa.accounts.length === 0 && sb.accounts.length === 0 && sa.leftoverKeys?.some((r: any) => r.uid === uid) && A.creds.length === 1 && B.creds.length === 0 && (await tombstonesOf(A)).includes(`account.${uid}`);
+    }, 6000);
+    const del = await local(A, "POST", `/api/webui/shared-accounts/account/${encodeURIComponent(uid)}/delete-here`, {});
+    const gone2 = await waitFor("B3 Delete here removes leftover key", async () => { await refresh(A); const sa = await accountsOf(A); return A.creds.length === 0 && !(sa.leftoverKeys ?? []).some((r: any) => r.uid === uid) && (await tombstonesOf(A)).includes(`account.${uid}`); }, 6000);
+    check("B3: restored remover engine key stays removed (leftover row), Delete here removes it", gone && row && del.status === 200 && gone2, `gone=${gone} row=${row}`);
+  }
+  {
+    const A = addNode("mch_5B4A"); const B = addNode("mch_5B4B"); case5.push(A, B);
+    await pairReady(A, B);
+    await addKey(A, KEY_ONE, "LostGone");
+    await waitFor("B4 B got key", () => B.creds.some((c) => c.value.key === KEY_ONE));
+    const uid = uidOf("opencode-go", KEY_ONE);
+    await refresh(A); await refresh(B);
+    const bCreds: Cred[] = JSON.parse(JSON.stringify(B.creds));
+    unpair(A, B); await sleep(200);
+    await removeAcct(A, uid, "everywhere");
+    const aGone = await waitFor("B4 A tombstone kept key gone", async () => {
+      await refresh(A);
+      return A.creds.length === 0 && pendingIds(A).length === 0 && (await tombstonesOf(A)).includes(`account.${uid}`) && (await accountsOf(A)).accounts.length === 0;
+    }, 6000);
+    nodes.delete(B.id); case5.splice(case5.indexOf(B), 1);
+    const stB = JSON.parse(readFileSync(B.file, "utf8"));
+    stB.items = {}; stB.peers = {}; stB.clock = 0; stB.local = { accounts: { peerSignins: {}, localSignins: [], accountsAgreed: {}, peerAgreed: {}, pendingDeletes: [], removed: {}, switchNotices: [], warnings: [], heldIds: [], heldCreds: {} } };
+    writeFileSync(B.file, JSON.stringify(stB, null, 2));
+    const B2 = addNode(B.id); case5.push(B2); B2.creds = bCreds;
+    await refresh(B2);
+    const adopted = await waitFor("B4 lost state adopts own key", async () => (await accountsOf(B2)).accounts.some((a: any) => a.uid === uid), 4000);
+    link(A, B2); await sleep(150);
+    await reviewSettingsBoth(A, B2);
+    await consentBoth(A, B2);
+    const noRes = await waitFor("B4 lost state adoption cannot override tombstone", async () => {
+      const sa = await accountsOf(A); const sb = await accountsOf(B2);
+      return aGone && sa.accounts.length === 0 && sb.accounts.length === 0 && (await tombstonesOf(A)).includes(`account.${uid}`) && (await tombstonesOf(B2)).includes(`account.${uid}`) && A.creds.length === 0;
+    }, 8000);
+    check("B4: lost shared state re-adoption is beaten by the kept tombstone (no key returns to remover)", adopted && noRes, `adopted=${adopted} noRes=${noRes}`);
+  }
+  {
+    const A = addNode("mch_5RHA"); const B = addNode("mch_5RHB"); case5.push(A, B);
+    await pairReady(A, B);
+    await addKey(A, KEY_ONE, "HereEmpty");
+    await waitFor("RH empty B got", () => B.creds.some((c) => c.value.key === KEY_ONE));
+    await refresh(A);
+    const uid = uidOf("opencode-go", KEY_ONE);
+    A.engineMode = "empty";
+    const rem = await removeAcct(A, uid, "here");
+    const mid = await waitFor("RH empty listed keyMissing localOnly removed", async () => {
+      const sa = await accountsOf(A); const a = sa.accounts.find((x: any) => x.uid === uid);
+      return rem.status === 200 && a?.keyMissing === true && a?.localOnly === true && sa.removedAccounts.some((r: any) => r.uid === uid);
+    }, 4000);
+    A.engineMode = "normal";
+    const stayed = await waitFor("RH empty stays removed after engine returns", async () => {
+      await refresh(A);
+      const sa = await accountsOf(A); const a = sa.accounts.find((x: any) => x.uid === uid);
+      return A.creds.length === 0 && pendingIds(A).length === 0 && a?.keyMissing === true && a?.localOnly === true;
+    }, 6000);
+    check("Remove here + empty list: never revived automatically; stays keyMissing localOnly", mid && stayed && B.creds.some((c) => c.value.key === KEY_ONE));
+  }
+  {
+    const A = addNode("mch_5ABA"); const B = addNode("mch_5ABB"); case5.push(A, B);
+    await pairReady(A, B);
+    await addKey(A, KEY_ONE, "AddBack");
+    await waitFor("AddBack B got", () => B.creds.some((c) => c.value.key === KEY_ONE));
+    const uid = uidOf("opencode-go", KEY_ONE);
+    await removeAcct(A, uid, "everywhere");
+    const gone = await waitFor("AddBack both gone", async () => {
+      await refresh(A); await refresh(B);
+      return A.creds.length === 0 && B.creds.length === 0 && pendingIds(A).length === 0 && pendingIds(B).length === 0 && (await accountsOf(A)).accounts.length === 0 && (await accountsOf(B)).accounts.length === 0;
+    }, 7000);
+    A.creds.push({ id: "cred_5AB_readd", integrationID: "opencode-go", label: "AddBack", active: true, value: { type: "key", key: KEY_ONE } });
+    A.accounts.onEngineEvent({ type: "credential.updated", data: {} });
+    const row = await waitFor("AddBack TUI readd shows row", async () => (await accountsOf(A)).leftoverKeys?.some((r: any) => r.uid === uid), 5000);
+    const addBack = await local(A, "POST", `/api/webui/shared-accounts/account/${encodeURIComponent(uid)}/add-back`, {});
+    const live = await waitFor("AddBack reaches all machines", async () => {
+      const sa = await accountsOf(A); const sb = await accountsOf(B);
+      const ai = (await sharedOf(A)).items[`account.${uid}`];
+      const bi = (await sharedOf(B)).items[`account.${uid}`];
+      return addBack.status === 200 && sa.accounts.some((a: any) => a.uid === uid && a.keyMissing === false) &&
+        sb.accounts.some((a: any) => a.uid === uid && a.keyMissing === false) && B.creds.some((c) => c.value.key === KEY_ONE) &&
+        ai?.deleted === false && bi?.deleted === false && ai?.value?.restoredAfter?.n === ai?.backups?.[0]?.rev?.n;
+    }, 8000);
+    check("Add back: explicit click restores tombstone with restoredAfter and reaches all machines", gone && row && live, `add=${addBack.status}`);
+  }
+  {
+    // Live item created later than the removal on an offline machine: no pending, no deletion, tombstone wins.
+    const A = addNode("mch_5LATA"); const B = addNode("mch_5LATB"); case5.push(A, B);
+    await pairReady(A, B);
+    await addKey(A, KEY_ONE, "LateAdd");
+    await waitFor("LateAdd B got", () => B.creds.some((c) => c.value.key === KEY_ONE));
+    const uid = uidOf("opencode-go", KEY_ONE);
+    await refresh(B);
+    unpair(A, B); await sleep(200);
+    await removeAcct(A, uid, "everywhere");
+    const st = JSON.parse(readFileSync(B.file, "utf8"));
+    if (st.items[`account.${uid}`]?.value) st.items[`account.${uid}`].value.createdAt = Date.now() + 5000;
+    writeFileSync(B.file, JSON.stringify(st, null, 2));
+    nodes.delete(B.id); case5.splice(case5.indexOf(B), 1);
+    const B2 = addNode(B.id); case5.push(B2); B2.creds = [{ id: "cred_5LAT", integrationID: "opencode-go", label: "LateAdd", active: true, value: { type: "key", key: KEY_ONE } }];
+    link(A, B2); await sleep(150); await reviewSettingsBoth(A, B2); await consentBoth(A, B2);
+    const lat = await waitFor("LateAdd no pending no deletion row shown", async () => {
+      const sb = await accountsOf(B2);
+      return pendingIds(B2).length === 0 && B2.creds.length === 1 && sb.accounts.length === 0 && sb.leftoverKeys?.some((r: any) => r.uid === uid) && (await tombstonesOf(B2)).includes(`account.${uid}`);
+    }, 6000);
+    check("Rule B: live item created after removal -> no pending, no deletion, leftover row", lat);
+  }
+  // D: timers out (+10 s receive, +2 s after delete) real user switches inside old windows.
+  {
+    const A = addNode("mch_5T10A"); const B = addNode("mch_5T10B"); case5.push(A, B);
+    await pairReady(A, B);
+    await addKey(A, KEY_ONE, "One"); await waitFor("T10 B One", () => B.creds.some((c) => c.value.key === KEY_ONE));
+    const uOne = uidOf("opencode-go", KEY_ONE); const uTwo = uidOf("opencode-go", KEY_TWO);
+    await activateAcct(A, uOne);
+    await waitFor("T10 both One", async () => A.creds.some((c) => c.value.key === KEY_ONE && c.active) && B.creds.some((c) => c.value.key === KEY_ONE && c.active));
+    await addKey(B, KEY_TWO, "Two");
+    await waitFor("T10 A got Two", () => A.creds.some((c) => c.value.key === KEY_TWO));
+    const aTwo = A.creds.find((c) => c.value.key === KEY_TWO)!;
+    for (const c of A.creds) if (c.integrationID === "opencode-go") c.active = c.value.key === KEY_TWO;
+    A.accounts.onEngineEvent({ type: "credential.switched", data: { integrationID: "opencode-go", credentialID: aTwo.id } });
+    const t10 = await waitFor("T10 switch accepted within old 10s window", async () => {
+      const sw = (await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account;
+      return sw === uTwo && B.creds.some((c) => c.value.key === KEY_TWO && c.active);
+    }, 3000);
+    await refresh(A); await sleep(250);
+    const stays = A.creds.some((c) => c.value.key === KEY_TWO && c.active) && B.creds.some((c) => c.value.key === KEY_TWO && c.active);
+    check("D timer 10s out: real switch to freshly received key is accepted and not reverted", t10 && stays);
+  }
+  {
+    const A = addNode("mch_5T2A"); const B = addNode("mch_5T2B"); case5.push(A, B);
+    await pairReady(A, B);
+    await addKey(A, KEY_ONE, "One"); await addKey(A, KEY_TWO, "Two"); await addKey(A, KEY_THREE, "Three");
+    await waitFor("T2 both 3", () => A.creds.length === 3 && B.creds.length === 3);
+    const uOne = uidOf("opencode-go", KEY_ONE); const uTwo = uidOf("opencode-go", KEY_TWO); const uThree = uidOf("opencode-go", KEY_THREE);
+    await activateAcct(A, uOne);
+    await waitFor("T2 both One", async () => A.creds.some((c) => c.value.key === KEY_ONE && c.active) && B.creds.some((c) => c.value.key === KEY_ONE && c.active));
+    await removeAcct(A, uTwo, "here");
+    for (const c of A.creds) if (c.integrationID === "opencode-go") c.active = c.value.key === KEY_THREE;
+    const aThree = A.creds.find((c) => c.value.key === KEY_THREE)!;
+    A.accounts.onEngineEvent({ type: "credential.switched", data: { integrationID: "opencode-go", credentialID: aThree.id } });
+    const t2 = await waitFor("T2 switch accepted within old 2s window", async () => {
+      const sw = (await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account;
+      return sw === uThree && B.creds.some((c) => c.value.key === KEY_THREE && c.active);
+    }, 3000);
+    check("D timer 2s out: real switch right after Remove here is accepted", t2);
+  }
+  // E: sender side hides account.* and accountactive.* until account consent.
+  {
+    const A = addNode("mch_5EA"); const B = addNode("mch_5EB"); case5.push(A, B);
+    await addKey(A, KEY_ONE, "WireHidden");
+    const uid = uidOf("opencode-go", KEY_ONE);
+    await pair(A, B); await reviewSettingsBoth(A, B); await sleep(400);
+    const pre = A.rawRequests.filter((r) => r.to === B.id && r.path.includes("/shared-settings/peer/") && (r.path.endsWith("/sync") || r.path.endsWith("/items")));
+    const leaked = pre.some((r) => (r.body ?? "").includes(`account.${uid}`) || (r.body ?? "").includes("accountactive."));
+    const bItemsBefore = Object.keys((await sharedOf(B)).items).filter((id) => id.startsWith("account"));
+    await consentBoth(A, B);
+    const after = await waitFor("E consent sync sends account items", async () => {
+      const sb = await sharedOf(B); const sa = await sharedOf(A);
+      return Object.keys(sb.items).some((id) => id === `account.${uid}`) && Object.keys(sa.items).some((id) => id.startsWith("accountactive."));
+    }, 5000);
+    const post = A.rawRequests.filter((r) => r.to === B.id && r.path.includes("/shared-settings/peer/"));
+    const sentAfter = post.some((r) => (r.body ?? "").includes(`account.${uid}`));
+    check("E: unconsented shared-settings wire body never carries account.*/accountactive.*; consent sends them", pre.length > 0 && !leaked && bItemsBefore.length === 0 && after && sentAfter, `pre=${pre.length} leaked=${leaked}`);
+  }
+  // F: requested only counts with an open request for that uid and peer.
+  {
+    const A = addNode("mch_5FA"); const B = addNode("mch_5FB"); case5.push(A, B);
+    await pairReady(A, B);
+    await addKey(A, KEY_ONE, "FKey");
+    await waitFor("F B got key", () => B.creds.some((c) => c.value.key === KEY_ONE));
+    const uid = uidOf("opencode-go", KEY_ONE);
+    await removeAcct(B, uid, "here");
+    const missing = await waitFor("F B missing localOnly", async () => {
+      const sb = await accountsOf(B); const b = sb.accounts.find((x: any) => x.uid === uid);
+      return b?.keyMissing === true && b?.localOnly === true && B.creds.length === 0;
+    }, 5000);
+    const hmac = await hmacFor(A.id, B.id, "opencode-go", KEY_ONE);
+    const forged = await peerPost(B, A.id, "/api/webui/shared-accounts/peer/keys", { v: 1, keys: [{ itemID: `account.${uid}`, integrationID: "opencode-go", value: { type: "key", key: KEY_ONE }, fingerprint: hmac, requested: true }] }, true);
+    await sleep(250);
+    const stillMissing = !B.creds.some((c) => c.value.key === KEY_ONE) && (await accountsOf(B)).accounts.find((x: any) => x.uid === uid)?.keyMissing === true;
+    const get = await getKey(B, uid, A.id);
+    const restored = await waitFor("F explicit Get restores", async () => {
+      const sb = await accountsOf(B); const b = sb.accounts.find((x: any) => x.uid === uid);
+      return get.status === 200 && b?.keyMissing === false && b?.localOnly === false && B.creds.some((c) => c.value.key === KEY_ONE);
+    }, 6000);
+    check("F: raw requested:true without an open request is refused; explicit Get restores", missing && forged.status === 200 && !(forged.body?.received ?? []).includes(uid) && stillMissing && restored, `forged=${JSON.stringify(forged.body)} get=${get.status}`);
+  }
+  // 12 quick add/remove cycles: every new key arrives (12/12) despite metadata/key ordering.
+  {
+    const P = addNode("mch_5CYP"); const Q = addNode("mch_5CYQ"); case5.push(P, Q);
+    await pairReady(P, Q);
+    let delivered = 0;
+    const cycleKeys: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      const key = `sk-check-cycle-${String(i).padStart(2, "0")}-${"C".repeat(16)}`;
+      cycleKeys.push(key); ALL_KEYS.push(key);
+      await addKey(P, key, `Cycle ${i}`);
+      const arrived = await waitFor(`cycle ${i} key at Q`, () => Q.creds.some((c) => c.value.key === key), 5000);
+      if (arrived) delivered++;
+      const uid = uidOf("opencode-go", key);
+      await removeAcct(P, uid, "everywhere");
+      const gone = await waitFor(`cycle ${i} removed both`, async () => {
+        await refresh(P); await refresh(Q);
+        return P.creds.length === 0 && Q.creds.length === 0 && pendingIds(P).length === 0 && pendingIds(Q).length === 0 &&
+          (await accountsOf(P)).accounts.length === 0 && (await accountsOf(Q)).accounts.length === 0;
+      }, 8000);
+      if (!gone) break;
+    }
+    check("C key race: 12 quick add/remove cycles deliver all keys (12/12)", delivered === 12, `delivered=${delivered}/12`);
+    const snapP = JSON.stringify(await accountsOf(P)); const snapQ = JSON.stringify(await accountsOf(Q));
+    const diskP = readFileSync(P.file, "utf8"); const diskQ = readFileSync(Q.file, "utf8");
+    const leak = cycleKeys.some((k) => diskP.includes(k) || diskQ.includes(k) || snapP.includes(k) || snapQ.includes(k));
+    check("C key race: no cycle key in state or snapshots", !leak);
+  }
+  // G: peer-synced accounts are bounded at 200 with one plain warning, nothing deleted.
+  {
+    const P = addNode("mch_5GP"); const Q = addNode("mch_5GQ"); case5.push(P, Q);
+    const keysP: string[] = []; const keysQ: string[] = [];
+    for (let i = 0; i < 150; i++) {
+      const kp = `sk-check-peerlimit-P${i}-${"P".repeat(16)}`; keysP.push(kp);
+      const kq = `sk-check-peerlimit-Q${i}-${"Q".repeat(16)}`; keysQ.push(kq);
+      P.creds.push({ id: `cred_5GP_${i}`, integrationID: "opencode-go", label: `P${i}`, active: i === 0, value: { type: "key", key: kp } });
+      Q.creds.push({ id: `cred_5GQ_${i}`, integrationID: "opencode-go", label: `Q${i}`, active: i === 0, value: { type: "key", key: kq } });
+    }
+    await refresh(P); await refresh(Q);
+    await pairReady(P, Q);
+    const bounded = await waitFor("G both bounded 200", async () => {
+      const sp = await accountsOf(P); const sq = await accountsOf(Q);
+      return sp.accounts.length === 200 && sq.accounts.length === 200 && P.creds.length === 200 && Q.creds.length === 200 &&
+        sp.warnings.filter((w: string) => /200/.test(w)).length === 1 && sq.warnings.filter((w: string) => /200/.test(w)).length === 1;
+    }, 12000);
+    const sp = await accountsOf(P); const sq = await accountsOf(Q);
+    const leak = keysP.some((k) => JSON.stringify(sp).includes(k) || readFileSync(P.file, "utf8").includes(k)) || keysQ.some((k) => JSON.stringify(sq).includes(k) || readFileSync(Q.file, "utf8").includes(k));
+    check("G: received accounts bounded at 200 with one plain warning, nothing deleted or leaked", bounded && !leak, `P=${sp.accounts.length}/${P.creds.length} Q=${sq.accounts.length}/${Q.creds.length} warn=${JSON.stringify(sp.warnings)}`);
+  }
+  const uiS = readFileSync(join(import.meta.dir, "../../src/components/settings/SharedAccountsSection.tsx"), "utf8");
+  check("UI anchors: leftover row text with Add back and Delete here", /data-oc-account-leftover=/.test(uiS) && /was removed on/.test(uiS) && /still has the key\./.test(uiS) && /data-oc-account-add-back=/.test(uiS) && /data-oc-account-delete-here=/.test(uiS) && />\s*Add back\s*</.test(uiS) && />\s*Delete here\s*</.test(uiS));
+  await quiet("case 5 round-6 removal/leftovers/timers/race/limit", case5);
+}
+
+// ===== Rule A property: account.* merge is commutative, associative and idempotent =====
+{
+  const uid = uidOf("opencode-go", KEY_ONE);
+  const wire = (deleted: boolean, n: number, by: string, restored?: { n: number; by: string }) => ({
+    id: `account.${uid}`, v: 1, rev: { n, by }, origin: by, updatedAt: n, deleted,
+    ...(!deleted ? { value: { integrationID: "opencode-go", label: "Prop", suffix: "1111", createdAt: 1, ...(restored ? { restoredAfter: restored } : {}) } } : {}),
+  });
+  const items = [
+    wire(true, 100, "tb1"),
+    wire(false, 200, "la"),
+    wire(false, 150, "lc", { n: 100, by: "tb1" }),
+    wire(false, 300, "ld", { n: 90, by: "old" }),
+  ];
+  const apply = (seq: any[]) => {
+    const st = emptySharedState(); const selfId = "mch_5PROP";
+    for (const it of seq) mergeIncomingWireItems(st, selfId, [it], { selfId, now: 10_000 });
+    const got = st.items[`account.${uid}`];
+    return got ? JSON.stringify({ deleted: got.deleted, rev: got.rev, value: got.value ?? null }) : "none";
+  };
+  let expected = apply(items);
+  const expParsed = JSON.parse(expected);
+  let ok = expParsed.deleted === false && expParsed.value?.restoredAfter?.n === 100 && expParsed.rev?.by === "lc";
+  for (let i = 0; i < 80 && ok; i++) {
+    const seq = [...items];
+    for (let j = seq.length - 1; j > 0; j--) { const k = Math.floor(Math.random() * (j + 1)); [seq[j], seq[k]] = [seq[k]!, seq[j]!]; }
+    const once = apply(seq);
+    const twice = apply([...seq, ...seq.slice(0, 1 + (i % seq.length))]);
+    if (once !== expected || twice !== expected) ok = false;
+  }
+  // A newer tombstone not covered by restoredAfter beats the restored live item; an older tombstone is covered.
+  const items2 = [wire(true, 500, "tb2"), wire(false, 150, "lc", { n: 100, by: "tb1" })];
+  let ok2 = true;
+  for (let i = 0; i < 40 && ok2; i++) {
+    const seq = i % 2 === 0 ? items2 : [...items2].reverse();
+    const st = emptySharedState();
+    for (const it of seq) mergeIncomingWireItems(st, "mch_5PROP", [it], { selfId: "mch_5PROP", now: 10_000 });
+    const got = st.items[`account.${uid}`];
+    if (!got || !got.deleted || got.rev.n !== 500) ok2 = false;
+  }
+  const items3 = [wire(true, 100, "tb1"), wire(false, 150, "lc", { n: 100, by: "tb1" })];
+  const st3 = emptySharedState();
+  for (const it of items3) mergeIncomingWireItems(st3, "mch_5PROP", [it], { selfId: "mch_5PROP", now: 10_000 });
+  const got3 = st3.items[`account.${uid}`];
+  check("Rule A property: random merge orders agree (commutative/associative/idempotent); restoredAfter covers exactly that or newer tombstone", ok && ok2 && !!got3 && got3.deleted === false && (got3.value as any)?.restoredAfter?.n === 100, `expected=${expected}`);
 }
 
 rmSync(SCRATCH, { recursive: true, force: true });

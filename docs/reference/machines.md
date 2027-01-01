@@ -1169,54 +1169,56 @@ Core: `server/accounts.ts` (consent, key exchange, reconcile, switches,
 removal). Routes and snapshot: `server/accountsRoutes.ts`.
 
 - **Consent per pair** — each side has an `accountsAgreed` digest over the
-  pairing secret, set only by the user's Apply on a screen listing accounts.
-  Both machines must agree before keys leave or are accepted; the automatic
-  empty-pair review and a settings-only review do not set it. Re-pairing or
-  unpairing clears it. Unconsented account items are filtered at ingress.
-  The consent list shows removed accounts with `removed here on <date>`, off
-  by default; after Apply the newer decision wins.
-- **Key transfer** — `POST /api/webui/shared-accounts/peer/keys` requires the
-  encrypted link and both consents, and keys are sent in batches until all
-  arrive (limit: 200 accounts; adding a 201st is refused with a clear
-  sentence). `POST /api/webui/shared-accounts/key` forwards to the engine's
-  `connect/key` and scrubs the key from errors; an existing key returns its
-  account. `get-key` asks a consented, online peer to re-push one key —
-  the button appears only for consented + online machines.
-- **Replacement** — old account credential gone and exactly one new credential
-  with the same provider + label: a new account id is created with that label,
-  active follows if the old was active, and the old id is removed everywhere as
-  replaced. Ambiguous matches show a warning and change nothing.
-- **Switch** — shared by default (per-switch Only this machine). Engine events
-  update the shared switch item; a switch from another machine applies locally
-  and shows one quiet notice with Undo. A missing key reports `keyMissing`,
-  activate answers 409, and a missing switch target stays on the current
-  account until the key returns. Rename updates metadata, engine labels and
-  the switch view.
-- **Remove** — "Remove here" marks the item only-this-machine and deletes the
-  engine key (pending deletion persisted first); the account stays listed as
-  not on this machine with "Get it from <machine>", and routine key exchange
-  does not restore it. "Remove everywhere" writes a tombstone and deletes the
-  key here and on connected peers; account tombstones are never dropped. A
-  removed key returns only when a person adds it again in the TUI or chooses
-  it via Get; tombstoned ids are never accepted from peers. Pending deletions
-  are retried until the engine confirms the credential is gone.
-- **Visibility and UI** — Settings › Machines is short: machines on top, then
-  folded "Shared settings" and "Accounts" summaries. Foreign accounts show
-  `added on <machine>`, duplicate labels show the suffix, provider names are
-  used. Foreign switches also show the existing `notify()` toast with Undo
-  (~10 s, one tab, skipped for local switches). The switching line reads
-  `<provider> uses <label> ••••suffix on all your machines`.
-- **Snapshot and no peers** — the snapshot returns known state with
-  `checking: true` instead of waiting on a slow engine; failed starts retry.
-  With no paired machines the app makes no accounts engine request and writes
-  no shared items; only Settings › Providers triggers an explicit refresh. If
-  the snapshot is not `engineReady`, Providers falls back to the engine rows.
+  pairing secret, set only by Apply on a screen listing accounts; both sides
+  must agree before account items or keys leave or are accepted. Account items
+  and switches are filtered on the sender for unconsented peers, and on the
+  receiver. Re-pairing/unpairing clears consent. The consent list shows removed
+  accounts with `removed here on <date>`, off by default.
+- **Rule A — tombstone wins** — for `account.*` only, merge treats a tombstone
+  as beating every live item whatever its revision, unless the live item's
+  `restoredAfter` is that or a newer tombstone revision. Only explicit clicks
+  set `restoredAfter`: adding the key in the web UI, `Add back`, `Get it`.
+  Reconcile, adoption, events and received routine keys never set it. The
+  account merge comparator is a total order, so random orders across three
+  machines and relays converge identically (commutative, associative,
+  idempotent).
+- **Key transfer** — `POST /peer/keys` requires the encrypted link and both
+  consents, sends keys in batches until all arrive, and is bounded at 200
+  accounts on sender/receiver (above it one plain warning; nothing deleted).
+  `requested` only counts with an open local request for that uid and peer.
+  After account items arrive on a consented encrypted link, the receiver asks
+  for missing keys (live, not local-only, not removed, not pending), one
+  request in flight per peer, repeated on link-up and not retried when the peer
+  has none. `get-key` asks a consented online peer explicitly.
+- **Rule B — removed accounts stay removed** — reconcile, adoption, engine
+  events and received routine keys never make a removed account live, delete
+  its key or send it. Pending deletion records `{uid, credentialIDs}` held here
+  when the tombstone arrived or Remove was clicked, written before or in the
+  same store write as the tombstone; only those ids are deleted, and an entry
+  ends only on a 404 DELETE or a successful DELETE followed by a non-empty
+  list lacking that id (empty/shorter lists end nothing). A live item created
+  after the removal (offline machine) gets no pending and no deletion. Any
+  remaining engine key shows a row: `<label> ••••1234 was removed on <date>,
+  but <machine> still has the key.` with `Add back` (explicit restore) and
+  `Delete here`; nothing is automatic. Remove here uses the same row with its
+  own marker and returns only via `Get it` or `Add back`.
+- **Replacement** — only across consecutive readings where this machine held
+  the old key, it vanished and one new key with the same provider+label
+  appeared; never after Remove, pending deletion, empty or strongly shrunken
+  lists. Otherwise both accounts stay.
+- **Switch** — shared by default. The proxy remembers the active credential it
+  set per provider; an engine switch event matching it is an echo, anything
+  else is the person's switch (no timer windows). Missing keys give
+  `keyMissing`, activate 409, and a missing switch target keeps the current
+  account. Rename updates metadata, engine labels and the switch view.
+- **Visibility and UI** — Settings › Machines is short; foreign accounts show
+  `added on <machine>`, duplicate labels show the suffix, the switching line
+  reads `<provider> uses <label> ••••suffix on all your machines`. Foreign
+  switches show the quiet notice and toast with Undo. Providers falls back when
+  the snapshot is not `engineReady`; no peers means no engine requests/writes.
 - **Sign-in accounts** — OAuth/command/external sign-ins are never transferred;
   sign-in status travels with key exchange so missing sign-ins are visible.
-- **Anchors** — review: `data-oc-shared-review`, `data-oc-review-account`,
-  `data-oc-review-account-local-only`; folded: `data-oc-machine-fold`,
-  `data-oc-shared-summary`, `data-oc-accounts-summary`; accounts:
-  `data-oc-shared-accounts`, `data-oc-accounts-consent*`
+- **Anchors** — accounts: `data-oc-shared-accounts`, `data-oc-accounts-consent*`
   (`-list`, `-account`, `-localonly`, `-removed`, `-apply`, `-not-now`,
   `-waiting`), `data-oc-accounts-checking`, `data-oc-accounts-warning`,
   `data-oc-switch-notices`, `data-oc-switch-notice`, `data-oc-switch-undo`,
@@ -1226,7 +1228,9 @@ removal). Routes and snapshot: `server/accountsRoutes.ts`.
   `data-oc-account-localonly`, `data-oc-account-key-missing`,
   `data-oc-account-get-key`, `data-oc-account-key-remove`,
   `data-oc-account-remove`, `data-oc-account-remove-here`,
-  `data-oc-account-remove-everywhere`, `data-oc-accounts-switch-localonly`.
+  `data-oc-account-remove-everywhere`, `data-oc-accounts-switch-localonly`,
+  `data-oc-account-leftover`, `data-oc-account-add-back`,
+  `data-oc-account-delete-here`.
 
 ## Extensions
 
