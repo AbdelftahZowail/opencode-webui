@@ -106,15 +106,10 @@ export interface MachineNoteView {
   restoredFrom?: number;
   history: NoteHistoryView[];
   facts: MachineFactsView | null;
-  factsAt: number | null;
-  factsAgeMs: number | null;
   factsStale: boolean;
-  factsRefreshMinutes: number;
   guidance: GuidanceFileView[];
   guidanceFresh: boolean;
   guidanceAgeMs?: number | null;
-  guidanceSavedAt?: number | null;
-  guidanceError?: string;
   agentsMdBlock?: string | null;
 }
 

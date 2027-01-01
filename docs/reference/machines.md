@@ -361,8 +361,8 @@ machine owns **one** short Markdown note with fixed headings:
   readable. Notes, facts and guidance never travel over an unencrypted link:
   the peer route and the `note` control message are refused/ignored, remote
   views report `encrypted: false` with “connect encrypted to see notes”, the
-  agent tool says the same, and `machines_list`/hint omit `Good for`/`Do not`
-  from unencrypted peers.
+  agent tool says the same, and `machines_list`/hint say “connect encrypted to see
+  notes” instead of an unencrypted peer’s `Good for`/`Do not`.
 - **Versions and conflicts.** Every edit carries `baseVersion`; when it does
   not match the owner's current version the owner answers 409 with
   `conflict: true`, `current`, `currentMarkdown` (agent errors embed the
@@ -397,6 +397,12 @@ machine owns **one** short Markdown note with fixed headings:
   so editing `/etc/t3os/AGENTS.md` on one machine is visible on another
   without a restart. Old state files carrying the removed `guidanceFiles`
   field are rewritten without it on load.
+- **One read path and focused check.** The page routes, the agent tool and the
+  peer owner route all read through the single `read()` function in
+  `server/machines/notes.ts` (under 800 lines). The small focused check is
+  `bun run scripts/uitest/machine-notes-check.ts` (isolated loopback proxies:
+  fixed guidance, encryption gating, changedBy origin, conflicts, secrets,
+  restore, offline copy and the hint with/without a pair).
 - **Starting text.** A machine without a note sees facts only and the empty
   fixed headings. If `~/.config/opencode/AGENTS.md` contains a
   `MACHINES_START..MACHINES_END` block, the Settings panel offers to copy
@@ -405,7 +411,7 @@ machine owns **one** short Markdown note with fixed headings:
 - **Agents see quoted data.** `machine_notes` and `machines_list` present
   another machine's note and guidance as quoted data with their origin; they
   never override the user's instructions. Unencrypted peers return only
-  “connect encrypted to see notes” and no facts, guidance or summary lines.
+  “connect encrypted to see notes” and no facts, guidance or note summary.
   The plugin system hint works with or without a paired machine. When paired
   (at most 5 lines) it says which machine the agent is on, names
   `/etc/t3os/AGENTS.md` when that guidance file exists (“Read

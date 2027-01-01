@@ -417,8 +417,6 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   const notes: NotesManager = createNotesManager({
     stateFile: deps.stateFile,
-    port: deps.port,
-    sandbox: deps.stateFile.includes("machines.sandbox-"),
     home: deps.selfInfo.home,
     self: () => ({ id: state.self.id, name: state.self.name }),
     machines: () => {
@@ -2287,16 +2285,18 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       linkSlow: linkIsSlow(String(m.id), m.via),
     });
 
-    const appendNoteSummary = (line: string, id: string): string => {
+    const appendNoteSummary = (line: string, id: string, encrypted: boolean): string => {
+      if (!encrypted) return `${line}; notes: connect encrypted to see notes`;
       const sum = notes.summaryFor(id);
       return `${line}; Good for: ${sum.goodFor || "—"}; Do not: ${sum.doNot || "—"}`;
     };
     const decorateSummary = (m: Record<string, unknown>): Record<string, unknown> => {
       const id = String(m.id);
-      const sum = notes.summaryFor(id);
+      const encrypted = m.self === true || m.encrypted === true;
+      const sum = encrypted ? notes.summaryFor(id) : { goodFor: "", doNot: "" };
       return {
         ...m,
-        line: appendNoteSummary(String(m.line ?? ""), id),
+        line: appendNoteSummary(String(m.line ?? ""), id, encrypted),
         goodFor: sum.goodFor,
         doNot: sum.doNot,
       };
@@ -2363,7 +2363,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     for (const r of ranked.ordered) {
       const count = r.reservationCount ?? 0;
       const countWithNew = reservation && reservation.machine === r.id ? count + 1 : count;
-      lines.push(appendNoteSummary(formatMachineLine({ ...r, reservationCount: countWithNew }), r.id));
+      lines.push(appendNoteSummary(formatMachineLine({ ...r, reservationCount: countWithNew }), r.id, r.self === true || r.encrypted === true));
     }
     if (reservation && chosen) {
       lines.push(`Reserved ${chosen.name} (${reservation.machine}) for ${purpose} for 3 minutes.`);
@@ -2654,7 +2654,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         return Response.json({ error: "connect encrypted to see notes", encrypted: false }, { status: 403 });
       }
       if (method === "GET") {
-        return Response.json(notes.ownerPayload());
+        return Response.json(await notes.ownerPayload());
       }
       if (method === "POST") {
         const rawBody = await readBodyLimited(req, 64 * 1024);
@@ -2739,8 +2739,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     if (path === "/api/webui/machines/notes") {
       if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
-      const views = await notes.allViews();
-      return Response.json({ self: views[0] ?? notes.selfView(), machines: views.slice(1), at: Date.now() });
+      const views = await notes.read(null);
+      const self = views[0] ?? (await notes.read(state.self.id))[0];
+      return Response.json({ self, machines: views.slice(1), at: Date.now() });
     }
     const noteRoute = /^\/api\/webui\/machines\/notes\/([^/]+)(\/restore)?$/.exec(path);
     if (noteRoute) {
@@ -2752,7 +2753,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       }
       const restore = noteRoute[2] === "/restore";
       if (!restore && method === "GET") {
-        const view = await notes.remoteView(machineId);
+        const view = (await notes.read(machineId))[0];
         if (!view) return Response.json({ error: `unknown machine: ${machineId}` }, { status: 404 });
         return Response.json(view);
       }
