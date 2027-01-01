@@ -68,8 +68,24 @@ export interface Move {
   notTransferredSummary?: string[];
   transferredSummary?: string[];
   olderCopies?: OlderCopyInfo[];
+  /** Absolute path of a project folder left behind on the destination because it changed. */
+  leftAt?: string;
+  /** An import that did not finish may have left a copy on the destination. */
+  unfinishedCopy?: boolean;
+  /** A destination restore is pending and cannot succeed yet. */
+  restoreBlock?: RestoreBlock;
   /** Alias for the not-sent summary used by the move worker (wt/move). */
   notSent?: string[];
+}
+
+export type RestoreBlockReason = "missing" | "damaged" | "refused" | "no-space";
+
+export interface RestoreBlock {
+  machineId: string;
+  machineName: string;
+  reason: RestoreBlockReason;
+  backupPath: string;
+  backupPaths?: string[];
 }
 
 export interface OlderCopyInfo {
@@ -692,6 +708,7 @@ async function pruneMachineCachesAfterUnpair(id: string, sessionIDs: Iterable<st
 let moves: Move[] = [];
 let movesLoaded = false;
 let movesPromise: Promise<void> | null = null;
+let movesAgain = false;
 let movesTimer: ReturnType<typeof setTimeout> | null = null;
 const moveListeners = new Set<() => void>();
 
@@ -732,6 +749,31 @@ function normalizeMove(raw: Partial<Move> & Record<string, unknown>): Move | nul
     ...(Array.isArray(raw.transferredSummary)
       ? { transferredSummary: (raw.transferredSummary as unknown[]).map(String) }
       : {}),
+    ...(() => {
+      const r = raw.restoreBlock as unknown;
+      if (!r || typeof r !== "object" || Array.isArray(r)) return {};
+      const o = r as Record<string, unknown>;
+      const reason = o.reason;
+      if (
+        (reason !== "missing" && reason !== "damaged" && reason !== "refused" && reason !== "no-space") ||
+        typeof o.machineId !== "string" ||
+        typeof o.machineName !== "string" ||
+        typeof o.backupPath !== "string"
+      ) {
+        return {};
+      }
+      const paths = Array.isArray(o.backupPaths)
+        ? (o.backupPaths as unknown[]).filter((p): p is string => typeof p === "string")
+        : undefined;
+      const restoreBlock: RestoreBlock = {
+        machineId: o.machineId,
+        machineName: o.machineName,
+        reason,
+        backupPath: o.backupPath,
+        ...(paths && paths.length > 0 ? { backupPaths: paths } : {}),
+      };
+      return { restoreBlock };
+    })(),
     ...(Array.isArray(raw.olderCopies)
       ? {
           olderCopies: (raw.olderCopies as unknown[])
@@ -764,21 +806,32 @@ export function subscribeMoves(fn: () => void): () => void {
 }
 
 function fetchMoves(): Promise<void> {
-  if (movesPromise) return movesPromise;
+  // Coalesce concurrent refreshes, but never drop a refresh requested while a
+  // fetch is already in flight: a webui.move event can arrive just after an
+  // older fetch started, and its move would not be in that response.
+  if (movesPromise) {
+    movesAgain = true;
+    return movesPromise;
+  }
   movesPromise = (async () => {
     try {
-      const body = await localJson<{ moves?: unknown[] }>("/api/webui/machines/moves");
-      const list = Array.isArray(body.moves)
-        ? body.moves.map((m) => normalizeMove(m as Partial<Move> & Record<string, unknown>)).filter(
-            (m): m is Move => !!m,
-          )
-        : [];
-      moves = list;
-      movesLoaded = true;
-      emitMoves();
-    } catch {
-      // Older proxy without moves routes (or transient failure): keep last list.
-      movesLoaded = true;
+      do {
+        movesAgain = false;
+        try {
+          const body = await localJson<{ moves?: unknown[] }>("/api/webui/machines/moves");
+          const list = Array.isArray(body.moves)
+            ? body.moves.map((m) => normalizeMove(m as Partial<Move> & Record<string, unknown>)).filter(
+                (m): m is Move => !!m,
+              )
+            : [];
+          moves = list;
+          movesLoaded = true;
+          emitMoves();
+        } catch {
+          // Older proxy without moves routes (or transient failure): keep last list.
+          movesLoaded = true;
+        }
+      } while (movesAgain);
     } finally {
       movesPromise = null;
     }
@@ -802,7 +855,9 @@ export function refreshMoves(): Promise<void> {
 /** Debounced refresh — webui.move events can stream at ~8/s during files. */
 export function refreshMovesSoon(delayMs = 250): void {
   if (!snapshot.paired) return;
-  if (movesTimer) clearTimeout(movesTimer);
+  // Fixed debounce window: a long stream of progress events must not keep
+  // pushing the fetch out forever (that starved the very first card).
+  if (movesTimer) return;
   movesTimer = setTimeout(() => {
     movesTimer = null;
     void refreshMoves();
@@ -950,6 +1005,39 @@ export async function cancelMove(moveID: string): Promise<void> {
   void refreshMoved();
 }
 
+/** Retry a pending destination restore from the local browser. */
+export async function retryMoveRestore(moveID: string): Promise<{ ok?: boolean }> {
+  const res = await localPost<{ ok?: boolean }>(
+    `/api/webui/machines/moves/${encodeURIComponent(moveID)}/retry-restore`,
+  );
+  void refreshMoves();
+  return res;
+}
+
+/** Ask once, then keep the backup folder and clear the pending restore. */
+export async function continueWithoutRestore(
+  moveID: string,
+  confirm = false,
+): Promise<{
+  ok?: boolean;
+  needsConfirm?: boolean;
+  warning?: string;
+  backupPath?: string;
+  keptPath?: string;
+  keptBackupPath?: string;
+}> {
+  const res = await localPost<{
+    ok?: boolean;
+    needsConfirm?: boolean;
+    warning?: string;
+    backupPath?: string;
+    keptPath?: string;
+    keptBackupPath?: string;
+  }>(`/api/webui/machines/moves/${encodeURIComponent(moveID)}/continue-without-it`, { confirm });
+  if (confirm) void refreshMoves();
+  return res;
+}
+
 export interface ReclaimResult {
   ok?: boolean;
   reclaimed?: boolean;
@@ -998,6 +1086,9 @@ export function handleMachineEvent(event: {
     return;
   }
   if (event.type === "webui.move") {
+    // A remote machine's move records are not in this proxy's moves list.
+    // Only local records should drive the local move cards.
+    if (event.machine) return;
     const data = (event.data ?? {}) as Partial<Move> & Record<string, unknown>;
     if (typeof data.moveID === "string") {
       const idx = moves.findIndex((m) => m.moveID === data.moveID);
@@ -1020,6 +1111,11 @@ export function handleMachineEvent(event: {
         };
         moves = [...moves.slice(0, idx), merged, ...moves.slice(idx + 1)];
         emitMoves();
+      } else {
+        // First event for a move this page has never seen (the page was open
+        // before the move started): fetch now instead of waiting for a quiet
+        // gap in progress events.
+        void refreshMoves();
       }
     }
     void refreshMovesSoon();

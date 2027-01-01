@@ -33,6 +33,8 @@ export interface GitRunOptions {
   allowFail?: boolean;
   /** Extra `-c key=value` config overrides placed before the subcommand. */
   config?: Record<string, string>;
+  /** Called about every 200 ms while the command runs (progress polling). */
+  onTick?: () => void;
 }
 
 export interface GitRunResult {
@@ -136,12 +138,19 @@ export async function gitRun(args: string[], opts: GitRunOptions = {}): Promise<
       }, opts.timeoutMs)
     : null;
   timer?.unref?.();
+  const tickTimer = opts.onTick
+    ? setInterval(() => {
+        try { opts.onTick?.(); } catch { /* progress only */ }
+      }, 200)
+    : null;
+  tickTimer?.unref?.();
   const [outBuf, errBuf, code] = await Promise.all([
     new Response(proc.stdout).arrayBuffer(),
     new Response(proc.stderr).arrayBuffer(),
     proc.exited,
   ]);
   if (timer) clearTimeout(timer);
+  if (tickTimer) clearInterval(tickTimer);
   const stderr = new TextDecoder().decode(errBuf);
   const result: GitRunResult = { code, stdout: new Uint8Array(outBuf), stderr };
   if (code !== 0 && !opts.allowFail) {
@@ -282,10 +291,327 @@ export function remoteIdentitiesEqual(
   a: RemoteIdentity | null | undefined,
   b: RemoteIdentity | null | undefined,
 ): boolean {
-  if (!a || !b) return false;
-  const equal = (x: string | null | undefined, y: string | null | undefined): boolean =>
-    typeof x === "string" && x.length > 0 && typeof y === "string" && x === y;
-  return equal(a.configured, b.configured) || equal(a.expanded, b.expanded);
+  const norm = (id: RemoteIdentity | null | undefined): RemoteIdentity => ({
+    configured: id && typeof id.configured === "string" && id.configured.length > 0 ? id.configured : null,
+    expanded: id && typeof id.expanded === "string" && id.expanded.length > 0 ? id.expanded : null,
+  });
+  const left = norm(a);
+  const right = norm(b);
+  // Two repositories without a remote are never the same repository by
+  // identity (a shared first commit is not proof); bring-back uses our own
+  // earlier move record instead.
+  if (left.configured === null && left.expanded === null) return false;
+  if (right.configured === null && right.expanded === null) return false;
+  const equal = (x: string | null, y: string | null): boolean => x !== null && y !== null && x === y;
+  return equal(left.configured, right.configured) || equal(left.expanded, right.expanded);
+}
+
+export interface MoveRemote {
+  name: string;
+  urls: string[];
+  pushUrls?: string[];
+}
+
+export interface SanitizedRemoteUrl {
+  ok: true;
+  url: string;
+  credentialsRemoved: boolean;
+  changed: boolean;
+  reason?: string;
+}
+
+export type SanitizedRemoteResult = SanitizedRemoteUrl | { ok: false; error: string; notCarried?: boolean };
+
+const PLAIN_REMOTE_USER_RE = /^[A-Za-z0-9._-]+$/;
+const PLAIN_REMOTE_HOST_RE = /^[A-Za-z0-9.-]+$/;
+const LOCAL_PATH_START_RE = /^(?:\/|\.\/|\.\.\/|~|\\|[A-Za-z]:[\\/])/;
+/** Carried URL schemes: an allow-list, never a block-list. */
+const CARRIED_REMOTE_SCHEMES = new Set(["https", "http", "ssh", "git"]);
+const IPV6_BRACKET_RE = /^\[[0-9A-Fa-f:.]+\]$/;
+
+/** "::" outside an IPv6 bracket is a git remote helper or odd syntax: never carried. */
+function hasDoubleColonOutsideBrackets(raw: string): boolean {
+  let brackets = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (c === "[") brackets++;
+    else if (c === "]" && brackets > 0) brackets--;
+    else if (brackets === 0 && c === ":" && raw[i + 1] === ":") return true;
+  }
+  return false;
+}
+
+function scpHostPath(raw: string): { host: string; path: string } | null {
+  if (raw.startsWith("[")) {
+    const close = raw.indexOf("]");
+    if (close < 0 || raw[close + 1] !== ":") return null;
+    const host = raw.slice(0, close + 1);
+    const path = raw.slice(close + 2);
+    if (!IPV6_BRACKET_RE.test(host) || path.length === 0) return null;
+    return { host, path };
+  }
+  const colon = raw.indexOf(":");
+  if (colon <= 0) return null;
+  const host = raw.slice(0, colon);
+  const path = raw.slice(colon + 1);
+  if (!PLAIN_REMOTE_HOST_RE.test(host) || path.length === 0) return null;
+  return { host, path };
+}
+
+/**
+ * Parse a git remote address into something safe to carry between machines.
+ * Credentials are never carried; query/fragment parts (which often hold
+ * tokens) are dropped whole; ssh/scp keep only a plain login user name.
+ * Anything that is not a clean network remote is reported as not carried.
+ */
+export function sanitizeMoveRemoteUrl(raw: string): SanitizedRemoteResult {
+  if (typeof raw !== "string" || raw.length === 0 || /[\x00-\x1f\x7f]/.test(raw)) {
+    return { ok: false, error: "remote URL is empty or contains control characters", notCarried: true };
+  }
+  if (raw.trim() !== raw) {
+    return { ok: false, error: "remote URL has surrounding whitespace", notCarried: true };
+  }
+  if (raw.startsWith("-")) return { ok: false, error: "remote URL beginning with '-' is refused" };
+  if (hasDoubleColonOutsideBrackets(raw)) {
+    return { ok: false, error: "remote address with '::' outside an IPv6 bracket is not carried", notCarried: true };
+  }
+
+  const schemeMatch = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(raw);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1]!.toLowerCase();
+    if (!CARRIED_REMOTE_SCHEMES.has(scheme)) {
+      return { ok: false, error: `remote URL scheme ${scheme}:// is not carried`, notCarried: true };
+    }
+    const rest = raw.slice(schemeMatch[0].length);
+    if (!rest || /^[/?#\\]/.test(rest)) {
+      return { ok: false, error: "remote URL has no host", notCarried: true };
+    }
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      return { ok: false, error: "remote URL does not parse", notCarried: true };
+    }
+    if (!url.hostname || url.hostname.startsWith(".") || url.hostname.endsWith(".")) {
+      return { ok: false, error: "remote URL has no host", notCarried: true };
+    }
+    const notes: string[] = [];
+    let credentialsRemoved = false;
+    let changed = false;
+    const hadUserInfo = raw.slice(schemeMatch[0].length).split(/[/?#]/, 1)[0]!.includes("@");
+    if (scheme === "ssh") {
+      let decodedUser = "";
+      let decodedPass = "";
+      try {
+        decodedUser = decodeURIComponent(url.username);
+        decodedPass = decodeURIComponent(url.password);
+      } catch {
+        return { ok: false, error: "remote URL has malformed percent-encoding", notCarried: true };
+      }
+      const userinfoRaw = raw.slice(schemeMatch[0].length).split(/[/?#]/, 1)[0]!;
+      const atRaw = userinfoRaw.lastIndexOf("@");
+      const rawCred = atRaw >= 0 ? userinfoRaw.slice(0, atRaw) : "";
+      let keepUser = decodedUser;
+      const colon = keepUser.indexOf(":");
+      if (colon >= 0) {
+        decodedPass = keepUser.slice(colon + 1) + (decodedPass ? `:${decodedPass}` : "");
+        keepUser = keepUser.slice(0, colon);
+        credentialsRemoved = true;
+        changed = true;
+      }
+      if (decodedPass.length > 0 || rawCred.includes(":")) {
+        credentialsRemoved = true;
+        changed = true;
+      }
+      if (keepUser.length > 0 && !PLAIN_REMOTE_USER_RE.test(keepUser)) {
+        if (keepUser.includes("%") || keepUser.includes("@") || keepUser.includes("/")) {
+          return { ok: false, error: "remote URL has a non-plain user name", notCarried: true };
+        }
+        return { ok: false, error: "remote URL has an invalid user name", notCarried: true };
+      }
+      if (keepUser !== url.username || url.password !== "" || changed) {
+        url.username = keepUser;
+        url.password = "";
+        changed = true;
+      }
+      if (hadUserInfo && keepUser.length === 0 && !credentialsRemoved) changed = true;
+    } else {
+      if (url.username || url.password || hadUserInfo) {
+        url.username = "";
+        url.password = "";
+        credentialsRemoved = true;
+        changed = true;
+      }
+    }
+    if (raw.includes("?") || raw.includes("#") || url.search || url.hash) {
+      url.search = "";
+      url.hash = "";
+      changed = true;
+    }
+    if (credentialsRemoved) notes.push("username/password in the URL");
+    if (raw.includes("?") || raw.includes("#")) notes.push("query or fragment in the URL");
+    if (!changed) return { ok: true, url: raw, credentialsRemoved: false, changed: false };
+    return {
+      ok: true,
+      url: url.toString(),
+      credentialsRemoved,
+      changed: true,
+      ...(notes.length > 0 ? { reason: notes.join(", ") } : {}),
+    };
+  }
+
+  if (LOCAL_PATH_START_RE.test(raw) || !raw.includes(":")) {
+    return { ok: false, error: "local path or file remote is not carried", notCarried: true };
+  }
+  if (/^[A-Za-z]:/.test(raw)) {
+    return { ok: false, error: "Windows drive path (or one-letter host) is not carried", notCarried: true };
+  }
+  if (raw.includes("?") || raw.includes("#")) {
+    return { ok: false, error: "scp-like remote address with '?' or '#' is not carried", notCarried: true };
+  }
+  // scp-like [userinfo@]host:path (host may be a bracketed IPv6 literal).
+  let userinfo: string | null = null;
+  let rest = raw;
+  for (let at = raw.indexOf("@"); at >= 0; at = raw.indexOf("@", at + 1)) {
+    const before = raw.slice(0, at);
+    const after = raw.slice(at + 1);
+    if (before.includes("/")) break;
+    if (!scpHostPath(after)) continue;
+    userinfo = before;
+    rest = after;
+    break;
+  }
+  const hostPath = scpHostPath(rest);
+  if (!hostPath) return { ok: false, error: "remote address does not parse as host:path", notCarried: true };
+  if (!hostPath.host.startsWith("[") && hostPath.host.length === 1) {
+    return { ok: false, error: "one-letter host is a Windows drive path, not carried", notCarried: true };
+  }
+  if (userinfo === null) return { ok: true, url: raw, credentialsRemoved: false, changed: false };
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(userinfo);
+  } catch {
+    return { ok: false, error: "remote address has malformed percent-encoding", notCarried: true };
+  }
+  const colon = decoded.indexOf(":");
+  let keepUser = colon >= 0 ? decoded.slice(0, colon) : decoded;
+  const dropped = colon >= 0;
+  if (dropped && keepUser.length === 0) keepUser = "";
+  if (keepUser.length > 0 && !PLAIN_REMOTE_USER_RE.test(keepUser)) {
+    return { ok: false, error: "remote address has a non-plain user name", notCarried: true };
+  }
+  const hadPercent = userinfo.includes("%");
+  const password = decoded.slice(colon + 1);
+  if (dropped && password.length > 0) {
+    // plain user before ':' kept, password part dropped
+  } else if (dropped) {
+    // trailing colon only: drop empty password marker
+  }
+  const unchanged = !dropped && !hadPercent && keepUser === userinfo;
+  if (unchanged) return { ok: true, url: raw, credentialsRemoved: false, changed: false };
+  if (hadPercent && !dropped) {
+    return { ok: false, error: "remote address has an encoded user name", notCarried: true };
+  }
+  const cleaned = `${keepUser.length > 0 ? `${keepUser}@` : ""}${hostPath.host}:${hostPath.path}`;
+  return {
+    ok: true,
+    url: cleaned,
+    credentialsRemoved: dropped || password.length > 0,
+    changed: true,
+    reason: "username/password in the URL",
+  };
+}
+
+export function isSafeMoveRemoteName(name: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name);
+}
+
+/** Collect source remotes (URL values only) with credentials stripped. */
+export async function collectMoveRemotes(
+  repoRoot: string,
+): Promise<{ remotes: MoveRemote[]; notSent: string[] }> {
+  const namesRes = await gitRun(["remote"], { cwd: repoRoot, allowFail: true });
+  if (namesRes.code !== 0) return { remotes: [], notSent: [] };
+  const names = text(namesRes)
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const remotes: MoveRemote[] = [];
+  const notSent: string[] = [];
+  for (const name of names) {
+    if (!isSafeMoveRemoteName(name)) {
+      throw new Error(`refusing remote with unsafe name: ${name.slice(0, 80)}`);
+    }
+    const urlsRes = await gitRun(["config", "-z", "--get-all", `remote.${name}.url`], { cwd: repoRoot, allowFail: true });
+    const urlsRaw = urlsRes.code === 0 ? text(urlsRes).split("\0").filter((v) => v.length > 0) : [];
+    const pushRes = await gitRun(["config", "-z", "--get-all", `remote.${name}.pushurl`], { cwd: repoRoot, allowFail: true });
+    const pushRaw = pushRes.code === 0 ? text(pushRes).split("\0").filter((v) => v.length > 0) : [];
+    const clean = (raw: string): string | null => {
+      const res = sanitizeMoveRemoteUrl(raw);
+      if (!res.ok) {
+        if (res.notCarried) {
+          notSent.push(`${name} remote address not carried (${res.error})`);
+          return null;
+        }
+        throw new Error(`refusing remote ${name}: ${res.error}`);
+      }
+      if (res.changed) {
+        notSent.push(`${name} remote address ${res.url} (${res.reason ?? "credentials in the URL"} not sent)`);
+      }
+      return res.url;
+    };
+    const urls = urlsRaw.map(clean).filter((u): u is string => u !== null);
+    const pushUrls = pushRaw.map(clean).filter((u): u is string => u !== null);
+    if (urls.length === 0 && pushUrls.length === 0) continue;
+    remotes.push({ name, urls, ...(pushUrls.length > 0 ? { pushUrls } : {}) });
+  }
+  return { remotes, notSent };
+}
+
+/** Parse remotes received from a peer; URL values only, never credentials or helpers. */
+export function parseIncomingRemotes(raw: unknown): MoveRemote[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new Error("refusing invalid remote metadata");
+  const out: MoveRemote[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("refusing invalid remote entry");
+    const rec = item as Record<string, unknown>;
+    const name = typeof rec.name === "string" ? rec.name : "";
+    if (!isSafeMoveRemoteName(name) || seen.has(name)) throw new Error("refusing invalid remote name");
+    seen.add(name);
+    const cleanUrl = (v: unknown): string => {
+      if (typeof v !== "string") throw new Error("refusing invalid remote URL");
+      const res = sanitizeMoveRemoteUrl(v);
+      if (!res.ok) throw new Error(`refusing remote ${name}: ${res.error}`);
+      if (res.changed) throw new Error(`refusing remote ${name}: a URL that needs changes is never carried`);
+      return res.url;
+    };
+    const urls = Array.isArray(rec.urls) ? rec.urls.map(cleanUrl) : [];
+    const pushUrls = Array.isArray(rec.pushUrls) ? rec.pushUrls.map(cleanUrl) : [];
+    if (urls.length === 0 && pushUrls.length === 0) throw new Error("refusing remote without a URL");
+    out.push({ name, urls, ...(pushUrls.length > 0 ? { pushUrls } : {}) });
+  }
+  return out;
+}
+
+/** Write collected remotes into a newly created repository (URL values only). */
+export async function applyMoveRemotes(repoRoot: string, remotes: MoveRemote[]): Promise<void> {
+  const safeRemotes = parseIncomingRemotes(remotes);
+  for (const remote of safeRemotes) {
+    for (const url of remote.urls) {
+      await gitRun(["config", "--local", "--add", `remote.${remote.name}.url`, url], { cwd: repoRoot });
+    }
+    for (const url of remote.pushUrls ?? []) {
+      await gitRun(["config", "--local", "--add", `remote.${remote.name}.pushurl`, url], { cwd: repoRoot });
+    }
+    if (remote.urls.length > 0) {
+      await gitRun(
+        ["config", "--local", "--add", `remote.${remote.name}.fetch`, `+refs/heads/*:refs/remotes/${remote.name}/*`],
+        { cwd: repoRoot },
+      );
+    }
+  }
 }
 
 export async function gitHasSubmodules(repo: string): Promise<boolean> {
@@ -413,7 +739,12 @@ async function nestedRepoExclusions(repoRoot: string, signal?: AbortSignal): Pro
   return [...new Set([...nested, ...submodules])].sort();
 }
 
-async function addWorktreeFiles(repoRoot: string, env: Record<string, string>, signal?: AbortSignal): Promise<void> {
+async function addWorktreeFiles(
+  repoRoot: string,
+  env: Record<string, string>,
+  signal?: AbortSignal,
+  onTick?: () => void,
+): Promise<void> {
   const excluded = await nestedRepoExclusions(repoRoot, signal);
   const args = [
     "add",
@@ -422,7 +753,13 @@ async function addWorktreeFiles(repoRoot: string, env: Record<string, string>, s
     ".",
     ...excluded.map((rel) => `:(exclude,literal)${rel}`),
   ];
-  await gitRun(args, { cwd: repoRoot, env, timeoutMs: 120_000, config: RAW_WORKTREE_CONFIG });
+  await gitRun(args, {
+    cwd: repoRoot,
+    env,
+    timeoutMs: 300_000,
+    onTick,
+    config: { ...RAW_WORKTREE_CONFIG, "core.looseCompression": "0", "core.compression": "0" },
+  });
   // Exclude only exact generated move temp names (never ordinary user files
   // that merely share the prefix) from the snapshot index.
   const staged = await gitRun(["ls-files", "-z"], { cwd: repoRoot, env, timeoutMs: 60_000 });
@@ -448,6 +785,7 @@ export interface GitSnapshot {
   stagedTree: string;
   stagedCommit: string;
   workModes: Record<string, number>;
+  workDirModes: Record<string, number>;
   bundlePath: string;
   bundleBytes: number;
   /** Untracked .env* paths left out when the link is unencrypted. */
@@ -484,13 +822,21 @@ const BUNDLE_NO_PROGRESS_TIMEOUT_MS = 180_000;
 async function gitBundleCreateWithProgress(
   bundlePath: string,
   revs: string[],
-  opts: { cwd: string; env: Record<string, string>; signal?: AbortSignal },
+  opts: { cwd: string; env: Record<string, string>; signal?: AbortSignal; onFraction?: (fraction: number) => void },
 ): Promise<void> {
   const args = [
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
     "log.showSignature=false",
+    // Random already-packed data does not compress: no zlib and no delta
+    // window keeps the snapshot scan fast (pack size is the same).
+    "-c",
+    "pack.compression=0",
+    "-c",
+    "pack.window=0",
+    "-c",
+    "core.compression=0",
     "bundle",
     "create",
     "--progress",
@@ -537,13 +883,24 @@ async function gitBundleCreateWithProgress(
   const readStream = async (reader: ReadableStreamDefaultReader<Uint8Array>, progress: boolean): Promise<string> => {
     const decoder = new TextDecoder();
     let out = "";
+    let lastPct = -1;
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
-          if (progress) lastProgress = Date.now();
-          if (out.length < 65_536) out += decoder.decode(value, { stream: true }).slice(0, 65_536 - out.length);
+          const chunk = decoder.decode(value, { stream: true });
+          if (progress) {
+            lastProgress = Date.now();
+            for (const m of chunk.matchAll(/(\d{1,3})%/g)) {
+              const pct = Math.min(100, Number(m[1]));
+              if (pct > lastPct) {
+                lastPct = pct;
+                try { opts.onFraction?.(pct / 100); } catch { /* progress only */ }
+              }
+            }
+          }
+          if (out.length < 65_536) out += chunk.slice(0, 65_536 - out.length);
         }
       }
       if (out.length < 65_536) out += decoder.decode();
@@ -588,6 +945,27 @@ export async function isShallowRepository(repoRoot: string): Promise<boolean> {
 }
 
 /**
+ * Simple upper estimate of the committed versions that can travel in the
+ * bundle: the uncompressed sizes of the blobs in HEAD's tree. Reads only tree
+ * metadata (no working-tree content scan).
+ */
+export async function estimateCommittedHeadBytes(repoRoot: string): Promise<number> {
+  const res = await gitRun(["ls-tree", "-r", "-l", "-z", "HEAD"], { cwd: repoRoot, allowFail: true });
+  if (res.code !== 0) return 0;
+  let total = 0;
+  for (const rec of text(res).split("\0")) {
+    if (!rec) continue;
+    const tab = rec.indexOf("\t");
+    if (tab < 0) continue;
+    const meta = rec.slice(0, tab).trim().split(/\s+/);
+    if (meta[1] !== "blob") continue;
+    const size = Number(meta[3]);
+    if (Number.isFinite(size) && size > 0) total += size;
+  }
+  return total;
+}
+
+/**
  * The one place that decides bundle prerequisites. Both `git bundle create
  * --not ...` and the unencrypted history check use exactly this result.
  * sourceHead is a prerequisite like any other when the destination claims it;
@@ -620,6 +998,32 @@ export interface BuildGitSnapshotOptions {
   /** When false, untracked/modified .env* content is never committed to the snapshot. */
   encrypted?: boolean;
   signal?: AbortSignal;
+  /** Rough total size used to scale scan progress (0..1). */
+  scanTotalBytes?: number;
+  /** Scan progress 0..1 (worktree object ingest + bundle creation). */
+  onProgress?: (ratio: number) => void;
+}
+
+async function looseObjectsBytes(dir: string): Promise<number> {
+  let total = 0;
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const ent of entries) {
+    const p = join(dir, ent.name);
+    if (ent.isDirectory()) total += await looseObjectsBytes(p);
+    else if (ent.isFile()) {
+      try {
+        total += (await lstat(p)).size;
+      } catch {
+        /* vanished */
+      }
+    }
+  }
+  return total;
 }
 
 export async function buildGitSnapshot(
@@ -654,7 +1058,24 @@ export async function buildGitSnapshot(
   const workIndex = join(tempDir, "work.index");
   const gitBaseEnv = { ...baseEnv, GIT_INDEX_FILE: workIndex };
   await gitRun(["read-tree", "HEAD"], { cwd: repoRoot, env: gitBaseEnv });
-  await addWorktreeFiles(repoRoot, gitBaseEnv, opts.signal);
+  const objectsDir = (gitBaseEnv as Record<string, string>).GIT_OBJECT_DIRECTORY ?? "";
+  const totalScan = typeof opts.scanTotalBytes === "number" && opts.scanTotalBytes > 0 ? opts.scanTotalBytes : 0;
+  let progressBusy = false;
+  const reportScan = (): void => {
+    if (!opts.onProgress || !objectsDir || progressBusy) return;
+    progressBusy = true;
+    void looseObjectsBytes(objectsDir)
+      .then((bytes) => {
+        if (!opts.onProgress) return;
+        const ratio = totalScan > 0 ? Math.min(1, bytes / totalScan) : 0;
+        try { opts.onProgress(Math.min(0.45, ratio * 0.45)); } catch { /* progress only */ }
+      })
+      .finally(() => {
+        progressBusy = false;
+      });
+  };
+  await addWorktreeFiles(repoRoot, gitBaseEnv, opts.signal, reportScan);
+  try { opts.onProgress?.(0.45); } catch { /* progress only */ }
   // An unencrypted link must never carry untracked sensitive working-tree
   // content (or untracked key-like files); tracked key-like files are kept.
   const excludedEnvPaths: string[] = [];
@@ -754,6 +1175,37 @@ export async function buildGitSnapshot(
       /* deleted */
     }
   }
+  // Directory modes are not part of a git tree; capture the real mode of
+  // every working-tree directory (tracked and untracked) so they travel too.
+  const workDirModes: Record<string, number> = {};
+  const workPathsRes = await gitRun(["ls-tree", "-r", "--name-only", "-z", workCommit], {
+    cwd: repoRoot,
+    env: baseEnv,
+    allowFail: true,
+  });
+  if (workPathsRes.code === 0) {
+    const dirs = new Set<string>();
+    for (const rel of text(workPathsRes).split("\0")) {
+      if (!rel) continue;
+      const parts = rel.split("/");
+      for (let i = 1; i < parts.length; i++) {
+        const prefix = parts.slice(0, i).join("/");
+        if (prefix === ".git" || prefix.startsWith(".git/") || prefix.endsWith("/.git") || prefix.includes("/.git/")) continue;
+        dirs.add(prefix);
+      }
+    }
+    for (const rel of [...dirs].sort()) {
+      const abs = resolve(repoRoot, rel);
+      if (!isInside(repoRoot, abs) || abs === repoRoot) continue;
+      try {
+        const st = lstatSync(abs);
+        if (st.isDirectory() && !st.isSymbolicLink()) workDirModes[rel] = st.mode & 0o777;
+      } catch {
+        /* directory disappeared */
+      }
+      await yieldEventLoop();
+    }
+  }
   // Advertise the snapshot chain from the same throwaway bare repo the
   // history check will inspect; both use the same bundleEnv object.
   const tipRef = "refs/heads/opencode-webui-move-bundle";
@@ -781,7 +1233,11 @@ export async function buildGitSnapshot(
     cwd: tempDir,
     env: bundleEnv,
     signal: opts.signal,
+    onFraction: (fraction) => {
+      try { opts.onProgress?.(0.45 + 0.55 * Math.max(0, Math.min(1, fraction))); } catch { /* progress only */ }
+    },
   });
+  try { opts.onProgress?.(1); } catch { /* progress only */ }
   const bundleBytes = statSync(bundlePath).size;
   return {
     sourceHead,
@@ -795,6 +1251,7 @@ export async function buildGitSnapshot(
     stagedTree,
     stagedCommit,
     workModes,
+    workDirModes,
     bundlePath,
     bundleBytes,
     prerequisites: prereqs,
@@ -1454,6 +1911,20 @@ async function sentRecordForPath(abs: string, relPath: string, ignored: boolean,
   return null;
 }
 
+function collectParentDirs(paths: string[]): string[] {
+  const dirs = new Set<string>();
+  for (const rel of paths) {
+    if (!rel) continue;
+    const parts = rel.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const prefix = parts.slice(0, i).join("/");
+      if (prefix === ".git" || prefix.startsWith(".git/") || prefix.includes("/.git/") || prefix.endsWith("/.git")) continue;
+      dirs.add(prefix);
+    }
+  }
+  return [...dirs].sort();
+}
+
 export async function buildDepartureRecord(
   repoRoot: string,
   sessionID: string,
@@ -1491,6 +1962,17 @@ export async function buildDepartureRecord(
   const sentFiles = [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
   const modes: Record<string, number> = {};
   for (const rec of sentFiles) if (!rec.ignored) modes[rec.path] = rec.mode;
+  const dirModes: Record<string, number> = {};
+  for (const rel of collectParentDirs(sentFiles.map((r) => r.path))) {
+    const abs = resolve(root, rel);
+    if (!isInside(root, abs) || abs === root) continue;
+    try {
+      const st = lstatSync(abs);
+      if (st.isDirectory() && !st.isSymbolicLink()) dirModes[rel] = st.mode & 0o777;
+    } catch {
+      /* absent */
+    }
+  }
   return {
     version: 1,
     sessionID,
@@ -1499,6 +1981,7 @@ export async function buildDepartureRecord(
     createdAt: Date.now(),
     ...fp,
     modes,
+    dirModes,
     sentFiles,
   };
 }
@@ -1538,6 +2021,7 @@ export async function writeDepartureRecordFile(
   let lineBytes = 0;
   let fileCount = 0;
   let recordLines = 0;
+  const sentPaths: string[] = [];
   const writeRecordLine = async (obj: unknown): Promise<void> => {
     await writeLine(obj);
     recordLines++;
@@ -1563,6 +2047,7 @@ export async function writeDepartureRecordFile(
       const rec = await sentRecordForPath(abs, rel, false, opts.signal);
       if (!rec) continue;
       seen.add(rec.path);
+      sentPaths.push(rec.path);
       await writeRecordLine({ kind: "mode", path: rec.path, mode: rec.mode });
       await writeRecordLine({ kind: "sent", rec });
       fileCount++;
@@ -1587,11 +2072,24 @@ export async function writeDepartureRecordFile(
       const rec = await sentRecordForPath(abs, rel, true, opts.signal);
       if (!rec) continue;
       seen.add(rec.path);
+      sentPaths.push(rec.path);
       await writeRecordLine({ kind: "sent", rec });
       fileCount++;
       lineBytes += rec.size ?? 0;
       opts.onBytes?.(lineBytes);
       if (fileCount % 50 === 0) await yieldEventLoop();
+    }
+    for (const dirRel of collectParentDirs(sentPaths)) {
+      if (opts.signal?.aborted) throw new Error("aborted");
+      const abs = resolve(root, dirRel);
+      if (!isInside(root, abs) || abs === root) continue;
+      try {
+        const st = lstatSync(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        await writeRecordLine({ kind: "mode", path: dirRel, mode: st.mode & 0o777, dir: true });
+      } catch {
+        /* directory disappeared */
+      }
     }
     await writeLine({ kind: "end", count: recordLines });
   } finally {
@@ -1618,6 +2116,7 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
   if (!departure.filesPath) return departure;
   const fh = await open(departure.filesPath, "r");
   const modes: Record<string, number> = {};
+  const dirModes: Record<string, number> = {};
   const sentFiles: SentFileRecord[] = [];
   let textBuf = "";
   const decoder = new TextDecoder();
@@ -1663,7 +2162,8 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
         } else {
           recordLines++;
           if (obj.kind === "mode" && typeof obj.path === "string" && typeof obj.mode === "number") {
-            modes[obj.path] = obj.mode;
+            if (obj.dir === true) dirModes[obj.path] = obj.mode;
+            else modes[obj.path] = obj.mode;
           } else if (obj.kind === "sent" && obj.rec && typeof obj.rec === "object") {
             sentFiles.push(obj.rec as SentFileRecord);
           } else {
@@ -1691,7 +2191,8 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
         } else {
           recordLines++;
           if (obj.kind === "mode" && typeof obj.path === "string" && typeof obj.mode === "number") {
-            modes[obj.path] = obj.mode;
+            if (obj.dir === true) dirModes[obj.path] = obj.mode;
+            else modes[obj.path] = obj.mode;
           } else if (obj.kind === "sent" && obj.rec && typeof obj.rec === "object") {
             sentFiles.push(obj.rec as SentFileRecord);
           } else {
@@ -1715,6 +2216,7 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
       stagedTree: departure.stagedTree,
       workTree: departure.workTree,
       modes: {},
+      dirModes: {},
       sentFiles: [],
       incomplete: true,
     };
@@ -1726,6 +2228,7 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
     stagedTree: typeof meta.stagedTree === "string" ? meta.stagedTree : departure.stagedTree,
     workTree: typeof meta.workTree === "string" ? meta.workTree : departure.workTree,
     modes,
+    dirModes,
     sentFiles,
   };
 }
@@ -1885,6 +2388,60 @@ export async function gitBlobSha256(repoRoot: string, sha: string): Promise<stri
   return hash.digest("hex");
 }
 
+/** Stream a git blob into an already-open destination handle (no fsync here). */
+export async function gitWriteBlobToHandle(
+  repoRoot: string,
+  sha: string,
+  destFh: Awaited<ReturnType<typeof open>>,
+  opts: { signal?: AbortSignal } = {},
+): Promise<number> {
+  let proc: Bun.Subprocess<"ignore", "pipe", "pipe"> | null = null;
+  let total = 0;
+  try {
+    proc = Bun.spawn(["git", "-c", "core.hooksPath=/dev/null", "cat-file", "blob", sha], {
+      cwd: repoRoot,
+      env: buildGitEnv(),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const reader = proc.stdout.getReader();
+    for (;;) {
+      if (opts.signal?.aborted) {
+        try {
+          proc.kill();
+        } catch {
+          /* ignore */
+        }
+        throw new Error("aborted");
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      let off = 0;
+      while (off < value.byteLength) {
+        const res = await destFh.write(value, off, value.byteLength - off);
+        if (res.bytesWritten <= 0) throw new Error("could not write git blob");
+        off += res.bytesWritten;
+      }
+      total += value.byteLength;
+      await yieldEventLoop();
+    }
+    const [code, err] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+    if (code !== 0) throw new Error(`git cat-file blob failed (${code}): ${err.trim().slice(0, 200)}`);
+    return total;
+  } catch (err) {
+    if (proc) {
+      try {
+        proc.kill();
+      } catch {
+        /* ignore */
+      }
+    }
+    throw err;
+  }
+}
+
 export async function gitStreamBlobToFile(
   repoRoot: string,
   sha: string,
@@ -2040,13 +2597,38 @@ export async function chooseWorktreePath(repoRoot: string, branch: string | null
   return candidate;
 }
 
-export async function chooseNewBranchName(repoRoot: string, sourceBranch: string, moveID: string): Promise<string> {
-  const shortId = shortMoveId(moveID);
-  let name = `${sourceBranch}-move-${shortId}`;
+async function isValidBranchName(repoRoot: string, name: string): Promise<boolean> {
+  if (!name) return false;
+  const r = await gitRun(["check-ref-format", "--branch", name], { cwd: repoRoot, allowFail: true });
+  return r.code === 0;
+}
+
+export async function chooseNewBranchName(
+  repoRoot: string,
+  sourceBranch: string,
+  fromMachine: string,
+  fromMachineId = "",
+): Promise<string> {
+  const from = sanitizePathPart(fromMachine);
+  let base = `${sourceBranch}-from-${from}`;
+  if (!(await isValidBranchName(repoRoot, base))) {
+    // The name itself is not a valid ref name: fall back to the machine id.
+    const idPart = sanitizePathPart(
+      fromMachineId || `m${createHash("sha256").update(fromMachine).digest("hex").slice(0, 8)}`,
+    );
+    base = `${sourceBranch}-from-${idPart}`;
+    if (!(await isValidBranchName(repoRoot, base))) {
+      base = `move-from-${idPart}`;
+      if (!(await isValidBranchName(repoRoot, base))) {
+        throw new Error(`cannot form a valid branch name for ${sourceBranch}`);
+      }
+    }
+  }
+  let name = base;
   for (let i = 2; ; i++) {
     const r = await gitRun(["show-ref", "--verify", "--quiet", `refs/heads/${name}`], { cwd: repoRoot, allowFail: true });
     if (r.code !== 0) return name;
-    name = `${sourceBranch}-move-${shortId}-${i}`;
+    name = `${base}-${i}`;
   }
 }
 

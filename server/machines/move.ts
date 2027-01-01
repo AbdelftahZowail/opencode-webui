@@ -4,6 +4,7 @@
  * local agent bridge used by the managed engine plugin.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   closeSync,
@@ -32,9 +33,13 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isLoopbackHost, readBodyLimited } from "./transport";
 import {
+  copyFileIntoHandle,
   copyFileStreaming,
   estimateTreeBytes,
   extractTarSafely,
+  fsyncDirectoriesSync,
+  fsyncDirectorySync,
+  fsyncPathsInParallel,
   hashFile,
   isInside,
   isKeyLikePath,
@@ -42,10 +47,11 @@ import {
   removeCreated,
   safeRelativePath,
   streamDirectoryForArchive,
+  syncTreeDurable,
   writeTarFile,
   yieldEventLoop,
 } from "./moveFiles";
-import { MoveCancelledError, MoveHttpError } from "./moveErrors";
+import { MoveCancelledError, MoveHttpError, MoveRefusalError, isMoveRefusalMessage } from "./moveErrors";
 import {
   copyFileAtomicSync,
   isMoveTempName,
@@ -72,21 +78,24 @@ import {
   findSensitiveBundlePaths,
   gitBlobSha256,
   gitCommonDir,
-  gitHeadExists,
   gitIndexPath,
-  gitIsAncestor,
   gitListTreeEntries,
   gitObjectExists,
   gitReadBlob,
   gitRepoRoot,
+  gitRootCommit,
   gitRun,
-  gitStreamBlobToFile,
+  gitWriteBlobToHandle,
   hasUnsupportedReuseCheckout,
   loadDepartureRecord,
   streamGitExtras,
   verifySentFileRecord,
   writeDepartureRecordFile,
+  estimateCommittedHeadBytes,
   initRepoFromBundle,
+  applyMoveRemotes,
+  collectMoveRemotes,
+  parseIncomingRemotes,
   inspectBranchRef,
   inspectDestinationRepo,
   inspectSourceGit,
@@ -95,6 +104,7 @@ import {
   remoteIdentitiesEqual,
   homeRelativePath,
   type GitSourceInfo,
+  type MoveRemote,
   type RepoInspection,
 } from "./moveGit";
 import {
@@ -111,12 +121,34 @@ import {
   type MoveStep,
   type MovesFile,
   type OlderCopyInfo,
+  type RestoreBlock,
+  type RestoreBlockReason,
   type SentFileRecord,
   type SessionStateSnapshot,
 } from "./moveState";
 
 
 export const MOVE_PROTOCOL_VERSION = 2;
+export const MOVE_DISK_MARGIN_BYTES = 5 * 1024 * 1024;
+
+/**
+ * Disk needs for a move. The temporary bundle is uncompressed (new working
+ * blobs plus the old committed versions in it), so count both rather than one
+ * compressed working-copy estimate.
+ */
+export function moveDiskRequirements(
+  estimatedBytes: number,
+  committedHeadBytes: number,
+): { bundleBytes: number; sourceNeeded: number; destNeeded: number } {
+  const working = Number.isFinite(estimatedBytes) && estimatedBytes > 0 ? estimatedBytes : 0;
+  const committed = Number.isFinite(committedHeadBytes) && committedHeadBytes > 0 ? committedHeadBytes : 0;
+  const bundleBytes = working + committed;
+  return {
+    bundleBytes,
+    sourceNeeded: bundleBytes + MOVE_DISK_MARGIN_BYTES,
+    destNeeded: bundleBytes + working + MOVE_DISK_MARGIN_BYTES,
+  };
+}
 
 export interface MoveMachine {
   id: string;
@@ -144,24 +176,49 @@ export interface MoveDeps {
 
 type TempFileJournalEntry = string | { path: string; dev?: number; ino?: number; link?: string };
 
+interface IndexLockInfo {
+  path: string;
+  content: string;
+  /** When the intent was journaled (before the lock file was created). */
+  createdAt?: number;
+  /** Filesystem owner uid of this proxy process. */
+  uid?: number;
+  dev?: number;
+  ino?: number;
+}
+
+interface RepoOwnership {
+  worktrees: string[];
+  refs: Record<string, string>;
+}
+
 interface Journal {
   stageDir?: string;
   stagedFiles: string[];
   stagedBytes?: number;
   createdRoot?: string;
+  /** Device+inode of the non-git target folder (same inode as createdRootTemp). */
+  createdRootInode?: { dev: number; ino: number };
   /** Sibling temp folder for a non-git target: path recorded before mkdir, dev+ino after. */
   createdRootTemp?: { path: string; dev?: number; ino?: number };
-  createdRepo?: { path: string; preexistedEmpty: boolean; sourceHead?: string; workCommit?: string };
-  tempRef?: { repoRoot: string; ref: string };
-  ff?: {
-    repoRoot: string;
-    originalHead: string;
-    originalBranch: string | null;
-    workCommit: string;
-    addedPaths: string[];
-    originalModes?: Record<string, number>;
-    appliedModes?: Record<string, number>;
+  createdRepo?: {
+    path: string;
+    preexistedEmpty: boolean;
+    sourceHead?: string;
+    workCommit?: string;
+    stagedTree?: string;
+    branch?: string;
+    createdInode?: { dev: number; ino: number };
   };
+  /** Inodes of session directories this move created. */
+  createdDirInodes?: Record<string, { dev: number; ino: number }>;
+  /** True once destination files were applied (used by boot cleanup). */
+  applied?: boolean;
+  /** True once destination session import was entered (used by boot cleanup). */
+  importing?: boolean;
+  tempRef?: { repoRoot: string; ref: string };
+  /** Our held .git/index.lock (recorded so a restart removes it only if still ours). */
+  indexLock?: IndexLockInfo;
   reuse?: {
     repoRoot: string;
     backupDir: string;
@@ -174,12 +231,12 @@ interface Journal {
     path: string;
     branch: string | null;
     branchCreated: boolean;
-    branchOldHead: string | null;
     sourceHead?: string;
     workCommit?: string;
+    stagedTree?: string;
+    repoBefore?: RepoOwnership;
   };
   worktree?: { repoRoot: string; path: string };
-  branchUpdated?: { repoRoot: string; branch: string; oldHead: string };
   createdPaths: string[];
   createdPathsFile?: string;
   createdManifestPath?: string;
@@ -197,17 +254,38 @@ interface Journal {
       parentID?: string | null;
       messagesFile?: string;
       stats?: ExportMessageStats;
+      restored?: boolean;
+      /** Existing or created older-copy chat holding this backup's messages. */
+      olderCopyId?: string;
     }>;
     olderCopyIds?: string[];
     markPrev: MoveMark | null;
     markSet: boolean;
     noteAdded: boolean;
+    /** Message id + hash evidence for chats this move imported or copied itself. */
+    provenancePath?: string;
+    /** True while a destination copy has been deleted but its backup was not restored yet. */
+    restorePending?: boolean;
+    restoreErrors?: string[];
+    /** Fork intent journaled before /fork and its returned id, recorded before verifying. */
+    forkAttempt?: {
+      sourceId: string;
+      sourceTitle: string;
+      expectedTitle: string;
+      parentID?: string | null;
+      locationDir?: string | null;
+      createdAt: number;
+      forkId?: string;
+      forkTitle?: string;
+    };
+    /** Fork chats left behind because cleanup could not safely delete them. */
+    forkLeftovers?: string[];
   };
 }
 
 interface IncomingPlan {
   fileKind: "none" | "non-git" | "git";
-  gitMode?: "ff" | "worktree" | "create" | "reuse";
+  gitMode?: "worktree" | "create" | "reuse";
   repoRoot?: string;
   worktreePath?: string | null;
   branchName?: string | null;
@@ -217,6 +295,7 @@ interface IncomingPlan {
   sessionRelInRepo?: string;
   targetSessionDir: string;
   targetRepoRoot?: string;
+  note?: string;
 }
 
 interface IncomingRecord {
@@ -239,6 +318,10 @@ interface IncomingRecord {
   journal: Journal;
   backupPath?: string;
   olderCopies?: OlderCopyInfo[];
+  ownerPid?: number;
+  ownerStart?: string;
+  /** Set when a newer plan for the same chat was accepted; removes destructive rights. */
+  supersededBy?: string;
 }
 
 export interface ReuseAppliedExpectation {
@@ -274,6 +357,8 @@ export interface ReuseBackupManifest {
   createdAt: number;
   depHead: string;
   depBranch: string | null;
+  sourceHead?: string;
+  sourceBranch?: string | null;
   branchChange?: { branch: string; existed: boolean; oldHead: string | null };
   indexPath: string;
   indexExisted: boolean;
@@ -284,6 +369,8 @@ export interface ReuseBackupManifest {
   /** Expected content of paths this apply creates, recorded before writing. */
   createdEntries?: ReuseCreatedEntry[];
   createdDirs: string[];
+  /** Original/applied modes of existing directories this apply changes. */
+  dirModes?: Record<string, { original: number; applied: number }>;
   end: { kind: "end"; count: number };
 }
 
@@ -304,6 +391,62 @@ interface ActiveMove {
 type ArchiveEntryLike = { abs: string; name: string };
 const AGENT_DEFAULT_PROMPT = "Briefly say what was in flight, then continue.";
 const MOVE_ID_RE = /^mov_[A-Za-z0-9_-]{8,64}$/;
+
+/** Linux /proc start time (field 22) for a live (non-zombie) pid, else null. */
+function procStartTime(pid: number): string | null {
+  if (process.platform !== "linux") return null;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const close = stat.lastIndexOf(")");
+    if (close < 0) return null;
+    const parts = stat.slice(close + 2).trim().split(/\s+/);
+    if (!parts[0] || parts[0] === "Z" || parts[0] === "X") return null;
+    return parts[19] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function currentOwnerFields(): { ownerPid: number; ownerStart?: string } {
+  const start = procStartTime(process.pid);
+  return { ownerPid: process.pid, ...(start ? { ownerStart: start } : {}) };
+}
+
+/** True only when the record names its owner process and that exact process is gone. */
+function ownerProvablyDead(rec: { ownerPid?: unknown; ownerStart?: unknown } | null | undefined): boolean {
+  if (!rec) return false;
+  const pid = rec.ownerPid;
+  const start = rec.ownerStart;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  if (typeof start !== "string" || start.length === 0) return false;
+  // A live process that is not ours answers EPERM to signal 0: that still
+  // means the process exists and the owner is not provably dead.
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ESRCH") return true;
+    return false;
+  }
+  if (process.platform !== "linux") return false;
+  let stat: string;
+  try {
+    stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    // Disappeared in between = dead; EACCES/EPERM (hidepid) means it exists.
+    return code === "ENOENT" || code === "ESRCH";
+  }
+  const close = stat.lastIndexOf(")");
+  if (close < 0) return false;
+  const parts = stat.slice(close + 2).trim().split(/\s+/);
+  if (parts[0] === "Z" || parts[0] === "X") return true;
+  const now = parts[19] ?? null;
+  if (now === null) return false;
+  return now !== start;
+}
+
+const SOURCE_TEMP_MARKER = ".webui-move-id";
 
 type CaptureName = "info" | "messages";
 
@@ -838,6 +981,33 @@ export function createMoves(deps: MoveDeps): MovesManager {
   const marksFile: MarksFile = loadMarksFile(marksFilePath(deps.sandbox, deps.port));
   const incomingMap = movesFile.incoming as Record<string, IncomingRecord>;
   const activeMoves = new Map<string, ActiveMove>();
+  const importRestoreChains = new Map<string, Promise<string | null>>();
+  // In-memory liveness only: retirement never decides an upload or import is
+  // stale by the clock.
+  const liveTransfers = new Map<string, number>();
+  const liveImports = new Map<string, { startedAt: number; deadline: number }>();
+  const liveApplies = new Set<string>();
+  interface ImportCallContext {
+    kind: "import";
+    controller: AbortController;
+    timeoutMs: number;
+    deadline: number;
+    timedOut: boolean;
+  }
+  interface UndoCallContext {
+    kind: "undo";
+    timeoutMs: number;
+  }
+  type EngineCallContext = ImportCallContext | UndoCallContext;
+  const importCallContext = new AsyncLocalStorage<EngineCallContext>();
+  function beginLiveTransfer(moveID: string): void {
+    liveTransfers.set(moveID, (liveTransfers.get(moveID) ?? 0) + 1);
+  }
+  function endLiveTransfer(moveID: string): void {
+    const next = (liveTransfers.get(moveID) ?? 1) - 1;
+    if (next > 0) liveTransfers.set(moveID, next);
+    else liveTransfers.delete(moveID);
+  }
   // A session is reserved synchronously before the first await in startMove so
   // concurrent moves/bring-backs cannot both pass the active check.
   const moveReservations = new Map<string, string>();
@@ -921,12 +1091,47 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (idx >= 0) j.tempFiles.splice(idx, 1);
   }
 
+  function recordJournalTemps(j: Journal, tempPaths: string[]): void {
+    if (!Array.isArray(j.tempFiles)) j.tempFiles = [];
+    for (const tempPath of tempPaths) j.tempFiles.push({ path: tempPath });
+    saveMoves();
+  }
+
+  function markJournalTempsCreated(j: Journal, entries: Array<{ path: string; dev: number; ino: number }>): void {
+    if (!Array.isArray(j.tempFiles)) j.tempFiles = [];
+    for (const entry of entries) {
+      const idx = findJournalTempIndex(j.tempFiles, entry.path);
+      const prev = idx >= 0 ? tempEntryOf(j.tempFiles[idx]) : null;
+      const rec = {
+        path: entry.path,
+        dev: entry.dev,
+        ino: entry.ino,
+        ...(prev && typeof prev.link === "string" ? { link: prev.link } : {}),
+      };
+      if (idx >= 0) j.tempFiles[idx] = rec;
+      else j.tempFiles.push(rec);
+    }
+    saveMoves();
+  }
+
+  function forgetJournalTemps(j: Journal, tempPaths: string[]): void {
+    if (!Array.isArray(j.tempFiles)) return;
+    const set = new Set(tempPaths);
+    j.tempFiles = j.tempFiles.filter((entry) => {
+      const rec = tempEntryOf(entry);
+      return !rec || !set.has(rec.path);
+    });
+  }
+
   function journalTempHooks(j: Journal): SyncTempHooks {
     return {
       beforeTemp: (tempPath, linkTarget) => recordJournalTemp(j, tempPath, linkTarget),
       createdTemp: (tempPath, dev, ino) => markJournalTempCreated(j, tempPath, dev, ino),
       discardTemp: (tempPath) => discardJournalTemp(j, tempPath),
       afterTemp: (tempPath) => forgetJournalTemp(j, tempPath),
+      beforeTemps: (tempPaths) => recordJournalTemps(j, tempPaths),
+      createdTemps: (entries) => markJournalTempsCreated(j, entries),
+      afterTemps: (tempPaths) => forgetJournalTemps(j, tempPaths),
     };
   }
 
@@ -934,17 +1139,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     recordJournalTemp(incoming.journal, tempPath, linkTarget);
   }
 
-  function markIncomingTempCreated(incoming: IncomingRecord, tempPath: string, dev: number, ino: number): void {
-    markJournalTempCreated(incoming.journal, tempPath, dev, ino);
-  }
 
-  function discardIncomingTemp(incoming: IncomingRecord, tempPath: string): void {
-    discardJournalTemp(incoming.journal, tempPath);
-  }
 
-  function forgetIncomingTemp(incoming: IncomingRecord, tempPath: string): void {
-    forgetJournalTemp(incoming.journal, tempPath);
-  }
 
   function incomingTempHooks(incoming: IncomingRecord): SyncTempHooks {
     return journalTempHooks(incoming.journal);
@@ -1017,15 +1213,170 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  // Any moves left mid-flight by a restart cannot resume.
-  for (const rec of movesFile.moves) {
-    if (["waiting", "preflight", "files", "session", "mark", "continue"].includes(rec.step)) {
-      rec.step = "failed";
-      rec.error = rec.error ?? "interrupted by proxy restart";
-      rec.updatedAt = Date.now();
+  const INDEX_LOCK_EMPTY_WINDOW_MS = 60_000;
+
+  type IndexLockOwnership = "ours" | "empty-intent" | "absent" | "foreign";
+
+  /**
+   * Who owns the file at the recorded lock path? "ours" needs the exact
+   * content we journaled; "empty-intent" is an empty file at that path made by
+   * the same uid within the window right after our journaled intent (only
+   * accepted when allowEmpty is set, e.g. at startup).
+   */
+  function indexLockOwnership(lock: IndexLockInfo, allowEmpty: boolean): IndexLockOwnership {
+    let st;
+    try {
+      st = lstatSync(lock.path);
+    } catch (err) {
+      return (err as NodeJS.ErrnoException | null)?.code === "ENOENT" ? "absent" : "foreign";
+    }
+    if (!st.isFile() || st.isSymbolicLink()) return "foreign";
+    let content = "";
+    try {
+      content = readFileSync(lock.path, "utf8");
+    } catch {
+      return "foreign";
+    }
+    if (content === lock.content) return "ours";
+    if (allowEmpty && st.size === 0) {
+      if (typeof lock.uid !== "number" || st.uid !== lock.uid) return "foreign";
+      if (typeof lock.createdAt !== "number" || !Number.isFinite(lock.createdAt)) return "foreign";
+      if (st.mtimeMs < lock.createdAt - 5000 || st.mtimeMs > lock.createdAt + INDEX_LOCK_EMPTY_WINDOW_MS) return "foreign";
+      return "empty-intent";
+    }
+    return "foreign";
+  }
+
+  async function acquireIndexLock(repoRoot: string, moveID: string, j: Journal): Promise<IndexLockInfo | null> {
+    const indexPath = await gitIndexPath(repoRoot).catch(() => "");
+    if (!indexPath) return null;
+    const path = `${indexPath}.lock`;
+    const content = `webui-move ${moveID} ${randomBytes(8).toString("hex")}\n`;
+    const intent: IndexLockInfo = {
+      path,
+      content,
+      createdAt: Date.now(),
+      ...(typeof process.getuid === "function" ? { uid: process.getuid() } : {}),
+    };
+    // Write the intent durably BEFORE creating the lock file.
+    j.indexLock = intent;
+    saveMoves();
+    const clearIntent = (): void => {
+      if (j.indexLock?.path === intent.path && j.indexLock?.content === intent.content) {
+        j.indexLock = undefined;
+        saveMoves();
+      }
+    };
+    let fd: number | null = null;
+    try {
+      fd = openSync(path, "wx", 0o600);
+    } catch {
+      clearIntent();
+      return null;
+    }
+    try {
+      const data = new TextEncoder().encode(content);
+      let off = 0;
+      while (off < data.byteLength) {
+        const n = writeSync(fd, data, off, data.byteLength - off);
+        if (n <= 0) throw new Error("short write to index lock");
+        off += n;
+      }
+      fsyncSync(fd);
+      closeSync(fd);
+      fd = null;
+      const st = lstatSync(path);
+      j.indexLock = { ...intent, dev: st.dev, ino: st.ino };
+      saveMoves();
+      return j.indexLock;
+    } catch {
+      if (fd !== null) {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+      try { unlinkSync(path); } catch { /* ignore */ }
+      clearIntent();
+      return null;
     }
   }
-  saveMoves();
+
+  function lockAllowsRestore(lock: IndexLockInfo): boolean {
+    const state = indexLockOwnership(lock, true);
+    return state === "ours" || state === "empty-intent";
+  }
+
+  /** Removes the lock only while it is still the one we made (live cleanup). */
+  function releaseIndexLock(lock: IndexLockInfo | undefined): void {
+    if (!lock) return;
+    if (indexLockOwnership(lock, false) !== "ours") return;
+    try {
+      unlinkSync(lock.path);
+    } catch {
+      /* already gone */
+    }
+  }
+
+  /**
+   * Startup cleanup: remove the lock when its content is exactly ours, or when
+   * it is an empty file at our recorded intent path from the same uid inside
+   * the intent window. Anything else is left and named.
+   */
+  function releaseIndexLockForBoot(lock: IndexLockInfo | undefined): string | null {
+    if (!lock) return null;
+    const state = indexLockOwnership(lock, true);
+    if (state === "absent") return null;
+    if (state === "ours" || state === "empty-intent") {
+      try {
+        unlinkSync(lock.path);
+        return null;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return null;
+        return `git lock at ${lock.path} could not be removed; leave it untouched or remove it by hand`;
+      }
+    }
+    return `git lock at ${lock.path} left in place (not this move's lock; remove it by hand if no git process is running)`;
+  }
+
+  function sentRecordMatchesSync(repoRoot: string, rec: SentFileRecord): boolean {
+    const abs = resolve(repoRoot, rec.path);
+    if (!isInside(repoRoot, abs) || abs === repoRoot) return false;
+    let st;
+    try {
+      st = lstatSync(abs);
+    } catch {
+      return false;
+    }
+    if ((st.mode & 0o7777) !== rec.mode) return false;
+    if (rec.kind === "file") {
+      if (!st.isFile() || typeof rec.size !== "number" || st.size !== rec.size || typeof rec.sha256 !== "string") return false;
+      try {
+        return sha256FileSync(abs) === rec.sha256;
+      } catch {
+        return false;
+      }
+    }
+    if (!st.isSymbolicLink()) return false;
+    try {
+      return readlinkSync(abs) === rec.link;
+    } catch {
+      return false;
+    }
+  }
+
+  // Any moves left mid-flight by a dead owner cannot resume. A record whose
+  // owner process is alive (or unproven) is never touched by another process.
+  let markedInterrupted = false;
+  for (const rec of movesFile.moves) {
+    if (["waiting", "preflight", "files", "session", "mark", "continue"].includes(rec.step)) {
+      if (!ownerProvablyDead(rec)) continue;
+      rec.step = "failed";
+      rec.error = rec.error ?? "interrupted by proxy restart";
+      rec.reason = "interrupted";
+      if (rec.importStarted && !marksFile.marks[rec.sessionID]?.movedTo) rec.unfinishedCopy = true;
+      rec.updatedAt = Date.now();
+      markedInterrupted = true;
+    }
+  }
+  if (markedInterrupted) saveMoves();
 
   function emitMove(rec: MoveRecord): void {
     const data: Record<string, unknown> = {
@@ -1044,6 +1395,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (rec.notTransferredPath !== undefined) data.notTransferredPath = rec.notTransferredPath;
     if (rec.backupPath !== undefined) data.backupPath = rec.backupPath;
     if (rec.olderCopies && rec.olderCopies.length > 0) data.olderCopies = rec.olderCopies;
+    if (rec.leftAt) data.leftAt = rec.leftAt;
+    if (rec.unfinishedCopy) data.unfinishedCopy = true;
+    if (rec.restoreBlock) data.restoreBlock = rec.restoreBlock;
     deps.emitEvent({ type: "webui.move", data });
   }
 
@@ -1286,11 +1640,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  async function loadModesFromStage(stageDir: string): Promise<Record<string, number>> {
+  async function loadModesFromStage(
+    stageDir: string,
+  ): Promise<{ modes: Record<string, number>; dirModes: Record<string, number> }> {
     const modes: Record<string, number> = {};
+    const dirModes: Record<string, number> = {};
     const jsonl = join(stageDir, "modes.jsonl");
     if (existsSync(jsonl)) {
       const parsedModes: Record<string, number> = {};
+      const parsedDirModes: Record<string, number> = {};
       let sawMeta = false;
       let sawEnd = false;
       let endCount = -1;
@@ -1327,11 +1685,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const rel = safeRelativePath(relRaw);
         const modeRaw = obj.mode;
         if (!rel || typeof modeRaw !== "number" || !Number.isInteger(modeRaw) || modeRaw < 0 || modeRaw > 0o777) continue;
-        parsedModes[rel] = modeRaw;
+        if (obj.dir === true) parsedDirModes[rel] = modeRaw;
+        else parsedModes[rel] = modeRaw;
       }
       // A cut/legacy list without the matching end marker behaves like a missing one.
       if (!bad && sawMeta && sawEnd && endCount === recordLines) {
         Object.assign(modes, parsedModes);
+        Object.assign(dirModes, parsedDirModes);
       }
     }
     const legacy = join(stageDir, "modes.json");
@@ -1349,7 +1709,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         modes[rel] = modeRaw;
       }
     }
-    return modes;
+    return { modes, dirModes };
   }
   interface NotSentList {
     /** True only when the source side supplied a complete not-sent list. */
@@ -1408,10 +1768,116 @@ export function createMoves(deps: MoveDeps): MovesManager {
   }
   // ---- Local engine helpers -------------------------------------------------
 
+  function moveImportTimeoutMs(): number {
+    const raw = process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+    const n = raw ? Number(raw) : NaN;
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 10 * 60 * 1000;
+  }
+
+  function moveUndoTimeoutMs(): number {
+    const raw = process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+    const n = raw ? Number(raw) : NaN;
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 2 * 60 * 1000;
+  }
+
+  function importTimeoutError(timeoutMs: number): Error {
+    return new Error(`destination engine did not answer within ${timeoutMs} ms; move import aborted`);
+  }
+
+  function undoTimeoutError(timeoutMs: number): Error {
+    return new Error(`destination engine did not answer within ${timeoutMs} ms; move import undo aborted`);
+  }
+
+  /** Engine calls made by undo/restore work run outside the import deadline, each with a fresh limit. */
+  async function withUndoEngineContext<T>(fn: () => Promise<T>): Promise<T> {
+    const store = importCallContext.getStore();
+    if (store?.kind === "undo") return await fn();
+    const ctx: UndoCallContext = { kind: "undo", timeoutMs: moveUndoTimeoutMs() };
+    return await importCallContext.exit(() => importCallContext.run(ctx, fn));
+  }
+
   async function engineRequest(path: string, init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
     headers.set("x-webui-move-internal", internalHeaderToken);
-    return deps.localRequest(path, { ...init, headers });
+    const ctx = importCallContext.getStore();
+    const requestInit: RequestInit = { ...init, headers };
+    if (!ctx) return deps.localRequest(path, requestInit);
+    if (ctx.kind === "undo") {
+      const timeoutMs = ctx.timeoutMs;
+      const controller = new AbortController();
+      const undoInit: RequestInit = { ...init, headers, signal: init.signal ?? controller.signal };
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        return await new Promise<Response>((resolvePromise, rejectPromise) => {
+          let settled = false;
+          timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            controller.abort();
+            rejectPromise(undoTimeoutError(timeoutMs));
+          }, timeoutMs);
+          timer.unref?.();
+          Promise.resolve(deps.localRequest(path, undoInit)).then(
+            (res) => {
+              if (settled) return;
+              settled = true;
+              if (timer) clearTimeout(timer);
+              resolvePromise(res);
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              if (timer) clearTimeout(timer);
+              rejectPromise(err);
+            },
+          );
+        });
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    requestInit.signal = init.signal ?? ctx.controller.signal;
+    const remaining = ctx.deadline - Date.now();
+    if (remaining <= 0) {
+      ctx.timedOut = true;
+      ctx.controller.abort();
+      throw importTimeoutError(ctx.timeoutMs);
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await new Promise<Response>((resolvePromise, rejectPromise) => {
+        let settled = false;
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          ctx.timedOut = true;
+          ctx.controller.abort();
+          rejectPromise(importTimeoutError(ctx.timeoutMs));
+        }, remaining);
+        timer.unref?.();
+        Promise.resolve(deps.localRequest(path, requestInit)).then(
+          (res) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            resolvePromise(res);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            rejectPromise(ctx.timedOut ? importTimeoutError(ctx.timeoutMs) : err);
+          },
+        );
+      });
+    } catch (err) {
+      if (ctx.timedOut && !(err instanceof Error && /did not answer within/.test(err.message))) {
+        throw importTimeoutError(ctx.timeoutMs);
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   async function engineJson(
@@ -1433,6 +1899,33 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const init: RequestInit = { method, headers: { "content-type": "application/json" }, signal };
     if (body !== undefined) init.body = JSON.stringify(body);
     return init;
+  }
+
+  // Destination chats a running import may replace: prompts and changes to
+  // them are refused until the import leaves, and after any restart (memory only).
+  const importGates = new Map<string, { moveID: string; fromName: string }>();
+
+  function releaseImportGates(moveID: string, ids?: string[]): void {
+    if (ids) {
+      for (const id of ids) if (importGates.get(id)?.moveID === moveID) importGates.delete(id);
+      return;
+    }
+    for (const [id, gate] of importGates) if (gate.moveID === moveID) importGates.delete(id);
+  }
+
+  /**
+   * A chat that is running here is never replaced. Any other copy is kept or
+   * replaced at import time, so a same id never ends a move.
+   */
+  async function checkDestinationSessionConflict(sessionID: string): Promise<{ status: number; error: string } | null> {
+    const sess = await engineJson(`/api/session/${encodeURIComponent(sessionID)}`);
+    if (sess.status === 404) return null;
+    if (!sess.ok) return { status: 502, error: `destination engine session check failed: ${errorTextOf(sess)}` };
+    if (!(await isSessionActive(sessionID))) return null;
+    return {
+      status: 409,
+      error: "the copy of this chat on the destination is still running; refusing to replace it (stop it and try again)",
+    };
   }
 
   function errorTextOf(res: { status: number; data: unknown; text: string }): string {
@@ -1838,6 +2331,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         startedAt: now,
         updatedAt: now,
         role: "source",
+        ...currentOwnerFields(),
       };
       addMoveRecord(record);
       saveMoves();
@@ -1857,6 +2351,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
+  function recordMoveTempDir(rec: MoveRecord, dir: string): void {
+    rec.tempDir = dir;
+    try {
+      const st = lstatSync(dir);
+      rec.tempDirIdentity = { path: dir, dev: st.dev, ino: st.ino };
+    } catch {
+      delete rec.tempDirIdentity;
+    }
+    saveMoves();
+  }
+
+  function createSourceTempDir(rec: MoveRecord, prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    writeFileSync(join(dir, SOURCE_TEMP_MARKER), `${rec.moveID}\n`, { mode: 0o600 });
+    recordMoveTempDir(rec, dir);
+    return dir;
+  }
+
   function cleanupLocalTemp(active: ActiveMove): void {
     if (active.tempDir) {
       try {
@@ -1864,60 +2376,126 @@ export function createMoves(deps: MoveDeps): MovesManager {
       } catch {
         /* ignore */
       }
+      if (active.record.tempDir === active.tempDir) {
+        delete active.record.tempDir;
+        delete active.record.tempDirIdentity;
+      }
       active.tempDir = null;
     }
   }
 
-  async function cleanupDestination(active: ActiveMove, error?: string): Promise<string | null> {
+  async function cleanupDestination(
+    active: ActiveMove,
+    error?: string,
+    reason?: MoveRecord["reason"],
+  ): Promise<string | null> {
+    let problem: string | null = null;
+    let removed = false;
     try {
       const r = await peerJson(null, active.record.to, "/api/webui/move/dest/cleanup", {
         moveID: active.record.moveID,
         ...(error ? { error } : {}),
+        ...(reason ? { reason } : {}),
       });
-      if (!r.ok) return r.error || `cleanup failed (${r.status})`;
-      return null;
+      if (!r.ok) problem = r.error || `cleanup failed (${r.status})`;
+      else removed = r.body.removed === true;
     } catch (err) {
-      return err instanceof Error ? err.message : String(err);
+      problem = err instanceof Error ? err.message : String(err);
     }
+    // The import had begun and the destination did not confirm taking it back.
+    if (!removed && active.record.importStarted) active.record.unfinishedCopy = true;
+    return problem;
   }
 
-  async function decideRepoChoice(
+  function decideRepoChoice(
     gitInfo: GitSourceInfo,
     match: RepoInspection & { branchRef?: { exists: boolean; head: string | null; checkedOut: boolean } },
-  ): Promise<{ strategy: "ff" | "worktree"; branchAction: string; expectedHead: string | null; expectedBranchRefHead: string | null }> {
-    const destHeadIsAncestor =
-      match.head !== null &&
-      (match.head === gitInfo.head ||
-        ((await gitHeadExists(gitInfo.repoRoot, match.head)) && (await gitIsAncestor(gitInfo.repoRoot, match.head, gitInfo.head))));
-    const canFf = match.clean && gitInfo.branch !== null && match.branch === gitInfo.branch && destHeadIsAncestor;
+  ): { branchAction: string; expectedBranchRefHead: string | null } {
     const branchRef = match.branchRef ?? { exists: false, head: null, checkedOut: false };
-    if (canFf) {
-      return {
-        strategy: "ff",
-        branchAction: "fast-forward",
-        expectedHead: match.head,
-        expectedBranchRefHead: branchRef.head,
-      };
-    }
     let branchAction: string;
     if (!gitInfo.branch) branchAction = "detached";
     else if (branchRef.exists) {
       if (branchRef.checkedOut) branchAction = "new-branch";
-      else if (
-        branchRef.head &&
-        (branchRef.head === gitInfo.head ||
-          ((await gitHeadExists(gitInfo.repoRoot, branchRef.head)) &&
-            (await gitIsAncestor(gitInfo.repoRoot, branchRef.head, gitInfo.head))))
-      ) {
-        branchAction = "existing-branch";
-      } else branchAction = "new-branch";
+      else if (branchRef.head && branchRef.head === gitInfo.head) branchAction = "existing-branch";
+      else branchAction = "new-branch";
     } else branchAction = "create-branch";
-    return {
-      strategy: "worktree",
-      branchAction,
-      expectedHead: match.head,
-      expectedBranchRefHead: branchRef.head,
-    };
+    return { branchAction, expectedBranchRefHead: branchRef.head };
+  }
+
+  function recordOriginRepo(rec: MoveRecord, repoRoot: string, rootCommit: string): void {
+    try {
+      const st = lstatSync(repoRoot);
+      if (!st.isDirectory() || st.isSymbolicLink()) return;
+      rec.originRepo = { path: resolve(repoRoot), dev: st.dev, ino: st.ino, rootCommit, receivedBy: rec.to };
+      saveMoves();
+    } catch {
+      /* not statable; leave unrecorded */
+    }
+  }
+
+  /** Verify our own earlier source move record still identifies this folder and repository. */
+  async function verifyRecordedOrigin(
+    sessionID: string,
+    repoRoot: string,
+    sourceRootCommit: string,
+    fromId: string,
+  ): Promise<boolean> {
+    if (!sourceRootCommit || !fromId) return false;
+    const abs = resolve(repoRoot);
+    const candidates = movesFile.moves
+      .filter(
+        (m) =>
+          m.sessionID === sessionID &&
+          m.role === "source" &&
+          !!m.originRepo &&
+          (m.originRepo.receivedBy ?? m.to) === fromId &&
+          resolve(m.originRepo.path) === abs &&
+          m.originRepo.rootCommit === sourceRootCommit,
+      )
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    for (const m of candidates) {
+      const origin = m.originRepo!;
+      try {
+        const st = lstatSync(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        if (st.dev !== origin.dev || st.ino !== origin.ino) continue;
+        if ((await gitRepoRoot(abs)) !== abs) continue;
+        if ((await gitRootCommit(abs)) !== sourceRootCommit) continue;
+        return true;
+      } catch {
+        continue;
+      }
+    }
+    return false;
+  }
+
+  /** Explain why an earlier original folder was not reused (moved/renamed/changed). */
+  async function recordedOriginNote(sessionID: string, sourceRootCommit: string): Promise<string | undefined> {
+    const recs = movesFile.moves
+      .filter((m) => m.sessionID === sessionID && m.role === "source" && !!m.originRepo)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const rec = recs[0];
+    if (!rec?.originRepo) return undefined;
+    const origin = rec.originRepo;
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = lstatSync(origin.path);
+    } catch {
+      return `original folder ${origin.path} was moved or renamed since the earlier move; created a new folder`;
+    }
+    if (!st.isDirectory() || st.isSymbolicLink() || st.dev !== origin.dev || st.ino !== origin.ino) {
+      return `original folder ${origin.path} is not the same folder that was moved; created a new folder`;
+    }
+    let root: string | null = null;
+    try {
+      root = (await gitRepoRoot(origin.path)) === resolve(origin.path) ? await gitRootCommit(origin.path) : null;
+    } catch {
+      root = null;
+    }
+    if (root !== sourceRootCommit) {
+      return `original folder ${origin.path} no longer has the same root commit; created a new folder`;
+    }
+    return undefined;
   }
 
   async function listTrackedKeyLikePaths(repoRoot: string): Promise<string[]> {
@@ -1944,9 +2522,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
     encrypted: boolean,
     plan: IncomingPlan,
     knownShas: string[],
+    sourceRemotes: MoveRemote[],
+    remoteNotSent: string[],
   ): Promise<void> {
     const rec = active.record;
-    const tempDir = mkdtempSync(join(tmpdir(), "webui-move-"));
+    const tempDir = createSourceTempDir(rec, "webui-move-");
     active.tempDir = tempDir;
     const trackedKeyLikeSent =
       gitInfo && !encrypted ? await listTrackedKeyLikePaths(gitInfo.repoRoot) : [];
@@ -1968,8 +2548,31 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       if (gitInfo) {
         setPhase(active, "scanning");
-        const snapshot = await buildGitSnapshot(gitInfo.repoRoot, tempDir, knownShas, { encrypted });
+        const scanStarted = Date.now();
+        const scanTotal = rec.bytesTotal ?? 0;
+        let latestScanRatio = 0;
+        const pushScanProgress = (): void => {
+          if (scanTotal > 0) updateBytes(active, Math.round(latestScanRatio * scanTotal), "scanning");
+        };
+        // Show scan progress in the card once a scan has run over 2 s.
+        const scanProgressTimer = setTimeout(() => pushScanProgress(), 2000);
+        scanProgressTimer.unref?.();
+        let snapshot;
+        try {
+          snapshot = await buildGitSnapshot(gitInfo.repoRoot, tempDir, knownShas, {
+            encrypted,
+            signal: active.abort.signal,
+            scanTotalBytes: scanTotal,
+            onProgress: (ratio) => {
+              latestScanRatio = ratio;
+              if (Date.now() - scanStarted >= 2000) pushScanProgress();
+            },
+          });
+        } finally {
+          clearTimeout(scanProgressTimer);
+        }
         checkCancel(active);
+        for (const line of remoteNotSent) await reportWriter.writeLine(line);
         const ignoredPresentPath = join(tempDir, "ignored-present.jsonl");
         const ipWriter = await LineWriter.create(ignoredPresentPath);
         await ipWriter.writeLine(JSON.stringify({ kind: "meta", version: 2, complete: true }));
@@ -2067,7 +2670,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (depRes.fileCount > 0) await uploadStage(active, rec.to, rec.moveID, "modes.jsonl", depPath);
         if (hasIgnored) await uploadStage(active, rec.to, rec.moveID, "ignored.tar", ignoredTarPath);
         await uploadStage(active, rec.to, rec.moveID, "ignored-present.jsonl", ignoredPresentPath);
-        if (skipAcc.count > 0) await uploadStage(active, rec.to, rec.moveID, "not-transferred.txt", reportPath);
+        const notSentTotal = skipAcc.count + remoteNotSent.length + (plan.note ? 1 : 0);
+        if (notSentTotal > 0) await uploadStage(active, rec.to, rec.moveID, "not-transferred.txt", reportPath);
         checkCancel(active);
         setPhase(active, "applying files on destination");
         const applyRes = await peerJson(active, rec.to, "/api/webui/move/dest/apply-files", {
@@ -2081,10 +2685,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
             hasIgnored,
             modesFile: "modes.jsonl",
             hasIgnoredPresent: true,
-            hasReport: skipAcc.count > 0,
+            hasReport: skipAcc.count + remoteNotSent.length + (plan.note ? 1 : 0) > 0,
+            ...(sourceRemotes.length > 0 ? { remotes: sourceRemotes } : {}),
           },
         });
-        if (!applyRes.ok) throw new Error(applyRes.error || "destination could not restore files");
+        if (!applyRes.ok) {
+          const msg = applyRes.error || "destination could not restore files";
+          if ((applyRes.status >= 400 && applyRes.status < 500) || applyRes.status === 507) throw new MoveRefusalError(msg);
+          throw new Error(msg);
+        }
         if (typeof applyRes.body.targetSessionDir === "string" && applyRes.body.targetSessionDir.startsWith("/")) {
           plan.targetSessionDir = applyRes.body.targetSessionDir;
         }
@@ -2107,18 +2716,22 @@ export function createMoves(deps: MoveDeps): MovesManager {
             `tracked key-like files sent unencrypted: ${trackedKeyLikeSent.join(", ")}`,
           );
         }
-        const summary = skipAcc.summaryLines();
+        const summary = [
+          ...skipAcc.summaryLines(),
+          ...remoteNotSent,
+          ...(plan.note ? [plan.note] : []),
+        ];
         active.report = {
           transferred,
           notTransferred: summary,
-          notTransferredCount: skipAcc.count,
-          ...(skipAcc.count > 0 ? { notTransferredPath: reportPath } : {}),
+          notTransferredCount: skipAcc.count + remoteNotSent.length + (plan.note ? 1 : 0),
+          ...(notSentTotal > 0 ? { notTransferredPath: reportPath } : {}),
         };
         const patch: Partial<MoveRecord> = {
           phase: "files complete",
           transferredSummary: transferred,
           notTransferredSummary: summary,
-          ...(skipAcc.count > 0 ? { notTransferredPath: reportPath } : {}),
+          ...(notSentTotal > 0 ? { notTransferredPath: reportPath } : {}),
         };
         updateMove(rec, patch, false);
         return;
@@ -2195,6 +2808,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const rec = active.record;
     const self = deps.self();
     let errorMessage = "";
+    let planRestoreBlock: RestoreBlock | undefined;
     const departureStates: Record<string, SessionStateSnapshot> = {};
     try {
       await waitForIdle(active, rec.sessionID);
@@ -2220,6 +2834,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
               "cannot move a shallow repository: unshallow or deepen the clone before moving (for example git fetch --unshallow)",
             );
           }
+          recordOriginRepo(rec, gitInfo.repoRoot, gitInfo.rootCommit);
         } else {
           sessionRelHome = homeRelativePath(sourceSessionDir, sourceHome);
           if (sessionRelHome === null) throw new Error("session directory is outside the home directory");
@@ -2228,6 +2843,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
         sessionRelHome = resolve(sourceSessionDir) === resolve(sourceHome) ? "" : null;
       }
 
+      let sourceRemotes: MoveRemote[] = [];
+      let remoteNotSent: string[] = [];
+      if (gitInfo) {
+        try {
+          const collected = await collectMoveRemotes(gitInfo.repoRoot);
+          sourceRemotes = collected.remotes;
+          remoteNotSent = collected.notSent;
+        } catch (err) {
+          throw new MoveRefusalError(err instanceof Error ? err.message : String(err));
+        }
+      }
       let estimatedBytes = 0;
       if (!noFiles) {
         setPhase(active, "scanning");
@@ -2237,9 +2863,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
         });
         checkCancel(active);
       }
-      const margin = 5 * 1024 * 1024;
-      const sourceNeeded = estimatedBytes + margin;
-      const destNeeded = estimatedBytes * 2 + margin;
+      const committedHeadBytes = gitInfo ? await estimateCommittedHeadBytes(gitInfo.repoRoot) : 0;
+      checkCancel(active);
+      const { bundleBytes: bundleEstimateBytes, sourceNeeded, destNeeded } = moveDiskRequirements(
+        estimatedBytes,
+        committedHeadBytes,
+      );
       rec.bytesTotal = Math.max(0, Math.floor(estimatedBytes));
       rec.bytesDone = 0;
       rec.phase = "preflight";
@@ -2275,6 +2904,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         sessionRelInRepo: gitInfo?.sessionRelInRepo ?? null,
         noFiles,
         estimatedBytes,
+        bundleEstimateBytes,
         git: gitInfo
           ? {
               repoRelHome: gitInfo.repoRelHome,
@@ -2290,15 +2920,19 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
       const pre = await peerJson(active, rec.to, "/api/webui/move/dest/preflight", basePayload);
       checkCancel(active);
-      if (!pre.ok) throw new Error(pre.error || "destination preflight failed");
+      if (!pre.ok) {
+        const msg = pre.error || "destination preflight failed";
+        if ((pre.status >= 400 && pre.status < 500) || pre.status === 507) throw new MoveRefusalError(msg);
+        throw new Error(msg);
+      }
       if (pre.body.protocolVersion !== MOVE_PROTOCOL_VERSION) {
-        throw new Error(
+        throw new MoveRefusalError(
           `move protocol version mismatch: source ${MOVE_PROTOCOL_VERSION} vs destination ${String(pre.body.protocolVersion)}`,
         );
       }
       const destHome = typeof pre.body.destinationHome === "string" ? pre.body.destinationHome : "";
       if (typeof pre.body.freeBytes === "number" && pre.body.freeBytes < destNeeded) {
-        throw new Error(
+        throw new MoveRefusalError(
           `destination does not have enough disk space: needs ~${destNeeded} bytes (staging copy + reuse backup), free ${pre.body.freeBytes} bytes`,
         );
       }
@@ -2306,7 +2940,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       let knownShas: string[] = [];
       if (gitInfo) {
         const rawCandidates = Array.isArray(pre.body.candidates) ? (pre.body.candidates as unknown[]) : [];
-        const candidates = rawCandidates.filter((c): c is RepoInspection & { branchRef?: { exists: boolean; head: string | null; checkedOut: boolean } } => {
+        const candidates = rawCandidates.filter((c): c is RepoInspection & { branchRef?: { exists: boolean; head: string | null; checkedOut: boolean }; recordedOrigin?: boolean } => {
           if (!c || typeof c !== "object") return false;
           const r = c as Record<string, unknown>;
           return typeof r.repoRoot === "string" && typeof r.rootCommit === "string";
@@ -2314,21 +2948,20 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const matches = candidates.filter(
           (c) =>
             c.rootCommit === gitInfo.rootCommit &&
-            remoteIdentitiesEqual(
-              { configured: gitInfo.remote, expanded: gitInfo.remoteExpanded },
-              { configured: c.remote ?? null, expanded: c.remoteExpanded ?? null },
-            ),
+            (c.recordedOrigin === true ||
+              remoteIdentitiesEqual(
+                { configured: gitInfo.remote, expanded: gitInfo.remoteExpanded },
+                { configured: c.remote ?? null, expanded: c.remoteExpanded ?? null },
+              )),
         );
         const exactPath = destHome && gitInfo.repoRelHome !== null ? resolve(destHome, gitInfo.repoRelHome) : null;
         const chosen = matches.find((c) => exactPath !== null && resolve(c.repoRoot) === exactPath) ?? matches[0];
         if (chosen) {
-          const decision = await decideRepoChoice(gitInfo, chosen);
+          const decision = decideRepoChoice(gitInfo, chosen);
           repoChoice = {
             kind: "existing",
             repoRoot: chosen.repoRoot,
-            strategy: decision.strategy,
             branchAction: decision.branchAction,
-            expectedHead: decision.expectedHead,
             expectedBranchRefHead: decision.expectedBranchRefHead,
           };
           knownShas = [chosen.head, chosen.branchRef?.head ?? null].filter(
@@ -2352,7 +2985,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           { signal: active.abort.signal },
         );
         if (sensitivePaths.length > 0) {
-          throw new Error(
+          throw new MoveRefusalError(
             `unencrypted link cannot carry repository history containing sensitive paths: ` +
               `${sensitivePaths.join(", ")}. Pair over https or Tailscale to move them encrypted, ` +
               `or remove the committed secrets from the repository history before moving.`,
@@ -2365,15 +2998,40 @@ export function createMoves(deps: MoveDeps): MovesManager {
         repoChoice,
       });
       checkCancel(active);
-      if (!planRes.ok) throw new Error(planRes.error || "destination plan failed");
+      if (!planRes.ok) {
+        const msg = planRes.error || "destination plan failed";
+        const rawBlock = planRes.body.restoreBlock;
+        if (rawBlock && typeof rawBlock === "object" && !Array.isArray(rawBlock)) {
+          const rb = rawBlock as Record<string, unknown>;
+          const reason = rb.reason;
+          if (
+            (reason === "missing" || reason === "damaged" || reason === "refused" || reason === "no-space") &&
+            typeof rb.machineId === "string" &&
+            typeof rb.machineName === "string" &&
+            typeof rb.backupPath === "string"
+          ) {
+            planRestoreBlock = {
+              machineId: rb.machineId,
+              machineName: rb.machineName,
+              reason,
+              backupPath: rb.backupPath,
+              ...(Array.isArray(rb.backupPaths)
+                ? { backupPaths: rb.backupPaths.filter((p): p is string => typeof p === "string") }
+                : {}),
+            };
+          }
+        }
+        if ((planRes.status >= 400 && planRes.status < 500) || planRes.status === 507) throw new MoveRefusalError(msg);
+        throw new Error(msg);
+      }
       if (planRes.body.protocolVersion !== MOVE_PROTOCOL_VERSION) {
-        throw new Error(
+        throw new MoveRefusalError(
           `move protocol version mismatch: source ${MOVE_PROTOCOL_VERSION} vs destination ${String(planRes.body.protocolVersion)}`,
         );
       }
       const plannedTarget = planRes.body.targetSessionDir;
       if (typeof plannedTarget !== "string" || !plannedTarget.startsWith("/")) {
-        throw new Error("destination returned an invalid target directory");
+        throw new MoveRefusalError("destination returned an invalid target directory");
       }
       let targetSessionDir = plannedTarget;
       const fileKind = gitInfo ? "git" : noFiles ? "none" : "non-git";
@@ -2399,19 +3057,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
         sessionRelInRepo: gitInfo?.sessionRelInRepo,
         sourceBranch: gitInfo?.branch ?? null,
         sourceHead: gitInfo?.head ?? null,
+        ...(planRes.body.repo &&
+        typeof planRes.body.repo === "object" &&
+        typeof (planRes.body.repo as Record<string, unknown>).note === "string"
+          ? { note: (planRes.body.repo as Record<string, unknown>).note as string }
+          : {}),
       };
       active.plan = plan;
 
       setStep(active, "files", 20);
       const encrypted = deps.machineEncrypted(rec.to);
-      await runFilesStep(active, gitInfo, sourceSessionDir, sessionRelHome, encrypted, plan, knownShas);
+      await runFilesStep(active, gitInfo, sourceSessionDir, sessionRelHome, encrypted, plan, knownShas, sourceRemotes, remoteNotSent);
       targetSessionDir = plan.targetSessionDir;
       checkCancel(active);
 
       // ---- Session step ---------------------------------------------------
       setStep(active, "session", 55);
       setPhase(active, "exporting session");
-      const exportDir = mkdtempSync(join(tmpdir(), "webui-move-export-"));
+      const exportDir = createSourceTempDir(rec, "webui-move-export-");
       active.tempDir = exportDir;
       try {
         const exported = await exportSessionTreeToFiles(rec.sessionID, exportDir, active);
@@ -2446,7 +3109,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const importRes = await peerJson(active, rec.to, "/api/webui/move/dest/import-session", {
         moveID: rec.moveID,
       });
-      if (!importRes.ok) throw new Error(importRes.error || "destination could not import the session");
+      if (!importRes.ok) {
+        const msg = importRes.error || "destination could not import the session";
+        if ((importRes.status >= 400 && importRes.status < 500) || importRes.status === 507) throw new MoveRefusalError(msg);
+        throw new Error(msg);
+      }
 
       // ---- Mark step ------------------------------------------------------
       setStep(active, "mark", 75);
@@ -2463,7 +3130,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
         sourceSessionDir,
         report,
       });
-      if (!markRes.ok) throw new Error(markRes.error || "destination could not record the transfer");
+      if (!markRes.ok) {
+        const msg = markRes.error || "destination could not record the transfer";
+        if ((markRes.status >= 400 && markRes.status < 500) || markRes.status === 507) throw new MoveRefusalError(msg);
+        throw new Error(msg);
+      }
       const olderCopies = Array.isArray(markRes.body.olderCopies) ? markRes.body.olderCopies : undefined;
       if (olderCopies && olderCopies.length > 0) {
         updateMove(rec, { olderCopies: olderCopies as OlderCopyInfo[] }, false);
@@ -2477,7 +3148,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
           sessionID: rec.sessionID,
           instruction: rec.instruction ?? "",
         });
-        if (!contRes.ok) throw new Error(contRes.error || "destination could not start the continuation");
+        if (!contRes.ok) {
+          const msg = contRes.error || "destination could not start the continuation";
+          if ((contRes.status >= 400 && contRes.status < 500) || contRes.status === 507) throw new MoveRefusalError(msg);
+          throw new Error(msg);
+        }
       }
 
       const sourceNote = sourceNoteText(
@@ -2497,24 +3172,30 @@ export function createMoves(deps: MoveDeps): MovesManager {
       await peerJson(active, rec.to, "/api/webui/move/dest/finish", { moveID: rec.moveID }).catch(() => undefined);
       activeMoves.delete(rec.moveID);
       finishProgress(active);
-      updateMove(rec, { step: "done", progress: 100, error: undefined, phase: "done" });
+      updateMove(rec, { step: "done", progress: 100, error: undefined, reason: undefined, phase: "done" });
       delete rec.error;
+      delete rec.reason;
       saveMoves();
     } catch (err) {
       cleanupLocalTemp(active);
       activeMoves.delete(rec.moveID);
       if (err instanceof MoveCancelledError || active.cancelRequested) {
         const cleanupErr = await cleanupDestination(active, "move cancelled");
-        updateMove(rec, { step: "cancelled", progress: rec.progress });
+        updateMove(rec, { step: "cancelled", progress: rec.progress, reason: undefined });
         delete rec.error;
+        delete rec.reason;
+        saveMoves();
         if (cleanupErr) console.error("[webui] move cancel cleanup:", cleanupErr);
         return;
       }
       errorMessage = err instanceof Error ? err.message : String(err);
-      const cleanupErr = await cleanupDestination(active, errorMessage);
+      const reason: NonNullable<MoveRecord["reason"]> = err instanceof MoveRefusalError ? "refused" : "error";
+      const cleanupErr = await cleanupDestination(active, errorMessage, reason);
       updateMove(rec, {
         step: "failed",
         error: cleanupErr ? `${errorMessage} (destination cleanup: ${cleanupErr})` : errorMessage,
+        reason,
+        ...(planRestoreBlock ? { restoreBlock: planRestoreBlock } : {}),
       });
     }
   }
@@ -2568,6 +3249,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
     const destHome = self.home;
     const estimated = typeof body.estimatedBytes === "number" && Number.isFinite(body.estimatedBytes) ? body.estimatedBytes : 0;
+    const bundleEstimate =
+      typeof body.bundleEstimateBytes === "number" && Number.isFinite(body.bundleEstimateBytes) && body.bundleEstimateBytes >= 0
+        ? body.bundleEstimateBytes
+        : estimated;
     const freeReadings: number[] = [];
     for (const p of [...new Set([destHome, stateDirPath()])]) {
       const free = await freeBytesAt(p);
@@ -2575,7 +3260,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     const freeBytes = freeReadings.length > 0 ? Math.min(...freeReadings) : null;
     if (freeBytes !== null) {
-      const required = estimated * 2 + 5 * 1024 * 1024;
+      const required = bundleEstimate + estimated + MOVE_DISK_MARGIN_BYTES;
       if (freeBytes < required) {
         return Response.json(
           {
@@ -2588,23 +3273,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     }
 
-    // Session conflict rule.
-    const sess = await engineJson(`/api/session/${encodeURIComponent(sessionID)}`);
-    if (sess.status !== 404 && !sess.ok) {
-      return Response.json({ error: `destination engine session check failed: ${errorTextOf(sess)}` }, { status: 502 });
-    }
-    if (sess.status !== 404) {
-      const mark = marksFile.marks[sessionID];
-      if (mark?.movedTo !== fromId) {
-        return Response.json(
-          {
-            error:
-              `destination already has session ${sessionID} and it is not marked as moved away to this machine ` +
-              `(${fromId}); refusing to overwrite it`,
-          },
-          { status: 409 },
-        );
-      }
+    // Session conflict rule (reconciles our own interrupted import first).
+    const sessionConflict = await checkDestinationSessionConflict(sessionID);
+    if (sessionConflict) {
+      return Response.json({ error: sessionConflict.error }, { status: sessionConflict.status });
     }
 
     const candidates: Array<Record<string, unknown>> = [];
@@ -2620,6 +3292,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const norm = safeRelativePath(repoRelHome, { allowEmpty: true });
         if (norm !== null) dirs.push(join(destHome, norm));
       }
+      const sourceRootCommit = typeof gitBody.rootCommit === "string" ? gitBody.rootCommit : "";
+      for (const m of movesFile.moves) {
+        if (m.sessionID !== sessionID || m.role !== "source" || !m.originRepo) continue;
+        if (existsSync(m.originRepo.path)) dirs.push(m.originRepo.path);
+      }
       const seenRoots = new Set<string>();
       for (const dir of dirs) {
         if (typeof dir !== "string" || dir.length === 0) continue;
@@ -2631,7 +3308,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (!inspection) continue;
         const branch = typeof gitBody.branch === "string" ? gitBody.branch : null;
         const branchRef = await inspectBranchRef(root, branch);
-        candidates.push({ ...inspection, branchRef });
+        const recordedOrigin = await verifyRecordedOrigin(sessionID, root, sourceRootCommit, fromId);
+        candidates.push({ ...inspection, branchRef, ...(recordedOrigin ? { recordedOrigin: true } : {}) });
       }
     }
 
@@ -2663,6 +3341,37 @@ export function createMoves(deps: MoveDeps): MovesManager {
       return Response.json({ error: "invalid move plan payload" }, { status: 400 });
     }
     if (incomingMap[moveID]) return Response.json({ error: "move already planned" }, { status: 409 });
+    for (const [oldID, oldRaw] of Object.entries(incomingMap)) {
+      const old = oldRaw as IncomingRecord;
+      if (!old || old.sessionID !== sessionID) continue;
+      const importInfo = liveImports.get(oldID);
+      if (importInfo) {
+        const since = new Date(importInfo.startedAt).toISOString();
+        const by = new Date(importInfo.deadline).toISOString();
+        return Response.json(
+          {
+            error: `an earlier move${old.fromName ? ` from ${old.fromName}` : ""} is still importing this chat on the destination since ${since}; it will end by ${by} at the latest — try again when that import has finished`,
+          },
+          { status: 409 },
+        );
+      }
+      if (liveApplies.has(oldID)) {
+        return Response.json(
+          {
+            error: `an earlier move${old.fromName ? ` from ${old.fromName}` : ""} is still applying files for this chat on the destination; try again when that finishes`,
+          },
+          { status: 409 },
+        );
+      }
+      if ((liveTransfers.get(oldID) ?? 0) > 0) {
+        return Response.json(
+          {
+            error: `an earlier move${old.fromName ? ` from ${old.fromName}` : ""} is still sending files for this chat to the destination; try again when that transfer has finished`,
+          },
+          { status: 409 },
+        );
+      }
+    }
     const self = deps.self();
     const destHome = self.home;
     const list = deps.machineList();
@@ -2674,25 +3383,100 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const instruction = typeof body.instruction === "string" ? body.instruction : undefined;
     const estimated = typeof body.estimatedBytes === "number" && Number.isFinite(body.estimatedBytes) ? body.estimatedBytes : 0;
 
-    // Re-check session conflict rule.
-    const sess = await engineJson(`/api/session/${encodeURIComponent(sessionID)}`);
-    if (sess.status !== 404 && !sess.ok) {
-      return Response.json({ error: `destination engine session check failed: ${errorTextOf(sess)}` }, { status: 502 });
-    }
-    if (sess.status !== 404) {
-      const mark = marksFile.marks[sessionID];
-      if (mark?.movedTo !== fromId) {
+    // Restore any earlier failed import of this chat before checking conflicts or
+    // planning the next attempt (Try again).
+    for (const [oldID, oldRaw] of Object.entries(incomingMap)) {
+      const old = oldRaw as IncomingRecord;
+      if (!old || old.sessionID !== sessionID) continue;
+      if (!needsImportRestore(old.journal.imported)) continue;
+      if (isSupersededRecord(old)) {
+        const recOld = findMoveRecord(oldID);
+        const block = currentRestoreBlock(old, recOld);
+        if (recOld) setRecordRestoreBlock(recOld, block);
         return Response.json(
-          {
-            error:
-              `destination already has session ${sessionID} and it is not marked as moved away to this machine ` +
-              `(${fromId}); refusing to overwrite it`,
-          },
+          { error: restorePlan409(block, true), restoreBlock: block },
           { status: 409 },
         );
       }
+      const restoredChatIds = old.journal.imported!.backups.map((b) => b.id);
+      await rollbackImported(old);
+      if (needsImportRestore(old.journal.imported)) {
+        const recOld = findMoveRecord(oldID);
+        const block = currentRestoreBlock(old, recOld);
+        if (recOld) setRecordRestoreBlock(recOld, block);
+        return Response.json(
+          { error: restorePlan409(block, false), restoreBlock: block },
+          { status: 409 },
+        );
+      }
+      const recRestored = findMoveRecord(oldID);
+      if (recRestored && recRestored.restoreBlock) delete recRestored.restoreBlock;
+      appendRecordNote(
+        recRestored,
+        `destination chat${restoredChatIds.length === 1 ? "" : "s"} ${restoredChatIds.join(", ")} restored from backup before trying again`,
+      );
+    }
+    // Session conflict rule (reconciles our own interrupted import first).
+    const sessionConflict = await checkDestinationSessionConflict(sessionID);
+    if (sessionConflict) {
+      return Response.json({ error: sessionConflict.error }, { status: sessionConflict.status });
     }
 
+    type OldPlan = { oldID: string; old: IncomingRecord; retire: boolean; supersede: boolean };
+    const oldPlans: OldPlan[] = [];
+    const restoredIds: string[] = [];
+    for (const [oldID, oldRaw] of [...Object.entries(incomingMap)]) {
+      if (oldID === moveID) continue;
+      const old = oldRaw as IncomingRecord;
+      if (!old || old.sessionID !== sessionID) continue;
+      if (old.fromId === fromId && incomingCanRetire(oldID, old)) {
+        oldPlans.push({ oldID, old, retire: true, supersede: false });
+        continue;
+      }
+      if (incomingCanRetire(oldID, old)) continue;
+      if (!isSupersededRecord(old) && old.journal.reuse) {
+        const backupDir = old.journal.reuse.backupDir;
+        const rollbackNote = rollbackReuse(old.journal, old);
+        if (rollbackNote !== null || old.journal.reuse) {
+          for (const id of restoredIds) {
+            appendRecordNote(findMoveRecord(id), "checkout restored from backup before the newer move");
+          }
+          if (restoredIds.length > 0) saveMoves();
+          return Response.json(
+            {
+              error: `an earlier move of this chat left a half-done in-place checkout that could not be restored now; its backup folder is ${backupDir}; restore or finish that checkout before trying again`,
+            },
+            { status: 409 },
+          );
+        }
+        restoredIds.push(oldID);
+      }
+      oldPlans.push({ oldID, old, retire: false, supersede: true });
+    }
+    let oldRecordsChanged = false;
+    for (const plan of oldPlans) {
+      if (plan.retire) {
+        retireUploadRecord(plan.oldID, plan.old, "superseded by a newer move of this chat from the same machine", Date.now());
+        oldRecordsChanged = true;
+        continue;
+      }
+      if (!plan.supersede) continue;
+      plan.old.supersededBy = moveID;
+      if (restoredIds.includes(plan.oldID)) {
+        appendRecordNote(findMoveRecord(plan.oldID), "checkout restored from backup before the newer move");
+      }
+      appendRecordNote(
+        findMoveRecord(plan.oldID),
+        `superseded by newer move ${moveID}; remaining chats, marks, repositories, worktrees and checkouts are left untouched`,
+      );
+      oldRecordsChanged = true;
+    }
+    if (oldRecordsChanged) saveMoves();
+    // A superseded or older same-chat record may still release its own proven index lock.
+    for (const old of Object.values(incomingMap) as IncomingRecord[]) {
+      if (old.sessionID !== sessionID) continue;
+      if (old.supersededBy || old.fromId === fromId) releaseIndexLock(old.journal.indexLock);
+    }
     const noFiles = body.noFiles === true;
     const sessionDir = typeof body.sessionDir === "string" ? body.sessionDir : "";
     const sourceHome = typeof body.sourceHome === "string" ? body.sourceHome : "";
@@ -2703,6 +3487,48 @@ export function createMoves(deps: MoveDeps): MovesManager {
     let targetSessionDir = "";
     let knownShas: string[] = [];
     const incomingPlan: IncomingPlan = { fileKind: "none", targetSessionDir: "" };
+
+    const planCreateRepo = async (
+      repoRelHomeRaw: unknown,
+      sessionRelInRepo: string,
+      sourceRootCommit: string,
+    ): Promise<{ ok: true; repoRoot: string; targetSessionDir: string; note?: string } | { ok: false; error: string }> => {
+      const relRaw = typeof repoRelHomeRaw === "string" ? repoRelHomeRaw : (typeof gitBody?.repoRelHome === "string" ? gitBody.repoRelHome : null);
+      const repoRelHome = relRaw !== null ? safeRelativePath(relRaw, { allowEmpty: true }) : null;
+      if (repoRelHome === null) return { ok: false, error: "invalid repository home-relative path" };
+      const base = resolve(destHome, repoRelHome);
+      if (!isInside(destHome, base)) return { ok: false, error: "repository path escapes destination home" };
+      let targetRepoRoot = base;
+      if (pathExists(targetRepoRoot)) {
+        const st = lstatSync(targetRepoRoot);
+        const isEmptyDir = st.isDirectory() && readdirSync(targetRepoRoot).length === 0;
+        if (!isEmptyDir) {
+          let i = 2;
+          while (true) {
+            const cand = `${base}-${i}`;
+            if (!pathExists(cand)) {
+              targetRepoRoot = cand;
+              break;
+            }
+            try {
+              if (lstatSync(cand).isDirectory() && readdirSync(cand).length === 0) {
+                targetRepoRoot = cand;
+                break;
+              }
+            } catch {
+              /* retry */
+            }
+            i++;
+          }
+        }
+      }
+      const targetSessionDirCreate = join(targetRepoRoot, sessionRelInRepo);
+      if (!isInside(targetRepoRoot, targetSessionDirCreate)) {
+        return { ok: false, error: "invalid session path in repository" };
+      }
+      const note = await recordedOriginNote(sessionID, sourceRootCommit);
+      return { ok: true, repoRoot: targetRepoRoot, targetSessionDir: targetSessionDirCreate, ...(note ? { note } : {}) };
+    };
 
     if (noFiles) {
       targetSessionDir =
@@ -2729,41 +3555,58 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const lockedResponse = await withRepoLock(repoRoot, req.signal, async (): Promise<Response | null> => {
         const inspection = await inspectDestinationRepo(repoRoot);
         if (!inspection) return Response.json({ error: "destination repository is unreadable" }, { status: 409 });
-        const expectedHead = typeof repoChoice.expectedHead === "string" ? repoChoice.expectedHead : null;
-        const strategy = repoChoice.strategy === "ff" ? "ff" : "worktree";
-        const branchRef = await inspectBranchRef(repoRoot, sourceBranch);
-        const departure = departures[sessionID];
-        const canReuse =
-          strategy !== "ff" &&
-          !!departure &&
-          resolve(departure.repoRoot) === resolve(repoRoot) &&
+        const sourceRoot = typeof gitBody.rootCommit === "string" ? gitBody.rootCommit : "";
+        const sourceRemote = {
+          configured: typeof gitBody.remote === "string" ? gitBody.remote : null,
+          expanded: typeof gitBody.remoteExpanded === "string" ? gitBody.remoteExpanded : null,
+        };
+        const remoteProof =
+          inspection.rootCommit === sourceRoot &&
+          remoteIdentitiesEqual(sourceRemote, {
+            configured: inspection.remote,
+            expanded: inspection.remoteExpanded ?? null,
+          });
+        const originProof = sourceRoot.length > 0 && (await verifyRecordedOrigin(sessionID, repoRoot, sourceRoot, fromId));
+        const ownDeparture = departures[sessionID];
+        const departureProof =
+          !!ownDeparture &&
+          resolve(ownDeparture.repoRoot) === resolve(repoRoot) &&
           !(await hasUnsupportedReuseCheckout(repoRoot)) &&
-          (await checkoutMatchesDeparture(repoRoot, departure));
-        if (strategy === "ff") {
-          if (!inspection.clean || inspection.branch !== sourceBranch || (expectedHead && inspection.head !== expectedHead)) {
-            return Response.json(
-              { error: "destination repository changed during planning; refusing to overwrite it" },
-              { status: 409 },
-            );
-          }
-          knownShas = [inspection.head ?? "", expectedHead ?? ""].filter(Boolean);
-          const target = join(repoRoot, sessionRelInRepo);
-          if (!isInside(repoRoot, target)) return Response.json({ error: "invalid session path in repository" }, { status: 400 });
-          targetSessionDir = target;
+          (await checkoutMatchesDeparture(repoRoot, ownDeparture));
+        if (!remoteProof && !originProof && !departureProof) {
+          // No proof this is the same repository: never touch it, create a new folder instead.
+          const fallback = await planCreateRepo(
+            repoChoice.repoRelHome ?? null,
+            sessionRelInRepo,
+            sourceRoot,
+          );
+          if (!fallback.ok) return Response.json({ error: fallback.error }, { status: 400 });
+          targetSessionDir = fallback.targetSessionDir;
+          knownShas = [];
           Object.assign(incomingPlan, {
             fileKind: "git",
-            gitMode: "ff",
-            repoRoot,
+            gitMode: "create",
+            repoRoot: fallback.repoRoot,
             worktreePath: null,
             branchName: sourceBranch,
-            branchAction: "fast-forward",
+            branchAction: "create-repo",
             sourceBranch,
             sourceHead,
             sessionRelInRepo,
             targetSessionDir,
-            targetRepoRoot: repoRoot,
+            targetRepoRoot: fallback.repoRoot,
+            ...(fallback.note ? { note: fallback.note } : {}),
           });
-        } else if (canReuse) {
+          return null;
+        }
+        const branchRef = await inspectBranchRef(repoRoot, sourceBranch);
+        const departure = departures[sessionID];
+        const canReuse =
+          !!departure &&
+          resolve(departure.repoRoot) === resolve(repoRoot) &&
+          !(await hasUnsupportedReuseCheckout(repoRoot)) &&
+          (await checkoutMatchesDeparture(repoRoot, departure));
+        if (canReuse) {
           const target = join(repoRoot, sessionRelInRepo);
           if (!isInside(repoRoot, target)) return Response.json({ error: "invalid session path in repository" }, { status: 400 });
           targetSessionDir = target;
@@ -2782,7 +3625,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             targetRepoRoot: repoRoot,
           });
         } else {
-          const branchAction = typeof repoChoice.branchAction === "string" ? repoChoice.branchAction : "new-branch";
+          let branchAction = typeof repoChoice.branchAction === "string" ? repoChoice.branchAction : "new-branch";
           if (branchAction === "existing-branch") {
             if (!branchRef.exists || branchRef.checkedOut) {
               return Response.json({ error: "destination branch state changed during planning" }, { status: 409 });
@@ -2791,12 +3634,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
             if (expectedRefHead && branchRef.head !== expectedRefHead) {
               return Response.json({ error: "destination branch changed during planning" }, { status: 409 });
             }
+            // Never advance an existing branch: take it only when it already
+            // points at the source commit; otherwise treat it as a name collision.
+            if (branchRef.head !== sourceHead) branchAction = "new-branch";
           }
           const worktreePath = await chooseWorktreePath(repoRoot, sourceBranch, moveID);
           let branchName: string | null = null;
           if (branchAction === "detached" || !sourceBranch) branchName = null;
           else if (branchAction === "existing-branch" || branchAction === "create-branch") branchName = sourceBranch;
-          else branchName = await chooseNewBranchName(repoRoot, sourceBranch, moveID);
+          else branchName = await chooseNewBranchName(repoRoot, sourceBranch, fromName, fromId);
           const target = join(worktreePath, sessionRelInRepo);
           if (!isInside(worktreePath, target)) return Response.json({ error: "invalid session path in worktree" }, { status: 400 });
           targetSessionDir = target;
@@ -2819,45 +3665,18 @@ export function createMoves(deps: MoveDeps): MovesManager {
         });
         if (lockedResponse) return lockedResponse;
       } else if (kind === "create") {
-        const repoRelHomeRaw = typeof repoChoice.repoRelHome === "string" ? repoChoice.repoRelHome : (typeof gitBody.repoRelHome === "string" ? gitBody.repoRelHome : null);
-        const repoRelHome = repoRelHomeRaw !== null ? safeRelativePath(repoRelHomeRaw, { allowEmpty: true }) : null;
-        if (repoRelHome === null) return Response.json({ error: "invalid repository home-relative path" }, { status: 400 });
-        const base = resolve(destHome, repoRelHome);
-        if (!isInside(destHome, base)) return Response.json({ error: "repository path escapes destination home" }, { status: 400 });
-        let targetRepoRoot = base;
-        if (pathExists(targetRepoRoot)) {
-          const st = lstatSync(targetRepoRoot);
-          const isEmptyDir = st.isDirectory() && readdirSync(targetRepoRoot).length === 0;
-          if (!isEmptyDir) {
-            let i = 2;
-            while (true) {
-              const cand = `${base}-${i}`;
-              if (!pathExists(cand)) {
-                targetRepoRoot = cand;
-                break;
-              }
-              try {
-                if (lstatSync(cand).isDirectory() && readdirSync(cand).length === 0) {
-                  targetRepoRoot = cand;
-                  break;
-                }
-              } catch {
-                /* retry */
-              }
-              i++;
-            }
-          }
-        }
-        const targetSessionDirCreate = join(targetRepoRoot, sessionRelInRepo);
-        if (!isInside(targetRepoRoot, targetSessionDirCreate)) {
-          return Response.json({ error: "invalid session path in repository" }, { status: 400 });
-        }
-        targetSessionDir = targetSessionDirCreate;
+        const fallback = await planCreateRepo(
+          repoChoice.repoRelHome ?? null,
+          sessionRelInRepo,
+          typeof gitBody.rootCommit === "string" ? gitBody.rootCommit : "",
+        );
+        if (!fallback.ok) return Response.json({ error: fallback.error }, { status: 400 });
+        targetSessionDir = fallback.targetSessionDir;
         knownShas = [];
         Object.assign(incomingPlan, {
           fileKind: "git",
           gitMode: "create",
-          repoRoot: targetRepoRoot,
+          repoRoot: fallback.repoRoot,
           worktreePath: null,
           branchName: sourceBranch,
           branchAction: "create-repo",
@@ -2865,7 +3684,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
           sourceHead,
           sessionRelInRepo,
           targetSessionDir,
-          targetRepoRoot,
+          targetRepoRoot: fallback.repoRoot,
+          ...(fallback.note ? { note: fallback.note } : {}),
         });
       } else {
         return Response.json({ error: "unknown repoChoice kind" }, { status: 400 });
@@ -2907,6 +3727,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       plan: incomingPlan,
       knownShas,
       journal: { stagedFiles: [], createdPaths: [] },
+      ...currentOwnerFields(),
     };
     incomingMap[moveID] = incoming;
     const destRecord: MoveRecord = {
@@ -2927,6 +3748,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       startedAt: Date.now(),
       updatedAt: Date.now(),
       role: "destination",
+      ...currentOwnerFields(),
     };
     addMoveRecord(destRecord);
     saveMoves();
@@ -2944,16 +3766,32 @@ export function createMoves(deps: MoveDeps): MovesManager {
         worktreePath: incomingPlan.worktreePath ?? null,
         branchName: incomingPlan.branchName ?? null,
         branchAction: incomingPlan.branchAction ?? null,
+        ...(incomingPlan.note ? { note: incomingPlan.note } : {}),
       },
       knownShas,
     });
   }
 
   async function ensureStageDir(incoming: IncomingRecord): Promise<string> {
-    if (incoming.journal.stageDir) return incoming.journal.stageDir;
+    const recordStageIdentity = (dir: string): void => {
+      const rec = findMoveRecord(incoming.moveID);
+      if (!rec) return;
+      try {
+        const st = lstatSync(dir);
+        rec.stagingDir = { path: dir, dev: st.dev, ino: st.ino };
+      } catch {
+        /* ignore */
+      }
+    };
+    if (incoming.journal.stageDir) {
+      recordStageIdentity(incoming.journal.stageDir);
+      saveMoves();
+      return incoming.journal.stageDir;
+    }
     const dir = join(dirname(movesFilePath(deps.sandbox, deps.port)), "move-staging", incoming.moveID);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     incoming.journal.stageDir = dir;
+    recordStageIdentity(dir);
     saveMoves();
     return dir;
   }
@@ -2966,6 +3804,20 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
+    beginLiveTransfer(moveID);
+    try {
+      return await handleDestStageStream(req, incoming, moveID, name);
+    } finally {
+      endLiveTransfer(moveID);
+    }
+  }
+
+  async function handleDestStageStream(
+    req: Request,
+    incoming: IncomingRecord,
+    moveID: string,
+    name: string,
+  ): Promise<Response> {
     const dir = await ensureStageDir(incoming);
     const destPath = join(dir, name);
     if (!isInside(dir, destPath) || destPath === dir) {
@@ -3041,6 +3893,65 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return join(dirname(movesFilePath(deps.sandbox, deps.port)), "move-backups");
   }
 
+  function importBackupDir(moveID: string): string {
+    return join(moveBackupsRoot(), moveID, "import");
+  }
+
+  function removeImportBackupDir(moveID: string): void {
+    const root = resolve(moveBackupsRoot());
+    const dir = resolve(importBackupDir(moveID));
+    if (!isInside(root, dir)) return;
+    try {
+      const st = lstatSync(dir);
+      if (st.isDirectory() && !st.isSymbolicLink()) rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* absent */
+    }
+    try {
+      rmdirSync(dirname(dir));
+    } catch {
+      /* not empty (for example the reuse backup of this move) or absent */
+    }
+  }
+
+  function backupTopDirName(path: string): string | null {
+    const root = resolve(moveBackupsRoot());
+    const p = resolve(path);
+    if (!isInside(root, p)) return null;
+    const rel = p.slice(root.length + 1);
+    const name = rel.split("/")[0] ?? "";
+    return name.length > 0 ? name : null;
+  }
+
+  function needsImportRestore(imp: NonNullable<Journal["imported"]> | undefined | null): boolean {
+    if (!imp) return false;
+    if (imp.restorePending) return true;
+    return (imp.backups ?? []).some((b) => !b.restored && !(imp.createdIds ?? []).includes(b.id));
+  }
+
+  function stagingHoldsNeededImportBackup(incoming: IncomingRecord): boolean {
+    const imp = incoming.journal.imported;
+    const stage = incoming.journal.stageDir;
+    if (!imp || !stage || !needsImportRestore(imp)) return false;
+    const root = resolve(stage);
+    return imp.backups.some((b) => !b.restored && isInside(root, resolve(b.path)));
+  }
+
+  function importRestorePendingNote(imp: NonNullable<Journal["imported"]>): string {
+    const missing = (imp.backups ?? []).filter((b) => !b.restored);
+    const parts: string[] = [];
+    for (const b of missing) {
+      const msgPath = b.messagesFile ? join(dirname(b.path), b.messagesFile) : "";
+      parts.push(
+        `destination chat ${b.id} is missing and could not be restored yet; its backup is at ${b.path}${msgPath ? ` (messages at ${msgPath})` : ""}`,
+      );
+    }
+    if (parts.length === 0 && imp.restoreErrors && imp.restoreErrors.length > 0) {
+      parts.push(`import restore incomplete: ${imp.restoreErrors.join("; ")}`);
+    }
+    return parts.join("; ");
+  }
+
   function sha256Data(data: Uint8Array | string): string {
     return createHash("sha256").update(data).digest("hex");
   }
@@ -3075,6 +3986,73 @@ export function createMoves(deps: MoveDeps): MovesManager {
     };
   }
 
+  function captureRepoOwnership(repoRoot: string): { ok: true; ownership: RepoOwnership } | { ok: false; error: string } {
+    const refs: Record<string, string> = {};
+    const r = gitSync(["for-each-ref", "--format=%(refname) %(objectname)"], repoRoot);
+    if (r.code !== 0) {
+      return { ok: false, error: `git for-each-ref failed: ${r.stderr.trim().slice(0, 160) || `exit ${r.code}`}` };
+    }
+    for (const line of new TextDecoder().decode(r.stdout).split("\n")) {
+      const t = line.trim();
+      if (!t) continue;
+      const sp = t.indexOf(" ");
+      if (sp <= 0) continue;
+      refs[t.slice(0, sp)] = t.slice(sp + 1).trim();
+    }
+    const worktrees: string[] = [];
+    const w = gitSync(["worktree", "list", "--porcelain"], repoRoot);
+    if (w.code !== 0) {
+      return { ok: false, error: `git worktree list failed: ${w.stderr.trim().slice(0, 160) || `exit ${w.code}`}` };
+    }
+    for (const line of new TextDecoder().decode(w.stdout).split("\n")) {
+      if (line.startsWith("worktree ")) worktrees.push(resolve(line.slice(9).trim()));
+    }
+    worktrees.sort();
+    return { ok: true, ownership: { worktrees, refs } };
+  }
+
+  function refsDiffer(a: Record<string, string>, b: Record<string, string>): boolean {
+    const ak = Object.keys(a).sort();
+    const bk = Object.keys(b).sort();
+    if (ak.length !== bk.length) return true;
+    for (let i = 0; i < ak.length; i++) {
+      if (ak[i] !== bk[i] || a[ak[i]!] !== b[bk[i]!]) return true;
+    }
+    return false;
+  }
+
+  function worktreeRepoForeignState(attempt: NonNullable<Journal["worktreeAttempt"]>, repoRoot: string, wtPath: string): string | null {
+    const before = attempt.repoBefore;
+    if (!before) return "repository ownership was not recorded";
+    const capture = captureRepoOwnership(repoRoot);
+    if (!capture.ok) return `repository ownership could not be checked (${capture.error})`;
+    const cur = capture.ownership;
+    const expectedRefs: Record<string, string> = { ...before.refs };
+    if (attempt.branchCreated && attempt.branch && attempt.sourceHead) {
+      expectedRefs[`refs/heads/${attempt.branch}`] = attempt.sourceHead;
+    }
+    if (refsDiffer(cur.refs, expectedRefs)) return "repository has another branch, ref, stash or commit";
+    const expectedWorktrees = existsSync(wtPath) ? [...new Set([...before.worktrees, resolve(wtPath)])].sort() : before.worktrees.slice();
+    if (cur.worktrees.length !== expectedWorktrees.length || cur.worktrees.some((p, i) => p !== expectedWorktrees[i])) {
+      return "repository has another worktree";
+    }
+    return null;
+  }
+
+  function createdRepoForeignState(created: NonNullable<Journal["createdRepo"]>, incoming: IncomingRecord): string | null {
+    const branch = created.branch ?? (incoming.plan.sourceBranch || "move");
+    if (!created.sourceHead) return "repository ownership was not recorded";
+    const capture = captureRepoOwnership(created.path);
+    if (!capture.ok) return `repository ownership could not be checked (${capture.error})`;
+    const cur = capture.ownership;
+    const expectedRef = `refs/heads/${branch}`;
+    for (const [name, oid] of Object.entries(cur.refs)) {
+      if (name !== expectedRef || oid !== created.sourceHead) return "repository has another branch, ref, stash or commit";
+    }
+    if (cur.worktrees.some((p) => p !== resolve(created.path))) return "repository has another worktree";
+    return null;
+  }
+
   function pruneMoveBackups(): void {
     const root = moveBackupsRoot();
     if (!existsSync(root)) return;
@@ -3084,8 +4062,19 @@ export function createMoves(deps: MoveDeps): MovesManager {
     } catch {
       return;
     }
+    const protectedNames = new Set<string>();
+    for (const raw of Object.values(incomingMap)) {
+      const inc = raw as IncomingRecord;
+      for (const b of inc?.journal?.imported?.backups ?? []) {
+        const top = backupTopDirName(b.path);
+        if (top) protectedNames.add(top);
+      }
+      const provTop = backupTopDirName(inc?.journal?.imported?.provenancePath ?? "");
+      if (provTop) protectedNames.add(provTop);
+    }
     const cutoff = Date.now() - REUSE_RETENTION_MS;
     for (const name of names) {
+      if (name === "kept" || protectedNames.has(name)) continue;
       const dir = join(root, name);
       let created: number | null = null;
       try {
@@ -3109,6 +4098,110 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
       }
     }
+  }
+
+  function appendRecordNote(rec: MoveRecord | null | undefined, note: string): void {
+    if (!rec) return;
+    if (rec.error && rec.error.includes(note)) return;
+    rec.error = rec.error ? `${rec.error}; ${note}` : note;
+  }
+
+  function removeMarkedSourceTempDir(moveID: string, dir: string): boolean {
+    try {
+      const marker = join(dir, SOURCE_TEMP_MARKER);
+      const st = lstatSync(marker);
+      if (!st.isFile() || st.isSymbolicLink()) return false;
+      if (readFileSync(marker, "utf8") !== `${moveID}\n`) return false;
+      rmSync(dir, { recursive: true, force: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function stagingIdentityMatches(moveID: string, dir: string): boolean {
+    const rec = movesFile.moves.find((m) => m.moveID === moveID);
+    const id = rec?.stagingDir;
+    if (!id || resolve(id.path) !== resolve(dir)) return false;
+    try {
+      const st = lstatSync(dir);
+      return st.isDirectory() && !st.isSymbolicLink() && st.dev === id.dev && st.ino === id.ino;
+    } catch {
+      return false;
+    }
+  }
+
+  function incomingOwnerProvablyDead(moveID: string, incoming: IncomingRecord): boolean {
+    if (
+      (typeof incoming.ownerPid === "number" && incoming.ownerPid > 0) ||
+      (typeof incoming.ownerStart === "string" && incoming.ownerStart.length > 0)
+    ) {
+      return ownerProvablyDead(incoming);
+    }
+    const rec = movesFile.moves.find((m) => m.moveID === moveID);
+    return ownerProvablyDead(rec);
+  }
+
+  /** Boot cleanup for recorded source temp folders and destination staging dirs. */
+  function sweepBootLeftovers(): void {
+    let touched = false;
+    for (const m of movesFile.moves) {
+      if (activeMoves.has(m.moveID)) continue;
+      if (!ownerProvablyDead(m)) continue;
+      if (m.tempDirIdentity) {
+        const id = m.tempDirIdentity;
+        let st;
+        try {
+          st = lstatSync(id.path);
+        } catch {
+          st = null;
+        }
+        if (!st) {
+          delete m.tempDir;
+          delete m.tempDirIdentity;
+          touched = true;
+        } else if (st.isDirectory() && !st.isSymbolicLink() && st.dev === id.dev && st.ino === id.ino) {
+          if (removeMarkedSourceTempDir(m.moveID, id.path)) {
+            delete m.tempDir;
+            delete m.tempDirIdentity;
+            touched = true;
+          } else {
+            appendRecordNote(m, `left temp folder at ${id.path} (unexpected entries)`);
+            touched = true;
+          }
+        } else {
+          appendRecordNote(m, `left temp folder at ${id.path} (changed since recorded)`);
+          touched = true;
+        }
+      }
+      if (m.stagingDir) {
+        if (Object.prototype.hasOwnProperty.call(incomingMap, m.moveID)) continue;
+        const id = m.stagingDir;
+        let st;
+        try {
+          st = lstatSync(id.path);
+        } catch {
+          st = null;
+        }
+        if (!st) {
+          delete m.stagingDir;
+          touched = true;
+        } else if (st.isDirectory() && !st.isSymbolicLink() && st.dev === id.dev && st.ino === id.ino) {
+          try {
+            rmSync(id.path, { recursive: true, force: true });
+            delete m.stagingDir;
+            touched = true;
+          } catch {
+            appendRecordNote(m, `left staging folder at ${id.path}`);
+            touched = true;
+          }
+        } else {
+          appendRecordNote(m, `left staging folder at ${id.path} (changed since recorded)`);
+          touched = true;
+        }
+      }
+    }
+    if (touched) saveMoves();
   }
 
   async function reuseHook(phase: string): Promise<void> {
@@ -3200,7 +4293,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const dirs: ReuseDirItem[] = [];
     if (stageHasIgnored(stageDir)) {
       extractDir = mkdtempSync(join(stageDir, "reuse-ignored-"));
-      await extractTarSafely(join(stageDir, "ignored.tar"), extractDir);
+      const extractedIgnored = await extractTarSafely(join(stageDir, "ignored.tar"), extractDir, { sync: "none" });
+      const explicitDirs = new Set(extractedIgnored.explicitDirs);
       const found: Array<{ path: string; abs: string; kind: "file" | "symlink"; mode: number; link?: string }> = [];
       const visit = (dirRel: string, dirAbs: string): void => {
         let names: string[];
@@ -3215,7 +4309,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           const st = lstatSync(abs);
           if (st.isDirectory()) {
             const normDir = safeRelativePath(rel);
-            if (normDir && normDir === rel && rel !== ".git" && !rel.startsWith(".git/")) {
+            if (explicitDirs.has(abs) && normDir && normDir === rel && rel !== ".git" && !rel.startsWith(".git/")) {
               dirs.push({ path: normDir, mode: st.mode & 0o7777 });
             }
             visit(rel, abs);
@@ -3263,8 +4357,27 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const filteredDirs = notSent.complete
       ? dirs.filter((d) => !notSent.paths.some((p) => d.path === p || d.path.startsWith(p + "/")))
       : dirs;
-    const workModes = await loadModesFromStage(stageDir);
-    return { work, ignored, dirs: filteredDirs, deletions, returning, extractDir, workModes };
+    const { modes: workModes, dirModes: stageDirModes } = await loadModesFromStage(stageDir);
+    // Untracked/tracked working-tree directory modes come from the source's
+    // directory map, limited to directories that hold returning paths.
+    const returningDirs = new Set<string>();
+    for (const rel of returning) {
+      const parts = rel.split("/");
+      for (let i = 1; i < parts.length; i++) returningDirs.add(parts.slice(0, i).join("/"));
+    }
+    const dirByPath = new Map<string, ReuseDirItem>();
+    for (const d of filteredDirs) dirByPath.set(d.path, d);
+    for (const [rel, mode] of Object.entries(stageDirModes)) {
+      if (!returningDirs.has(rel)) continue;
+      if (notSent.complete && notSent.paths.some((p) => rel === p || rel.startsWith(p + "/"))) continue;
+      const norm = safeRelativePath(rel);
+      if (!norm || norm !== rel || rel === ".git" || rel.startsWith(".git/") || rel.split("/").includes(".git")) continue;
+      if (!dirByPath.has(norm)) dirByPath.set(norm, { path: norm, mode });
+    }
+    const dirsWithModes = [...dirByPath.values()].sort(
+      (a, b) => a.path.split("/").length - b.path.split("/").length || a.path.localeCompare(b.path),
+    );
+    return { work, ignored, dirs: dirsWithModes, deletions, returning, extractDir, workModes };
   }
 
   function checkReuseParentChain(repoRoot: string, rel: string): void {
@@ -3378,6 +4491,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     moveID: string,
     plan: ReusePlan,
     branchChange: { branch: string; existed: boolean; oldHead: string | null } | undefined,
+    sourceHead: string,
+    sourceBranch: string | null,
   ): Promise<{ backupDir: string; manifest: ReuseBackupManifest }> {
     const root = moveBackupsRoot();
     mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -3427,6 +4542,46 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const createdDirs = [...missingDirs].sort(
       (a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b),
     );
+    const dirModeChanges: Record<string, { original: number; applied: number }> = {};
+    const planDirModes = new Map<string, number>();
+    for (const dir of plan.dirs) planDirModes.set(dir.path, (dir.mode & 0o777) || 0o755);
+    for (const dir of plan.dirs) {
+      const abs = resolve(repoRoot, dir.path);
+      try {
+        const st = lstatSync(abs);
+        if (st.isDirectory() && !st.isSymbolicLink()) {
+          const applied = planDirModes.get(dir.path)!;
+          const original = st.mode & 0o7777;
+          dirModeChanges[dir.path] = { original, applied };
+        }
+      } catch {
+        /* newly created */
+      }
+    }
+    // Existing ancestor folders that must be owner-writable while work runs
+    // (their final mode is their original mode).
+    const ancestorDirs = new Set<string>();
+    const addAncestors = (rel: string): void => {
+      const parts = rel.split("/");
+      for (let i = 1; i < parts.length; i++) ancestorDirs.add(parts.slice(0, i).join("/"));
+    };
+    for (const rel of plan.returning) addAncestors(rel);
+    for (const item of plan.ignored) addAncestors(item.path);
+    for (const del of plan.deletions) addAncestors(del.path);
+    for (const dir of plan.dirs) addAncestors(dir.path);
+    for (const rel of ancestorDirs) {
+      if (dirModeChanges[rel]) continue;
+      const abs = resolve(repoRoot, rel);
+      try {
+        const st = lstatSync(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        if ((st.mode & 0o700) !== 0o700) {
+          dirModeChanges[rel] = { original: st.mode & 0o7777, applied: st.mode & 0o7777 };
+        }
+      } catch {
+        /* missing (will be created) */
+      }
+    }
 
     const workByPath = new Map(plan.work.map((w) => [w.path, w]));
     const ignoredByPath = new Map(plan.ignored.map((g) => [g.path, g]));
@@ -3551,6 +4706,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
       createdAt: Date.now(),
       depHead: dep.head,
       depBranch: dep.branch,
+      sourceHead,
+      sourceBranch,
       ...(branchChange ? { branchChange } : {}),
       indexPath,
       indexExisted,
@@ -3560,6 +4717,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       createdPaths,
       createdEntries,
       createdDirs,
+      ...(Object.keys(dirModeChanges).length > 0 ? { dirModes: dirModeChanges } : {}),
       end: {
         kind: "end",
         count: entries.length + createdEntries.length + createdPaths.length + createdDirs.length,
@@ -3725,6 +4883,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
         });
       }
     }
+    let dirModes: ReuseBackupManifest["dirModes"];
+    if (m.dirModes !== undefined) {
+      if (!m.dirModes || typeof m.dirModes !== "object" || Array.isArray(m.dirModes)) return null;
+      dirModes = {};
+      for (const [rel, raw] of Object.entries(m.dirModes as Record<string, unknown>)) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+        const d = raw as Record<string, unknown>;
+        if (typeof d.original !== "number" || typeof d.applied !== "number") return null;
+        dirModes[rel] = { original: d.original, applied: d.applied };
+      }
+    }
     let branchChange: ReuseBackupManifest["branchChange"];
     if (m.branchChange && typeof m.branchChange === "object" && !Array.isArray(m.branchChange)) {
       const b = m.branchChange as Record<string, unknown>;
@@ -3750,6 +4919,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
       createdAt: m.createdAt,
       depHead: m.depHead,
       depBranch: m.depBranch,
+      ...(typeof m.sourceHead === "string" ? { sourceHead: m.sourceHead } : {}),
+      ...(m.sourceBranch === null || typeof m.sourceBranch === "string" ? { sourceBranch: m.sourceBranch } : {}),
       ...(branchChange ? { branchChange } : {}),
       indexPath: m.indexPath,
       indexExisted: m.indexExisted,
@@ -3759,6 +4930,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       createdPaths,
       ...(createdEntries ? { createdEntries } : {}),
       createdDirs,
+      ...(dirModes ? { dirModes } : {}),
       end: { kind: "end", count: endRaw.count },
     };
   }
@@ -3770,8 +4942,36 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return manifest;
   }
 
-  function restoreReuseManifest(backupDir: string, manifest: ReuseBackupManifest, hooks: SyncTempHooks): void {
+  function restoreReuseManifest(backupDir: string, manifest: ReuseBackupManifest, hooks: SyncTempHooks): string[] {
+    const errors: string[] = [];
     const root = resolve(manifest.repoRoot);
+    // Make every folder involved in the rollback owner-writable first.
+    const preDirModes = new Map<string, number>();
+    const makeDirWritable = (abs: string): void => {
+      if (!isInside(root, abs) || abs === root) return;
+      try {
+        const st = lstatSync(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) return;
+        if (!preDirModes.has(abs)) preDirModes.set(abs, st.mode & 0o7777);
+        if ((st.mode & 0o700) !== 0o700) chmodSync(abs, (st.mode & 0o7777) | 0o700);
+      } catch {
+        /* absent */
+      }
+    };
+    const makePathFoldersWritable = (abs: string): void => {
+      let cur = resolve(abs);
+      while (cur !== root && isInside(root, cur)) {
+        makeDirWritable(cur);
+        const parent = dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+    };
+    for (const rel of Object.keys(manifest.dirModes ?? {})) makePathFoldersWritable(resolve(root, rel));
+    for (const rel of manifest.createdDirs) makePathFoldersWritable(resolve(root, rel));
+    for (const entry of manifest.createdEntries ?? []) makePathFoldersWritable(resolve(root, entry.path));
+    for (const entry of manifest.entries) makePathFoldersWritable(resolve(root, entry.path));
+    makeDirWritable(dirname(manifest.indexPath));
     // Remove only paths this apply created whose content still equals what it
     // wrote; never remove a file the user changed or created meanwhile.
     for (const entry of manifest.createdEntries ?? []) {
@@ -3800,6 +5000,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       try {
         if (entry.kind === "file" && sha256FileSync(backupAbs) !== entry.sha256) {
           console.error(`[webui] reuse rollback backup hash mismatch for ${entry.path}`);
+          errors.push(`backup hash mismatch for ${entry.path}`);
           continue;
         }
         let st = null;
@@ -3845,6 +5046,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           `[webui] reuse rollback could not restore ${entry.path}:`,
           err instanceof Error ? err.message : String(err),
         );
+        errors.push(`could not restore ${entry.path}`);
       }
     }
     // Remove only created directories that are still empty, deepest first.
@@ -3872,85 +5074,1063 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     } catch (err) {
       console.error("[webui] reuse rollback could not restore index:", err instanceof Error ? err.message : String(err));
+      errors.push("could not restore index");
     }
-    // Restore refs and HEAD to the departure checkout state.
+    // Restore refs and HEAD to the departure checkout state. When the manifest
+    // records what was applied, move a ref only while it still equals that
+    // value (expected-old-value); a ref the user moved meanwhile is left alone.
     try {
-      if (manifest.depBranch) {
-        const r1 = gitSync(["update-ref", `refs/heads/${manifest.depBranch}`, manifest.depHead], root);
-        if (r1.code !== 0) console.error("[webui] reuse rollback update-ref branch failed:", r1.stderr.trim().slice(0, 200));
-        const r2 = gitSync(["symbolic-ref", "HEAD", `refs/heads/${manifest.depBranch}`], root);
-        if (r2.code !== 0) console.error("[webui] reuse rollback symbolic-ref failed:", r2.stderr.trim().slice(0, 200));
-      } else {
-        const r = gitSync(["update-ref", "--no-deref", "HEAD", manifest.depHead], root);
-        if (r.code !== 0) console.error("[webui] reuse rollback detach HEAD failed:", r.stderr.trim().slice(0, 200));
-      }
-      if (manifest.branchChange) {
+      const appliedHead = manifest.sourceHead ?? null;
+      const appliedBranch = manifest.sourceBranch;
+      const headBefore = gitSyncRefValue(root, "HEAD");
+      const symR = gitSync(["symbolic-ref", "--quiet", "--short", "HEAD"], root);
+      const symBefore = symR.code === 0 ? new TextDecoder().decode(symR.stdout).trim() : null;
+      const restoreBranchRef = (branch: string, oldHead: string | null, existed: boolean): boolean => {
+        const ref = `refs/heads/${branch}`;
+        if (appliedHead) {
+          const cur = gitSyncRefValue(root, ref);
+          if (cur !== appliedHead) {
+            if (cur !== null && cur !== (existed ? oldHead : null)) {
+              console.error(`[webui] reuse rollback left branch ${branch} unchanged (moved since the move)`);
+            }
+            return cur === null && !existed;
+          }
+          const r = existed && oldHead
+            ? gitSync(["update-ref", ref, oldHead, appliedHead], root)
+            : gitSync(["update-ref", "-d", ref, appliedHead], root);
+          if (r.code !== 0) {
+            console.error("[webui] reuse rollback ref restore failed:", r.stderr.trim().slice(0, 200));
+            errors.push(`could not restore branch ${branch}`);
+          }
+          return r.code === 0;
+        }
+        if (existed && oldHead) gitSync(["update-ref", ref, oldHead], root);
+        else gitSync(["update-ref", "-d", ref], root);
+        return true;
+      };
+      const restoreHeadSym = (): void => {
+        if (!manifest.depBranch) return;
+        const r = gitSync(["symbolic-ref", "HEAD", `refs/heads/${manifest.depBranch}`], root);
+        if (r.code !== 0) {
+          console.error("[webui] reuse rollback symbolic-ref failed:", r.stderr.trim().slice(0, 200));
+          errors.push("could not restore HEAD branch");
+        }
+      };
+      const restoreHeadDetached = (expectedOld?: string): void => {
+        const args = ["update-ref", "--no-deref", "HEAD", manifest.depHead];
+        if (expectedOld) args.push(expectedOld);
+        const r = gitSync(args, root);
+        if (r.code !== 0) {
+          console.error("[webui] reuse rollback detach HEAD failed:", r.stderr.trim().slice(0, 200));
+          errors.push("could not restore detached HEAD");
+        }
+      };
+      if (!appliedHead || appliedBranch === undefined) {
+        // Legacy manifests without recorded ref targets: restore the old state.
+        if (manifest.depBranch) {
+          gitSync(["update-ref", `refs/heads/${manifest.depBranch}`, manifest.depHead], root);
+          restoreHeadSym();
+        } else {
+          gitSync(["update-ref", "--no-deref", "HEAD", manifest.depHead], root);
+        }
         const bc = manifest.branchChange;
-        if (bc.existed && bc.oldHead) {
-          gitSync(["update-ref", `refs/heads/${bc.branch}`, bc.oldHead], root);
-        } else if (!bc.existed) {
-          gitSync(["update-ref", "-d", `refs/heads/${bc.branch}`], root);
+        if (bc) {
+          if (bc.existed && bc.oldHead) gitSync(["update-ref", `refs/heads/${bc.branch}`, bc.oldHead], root);
+          else if (!bc.existed) gitSync(["update-ref", "-d", `refs/heads/${bc.branch}`], root);
+        }
+      } else if (appliedBranch === null) {
+        // Source left detached: apply only moved HEAD, depBranch stayed put.
+        const detachedApplied = symBefore === null && headBefore === appliedHead;
+        if (detachedApplied) {
+          restoreHeadDetached(appliedHead);
+          if (manifest.depBranch) {
+            const depCur = gitSyncRefValue(root, `refs/heads/${manifest.depBranch}`);
+            if (depCur === manifest.depHead) restoreHeadSym();
+          }
+        }
+      } else if (appliedBranch === manifest.depBranch) {
+        // In-place branch update: restore the branch if it still points at sourceHead.
+        restoreBranchRef(appliedBranch, manifest.depHead, true);
+      } else {
+        // Moved onto another branch: restore that branch, then the original HEAD.
+        const bc = manifest.branchChange;
+        const oldHead = bc?.oldHead ?? null;
+        const existed = bc?.existed ?? false;
+        const ok = restoreBranchRef(appliedBranch, oldHead, existed);
+        if (ok) {
+          const symWasApplied = symBefore === appliedBranch;
+          const detachedWasApplied = symBefore === null && headBefore === appliedHead;
+          if (manifest.depBranch) {
+            if (symWasApplied || detachedWasApplied) restoreHeadSym();
+          } else if (symWasApplied || detachedWasApplied) {
+            restoreHeadDetached();
+          }
         }
       }
     } catch (err) {
       console.error("[webui] reuse rollback could not restore refs:", err instanceof Error ? err.message : String(err));
+      errors.push("could not restore refs");
+    }
+    // Restore directory modes at the very end, deepest first.
+    const preSorted = [...preDirModes.entries()].sort(
+      (a, b) => b[0].split("/").length - a[0].split("/").length || b[0].localeCompare(a[0]),
+    );
+    for (const [abs, preMode] of preSorted) {
+      let finalMode = preMode;
+      const rel = abs.slice(root.length + 1);
+      const dm = manifest.dirModes?.[rel];
+      if (dm) {
+        const orig = dm.original & 0o7777;
+        const applied = dm.applied & 0o7777;
+        const accepted = new Set([orig, applied, orig | 0o700, applied | 0o700]);
+        if (accepted.has(preMode)) finalMode = dm.original;
+      }
+      try {
+        const st = lstatSync(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        if ((st.mode & 0o7777) !== finalMode) chmodSync(abs, finalMode);
+      } catch {
+        /* absent */
+      }
+    }
+    return errors;
+  }
+
+  interface BootCreatedManifest {
+    root: string;
+    entries: Array<{ kind: "dir" | "file" | "symlink"; path: string; sha256?: string; link?: string }>;
+  }
+
+  function readCreatedManifestSync(manifestPath: string): BootCreatedManifest | null {
+    let text: string;
+    try {
+      text = readFileSync(manifestPath, "utf8");
+    } catch {
+      return null;
+    }
+    let root = "";
+    let sawMeta = false;
+    let sawEnd = false;
+    let endCount = -1;
+    const entries: BootCreatedManifest["entries"] = [];
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+      if (obj.kind === "meta" && typeof obj.root === "string") {
+        if (sawMeta) return null;
+        sawMeta = true;
+        root = resolve(obj.root);
+      } else if (obj.kind === "end") {
+        if (sawEnd || typeof obj.count !== "number" || !Number.isInteger(obj.count) || obj.count < 0) return null;
+        sawEnd = true;
+        endCount = obj.count;
+      } else if (obj.kind === "dir" || obj.kind === "file" || obj.kind === "symlink") {
+        if (sawEnd || typeof obj.path !== "string" || obj.path.length === 0) return null;
+        entries.push({
+          kind: obj.kind,
+          path: obj.path,
+          ...(typeof obj.sha256 === "string" ? { sha256: obj.sha256 } : {}),
+          ...(typeof obj.link === "string" ? { link: obj.link } : {}),
+        });
+      } else {
+        return null;
+      }
+    }
+    if (!sawMeta || !sawEnd || endCount !== entries.length || root === "") return null;
+    return { root, entries };
+  }
+
+  function removeManifestCreatedSync(manifestPath: string, incoming?: IncomingRecord): void {
+    if (incoming && isSupersededRecord(incoming)) return;
+    const manifest = readCreatedManifestSync(manifestPath);
+    if (!manifest) return;
+    const root = manifest.root;
+    for (let i = manifest.entries.length - 1; i >= 0; i--) {
+      const e = manifest.entries[i]!;
+      if (e.kind === "dir") continue;
+      const abs = resolve(root, e.path);
+      if (!isInside(root, abs) || abs === root) continue;
+      try {
+        const st = lstatSync(abs);
+        if (e.kind === "file") {
+          if (!st.isFile() || !e.sha256 || sha256FileSync(abs) !== e.sha256) continue;
+          unlinkSync(abs);
+        } else {
+          if (!st.isSymbolicLink() || readlinkSync(abs) !== (e.link ?? "")) continue;
+          unlinkSync(abs);
+        }
+      } catch {
+        /* absent or unreadable */
+      }
+    }
+    const dirs = manifest.entries
+      .filter((e) => e.kind === "dir")
+      .map((e) => e.path)
+      .sort((a, b) => b.split("/").length - a.split("/").length || b.localeCompare(a));
+    for (const rel of dirs) {
+      const abs = resolve(root, rel);
+      if (!isInside(root, abs) || abs === root) continue;
+      try {
+        if (lstatSync(abs).isDirectory()) rmdirSync(abs);
+      } catch {
+        /* absent or non-empty */
+      }
     }
   }
 
-  function recoverInterruptedReuseAtBoot(): void {
+  function removeEmptyCreatedDirSync(abs: string, inode?: { dev: number; ino: number }, incoming?: IncomingRecord): void {
+    if (!inode) return;
+    if (incoming && isSupersededRecord(incoming)) return;
+    try {
+      const st = lstatSync(abs);
+      if (!st.isDirectory() || st.isSymbolicLink()) return;
+      if (st.dev !== inode.dev || st.ino !== inode.ino) return;
+      if (readdirSync(abs).length > 0) return;
+      rmdirSync(abs);
+    } catch {
+      /* absent or non-empty */
+    }
+  }
+
+  function gitFileHashSync(abs: string, algo: "sha1" | "sha256", withGitHeader: boolean): string | null {
+    let st;
+    try {
+      st = lstatSync(abs);
+    } catch {
+      return null;
+    }
+    if (!st.isFile()) return null;
+    let fd = -1;
+    try {
+      fd = openSync(abs, "r");
+      const hash = createHash(algo);
+      if (withGitHeader) hash.update(`blob ${st.size}\0`);
+      const buf = Buffer.allocUnsafe(1024 * 1024);
+      for (;;) {
+        const n = readSync(fd, buf, 0, buf.length, null);
+        if (n <= 0) break;
+        hash.update(buf.subarray(0, n));
+      }
+      return hash.digest("hex");
+    } catch {
+      return null;
+    } finally {
+      if (fd >= 0) closeSync(fd);
+    }
+  }
+
+  function readStageModesSync(stageDir: string | undefined): {
+    files: Record<string, number>;
+    dirs: Record<string, number>;
+  } {
+    const files: Record<string, number> = {};
+    const dirs: Record<string, number> = {};
+    if (!stageDir) return { files, dirs };
+    let text = "";
+    try {
+      text = readFileSync(join(stageDir, "modes.jsonl"), "utf8");
+    } catch {
+      return { files, dirs };
+    }
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return { files: {}, dirs: {} };
+      }
+      if (obj.kind !== "mode" || typeof obj.path !== "string" || typeof obj.mode !== "number") continue;
+      if (obj.dir === true) dirs[obj.path] = obj.mode;
+      else files[obj.path] = obj.mode;
+    }
+    return { files, dirs };
+  }
+
+  /** Compare a working tree to a recorded git snapshot commit plus recorded ignored manifest. */
+  function verifyWorktreeExactSync(
+    root: string,
+    workCommit: string | undefined,
+    manifestPath: string | undefined,
+    stageDir: string | undefined,
+  ): { ok: boolean; reason?: string } {
+    if (!workCommit || !/^[0-9a-f]{40,64}$/i.test(workCommit)) return { ok: false, reason: "missing recorded commit" };
+    const tree = gitSync(["ls-tree", "-r", "-z", workCommit], root);
+    if (tree.code !== 0) return { ok: false, reason: "recorded commit unavailable" };
+    interface ExpectedEntry {
+      kind: "file" | "symlink";
+      hashAlgo: "sha1" | "sha256";
+      hash: string;
+      gitHeader: boolean;
+    }
+    const expected = new Map<string, ExpectedEntry>();
+    const parseTree = (raw: string, add: boolean): boolean => {
+      for (const rec of raw.split("\0")) {
+        if (!rec) continue;
+        const tab = rec.indexOf("\t");
+        if (tab < 0) return false;
+        const meta = rec.slice(0, tab).split(" ");
+        const mode = meta[0] ?? "";
+        const type = meta[1] ?? "";
+        const oid = meta[2] ?? "";
+        const rel = rec.slice(tab + 1);
+        if (type !== "blob") return false;
+        if (mode === "120000") {
+          const blob = gitSync(["cat-file", "blob", oid], root);
+          if (blob.code !== 0) return false;
+          expected.set(rel, {
+            kind: "symlink",
+            hashAlgo: "sha1",
+            hash: new TextDecoder().decode(blob.stdout),
+            gitHeader: false,
+          });
+        } else if (mode === "100644" || mode === "100755") {
+          expected.set(rel, {
+            kind: "file",
+            hashAlgo: oid.length === 64 ? "sha256" : "sha1",
+            hash: oid,
+            gitHeader: true,
+          });
+        } else {
+          return false;
+        }
+        if (!add) return false;
+      }
+      return true;
+    };
+    if (!parseTree(new TextDecoder().decode(tree.stdout), true)) return { ok: false, reason: "unsupported recorded tree" };
+    if (manifestPath && existsSync(manifestPath)) {
+      const manifest = readCreatedManifestSync(manifestPath);
+      if (!manifest) return { ok: false, reason: "unreadable ignored manifest" };
+      if (resolve(manifest.root) !== resolve(root)) return { ok: false, reason: "manifest root mismatch" };
+      for (const e of manifest.entries) {
+        if (e.kind === "file") {
+          if (!e.sha256) return { ok: false, reason: "manifest hash missing" };
+          expected.set(e.path, { kind: "file", hashAlgo: "sha256", hash: e.sha256, gitHeader: false });
+        } else if (e.kind === "symlink") {
+          expected.set(e.path, { kind: "symlink", hashAlgo: "sha1", hash: e.link ?? "", gitHeader: false });
+        }
+      }
+    }
+    const allowedDirs = new Set<string>();
+    for (const rel of expected.keys()) {
+      const parts = rel.split("/");
+      for (let i = 1; i < parts.length; i++) allowedDirs.add(parts.slice(0, i).join("/"));
+    }
+    if (manifestPath && existsSync(manifestPath)) {
+      const manifest = readCreatedManifestSync(manifestPath);
+      if (manifest) for (const e of manifest.entries) if (e.kind === "dir") allowedDirs.add(e.path);
+    }
+    const modes = readStageModesSync(stageDir);
+    const seen = new Set<string>();
+    let failure = "";
+    const visit = (dir: string, relDir: string): void => {
+      if (failure) return;
+      let names: string[];
+      try {
+        names = readdirSync(dir).sort();
+      } catch {
+        failure = "unreadable directory";
+        return;
+      }
+      for (const name of names) {
+        if (relDir === "" && name === ".git") continue;
+        const rel = relDir === "" ? name : `${relDir}/${name}`;
+        const abs = join(dir, name);
+        let st;
+        try {
+          st = lstatSync(abs);
+        } catch {
+          failure = `missing ${rel}`;
+          return;
+        }
+        if (st.isDirectory() && !st.isSymbolicLink()) {
+          if (!allowedDirs.has(rel)) {
+            failure = `extra directory ${rel}`;
+            return;
+          }
+          const wantDirMode = modes.dirs[rel];
+          if (typeof wantDirMode === "number" && (st.mode & 0o777) !== (wantDirMode & 0o777)) {
+            failure = `changed directory mode ${rel}`;
+            return;
+          }
+          visit(abs, rel);
+        } else {
+          const exp = expected.get(rel);
+          if (!exp) {
+            failure = `extra file ${rel}`;
+            return;
+          }
+          seen.add(rel);
+          if (exp.kind === "symlink") {
+            if (!st.isSymbolicLink() || readlinkSync(abs) !== exp.hash) {
+              failure = `changed symlink ${rel}`;
+              return;
+            }
+          } else {
+            if (!st.isFile() || st.isSymbolicLink()) {
+              failure = `changed file type ${rel}`;
+              return;
+            }
+            const wantFileMode = modes.files[rel];
+            if (typeof wantFileMode === "number" && (st.mode & 0o777) !== wantFileMode) {
+              failure = `changed file mode ${rel}`;
+              return;
+            }
+            if (gitFileHashSync(abs, exp.hashAlgo, exp.gitHeader) !== exp.hash) {
+              failure = `changed file ${rel}`;
+              return;
+            }
+          }
+        }
+      }
+    };
+    visit(root, "");
+    if (failure) return { ok: false, reason: failure };
+    for (const rel of expected.keys()) {
+      if (!seen.has(rel)) return { ok: false, reason: `missing file ${rel}` };
+    }
+    return { ok: true };
+  }
+
+  function cleanupCreatedRepoSync(
+    incoming: IncomingRecord,
+    created: NonNullable<Journal["createdRepo"]>,
+    manifestPath: string | undefined,
+    stageDir: string | undefined,
+  ): { removed: boolean; reason?: string } {
+    if (isSupersededRecord(incoming)) {
+      return { removed: false, reason: `superseded by newer move ${incoming.supersededBy}` };
+    }
+    let st;
+    try {
+      st = lstatSync(created.path);
+    } catch {
+      return { removed: true };
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) return { removed: false, reason: "folder changed" };
+    if (created.createdInode && (created.createdInode.dev !== st.dev || created.createdInode.ino !== st.ino)) {
+      return { removed: false, reason: "folder inode changed" };
+    }
+    if (!created.preexistedEmpty && !created.createdInode) return { removed: false, reason: "folder provenance unknown" };
+    const foreign = createdRepoForeignState(created, incoming);
+    if (foreign) return { removed: false, reason: foreign };
+    const head = gitSync(["rev-parse", "HEAD"], created.path);
+    if (head.code !== 0 || new TextDecoder().decode(head.stdout).trim() !== created.sourceHead) {
+      return { removed: false, reason: "HEAD changed" };
+    }
+    if (created.stagedTree) {
+      const idx = gitSync(["write-tree"], created.path);
+      if (idx.code !== 0 || new TextDecoder().decode(idx.stdout).trim() !== created.stagedTree) {
+        return { removed: false, reason: "index changed" };
+      }
+    }
+    const exact = verifyWorktreeExactSync(created.path, created.workCommit, manifestPath, stageDir);
+    if (!exact.ok) return { removed: false, reason: exact.reason ?? "files changed" };
+    try {
+      if (created.preexistedEmpty) {
+        for (const name of readdirSync(created.path)) {
+          rmSync(join(created.path, name), { recursive: true, force: true });
+        }
+      } else {
+        rmSync(created.path, { recursive: true, force: true });
+      }
+      return { removed: true };
+    } catch (err) {
+      return { removed: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  function gitSyncRefValue(repo: string, ref: string): string | null {
+    const r = gitSync(["rev-parse", "--verify", ref], repo);
+    if (r.code !== 0) return null;
+    const v = new TextDecoder().decode(r.stdout).trim();
+    return /^[0-9a-f]{40,64}$/i.test(v) ? v : null;
+  }
+
+  function gitSyncWriteTree(repo: string): string | null {
+    const r = gitSync(["write-tree"], repo);
+    if (r.code !== 0) return null;
+    const v = new TextDecoder().decode(r.stdout).trim();
+    return /^[0-9a-f]{40,64}$/i.test(v) ? v : null;
+  }
+
+  function bootRollbackWorktreeSync(
+    j: Journal,
+    incoming: IncomingRecord,
+  ): { left?: string; note: string } {
+    const attempt = j.worktreeAttempt ?? null;
+    const wtPath = attempt?.path ?? j.worktree?.path ?? "";
+    const repoRoot = attempt?.repoRoot ?? j.worktree?.repoRoot ?? incoming.plan.repoRoot ?? "";
+    if (!wtPath) return { note: "worktree rollback skipped (no path recorded)" };
+    const leave = (reason: string): { left: string; note: string } => ({
+      left: wtPath,
+      note: `worktree left at ${wtPath} (${reason})`,
+    });
+    if (!attempt || !attempt.sourceHead || !attempt.workCommit) return leave("missing recorded worktree state");
+    if (isSupersededRecord(incoming)) {
+      return wtPath
+        ? leave(`superseded by newer move ${incoming.supersededBy}`)
+        : { note: `worktree rollback skipped (superseded by newer move ${incoming.supersededBy})` };
+    }
+    const foreign = worktreeRepoForeignState(attempt, repoRoot, wtPath);
+    if (foreign) {
+      return wtPath ? leave(foreign) : { note: `worktree rollback left repository at ${repoRoot} (${foreign})` };
+    }
+    // Only refs this move created are removed, and only while they still
+    // point at the source commit; an existing branch is never advanced or
+    // rewritten by a worktree move.
+    const removeCreatedBranch = (): string | undefined => {
+      if (!attempt.branch || !attempt.branchCreated) return undefined;
+      const ref = `refs/heads/${attempt.branch}`;
+      const cur = gitSyncRefValue(repoRoot, ref);
+      if (cur === null) return undefined;
+      if (cur !== attempt.sourceHead) return `branch ${attempt.branch} left as is (changed after the move)`;
+      const wl = gitSync(["worktree", "list", "--porcelain"], repoRoot);
+      if (wl.code === 0 && new TextDecoder().decode(wl.stdout).includes(`branch ${ref}\n`)) {
+        return `branch ${attempt.branch} left as is (checked out)`;
+      }
+      const del = gitSync(["update-ref", "-d", ref, attempt.sourceHead], repoRoot);
+      if (del.code !== 0) return `branch ${attempt.branch} left as is`;
+      return undefined;
+    };
+    if (!existsSync(wtPath)) {
+      gitSync(["worktree", "prune"], repoRoot);
+      const branchNote = removeCreatedBranch();
+      j.worktree = undefined;
+      j.worktreeAttempt = undefined;
+      return { note: branchNote ?? "worktree rolled back" };
+    }
+    const head = gitSyncRefValue(wtPath, "HEAD");
+    if (head !== attempt.sourceHead) return leave("branch changed after the move");
+    if (attempt.branch) {
+      const refVal = gitSyncRefValue(repoRoot, `refs/heads/${attempt.branch}`);
+      if (refVal !== attempt.sourceHead) return leave("branch changed after the move");
+    }
+    if (attempt.stagedTree && gitSyncWriteTree(wtPath) !== attempt.stagedTree) return leave("index changed after the move");
+    const exact = verifyWorktreeExactSync(wtPath, attempt.workCommit, j.createdManifestPath, j.stageDir);
+    if (!exact.ok) return leave(exact.reason ?? "files changed after the move");
+    makeTreeDirsWritable(wtPath);
+    const rm = gitSync(["worktree", "remove", "--force", wtPath], repoRoot);
+    if (rm.code !== 0 && existsSync(wtPath)) {
+      try {
+        rmSync(wtPath, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    gitSync(["worktree", "prune"], repoRoot);
+    if (existsSync(wtPath)) return leave("worktree could not be removed");
+    const branchNote = removeCreatedBranch();
+    j.worktree = undefined;
+    j.worktreeAttempt = undefined;
+    return { note: branchNote ? `worktree removed; ${branchNote}` : "worktree rolled back" };
+  }
+
+  const INCOMING_SILENT_RETENTION_MS = 24 * 60 * 60 * 1000;
+
+  function isSupersededRecord(incoming: IncomingRecord | null | undefined): boolean {
+    return !!incoming && typeof incoming.supersededBy === "string" && incoming.supersededBy.length > 0;
+  }
+
+  function supersededLeftSummary(incoming: IncomingRecord): { note: string; leftAt?: string } {
+    const j = incoming.journal;
+    const parts: string[] = [];
+    let leftAt: string | undefined;
+    const add = (text: string, path?: string): void => {
+      if (!parts.includes(text)) parts.push(text);
+      if (!leftAt && path) leftAt = path;
+    };
+    const imp = j.imported;
+    if (imp) {
+      const ids = [...new Set([...imp.createdIds, ...imp.replacedIds, ...imp.backups.map((b) => b.id), ...(imp.olderCopyIds ?? [])])];
+      add(`chat${ids.length === 1 ? "" : "s"} ${ids.join(", ") || "(unnamed)"}`);
+      if (imp.markSet) add("destination mark");
+    }
+    if (j.reuse) add(`checkout at ${j.reuse.repoRoot} (backup at ${j.reuse.backupDir})`, j.reuse.repoRoot);
+    if (incoming.backupPath && !j.reuse) add(`backup at ${incoming.backupPath}`, incoming.backupPath);
+    if (j.tempRef) add(`ref ${j.tempRef.ref} in ${j.tempRef.repoRoot}`);
+    if (j.worktreeAttempt || j.worktree) {
+      const p = j.worktreeAttempt?.path ?? j.worktree?.path ?? "";
+      add(`worktree at ${p}`, p);
+    }
+    if (j.createdRepo) add(`repository at ${j.createdRepo.path}`, j.createdRepo.path);
+    if (j.createdRootTemp) add(`temp folder at ${j.createdRootTemp.path}`, j.createdRootTemp.path);
+    if (j.createdRoot) add(`folder at ${j.createdRoot}`, j.createdRoot);
+    if (j.createdManifestPath) add(`created-paths manifest at ${j.createdManifestPath}`);
+    if (j.createdPathsFile) add(`created-paths list at ${j.createdPathsFile}`);
+    if (Array.isArray(j.createdPaths) && j.createdPaths.length > 0) add(`created path${j.createdPaths.length === 1 ? "" : "s"} ${j.createdPaths.join(", ")}`, j.createdPaths[0]);
+    if (j.createdDirInodes) {
+      const keys = Object.keys(j.createdDirInodes);
+      if (keys.length > 0) add(`created folder${keys.length === 1 ? "" : "s"} ${keys.join(", ")}`, keys[0]);
+    }
+    return { note: parts.join("; "), leftAt };
+  }
+
+  /** Remove only what a superseded record may still remove: staging, own temp files, own lock. */
+  function stripSupersededOwnArtifacts(incoming: IncomingRecord, boot: boolean): string[] {
+    const moveID = incoming.moveID;
+    const j = incoming.journal;
+    const notes: string[] = [];
+    const stageNote = removeOwnStagingDir(moveID, incoming);
+    if (stageNote) notes.push(stageNote);
+    for (const p of j.tempFiles ?? []) removeRecordedTemp(moveID, p);
+    j.tempFiles = [];
+    if (j.indexLock) {
+      const lockPath = j.indexLock.path;
+      if (boot) {
+        const n = releaseIndexLockForBoot(j.indexLock);
+        if (n) notes.push(n);
+      } else {
+        const state = indexLockOwnership(j.indexLock, false);
+        if (state === "ours") releaseIndexLock(j.indexLock);
+        else if (state !== "absent") notes.push(`git lock at ${lockPath} left untouched`);
+      }
+      j.indexLock = undefined;
+    }
+    delete incomingMap[moveID];
+    releaseImportGates(moveID);
+    return notes;
+  }
+
+  function finishSupersededCleanup(incoming: IncomingRecord, boot: boolean, extra?: string, updateRecord = true): void {
+    const rec = findMoveRecord(incoming.moveID);
+    if (needsImportRestore(incoming.journal.imported)) {
+      const pendingNote = importRestorePendingNote(incoming.journal.imported!);
+      if (rec && rec.step !== "done") {
+        rec.step = "failed";
+        rec.reason = "interrupted";
+        appendRecordNote(rec, `superseded by newer move ${incoming.supersededBy}; ${pendingNote}; backup kept${extra ? `; ${extra}` : ""}`);
+        rec.updatedAt = Date.now();
+      } else if (rec) {
+        appendRecordNote(rec, `superseded by newer move ${incoming.supersededBy}; ${pendingNote}; backup kept`);
+      }
+      saveMoves();
+      return;
+    }
+    const summary = supersededLeftSummary(incoming);
+    const notes = stripSupersededOwnArtifacts(incoming, boot);
+    if (!updateRecord) {
+      if (rec && summary.leftAt) rec.leftAt = summary.leftAt;
+      saveMoves();
+      return;
+    }
+    if (rec && rec.step !== "done") {
+      rec.step = "failed";
+      rec.reason = "interrupted";
+      const left = summary.note ? `left ${summary.note} untouched` : "left external resources untouched";
+      appendRecordNote(rec, `superseded by newer move ${incoming.supersededBy}; ${left}${extra ? `; ${extra}` : ""}${notes.length ? `; ${notes.join("; ")}` : ""}`);
+      if (summary.leftAt) rec.leftAt = summary.leftAt;
+      rec.updatedAt = Date.now();
+    } else if (rec) {
+      const left = summary.note ? `left ${summary.note} untouched` : "";
+      appendRecordNote(rec, `superseded by newer move ${incoming.supersededBy}${left ? `; ${left}` : ""}`);
+      if (summary.leftAt) rec.leftAt = summary.leftAt;
+    }
+    saveMoves();
+  }
+
+  /** Strict upload/plan phase only: anything past it is never retired by this path. */
+  function incomingCanRetire(moveID: string, incoming: IncomingRecord | null | undefined): boolean {
+    if (!incoming) return false;
+    const j = incoming.journal;
+    if (!j) return false;
+    if (activeMoves.has(moveID)) return false;
+    if ((liveTransfers.get(moveID) ?? 0) > 0) return false;
+    if (liveImports.has(moveID)) return false;
+    if (
+      incomingHasAppliedState(j) ||
+      j.imported ||
+      j.createdRootTemp ||
+      j.createdRootInode ||
+      j.createdPathsFile ||
+      j.createdDirInodes !== undefined ||
+      j.indexLock ||
+      j.tempRef ||
+      (Array.isArray(j.tempFiles) && j.tempFiles.length > 0) ||
+      incoming.backupPath ||
+      (incoming.olderCopies && incoming.olderCopies.length > 0)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  /** Retire a purely upload-phase record: own staging folder + record only; never engine/restore. */
+  function retireUploadRecord(moveID: string, incoming: IncomingRecord, message: string, now: number): void {
+    const note = removeOwnStagingDir(moveID, incoming);
+    releaseImportGates(moveID);
+    delete incomingMap[moveID];
+    const rec = findMoveRecord(moveID);
+    if (rec && rec.step !== "done") {
+      rec.step = "failed";
+      rec.reason = "interrupted";
+      appendRecordNote(rec, note ? `${message}; ${note}` : message);
+      rec.updatedAt = now;
+    }
+  }
+
+  function incomingHasAppliedState(j: Journal): boolean {
+    return (
+      !!j.applied ||
+      !!j.importing ||
+      !!j.reuse ||
+      !!j.createdRoot ||
+      !!j.createdRepo ||
+      !!j.worktreeAttempt ||
+      !!j.worktree ||
+      (Array.isArray(j.createdPaths) && j.createdPaths.length > 0) ||
+      !!j.createdManifestPath
+    );
+  }
+
+  function moveStagingRoot(): string {
+    return join(dirname(movesFilePath(deps.sandbox, deps.port)), "move-staging");
+  }
+
+  /** Remove only the staging folder of this move id (path + recorded identity checked). */
+  function removeOwnStagingDir(moveID: string, incoming: IncomingRecord): string | null {
+    if (!MOVE_ID_RE.test(moveID)) return null;
+    const expected = resolve(moveStagingRoot(), moveID);
+    const rec = findMoveRecord(moveID);
+    const dir = incoming.journal.stageDir ? resolve(incoming.journal.stageDir) : expected;
+    if (dir !== expected) {
+      return `staging folder not removed (${incoming.journal.stageDir} is not this move's staging path)`;
+    }
+    if (stagingHoldsNeededImportBackup(incoming)) {
+      return `staging folder left at ${incoming.journal.stageDir} (holds a backup for a missing chat)`;
+    }
+    let st = null;
+    try {
+      st = lstatSync(expected);
+    } catch {
+      st = null;
+    }
+    if (!st) {
+      if (rec) delete rec.stagingDir;
+      incoming.journal.stageDir = undefined;
+      return null;
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) {
+      return `staging path ${expected} left (not a folder)`;
+    }
+    const id = rec?.stagingDir;
+    if (id && (resolve(id.path) !== expected || id.dev !== st.dev || id.ino !== st.ino)) {
+      return `staging folder left at ${expected} (changed since recorded)`;
+    }
+    try {
+      rmSync(expected, { recursive: true, force: true });
+      if (rec) delete rec.stagingDir;
+      incoming.journal.stageDir = undefined;
+      return null;
+    } catch {
+      return `staging folder left at ${expected}`;
+    }
+  }
+
+  /** At start, remove partial upload files of our exact naming; never folders or other files. */
+  function sweepStagingPartials(): void {
+    const root = moveStagingRoot();
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(root);
+    } catch {
+      return;
+    }
+    const partRe = /^[A-Za-z0-9._-]{1,80}\.part-[0-9a-f]{12}$/;
+    for (const dirName of entries) {
+      if (!MOVE_ID_RE.test(dirName)) continue;
+      const dir = join(root, dirName);
+      let st;
+      try {
+        st = lstatSync(dir);
+      } catch {
+        continue;
+      }
+      if (!st.isDirectory() || st.isSymbolicLink()) continue;
+      let names: string[] = [];
+      try {
+        names = readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        if (!partRe.test(name)) continue;
+        const p = join(dir, name);
+        try {
+          const fst = lstatSync(p);
+          if (fst.isFile() && !fst.isSymbolicLink()) rmSync(p, { force: true });
+        } catch {
+          /* absent or unreadable */
+        }
+      }
+    }
+  }
+
+  // A destination record still waiting for a source that went silent for 24 h is retired.
+  function retireStaleWaiting(now = Date.now()): boolean {
+    let changed = false;
+    for (const [moveID, raw] of Object.entries(incomingMap)) {
+      const incoming = raw as IncomingRecord;
+      if (!incomingCanRetire(moveID, incoming)) continue;
+      const rec = findMoveRecord(moveID);
+      const created = typeof incoming.createdAt === "number" ? incoming.createdAt : 0;
+      const updated = rec && typeof rec.updatedAt === "number" ? rec.updatedAt : 0;
+      const last = Math.max(created, updated);
+      if (now - last < INCOMING_SILENT_RETENTION_MS) continue;
+      retireUploadRecord(
+        moveID,
+        incoming,
+        `source stayed silent for 24 hours; unfinished upload staging removed (${moveID})`,
+        now,
+      );
+      changed = true;
+    }
+    if (changed) saveMoves();
+    return changed;
+  }
+
+  function recoverInterruptedReuseAtBoot(): string[] {
+    // Upload partials never survive a restart (an upload never resumes), and
+    // records waiting for a source silent for 24 hours are retired.
+    sweepStagingPartials();
+    retireStaleWaiting();
+    const pendingImportRestores: string[] = [];
     let touched = false;
     for (const [moveID, raw] of Object.entries(incomingMap)) {
       const incoming = raw as IncomingRecord;
       const j = incoming?.journal;
       if (!j) continue;
+      if (activeMoves.has(moveID)) continue;
+      if (!incomingOwnerProvablyDead(moveID, incoming)) continue;
+      releaseImportGates(moveID);
+      if (needsImportRestore(j.imported)) {
+        const pendingNote = importRestorePendingNote(j.imported!);
+        const rec = findMoveRecord(moveID);
+        if (rec && rec.step !== "done") {
+          rec.step = "failed";
+          rec.reason = "interrupted";
+          appendRecordNote(rec, pendingNote);
+          rec.restoreBlock = currentRestoreBlock(incoming, rec);
+          rec.updatedAt = Date.now();
+        } else if (rec) {
+          appendRecordNote(rec, pendingNote);
+          rec.restoreBlock = currentRestoreBlock(incoming, rec);
+        }
+        pendingImportRestores.push(moveID);
+        touched = true;
+        continue;
+      }
+      if (isSupersededRecord(incoming)) {
+        finishSupersededCleanup(incoming, true, "interrupted by proxy restart");
+        touched = true;
+        continue;
+      }
+      let changed = false;
       // Remove exactly the temp paths this move recorded before making them.
       if (Array.isArray(j.tempFiles) && j.tempFiles.length > 0) {
         for (const p of j.tempFiles) removeRecordedTemp(moveID, p);
         j.tempFiles = [];
-        touched = true;
+        changed = true;
       }
       if (incoming.plan.fileKind === "non-git" && j.createdRootTemp) {
         removeRecordedTempDir(moveID, j.createdRootTemp);
         j.createdRootTemp = undefined;
-        touched = true;
+        changed = true;
       }
-      if (!j.reuse) continue;
-      try {
-        const manifest = readReuseManifest(j.reuse.backupDir);
-        restoreReuseManifest(j.reuse.backupDir, manifest, journalTempHooks(j));
-        if (Array.isArray(j.tempFiles)) {
-          for (const p of j.tempFiles) removeRecordedTemp(moveID, p);
-          j.tempFiles = [];
+      const appliedOrImporting = incomingHasAppliedState(j);
+      if (!appliedOrImporting) {
+        // Upload/plan phase: keep the incoming record for a source retry, but
+        // remove an empty staging folder and let ensureStageDir recreate it.
+        if (j.stageDir) {
+          const dir = j.stageDir;
+          if (stagingIdentityMatches(moveID, dir)) {
+            try {
+              const st = lstatSync(dir);
+              if (st.isDirectory() && !st.isSymbolicLink() && readdirSync(dir).length === 0) {
+                rmdirSync(dir);
+                j.stageDir = undefined;
+                const rec = movesFile.moves.find((m) => m.moveID === moveID);
+                if (rec) delete rec.stagingDir;
+                changed = true;
+              }
+            } catch {
+              /* absent or unreadable */
+            }
+          }
         }
-      } catch (err) {
-        console.error(
-          `[webui] boot recovery of move ${moveID} reuse failed:`,
-          err instanceof Error ? err.message : String(err),
-        );
+        if (j.indexLock) {
+          const lockPath = j.indexLock.path;
+          const lockNote = releaseIndexLockForBoot(j.indexLock);
+          j.indexLock = undefined;
+          if (lockNote) {
+            const rec = movesFile.moves.find((m) => m.moveID === moveID);
+            if (rec) appendRecordNote(rec, lockNote.includes(lockPath) ? lockNote : `${lockNote} (${lockPath})`);
+          }
+          changed = true;
+        }
+        if (changed) touched = true;
+        continue;
+      }
+      // A move interrupted after files were applied (for example during
+      // session import): roll back what we can and remove staging files.
+      const hadReuse = !!j.reuse;
+      const leftNote = rollbackReuse(j, incoming);
+      const rollbackPending = !!j.reuse;
+      for (const p of j.tempFiles ?? []) removeRecordedTemp(moveID, p);
+      j.tempFiles = [];
+      let bootLockNote: string | null = null;
+      if (!rollbackPending && j.indexLock) {
+        bootLockNote = releaseIndexLockForBoot(j.indexLock);
+        j.indexLock = undefined;
       }
       if (j.tempRef) {
         gitSync(["update-ref", "-d", j.tempRef.ref], j.tempRef.repoRoot);
         j.tempRef = undefined;
       }
-      if (j.stageDir) {
-        try {
-          rmSync(j.stageDir, { recursive: true, force: true });
-        } catch {
-          /* best effort */
+      const leftoverNotes: string[] = leftNote ? [leftNote] : [];
+      if (bootLockNote) leftoverNotes.push(bootLockNote);
+      let leaveCheckout = false;
+      let leftAtPath: string | undefined = leftNote ? incoming.plan.repoRoot : undefined;
+      if (incoming.plan.fileKind === "git") {
+        if (j.worktreeAttempt || j.worktree) {
+          const res = bootRollbackWorktreeSync(j, incoming);
+          if (res.left) {
+            leaveCheckout = true;
+            leftAtPath = res.left;
+            leftoverNotes.push(res.note);
+          } else {
+            leftoverNotes.push(res.note);
+          }
         }
-        j.stageDir = undefined;
       }
-      delete incomingMap[moveID];
+      if (incoming.plan.fileKind === "non-git") {
+        if (j.createdRoot) {
+          if (j.createdManifestPath && existsSync(j.createdManifestPath)) {
+            try {
+              removeManifestCreatedSync(j.createdManifestPath, incoming);
+            } catch {
+              /* best effort */
+            }
+          }
+          if (j.createdRootInode) {
+            try {
+              const st = lstatSync(j.createdRoot);
+              if (
+                st.isDirectory() &&
+                !st.isSymbolicLink() &&
+                st.dev === j.createdRootInode.dev &&
+                st.ino === j.createdRootInode.ino
+              ) {
+                rmdirSync(j.createdRoot);
+              }
+            } catch {
+              /* absent or non-empty */
+            }
+          }
+          if (existsSync(j.createdRoot)) {
+            leftAtPath = j.createdRoot;
+            leftoverNotes.push(`folder left at ${j.createdRoot}`);
+          }
+        }
+      }
+      if (incoming.plan.fileKind === "git") {
+        if (j.createdManifestPath && existsSync(j.createdManifestPath) && !j.createdRepo && !leaveCheckout) {
+          try {
+            removeManifestCreatedSync(j.createdManifestPath, incoming);
+          } catch {
+            /* best effort */
+          }
+        }
+        if (j.createdRepo) {
+          try {
+            const res = cleanupCreatedRepoSync(incoming, j.createdRepo, j.createdManifestPath, j.stageDir);
+            if (!res.removed) {
+              leftAtPath = j.createdRepo.path;
+              leftoverNotes.push(`repository left at ${j.createdRepo.path} (${res.reason ?? "changed after the move"})`);
+            }
+          } catch {
+            leftAtPath = j.createdRepo.path;
+            leftoverNotes.push(`repository left at ${j.createdRepo.path}`);
+          }
+        }
+        if (!leaveCheckout) {
+          for (const p of j.createdPaths ?? []) {
+            removeEmptyCreatedDirSync(p, j.createdDirInodes?.[p], incoming);
+          }
+        }
+      }
+      const recBeforeStage = movesFile.moves.find((m) => m.moveID === moveID);
+      if (j.stageDir) {
+        const dir = j.stageDir;
+        if (stagingIdentityMatches(moveID, dir)) {
+          try {
+            rmSync(dir, { recursive: true, force: true });
+            if (recBeforeStage) delete recBeforeStage.stagingDir;
+          } catch {
+            appendRecordNote(recBeforeStage, `left staging folder at ${dir}`);
+          }
+          j.stageDir = undefined;
+        } else {
+          appendRecordNote(recBeforeStage, `left staging folder at ${dir} (unproven)`);
+        }
+      }
+      if (rollbackPending) {
+        leftAtPath = incoming.plan.repoRoot;
+      } else {
+        delete incomingMap[moveID];
+      }
       const rec = movesFile.moves.find((m) => m.moveID === moveID);
-      if (rec) {
+      if (rec && rec.step !== "done") {
         rec.step = "failed";
-        rec.error = rec.error ? `${rec.error}; checkout restored from backup` : "interrupted by proxy restart; checkout restored from backup";
+        rec.reason = "interrupted";
+        const parts = [rec.error ?? "interrupted by proxy restart"];
+        if (!parts[0]!.includes("interrupted by proxy restart")) parts.push("interrupted by proxy restart");
+        if (hadReuse && !leftNote && !parts[0]!.includes("checkout restored")) parts.push("checkout restored from backup");
+        rec.error = parts.join("; ");
+        for (const note of leftoverNotes) appendRecordNote(rec, note);
+        if (leftAtPath) rec.leftAt = leftAtPath;
         rec.updatedAt = Date.now();
       }
       touched = true;
     }
     pruneMoveBackups();
     if (touched) saveMoves();
+    return pendingImportRestores;
+  }
+
+  async function retryPendingImportRestoresAtBoot(moveIDs: string[]): Promise<void> {
+    for (const moveID of moveIDs) {
+      const incoming = incomingMap[moveID];
+      if (!incoming || !incoming.journal?.imported) continue;
+      const restoredIds = incoming.journal.imported.backups.map((b) => b.id);
+      const rb = await rollbackImported(incoming).catch((err) => (err instanceof Error ? err.message : String(err)));
+      if (needsImportRestore(incoming.journal.imported)) {
+        const rec = findMoveRecord(moveID);
+        if (rec) {
+          if (rec.step !== "done") {
+            rec.step = "failed";
+            rec.reason = "interrupted";
+          }
+          const note = incoming.journal.imported ? importRestorePendingNote(incoming.journal.imported) : rb ?? "restore still pending";
+          if (note) appendRecordNote(rec, note);
+          rec.restoreBlock = currentRestoreBlock(incoming, rec);
+          rec.updatedAt = Date.now();
+        }
+        saveMoves();
+        if (rec) emitMove(rec);
+        continue;
+      }
+      const note = restoredIds.length > 0 ? `; restored destination chat${restoredIds.length === 1 ? "" : "s"} ${restoredIds.join(", ")} from backup` : "";
+      await cleanupIncoming(incoming, `interrupted by proxy restart${note}`, true, false, "interrupted").catch((err) => {
+        console.error("[webui] boot restore cleanup:", err instanceof Error ? err.message : String(err));
+      });
+    }
   }
 
   async function switchPlanToWorktree(incoming: IncomingRecord, sourceHead: string): Promise<void> {
@@ -3962,19 +6142,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (!branch) branchAction = "detached";
     else if (ref.exists) {
       if (ref.checkedOut) branchAction = "new-branch";
-      else if (
-        ref.head &&
-        (ref.head === sourceHead ||
-          ((await gitHeadExists(repoRoot, ref.head)) && (await gitIsAncestor(repoRoot, ref.head, sourceHead))))
-      ) {
-        branchAction = "existing-branch";
-      } else branchAction = "new-branch";
+      else if (ref.head && ref.head === sourceHead) branchAction = "existing-branch";
+      else branchAction = "new-branch";
     } else branchAction = "create-branch";
     const worktreePath = await chooseWorktreePath(repoRoot, branch, incoming.moveID);
     let branchName: string | null = null;
     if (branchAction === "detached" || !branch) branchName = null;
     else if (branchAction === "existing-branch" || branchAction === "create-branch") branchName = branch;
-    else branchName = await chooseNewBranchName(repoRoot, branch, incoming.moveID);
+    else branchName = await chooseNewBranchName(repoRoot, branch, incoming.fromName, incoming.fromId);
     const target = join(worktreePath, plan.sessionRelInRepo ?? "");
     if (!isInside(worktreePath, target)) throw new Error("invalid session path in worktree");
     plan.gitMode = "worktree";
@@ -3987,17 +6162,39 @@ export function createMoves(deps: MoveDeps): MovesManager {
     saveMoves();
   }
 
-  async function rollbackReuse(j: Journal): Promise<void> {
+  /**
+   * Put an in-place update back from its backup. Without our lock, git may have
+   * been used in the checkout since: leave it and return a note saying so.
+   */
+  function rollbackReuse(j: Journal, incoming: IncomingRecord): string | null {
     const r = j.reuse;
-    if (!r) return;
+    if (!r) return null;
+    if (isSupersededRecord(incoming)) {
+      return `checkout at ${r.repoRoot} and backup at ${r.backupDir} left untouched (superseded by newer move ${incoming.supersededBy})`;
+    }
+    if (j.indexLock && !lockAllowsRestore(j.indexLock)) {
+      const state = indexLockOwnership(j.indexLock, true);
+      j.reuse = undefined;
+      saveMoves();
+      return state === "absent"
+        ? `checkout at ${r.repoRoot} left as it is (its git lock at ${j.indexLock.path} was removed); the earlier files are in ${r.backupDir}`
+        : `checkout at ${r.repoRoot} left as it is (git lock at ${j.indexLock.path} is not this move's lock); the earlier files are in ${r.backupDir}`;
+    }
     try {
-      const manifest = readReuseManifest(r.backupDir);
-      restoreReuseManifest(r.backupDir, manifest, journalTempHooks(j));
+      // Keep j.reuse in the journal while restoring: temp-hook saves during
+      // the restore must not drop it, so a kill at any point can repeat it.
+      const restoreErrors = restoreReuseManifest(r.backupDir, readReuseManifest(r.backupDir), journalTempHooks(j));
+      if (restoreErrors.length > 0) {
+        console.error("[webui] reuse rollback incomplete:", restoreErrors.join("; "));
+        return `checkout at ${r.repoRoot} could not be fully restored (${restoreErrors.join("; ")}); the earlier files are in ${r.backupDir}`;
+      }
     } catch (err) {
       console.error("[webui] reuse rollback failed:", err instanceof Error ? err.message : String(err));
+      return `checkout at ${r.repoRoot} could not be fully restored; the earlier files are in ${r.backupDir}`;
     }
     j.reuse = undefined;
     saveMoves();
+    return null;
   }
 
   function pathMatchesList(path: string, paths: string[]): boolean {
@@ -4023,9 +6220,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
     repoRoot: string,
     paths: string[],
     saved: string[],
+    env?: Record<string, string>,
   ): Promise<void> {
     if (paths.length === 0) return;
-    const r = await gitRun(["ls-files", "-z"], { cwd: repoRoot, allowFail: true });
+    const opts = { cwd: repoRoot, env, allowFail: true };
+    const r = await gitRun(["ls-files", "-z"], opts);
     if (r.code === 0) {
       const remove: string[] = [];
       for (const path of new TextDecoder().decode(r.stdout).split("\0")) {
@@ -4033,34 +6232,61 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       if (remove.length > 0) {
         const input = new TextEncoder().encode(remove.join("\0") + "\0");
-        await gitRun(["update-index", "--force-remove", "-z", "--stdin"], {
-          cwd: repoRoot,
-          input,
-          allowFail: true,
-        });
+        await gitRun(["update-index", "--force-remove", "-z", "--stdin"], { ...opts, input });
       }
     }
     if (saved.length > 0) {
       const input = new TextEncoder().encode(saved.join("\0") + "\0");
-      await gitRun(["update-index", "-z", "--index-info"], {
-        cwd: repoRoot,
-        input,
-        allowFail: true,
-      });
+      await gitRun(["update-index", "-z", "--index-info"], { ...opts, input });
     }
   }
 
-  function ensureCheckoutParents(rootAbs: string, rel: string): void {
+  function makeTreeDirsWritable(root: string, changed?: Map<string, number>): void {
+    let st;
+    try {
+      st = lstatSync(root);
+    } catch {
+      return;
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) return;
+    try {
+      if ((st.mode & 0o700) !== 0o700) {
+        changed?.set(root, st.mode & 0o7777);
+        chmodSync(root, (st.mode & 0o7777) | 0o700);
+      }
+    } catch {
+      /* best effort */
+    }
+    let names: string[];
+    try {
+      names = readdirSync(root);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      makeTreeDirsWritable(join(root, name), changed);
+    }
+  }
+
+  function ensureCheckoutParents(
+    rootAbs: string,
+    rel: string,
+    touchedDirs?: Set<string>,
+    restoreDirFinalModes?: Map<string, number>,
+  ): void {
     const parts = rel.split("/");
     let cur = rootAbs;
     for (let i = 0; i < parts.length - 1; i++) {
       cur = join(cur, parts[i]!);
       let st;
+      let created = false;
       try {
         st = lstatSync(cur);
       } catch {
+        touchedDirs?.add(dirname(cur));
         try {
           mkdirSync(cur, { mode: 0o755 });
+          created = true;
         } catch (err) {
           const code = (err as NodeJS.ErrnoException).code;
           if (code !== "EEXIST") throw err;
@@ -4074,80 +6300,139 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (st.isSymbolicLink() || !st.isDirectory()) {
         throw new Error(`parent of checkout path ${rel} is not a directory`);
       }
-    }
-  }
-
-  async function writeGitBlobAtomic(
-    incoming: IncomingRecord,
-    gitRepo: string,
-    sha: string,
-    abs: string,
-    mode: number,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    for (let attempt = 0; ; attempt++) {
-      const temp = moveTempPathFor(abs, incoming.moveID);
-      recordIncomingTemp(incoming, temp);
-      let created = false;
-      let dev = 0;
-      let ino = 0;
-      try {
-        await gitStreamBlobToFile(gitRepo, sha, temp, mode, {
-          signal,
-          onCreated: (d, i) => {
-            created = true;
-            dev = d;
-            ino = i;
-            markIncomingTempCreated(incoming, temp, d, i);
-          },
-        });
-        renameSync(temp, abs);
-        created = false;
-        forgetIncomingTemp(incoming, temp);
-        return;
-      } catch (err) {
-        if (created) removeOwnedTempSync(temp, dev, ino);
-        discardIncomingTemp(incoming, temp);
-        if (!created && isTempExistsError(err) && attempt + 1 < MAX_TEMP_FILE_ATTEMPTS) continue;
-        throw err;
+      if (!created && (st.mode & 0o700) !== 0o700) {
+        if (restoreDirFinalModes && !restoreDirFinalModes.has(cur)) {
+          restoreDirFinalModes.set(cur, st.mode & 0o7777);
+        }
+        chmodSync(cur, (st.mode & 0o7777) | 0o700);
+        touchedDirs?.add(cur);
       }
     }
   }
 
-  async function copyExtractedFileAtomic(
-    incoming: IncomingRecord,
-    srcAbs: string,
-    abs: string,
-    mode: number,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    for (let attempt = 0; ; attempt++) {
-      const temp = moveTempPathFor(abs, incoming.moveID);
-      recordIncomingTemp(incoming, temp);
-      let created = false;
-      let dev = 0;
-      let ino = 0;
+  /** Batches atomic checkout writes: journal + fsync in batches, then rename. */
+  class IncomingFileBatch {
+    private pending: Array<{
+      abs: string;
+      mode: number;
+      temp: string;
+      source: { kind: "git"; repo: string; sha: string } | { kind: "copy"; srcAbs: string };
+    }> = [];
+
+    constructor(
+      private readonly incoming: IncomingRecord,
+      private readonly signal?: AbortSignal,
+      private readonly chunkSize = 128,
+      private readonly touchedDirs?: Set<string>,
+      private readonly beforeRename?: (abs: string) => void,
+    ) {}
+
+    async addGit(repo: string, sha: string, abs: string, mode: number): Promise<void> {
+      await this.enqueue(abs, mode, { kind: "git", repo, sha });
+    }
+
+    async addCopy(srcAbs: string, abs: string, mode: number): Promise<void> {
+      await this.enqueue(abs, mode, { kind: "copy", srcAbs });
+    }
+
+    private async enqueue(
+      abs: string,
+      mode: number,
+      source: { kind: "git"; repo: string; sha: string } | { kind: "copy"; srcAbs: string },
+    ): Promise<void> {
+      if (this.signal?.aborted) throw new Error("aborted");
+      this.pending.push({
+        abs,
+        mode,
+        temp: moveTempPathFor(abs, this.incoming.moveID),
+        source,
+      });
+      if (this.pending.length >= this.chunkSize) await this.flush();
+      else await yieldEventLoop();
+    }
+
+    async flush(): Promise<void> {
+      if (this.pending.length === 0) return;
+      const batch = this.pending.splice(0, this.pending.length);
+      const j = this.incoming.journal;
+      const allTemps = new Set(batch.map((b) => b.temp));
+      interface Opened {
+        item: (typeof batch)[number];
+        fh: Awaited<ReturnType<typeof open>> | null;
+        dev: number;
+        ino: number;
+        created: boolean;
+        closed: boolean;
+      }
+      const opened: Opened[] = batch.map((item) => ({
+        item,
+        fh: null,
+        dev: 0,
+        ino: 0,
+        created: false,
+        closed: false,
+      }));
       try {
-        await copyFileStreaming(srcAbs, temp, {
-          mode,
-          signal,
-          fsync: true,
-          exclusive: true,
-          onCreated: (d, i) => {
-            created = true;
-            dev = d;
-            ino = i;
-            markIncomingTempCreated(incoming, temp, d, i);
-          },
-        });
-        renameSync(temp, abs);
-        created = false;
-        forgetIncomingTemp(incoming, temp);
-        return;
+        recordJournalTemps(j, [...allTemps]);
+        for (const e of opened) {
+          if (this.signal?.aborted) throw new Error("aborted");
+          for (let attempt = 0; ; attempt++) {
+            try {
+              e.fh = await open(e.item.temp, "wx", e.item.mode);
+              break;
+            } catch (err) {
+              discardJournalTemp(j, e.item.temp);
+              if (isTempExistsError(err) && attempt + 1 < MAX_TEMP_FILE_ATTEMPTS) {
+                e.item.temp = moveTempPathFor(e.item.abs, this.incoming.moveID);
+                allTemps.add(e.item.temp);
+                recordIncomingTemp(this.incoming, e.item.temp);
+                continue;
+              }
+              throw err;
+            }
+          }
+          const st = await e.fh.stat();
+          e.dev = st.dev;
+          e.ino = st.ino;
+          e.created = true;
+        }
+        markJournalTempsCreated(
+          j,
+          opened.map((e) => ({ path: e.item.temp, dev: e.dev, ino: e.ino })),
+        );
+        for (const e of opened) {
+          if (this.signal?.aborted) throw new Error("aborted");
+          if (e.item.source.kind === "git") {
+            await gitWriteBlobToHandle(e.item.source.repo, e.item.source.sha, e.fh!, { signal: this.signal });
+          } else {
+            await copyFileIntoHandle(e.item.source.srcAbs, e.fh!, { signal: this.signal });
+          }
+          chmodSync(e.item.temp, e.item.mode);
+        }
+        for (const e of opened) {
+          await e.fh!.close();
+          e.closed = true;
+          e.fh = null;
+        }
+        await fsyncPathsInParallel([...allTemps], { concurrency: 32, signal: this.signal });
+        for (const e of opened) {
+          if (pathExists(e.item.abs) && lstatSync(e.item.abs).isDirectory()) {
+            throw new Error(`checkout target is a directory: ${e.item.abs}`);
+          }
+          this.beforeRename?.(e.item.abs);
+          renameSync(e.item.temp, e.item.abs);
+          this.touchedDirs?.add(dirname(e.item.abs));
+          e.created = false;
+        }
+        forgetJournalTemps(j, [...allTemps]);
+        saveMoves();
       } catch (err) {
-        if (created) removeOwnedTempSync(temp, dev, ino);
-        discardIncomingTemp(incoming, temp);
-        if (!created && isTempExistsError(err) && attempt + 1 < MAX_TEMP_FILE_ATTEMPTS) continue;
+        for (const e of opened) {
+          if (e.fh && !e.closed) await e.fh.close().catch(() => undefined);
+          if (e.created && removeOwnedTempSync(e.item.temp, e.dev, e.ino)) e.created = false;
+        }
+        forgetJournalTemps(j, [...allTemps]);
+        saveMoves();
         throw err;
       }
     }
@@ -4164,8 +6449,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
     commit: string,
     modes: Record<string, number>,
     signal?: AbortSignal,
+    touchedDirs?: Set<string>,
+    restoreDirFinalModes?: Map<string, number>,
   ): Promise<void> {
     const entries = await gitListTreeEntries(sourceRepo, commit);
+    const batch = new IncomingFileBatch(incoming, signal, 128, touchedDirs);
     let count = 0;
     for (const ent of entries) {
       if (ent.type !== "blob") continue;
@@ -4175,7 +6463,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       const abs = resolve(targetRoot, norm);
       if (!isInside(targetRoot, abs) || abs === resolve(targetRoot)) throw new Error(`checkout path escapes target: ${norm}`);
-      ensureCheckoutParents(targetRoot, norm);
+      ensureCheckoutParents(targetRoot, norm, touchedDirs, restoreDirFinalModes);
       let existing: ReturnType<typeof lstatSync> | null = null;
       try {
         existing = lstatSync(abs);
@@ -4188,90 +6476,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (ent.mode === "120000") {
         const link = new TextDecoder().decode(await gitReadBlob(sourceRepo, ent.sha));
         writeSymlinkAtomic(incoming, abs, link);
+        touchedDirs?.add(dirname(abs));
       } else if (ent.mode === "100644" || ent.mode === "100755") {
         const mode =
           typeof modes[norm] === "number" ? modes[norm]! : ent.mode === "100755" ? 0o755 : 0o644;
-        await writeGitBlobAtomic(incoming, sourceRepo, ent.sha, abs, mode, signal);
+        await batch.addGit(sourceRepo, ent.sha, abs, mode);
       } else {
         throw new Error(`unsupported checkout mode ${ent.mode} for ${norm}`);
       }
       if (++count % 20 === 0) await yieldEventLoop();
     }
-  }
-
-  async function materializeDiffAtomic(
-    incoming: IncomingRecord,
-    repoRoot: string,
-    originalHead: string,
-    workCommit: string,
-    modes: Record<string, number>,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    const diffRes = await gitRun(
-      ["diff-tree", "-r", "--no-commit-id", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", originalHead, workCommit],
-      { cwd: repoRoot, allowFail: true },
-    );
-    if (diffRes.code !== 0) throw new Error("could not compute fast-forward file changes");
-    const paths = new TextDecoder().decode(diffRes.stdout).split("\0").filter(Boolean);
-    if (paths.length === 0) return;
-    const origRes = await gitRun(["ls-tree", "-r", "-z", originalHead], { cwd: repoRoot, allowFail: true });
-    const workRes = await gitRun(["ls-tree", "-r", "-z", workCommit], { cwd: repoRoot, allowFail: true });
-    const origTree = origRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(origRes.stdout)) : new Map();
-    const workTree = workRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(workRes.stdout)) : new Map();
-    let count = 0;
-    for (const rel of paths) {
-      const norm = safeRelativePath(rel);
-      if (!norm || norm !== rel) continue;
-      const abs = resolve(repoRoot, norm);
-      if (!isInside(repoRoot, abs) || abs === repoRoot) throw new Error(`unsafe fast-forward path ${norm}`);
-      const expected = workTree.get(norm);
-      const original = origTree.get(norm);
-      if (expected) {
-        if (expected.mode === "160000") continue;
-        ensureCheckoutParents(repoRoot, norm);
-        let existing: ReturnType<typeof lstatSync> | null = null;
-        try {
-          existing = lstatSync(abs);
-        } catch {
-          existing = null;
-        }
-        if (existing && existing.isDirectory() && !existing.isSymbolicLink()) {
-          throw new Error(`fast-forward target is a directory: ${norm}`);
-        }
-        if (expected.mode === "120000") {
-          const link = new TextDecoder().decode(await gitReadBlob(repoRoot, expected.oid));
-          writeSymlinkAtomic(incoming, abs, link);
-        } else {
-          const mode =
-            typeof modes[norm] === "number" ? modes[norm]! : expected.mode === "100755" ? 0o755 : 0o644;
-          await writeGitBlobAtomic(incoming, repoRoot, expected.oid, abs, mode, signal);
-        }
-      } else {
-        let st: ReturnType<typeof lstatSync>;
-        try {
-          st = lstatSync(abs);
-        } catch {
-          continue;
-        }
-        if (st.isDirectory() && !st.isSymbolicLink()) {
-          throw new Error(`refusing to remove directory during fast-forward: ${norm}`);
-        }
-        if (original) {
-          if (original.mode === "120000") {
-            if (!st.isSymbolicLink()) throw new Error(`checkout changed during fast-forward: ${norm}`);
-            const oldLink = new TextDecoder().decode(await gitReadBlob(repoRoot, original.oid));
-            if (readlinkSync(abs) !== oldLink) throw new Error(`checkout changed during fast-forward: ${norm}`);
-          } else if (original.mode !== "160000") {
-            if (!st.isFile()) throw new Error(`checkout changed during fast-forward: ${norm}`);
-            if ((await hashFile(abs)) !== (await gitBlobSha256(repoRoot, original.oid))) {
-              throw new Error(`checkout changed during fast-forward: ${norm}`);
-            }
-          }
-        }
-        unlinkSync(abs);
-      }
-      if (++count % 20 === 0) await yieldEventLoop();
-    }
+    await batch.flush();
   }
 
   async function applyGitFiles(
@@ -4293,121 +6508,57 @@ export function createMoves(deps: MoveDeps): MovesManager {
       throw new Error("invalid git commit metadata");
     }
     const j = incoming.journal;
-    const modes = await loadModesFromStage(stageDir);
+    const { modes, dirModes } = await loadModesFromStage(stageDir);
+    const touchedDirs = new Set<string>();
+    const restoreDirFinalModes = new Map<string, number>();
+    const extraDirFinalModes = new Map<string, number>();
     let mode = plan.gitMode;
     let repoRoot = plan.repoRoot ?? "";
     let targetWorkingDir = "";
 
+    let reuseDep: DepartureRecord | undefined;
     if (mode === "reuse") {
       const depRaw = departures[incoming.sessionID];
       const dep = depRaw ? await loadDepartureRecord(depRaw, { signal: gitSignal }) : undefined;
-      let reusable =
-        !!dep &&
-        !(await hasUnsupportedReuseCheckout(repoRoot)) &&
-        (await checkoutMatchesDeparture(repoRoot, dep, { signal: gitSignal }));
-      if (reusable && plan.sourceBranch && dep && plan.sourceBranch !== dep.branch) {
-        const ref = await inspectBranchRef(repoRoot, plan.sourceBranch);
-        if (ref.checkedOut) reusable = false;
+      let reusable = false;
+      if (dep && resolve(dep.repoRoot) === resolve(repoRoot)) {
+        const lock = j.indexLock ?? (await acquireIndexLock(repoRoot, incoming.moveID, j));
+        if (lock) {
+          j.indexLock = lock;
+          saveMoves();
+          reusable =
+            !(await hasUnsupportedReuseCheckout(repoRoot)) &&
+            (await checkoutMatchesDeparture(repoRoot, dep, { signal: gitSignal }));
+          if (reusable && plan.sourceBranch && plan.sourceBranch !== dep.branch) {
+            const ref = await inspectBranchRef(repoRoot, plan.sourceBranch);
+            if (ref.checkedOut) reusable = false;
+          }
+          if (!reusable) {
+            releaseIndexLock(lock);
+            j.indexLock = undefined;
+            saveMoves();
+          } else {
+            reuseDep = dep;
+          }
+        }
       }
       if (!reusable) {
+        reuseDep = undefined;
         await switchPlanToWorktree(incoming, sourceHead);
         mode = plan.gitMode;
         repoRoot = plan.repoRoot ?? "";
       }
     }
 
-    if (mode === "ff") {
-      const inspection = await inspectDestinationRepo(repoRoot);
-      if (!inspection) throw new Error("destination repository is missing");
-      if (!inspection.clean || inspection.branch !== plan.sourceBranch) {
-        throw new Error("destination repository is no longer clean or on the expected branch");
-      }
-      if (incoming.knownShas[0] && inspection.head !== incoming.knownShas[0]) {
-        throw new Error("destination repository moved after planning");
-      }
-      const ffNotSent = await loadNotSentFromStage(stageDir, git);
-      if (ffNotSent.complete && ffNotSent.paths.some((p) => pathExists(join(repoRoot, p)))) {
-        await switchPlanToWorktree(incoming, sourceHead);
-        return await applyGitFiles(incoming, git, gitSignal, true);
-      }
-      const tempRef = await fetchBundleToTempRef(repoRoot, bundlePath, incoming.moveID);
-      j.tempRef = { repoRoot, ref: tempRef };
-      saveMoves();
-      if (
-        !(await gitObjectExists(repoRoot, sourceHead)) ||
-        !(await gitObjectExists(repoRoot, workCommit)) ||
-        !(await gitObjectExists(repoRoot, stagedTree))
-      ) {
-        throw new Error("bundle did not contain the expected source snapshot");
-      }
-      const originalHead = inspection.head ?? sourceHead;
-      const addedRes = await gitRun(
-        ["diff-tree", "-r", "--no-commit-id", "--name-only", "--diff-filter=A", "--no-renames", "-z", "--no-ext-diff", "--no-textconv", sourceHead, workCommit],
-        { cwd: repoRoot, allowFail: true },
-      );
-      const addedPaths =
-        addedRes.code === 0
-          ? new TextDecoder()
-              .decode(addedRes.stdout)
-              .split("\0")
-              .filter(Boolean)
-          : [];
-      const originalModes: Record<string, number> = {};
-      const modePaths = new Set<string>(Object.keys(modes));
-      const changedRes = await gitRun(
-        ["diff-tree", "-r", "--no-commit-id", "--name-only", "--no-renames", "-z", "--no-ext-diff", "--no-textconv", originalHead, workCommit],
-        { cwd: repoRoot, allowFail: true },
-      );
-      if (changedRes.code === 0) {
-        for (const rel of new TextDecoder().decode(changedRes.stdout).split("\0")) {
-          if (rel) modePaths.add(rel);
-        }
-      }
-      for (const rel of modePaths) {
-        const norm = safeRelativePath(rel);
-        if (!norm || norm !== rel) continue;
-        try {
-          const st = lstatSync(join(repoRoot, rel));
-          if (st.isFile() || st.isSymbolicLink()) originalModes[rel] = st.mode & 0o7777;
-        } catch {
-          /* absent (new path) */
-        }
-      }
-      const appliedModes: Record<string, number> = {};
-      for (const [rel, mode] of Object.entries(modes)) {
-        const abs = resolve(repoRoot, rel);
-        if (!isInside(repoRoot, abs)) continue;
-        try {
-          if (lstatSync(abs).isFile()) appliedModes[rel] = mode;
-        } catch {
-          /* absent or not a regular file */
-        }
-      }
-      j.ff = {
-        repoRoot,
-        originalHead,
-        originalBranch: inspection.branch,
-        workCommit,
-        addedPaths,
-        originalModes,
-        appliedModes,
-      };
-      saveMoves();
-      await materializeDiffAtomic(incoming, repoRoot, originalHead, workCommit, modes, gitSignal);
-      if (inspection.branch) {
-        await gitRun(["update-ref", `refs/heads/${inspection.branch}`, sourceHead], { cwd: repoRoot });
-        await gitRun(["symbolic-ref", "HEAD", `refs/heads/${inspection.branch}`], { cwd: repoRoot });
-      } else {
-        await gitRun(["update-ref", "--no-deref", "HEAD", sourceHead], { cwd: repoRoot });
-      }
-      await deleteTempRef(repoRoot, tempRef);
-      j.tempRef = undefined;
-      saveMoves();
-      targetWorkingDir = repoRoot;
-    } else if (mode === "worktree") {
+    if (mode === "worktree") {
       const worktreePath = plan.worktreePath ?? "";
       if (!worktreePath || pathExists(worktreePath)) throw new Error("worktree target already exists");
       if (!plan.branchAction) throw new Error("missing branch action");
+      const repoCapture = captureRepoOwnership(repoRoot);
+      if (!repoCapture.ok) {
+        throw new Error(`destination repository ownership could not be checked (${repoCapture.error})`);
+      }
+      const repoBefore = repoCapture.ownership;
       const tempRef = await fetchBundleToTempRef(repoRoot, bundlePath, incoming.moveID);
       j.tempRef = { repoRoot, ref: tempRef };
       saveMoves();
@@ -4422,10 +6573,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
         repoRoot,
         path: worktreePath,
         branch: plan.branchName ?? null,
-        branchCreated: plan.branchAction !== "existing-branch",
-        branchOldHead: null,
+        branchCreated: plan.branchAction === "create-branch" || plan.branchAction === "new-branch",
         sourceHead,
         workCommit,
+        stagedTree,
+        repoBefore,
       };
       j.worktreeAttempt = attempt;
       saveMoves();
@@ -4433,10 +6585,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const branch = plan.branchName ?? "";
         const ref = await inspectBranchRef(repoRoot, branch);
         if (!ref.exists || ref.checkedOut || !ref.head) throw new Error("destination branch is no longer available");
-        attempt.branchOldHead = ref.head;
-        await gitRun(["update-ref", `refs/heads/${branch}`, sourceHead, ref.head], { cwd: repoRoot });
-        j.branchUpdated = { repoRoot, branch, oldHead: ref.head };
-        saveMoves();
+        if (ref.head !== sourceHead) throw new Error("destination branch no longer points at the source commit");
         await deleteTempRef(repoRoot, tempRef);
         j.tempRef = undefined;
         saveMoves();
@@ -4452,7 +6601,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
       } else if (plan.branchAction === "new-branch") {
         const branch = plan.branchName ?? "";
         await gitRun(["worktree", "add", "--no-checkout", "-b", branch, worktreePath, sourceHead], { cwd: repoRoot, timeoutMs: 120_000 });
-        attempt.branchCreated = true;
         await deleteTempRef(repoRoot, tempRef);
         j.tempRef = undefined;
         saveMoves();
@@ -4466,12 +6614,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
       attempt.workCommit = workCommit;
       attempt.sourceHead = sourceHead;
       saveMoves();
+      touchedDirs.add(dirname(worktreePath));
       if (!pathExists(worktreePath)) mkdirSync(worktreePath, { recursive: true, mode: 0o755 });
-      await materializeCommitTreeAtomic(incoming, repoRoot, worktreePath, workCommit, modes, gitSignal);
+      await materializeCommitTreeAtomic(incoming, repoRoot, worktreePath, workCommit, modes, gitSignal, touchedDirs, restoreDirFinalModes);
       targetWorkingDir = worktreePath;
     } else if (mode === "reuse") {
-      const depRaw = departures[incoming.sessionID];
-      const dep = depRaw ? await loadDepartureRecord(depRaw, { signal: gitSignal }) : undefined;
+      const dep = reuseDep;
       if (!dep) {
         await switchPlanToWorktree(incoming, sourceHead);
         return await applyGitFiles(incoming, git, gitSignal, true);
@@ -4485,6 +6633,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (sourceBranch && sourceBranch !== dep.branch) {
           const ref = await inspectBranchRef(repoRoot, sourceBranch);
           if (ref.checkedOut) throw new ReuseConflictError("destination branch is checked out in another worktree");
+          if (ref.exists && !ref.head) throw new ReuseConflictError("destination branch has no readable head");
           branchChange = { branch: sourceBranch, existed: ref.exists, oldHead: ref.head };
         }
         const notSent = await loadNotSentFromStage(stageDir, git);
@@ -4535,6 +6684,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
           incoming.moveID,
           reusePlan,
           branchChange,
+          sourceHead,
+          sourceBranch,
         );
         backupDir = built.backupDir;
         const manifest = built.manifest;
@@ -4548,37 +6699,61 @@ export function createMoves(deps: MoveDeps): MovesManager {
         saveMoves();
         await reuseHook("after-backup");
         await verifyReusePlanAfterBackup(repoRoot, dep, reusePlan, backupDir, manifest);
+        // Every folder is owner-writable while work runs; final modes are applied last.
+        for (const rel of Object.keys(manifest.dirModes ?? {})) {
+          const abs = resolve(repoRoot, rel);
+          if (!isInside(repoRoot, abs) || abs === repoRoot) continue;
+          try {
+            const st = lstatSync(abs);
+            if (!st.isDirectory() || st.isSymbolicLink()) continue;
+            if ((st.mode & 0o700) !== 0o700) chmodSync(abs, (st.mode & 0o7777) | 0o700);
+            touchedDirs.add(abs);
+          } catch {
+            /* absent */
+          }
+        }
 
-        const entriesByPath = new Map(manifest.entries.map((e) => [e.path, e]));
-        const assertBackupFor = async (rel: string): Promise<void> => {
-          const entry = entriesByPath.get(rel);
-          if (!entry) throw new Error(`refusing to replace or delete ${rel}: not present in reuse backup`);
-          const backupAbs = join(backupDir!, entry.backupFile);
-          if (!existsSync(backupAbs) || !lstatSync(backupAbs).isFile()) {
-            throw new Error(`reuse backup file missing for ${rel}`);
+        const depByAbs = new Map(dep.sentFiles.map((r) => [resolve(repoRoot, r.path), r]));
+        const checkReuseTarget = (rel: string): void => {
+          const abs = resolve(repoRoot, rel);
+          if (!isInside(repoRoot, abs) || abs === repoRoot) throw new ReuseConflictError(`unsafe reuse path ${rel}`);
+          checkReuseParentChain(repoRoot, rel);
+          const rec = depByAbs.get(abs);
+          if (rec) {
+            if (!sentRecordMatchesSync(repoRoot, rec)) {
+              throw new ReuseConflictError(`departure file ${rel} changed before reuse`);
+            }
+            return;
           }
-          if ((await hashFile(backupAbs)) !== entry.sha256) {
-            throw new Error(`reuse backup hash mismatch for ${rel}`);
+          try {
+            lstatSync(abs);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return;
           }
-          if (entry.kind === "symlink" && readFileSync(backupAbs, "utf8") !== (entry.link ?? "")) {
-            throw new Error(`reuse symlink backup mismatch for ${rel}`);
-          }
-          if (!(await targetMatchesBackupEntry(repoRoot, entry))) {
-            throw new Error(`refusing to replace or delete ${rel}: content differs from backup`);
-          }
+          throw new ReuseConflictError(`path ${rel} appeared before reuse`);
         };
         const ensureParent = (rel: string): void => {
           checkReuseParentChain(repoRoot, rel);
-          const abs = resolve(repoRoot, rel);
-          mkdirSync(dirname(abs), { recursive: true, mode: 0o755 });
+          ensureCheckoutParents(repoRoot, rel, touchedDirs, restoreDirFinalModes);
         };
         const totalOps = reusePlan.work.length + reusePlan.ignored.length + reusePlan.deletions.length;
         const halfAt = Math.max(1, Math.ceil(totalOps / 2));
         let opsDone = 0;
         let halfDone = false;
+        const fileBatch = new IncomingFileBatch(
+          incoming,
+          gitSignal,
+          128,
+          touchedDirs,
+          (abs) => {
+            if (!abs.startsWith(repoRoot + "/")) throw new ReuseConflictError(`unsafe reuse rename ${abs}`);
+            checkReuseTarget(abs.slice(repoRoot.length + 1));
+          },
+        );
         const afterOp = async (): Promise<void> => {
           opsDone++;
           if (!halfDone && opsDone >= halfAt) {
+            await fileBatch.flush();
             halfDone = true;
             await reuseHook("half-write");
           }
@@ -4589,32 +6764,20 @@ export function createMoves(deps: MoveDeps): MovesManager {
           const abs = resolve(repoRoot, item.path);
           if (!isInside(repoRoot, abs) || abs === repoRoot) throw new Error(`unsafe reuse path ${item.path}`);
           ensureParent(item.path);
-          let existing = null;
-          try {
-            existing = lstatSync(abs);
-          } catch {
-            existing = null;
-          }
           if (item.kind === "file") {
-            if (existing) {
-              if (existing.isDirectory()) throw new Error(`reuse target became a directory: ${item.path}`);
-              await assertBackupFor(item.path);
-            }
             const mode =
               typeof reusePlan.workModes[item.path] === "number"
                 ? reusePlan.workModes[item.path]!
                 : item.gitMode === "100755"
                   ? 0o755
                   : 0o644;
-            await writeGitBlobAtomic(incoming, repoRoot, item.sha, abs, mode, gitSignal);
+            await fileBatch.addGit(repoRoot, item.sha, abs, mode);
           } else {
             const content = await gitReadBlob(repoRoot, item.sha);
             const link = new TextDecoder().decode(content);
-            if (existing) {
-              if (existing.isDirectory()) throw new Error(`reuse target became a directory: ${item.path}`);
-              await assertBackupFor(item.path);
-            }
+            checkReuseTarget(item.path);
             writeSymlinkAtomic(incoming, abs, link);
+            touchedDirs.add(dirname(abs));
           }
           await afterOp();
         }
@@ -4622,27 +6785,21 @@ export function createMoves(deps: MoveDeps): MovesManager {
           const abs = resolve(repoRoot, item.path);
           if (!isInside(repoRoot, abs) || abs === repoRoot) throw new Error(`unsafe reuse ignored path ${item.path}`);
           ensureParent(item.path);
-          let existing = null;
-          try {
-            existing = lstatSync(abs);
-          } catch {
-            existing = null;
-          }
-          if (existing) {
-            if (existing.isDirectory()) throw new Error(`reuse ignored target became a directory: ${item.path}`);
-            await assertBackupFor(item.path);
-          }
           if (item.kind === "file") {
-            await copyExtractedFileAtomic(incoming, item.srcAbs, abs, item.mode & 0o777, gitSignal);
+            await fileBatch.addCopy(item.srcAbs, abs, item.mode & 0o777);
           } else {
+            checkReuseTarget(item.path);
             writeSymlinkAtomic(incoming, abs, item.link ?? "");
+            touchedDirs.add(dirname(abs));
           }
           await afterOp();
         }
+        await fileBatch.flush();
         for (const dir of reusePlan.dirs) {
           const abs = resolve(repoRoot, dir.path);
           if (!isInside(repoRoot, abs) || abs === repoRoot) throw new Error(`unsafe reuse directory ${dir.path}`);
           checkReuseParentChain(repoRoot, dir.path);
+          const targetMode = (dir.mode & 0o777) || 0o755;
           let existingDir = null;
           try {
             existingDir = lstatSync(abs);
@@ -4651,40 +6808,73 @@ export function createMoves(deps: MoveDeps): MovesManager {
           }
           if (existingDir) {
             if (!existingDir.isDirectory() || existingDir.isSymbolicLink()) {
-              throw new Error(`reuse directory target is not a directory: ${dir.path}`);
+              throw new ReuseConflictError(`reuse directory target is not a directory: ${dir.path}`);
             }
+            if ((existingDir.mode & 0o700) !== 0o700) chmodSync(abs, (existingDir.mode & 0o7777) | 0o700);
+            touchedDirs.add(abs);
           } else {
-            mkdirSync(abs, { recursive: true, mode: (dir.mode & 0o777) || 0o755 });
-            chmodSync(abs, (dir.mode & 0o7777) || 0o755);
+            const createMode = targetMode | 0o700;
+            touchedDirs.add(dirname(abs));
+            mkdirSync(abs, { recursive: true, mode: createMode });
+            chmodSync(abs, createMode);
+            touchedDirs.add(abs);
           }
+          extraDirFinalModes.set(abs, targetMode);
         }
         for (const del of reusePlan.deletions) {
           const abs = resolve(repoRoot, del.path);
           if (!isInside(repoRoot, abs) || abs === repoRoot) throw new Error(`unsafe deletion path ${del.path}`);
-          let st;
-          try {
-            st = lstatSync(abs);
-          } catch {
-            throw new Error(`sent file disappeared before deletion: ${del.path}`);
-          }
-          if (st.isDirectory()) throw new Error(`refusing to delete directory for sent file ${del.path}`);
-          await assertBackupFor(del.path);
+          checkReuseTarget(del.path);
           unlinkSync(abs);
+          touchedDirs.add(dirname(abs));
           await afterOp();
         }
         await reuseHook("before-commit");
-        await gitRun(["read-tree", stagedTree], { cwd: repoRoot });
-        await restoreIndexEntriesForPaths(repoRoot, protectedIndexPaths, savedProtectedIndex);
+        const tempIndex = moveTempPathFor(manifest.indexPath, incoming.moveID);
+        let tempIndexDev = 0;
+        let tempIndexIno = 0;
+        incomingTempHooks(incoming).beforeTemp(tempIndex);
+        try {
+          const indexEnv = { GIT_INDEX_FILE: tempIndex };
+          await gitRun(["read-tree", stagedTree], { cwd: repoRoot, env: indexEnv });
+          await restoreIndexEntriesForPaths(repoRoot, protectedIndexPaths, savedProtectedIndex, indexEnv);
+          const idxStat = lstatSync(tempIndex);
+          tempIndexDev = idxStat.dev;
+          tempIndexIno = idxStat.ino;
+          incomingTempHooks(incoming).createdTemp?.(tempIndex, tempIndexDev, tempIndexIno);
+          chmodSync(tempIndex, manifest.indexMode ?? 0o644);
+          const idxFd = openSync(tempIndex, "r+");
+          try {
+            fsyncSync(idxFd);
+          } finally {
+            closeSync(idxFd);
+          }
+          renameSync(tempIndex, manifest.indexPath);
+          incomingTempHooks(incoming).afterTemp?.(tempIndex);
+          saveMoves();
+        } catch (err) {
+          try { unlinkSync(`${tempIndex}.lock`); } catch { /* absent */ }
+          if (tempIndexDev && tempIndexIno) removeOwnedTempSync(tempIndex, tempIndexDev, tempIndexIno);
+          incomingTempHooks(incoming).discardTemp?.(tempIndex);
+          throw err;
+        }
         if (sourceBranch) {
-          await gitRun(["update-ref", `refs/heads/${sourceBranch}`, sourceHead], { cwd: repoRoot });
+          // Ref update last, only if the branch still has the value we planned against.
+          const expectedOld = branchChange
+            ? branchChange.existed && branchChange.oldHead
+              ? branchChange.oldHead
+              : "0".repeat(sourceHead.length)
+            : dep.head;
+          await gitRun(["update-ref", `refs/heads/${sourceBranch}`, sourceHead, expectedOld], { cwd: repoRoot });
           await gitRun(["symbolic-ref", "HEAD", `refs/heads/${sourceBranch}`], { cwd: repoRoot });
         } else {
-          await gitRun(["update-ref", "--no-deref", "HEAD", sourceHead], { cwd: repoRoot });
+          await gitRun(["update-ref", "--no-deref", "HEAD", sourceHead, dep.head], { cwd: repoRoot });
         }
         await deleteTempRef(repoRoot, tempRef);
         j.tempRef = undefined;
         if (reusePlan.extractDir) {
           try {
+            makeTreeDirsWritable(reusePlan.extractDir);
             rmSync(reusePlan.extractDir, { recursive: true, force: true });
           } catch {
             /* best effort */
@@ -4697,30 +6887,75 @@ export function createMoves(deps: MoveDeps): MovesManager {
         // the same durable backup. handleDestFinish discards the incoming record.
         saveMoves();
         if (!pathExists(plan.targetSessionDir)) {
+          touchedDirs.add(dirname(plan.targetSessionDir));
           mkdirSync(plan.targetSessionDir, { recursive: true });
           j.createdPaths.push(plan.targetSessionDir);
+          try {
+            const st = lstatSync(plan.targetSessionDir);
+            j.createdDirInodes = { ...(j.createdDirInodes ?? {}), [plan.targetSessionDir]: { dev: st.dev, ino: st.ino } };
+          } catch {
+            /* best effort */
+          }
           saveMoves();
         }
+        // Final directory modes last, deepest first.
+        const finalDirModes = new Map<string, number>();
+        for (const [rel, dm] of Object.entries(manifest.dirModes ?? {})) {
+          const abs = resolve(repoRoot, rel);
+          if (isInside(repoRoot, abs) && abs !== repoRoot) finalDirModes.set(abs, dm.applied);
+        }
+        for (const [abs, mode] of extraDirFinalModes) {
+          if (isInside(repoRoot, abs) && abs !== repoRoot) finalDirModes.set(abs, mode);
+        }
+        const finalSorted = [...finalDirModes.entries()].sort(
+          (a, b) => b[0].split("/").length - a[0].split("/").length || b[0].localeCompare(a[0]),
+        );
+        for (const [abs, mode] of finalSorted) {
+          try {
+            const st = lstatSync(abs);
+            if (!st.isDirectory() || st.isSymbolicLink()) continue;
+            if ((st.mode & 0o7777) !== mode) chmodSync(abs, mode);
+            touchedDirs.add(abs);
+          } catch {
+            /* absent */
+          }
+        }
+        fsyncDirectoriesSync([...touchedDirs].filter((d) => {
+          try {
+            return lstatSync(d).isDirectory();
+          } catch {
+            return false;
+          }
+        }));
         return;
       } catch (err) {
-        if (err instanceof ReuseConflictError && !mutated) {
-          if (tempExtractDir) {
-            try {
-              rmSync(tempExtractDir, { recursive: true, force: true });
-            } catch {
-              /* best effort */
+        if (err instanceof ReuseConflictError) {
+          if (mutated && j.reuse) {
+            rollbackReuse(j, incoming);
+          } else {
+            if (tempExtractDir) {
+              try {
+                makeTreeDirsWritable(tempExtractDir);
+                rmSync(tempExtractDir, { recursive: true, force: true });
+              } catch {
+                /* best effort */
+              }
             }
-          }
-          if (backupDir) {
-            try {
-              rmSync(backupDir, { recursive: true, force: true });
-            } catch {
-              /* best effort */
+            if (backupDir) {
+              try {
+                rmSync(backupDir, { recursive: true, force: true });
+              } catch {
+                /* best effort */
+              }
             }
           }
           if (j.tempRef) {
             await deleteTempRef(j.tempRef.repoRoot, j.tempRef.ref).catch(() => undefined);
             j.tempRef = undefined;
+          }
+          if (j.indexLock) {
+            releaseIndexLock(j.indexLock);
+            j.indexLock = undefined;
           }
           j.reuse = undefined;
           saveMoves();
@@ -4741,10 +6976,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const existed = pathExists(target);
       const preexistedEmpty = existed && lstatSync(target).isDirectory() && readdirSync(target).length === 0;
       if (existed && !preexistedEmpty) throw new Error(`target repository path is not empty: ${target}`);
-      j.createdRepo = { path: target, preexistedEmpty, sourceHead, workCommit };
+      const incomingRemotes = parseIncomingRemotes(git.remotes);
+      j.createdRepo = { path: target, preexistedEmpty, sourceHead, workCommit, stagedTree };
       saveMoves();
-      await initRepoFromBundle(target, bundlePath, sourceHead, plan.sourceBranch ?? null);
-      await materializeCommitTreeAtomic(incoming, target, target, workCommit, modes, gitSignal);
+      if (!existed) touchedDirs.add(dirname(target));
+      const createdInit = await initRepoFromBundle(target, bundlePath, sourceHead, plan.sourceBranch ?? null);
+      j.createdRepo.branch = createdInit.branch;
+      saveMoves();
+      await applyMoveRemotes(target, incomingRemotes);
+      if (!preexistedEmpty) {
+        try {
+          const st = lstatSync(target);
+          j.createdRepo.createdInode = { dev: st.dev, ino: st.ino };
+          saveMoves();
+        } catch {
+          /* best effort */
+        }
+      }
+      await materializeCommitTreeAtomic(incoming, target, target, workCommit, modes, gitSignal, touchedDirs, restoreDirFinalModes);
       targetWorkingDir = target;
     } else {
       throw new Error("missing git file mode");
@@ -4771,7 +7020,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
           moveID: incoming.moveID,
           ...incomingTempHooks(incoming),
         },
+        deferDirModes: true,
       });
+      for (const [abs, finalMode] of Object.entries(result.dirFinalModes)) extraDirFinalModes.set(abs, finalMode);
+      for (const d of result.touchedDirs) touchedDirs.add(d);
       if (result.created.length > 0) {
         const manifestPath = join(stageDir, `created-${mode}.ndjson`);
         await recordCreatedPaths(targetDir, result.created, manifestPath);
@@ -4779,12 +7031,57 @@ export function createMoves(deps: MoveDeps): MovesManager {
         saveMoves();
       }
     }
-    // Ensure target session directory exists (empty subdirectory edge case).
+    // Ensure target session directory exists before final folder modes.
     if (!pathExists(plan.targetSessionDir)) {
+      touchedDirs.add(dirname(plan.targetSessionDir));
       mkdirSync(plan.targetSessionDir, { recursive: true });
       j.createdPaths.push(plan.targetSessionDir);
+      try {
+        const st = lstatSync(plan.targetSessionDir);
+        j.createdDirInodes = { ...(j.createdDirInodes ?? {}), [plan.targetSessionDir]: { dev: st.dev, ino: st.ino } };
+      } catch {
+        /* best effort */
+      }
       saveMoves();
     }
+    // Directory final modes last, deepest first (special bits are not carried).
+    const finalDirModes = new Map<string, number>();
+    for (const [rel, mode] of Object.entries(dirModes)) {
+      if (gitSignal?.aborted) throw new Error("aborted");
+      const norm = safeRelativePath(rel);
+      if (!norm || norm !== rel || rel === ".git" || rel.startsWith(".git/") || rel.split("/").includes(".git")) continue;
+      const abs = resolve(targetWorkingDir, rel);
+      if (!isInside(targetWorkingDir, abs) || abs === targetWorkingDir) continue;
+      finalDirModes.set(abs, mode & 0o777);
+    }
+    for (const [abs, mode] of extraDirFinalModes) {
+      if (isInside(targetWorkingDir, abs) && abs !== targetWorkingDir) finalDirModes.set(abs, mode);
+    }
+    for (const [abs, mode] of restoreDirFinalModes) {
+      if (!finalDirModes.has(abs) && isInside(targetWorkingDir, abs) && abs !== targetWorkingDir) finalDirModes.set(abs, mode);
+    }
+    const finalSorted = [...finalDirModes.entries()].sort(
+      (a, b) => b[0].split("/").length - a[0].split("/").length || b[0].localeCompare(a[0]),
+    );
+    let dirModeCount = 0;
+    for (const [abs, mode] of finalSorted) {
+      if (gitSignal?.aborted) throw new Error("aborted");
+      try {
+        const st = lstatSync(abs);
+        if (st.isDirectory() && !st.isSymbolicLink() && (st.mode & 0o7777) !== mode) chmodSync(abs, mode);
+        if (st.isDirectory() && !st.isSymbolicLink()) touchedDirs.add(abs);
+      } catch {
+        /* absent */
+      }
+      if (++dirModeCount % 100 === 0) await yieldEventLoop();
+    }
+    fsyncDirectoriesSync([...touchedDirs].filter((d) => {
+      try {
+        return lstatSync(d).isDirectory();
+      } catch {
+        return false;
+      }
+    }));
   }
 
   function stageHasIgnored(stageDir: string): boolean {
@@ -4800,6 +7097,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
+    if (isSupersededRecord(incoming)) {
+      return Response.json(
+        { error: `this move was superseded by newer move ${incoming.supersededBy}; it can no longer apply files` },
+        { status: 409 },
+      );
+    }
+    liveApplies.add(moveID);
+    try {
+      return await handleDestApplyFilesRun(req, body);
+    } finally {
+      liveApplies.delete(moveID);
+    }
+  }
+
+  async function handleDestApplyFilesRun(req: Request, body: Record<string, unknown>): Promise<Response> {
+    const moveID = typeof body.moveID === "string" ? body.moveID : "";
+    const incoming = incomingMap[moveID];
+    if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
     const rec = findMoveRecord(moveID);
     if (rec) updateMove(rec, { step: "files", progress: 30, phase: "applying files" });
     const kind = incoming.plan.fileKind;
@@ -4810,6 +7125,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         try {
           if (!gitMeta) throw new Error("git metadata is required");
           await applyGitFiles(incoming, gitMeta, req.signal, true);
+          incoming.journal.applied = true;
           saveMoves();
           if (rec) {
             updateMove(rec, {
@@ -4825,13 +7141,16 @@ export function createMoves(deps: MoveDeps): MovesManager {
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          await cleanupIncoming(incoming, msg, true, true);
+          const reason: MoveRecord["reason"] = err instanceof MoveRefusalError ? "refused" : isMoveRefusalMessage(msg) ? "refused" : "error";
+          await cleanupIncoming(incoming, msg, true, true, reason);
           return Response.json({ error: msg }, { status: 400 });
         }
       });
     }
     try {
       if (kind === "none") {
+        incoming.journal.applied = true;
+        saveMoves();
         if (rec) updateMove(rec, { step: "files", progress: 50 });
         return Response.json({ ok: true, targetSessionDir: incoming.targetSessionDir });
       }
@@ -4867,7 +7186,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         saveMoves();
         const tarPath = j.stageDir ? join(j.stageDir, "non-git.tar") : "";
         if (tarPath && existsSync(tarPath)) {
-          const extracted = await extractTarSafely(tarPath, tempDir, { signal: req.signal });
+          const extracted = await extractTarSafely(tarPath, tempDir, { signal: req.signal, sync: "none" });
           const manifestPath = join(j.stageDir!, "created-non-git.ndjson");
           await recordCreatedPaths(target, extracted.created, manifestPath, tempDir);
           j.createdManifestPath = manifestPath;
@@ -4877,9 +7196,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
           j.createdRoot = target;
           saveMoves();
         }
+        // One filesystem sync covers the whole new folder before its rename.
+        await syncTreeDurable(tempDir, req.signal);
         if (pathExists(target)) throw new Error("destination directory already exists");
         renameSync(tempDir, target);
+        fsyncDirectorySync(parent);
         j.createdRootTemp = undefined;
+        j.createdRootInode = { dev: tempStat.dev, ino: tempStat.ino };
+        j.applied = true;
         saveMoves();
         if (rec) updateMove(rec, { step: "files", progress: 50 });
         return Response.json({ ok: true, targetSessionDir: target });
@@ -4887,7 +7211,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
       throw new Error("unknown file kind");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      await cleanupIncoming(incoming, msg, true);
+      const reason: MoveRecord["reason"] = err instanceof MoveRefusalError ? "refused" : isMoveRefusalMessage(msg) ? "refused" : "error";
+      await cleanupIncoming(incoming, msg, true, false, reason);
       return Response.json({ error: msg }, { status: 400 });
     }
   }
@@ -4917,17 +7242,95 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return createHash("sha256").update(JSON.stringify(stripForTextCompare(messages))).digest("hex");
   }
 
+  /** Same value, same text, whatever order an engine writes object keys in. */
+  function canonicalJson(value: unknown): string {
+    return JSON.stringify(value, (_key, v) =>
+      v && typeof v === "object" && !Array.isArray(v)
+        ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : 1)))
+        : v,
+    );
+  }
+
+  /** True when the title and every message of the chat here are, unchanged, in the one arriving. */
+  function arrivingHoldsAll(
+    title: string,
+    herePath: string,
+    arriving: { info: Record<string, unknown>; messagesFile?: string; messages?: unknown[] },
+    stageDir: string,
+  ): boolean {
+    if (title !== (typeof arriving.info.title === "string" ? arriving.info.title : "")) return false;
+    try {
+      const here = JSON.parse(readFileSync(herePath, "utf8")) as unknown[];
+      const next = arriving.messagesFile
+        ? (JSON.parse(readFileSync(join(stageDir, arriving.messagesFile), "utf8")) as unknown[])
+        : (arriving.messages ?? []);
+      const held = new Set(next.map(canonicalJson));
+      return here.every((m) => held.has(canonicalJson(m)));
+    } catch {
+      return false;
+    }
+  }
+
   function olderCopyTitle(raw: unknown): string {
     const base = typeof raw === "string" && raw.trim().length > 0 ? raw : "Untitled";
     return `${base} (older copy from this machine)`;
   }
 
-  async function deleteSessionBestEffort(id: string): Promise<void> {
+  interface SessionEvidenceEntry {
+    id: string;
+    hash: string;
+  }
+
+  interface ImportProvenanceFile {
+    version: 1;
+    /** Message id + canonical content hash for chats this move imported or copied itself. */
+    sessions: Record<string, SessionEvidenceEntry[]>;
+  }
+
+  function messageEvidenceEntry(msg: unknown): SessionEvidenceEntry {
+    let id = "";
+    if (msg && typeof msg === "object" && !Array.isArray(msg)) {
+      const raw = (msg as Record<string, unknown>).id;
+      if (typeof raw === "string") id = raw;
+    }
+    const hash = createHash("sha256").update(canonicalJson(msg)).digest("hex");
+    return { id, hash };
+  }
+
+  function evidenceEntries(messages: unknown): SessionEvidenceEntry[] {
+    if (!Array.isArray(messages)) return [];
+    return messages.map((m) => messageEvidenceEntry(m));
+  }
+
+  function evidenceKeysFromEntries(entries: unknown): Set<string> {
+    const out = new Set<string>();
+    if (!Array.isArray(entries)) return out;
+    for (const item of entries) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.id === "string" && typeof rec.hash === "string") out.add(`${rec.id}\u0000${rec.hash}`);
+    }
+    return out;
+  }
+
+  function evidenceKeys(messages: unknown): Set<string> {
+    return evidenceKeysFromEntries(evidenceEntries(messages));
+  }
+
+  function writeImportProvenanceFile(path: string, data: ImportProvenanceFile): void {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    writeFileSync(path, JSON.stringify(data), { mode: 0o600 });
+  }
+
+  function readImportProvenanceKeys(incoming: IncomingRecord, id: string): Set<string> {
+    const path = incoming.journal.imported?.provenancePath;
+    if (!path) return new Set();
     try {
-      const res = await engineRequest(`/api/session/${encodeURIComponent(id)}`, { method: "DELETE" });
-      await res.text().catch(() => undefined);
+      const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+      const sessions = raw.sessions && typeof raw.sessions === "object" ? (raw.sessions as Record<string, unknown>) : {};
+      return evidenceKeysFromEntries(sessions[id]);
     } catch {
-      /* best effort */
+      return new Set();
     }
   }
 
@@ -4944,7 +7347,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     backupMessagesPath: string,
     expectedTotal: number | undefined,
     stageDir: string,
-  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+  ): Promise<{ ok: true; entries: SessionEvidenceEntry[] } | { ok: false; reason: string }> {
     const safe = newId.replace(/[^A-Za-z0-9_-]/g, "_");
     const tmpPath = join(stageDir, `verify-${safe}.messages.json`);
     try {
@@ -4965,7 +7368,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (textSignature(before) !== textSignature(after)) {
         return { ok: false, reason: "text differs" };
       }
-      return { ok: true };
+      return { ok: true, entries: evidenceEntries(after) };
     } catch (err) {
       return { ok: false, reason: err instanceof Error ? err.message : String(err) };
     } finally {
@@ -4977,7 +7380,186 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
+  type ForkAttempt = NonNullable<NonNullable<Journal["imported"]>["forkAttempt"]>;
+
+  function clearForkAttempt(incoming: IncomingRecord, attempt: ForkAttempt | null | undefined): void {
+    const imp = incoming.journal.imported;
+    if (!attempt || !imp?.forkAttempt) return;
+    if (imp.forkAttempt.createdAt !== attempt.createdAt || imp.forkAttempt.sourceId !== attempt.sourceId) return;
+    delete imp.forkAttempt;
+    saveMoves();
+  }
+
+  function noteForkLeftover(incoming: IncomingRecord, id: string): void {
+    const imp = incoming.journal.imported;
+    if (!imp || !id) return;
+    const list = imp.forkLeftovers ?? [];
+    if (!list.includes(id)) {
+      imp.forkLeftovers = [...list, id];
+      saveMoves();
+    }
+  }
+
+  function forkTitleMatches(title: string, attempt: ForkAttempt): boolean {
+    const t = title.trim();
+    if (!t) return false;
+    if (t === attempt.expectedTitle || t === attempt.sourceTitle) return true;
+    if (attempt.forkTitle && t === attempt.forkTitle) return true;
+    if (attempt.sourceTitle) {
+      if (t.startsWith(`${attempt.sourceTitle} (fork`)) return true;
+      if (t.startsWith(`${attempt.sourceTitle} (older copy`)) return true;
+    }
+    return false;
+  }
+
+  async function findUnrecordedFork(
+    attempt: ForkAttempt,
+    backup: ImportBackupContent,
+    excludeIds: Set<string>,
+  ): Promise<{ id: string; title: string; location: string | null } | null> {
+    const seen = new Map<string, Record<string, unknown>>();
+    const urls = ["/api/session?limit=1000"];
+    if (typeof attempt.parentID === "string" && attempt.parentID.length > 0) {
+      urls.push(`/api/session?parentID=${encodeURIComponent(attempt.parentID)}&limit=1000`);
+    }
+    for (const u of urls) {
+      try {
+        const res = await engineJson(u);
+        if (!res.ok) continue;
+        const root = res.data && typeof res.data === "object" ? (res.data as Record<string, unknown>) : {};
+        const dataField = root.data && typeof root.data === "object" ? root.data : root;
+        const list = Array.isArray(dataField)
+          ? dataField
+          : dataField && typeof dataField === "object" && Array.isArray((dataField as Record<string, unknown>).data)
+            ? ((dataField as Record<string, unknown>).data as unknown[])
+            : [];
+        for (const item of list) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const info = item as Record<string, unknown>;
+          if (typeof info.id === "string" && info.id.length > 0) seen.set(info.id, info);
+        }
+      } catch {
+        /* best effort search */
+      }
+    }
+    const backupMessages = Array.isArray(backup.messages) ? backup.messages : null;
+    if (!backupMessages) return null;
+    const wantParent = typeof attempt.parentID === "string" && attempt.parentID.length > 0 ? attempt.parentID : undefined;
+    for (const info of seen.values()) {
+      const id = String(info.id);
+      if (excludeIds.has(id)) continue;
+      const gotParent = typeof info.parentID === "string" && info.parentID.length > 0 ? info.parentID : undefined;
+      if (gotParent !== wantParent) continue;
+      const locObj = info.location && typeof info.location === "object" ? (info.location as Record<string, unknown>) : {};
+      const dir = typeof locObj.directory === "string" ? locObj.directory : "";
+      if (attempt.locationDir && dir !== attempt.locationDir) continue;
+      const title = typeof info.title === "string" ? info.title : "";
+      if (!forkTitleMatches(title, attempt)) continue;
+      const st = await exportCurrentSessionState(id);
+      if (st.kind !== "present" || !Array.isArray(st.messages)) continue;
+      if (st.messages.length !== backupMessages.length) continue;
+      if (textSignature(st.messages) !== textSignature(backupMessages)) continue;
+      return { id, title, location: dir || null };
+    }
+    return null;
+  }
+
+  /**
+   * Resolve a journaled fork attempt during cleanup: a recorded fork id is
+   * deleted only when its content still equals the backup; an intent without
+   * an id is only searched and named in the note, never deleted.
+   */
+  async function cleanupForkAttempt(
+    incoming: IncomingRecord,
+    allowDelete: boolean,
+  ): Promise<{ note?: string; leftoverId?: string }> {
+    const imp = incoming.journal.imported;
+    const attempt = imp?.forkAttempt;
+    if (!imp || !attempt) return {};
+    const rec = findMoveRecord(incoming.moveID);
+    const addNote = (note: string): void => {
+      if (rec) appendRecordNote(rec, note);
+    };
+    const b = imp.backups.find((x) => x.id === attempt.sourceId);
+    let backup: ImportBackupContent | null = null;
+    if (b) {
+      try {
+        backup = readImportBackup(b, incoming.targetSessionDir);
+      } catch {
+        backup = null;
+      }
+    }
+    if (attempt.forkId) {
+      const forkId = attempt.forkId;
+      const state = await exportCurrentSessionState(forkId);
+      if (state.kind === "absent") {
+        clearForkAttempt(incoming, attempt);
+        return {};
+      }
+      if (state.kind === "error") {
+        const note = `fork chat ${forkId}${attempt.forkTitle ? ` "${attempt.forkTitle}"` : ""} could not be checked during cleanup: ${state.error}`;
+        addNote(note);
+        noteForkLeftover(incoming, forkId);
+        clearForkAttempt(incoming, attempt);
+        saveMoves();
+        return { note, leftoverId: forkId };
+      }
+      const matches =
+        !!backup &&
+        Array.isArray(state.messages) &&
+        Array.isArray(backup.messages) &&
+        state.messages.length === backup.messages.length &&
+        textSignature(state.messages) === textSignature(backup.messages);
+      if (allowDelete && matches) {
+        const del = await guardedDeleteSession({
+          incoming,
+          id: forkId,
+          extraAllowedKeys: evidenceKeys(state.messages),
+        });
+        if (del.kind === "deleted" || del.kind === "absent") {
+          clearForkAttempt(incoming, attempt);
+          saveMoves();
+          return {};
+        }
+      }
+      const title = typeof state.info.title === "string" && state.info.title ? ` "${state.info.title}"` : attempt.forkTitle ? ` "${attempt.forkTitle}"` : "";
+      const why = !allowDelete
+        ? "left untouched (move was superseded)"
+        : matches
+          ? "left untouched during cleanup"
+          : "left untouched (content differs from backup)";
+      const note = `fork chat ${forkId}${title} ${why}`;
+      addNote(note);
+      noteForkLeftover(incoming, forkId);
+      clearForkAttempt(incoming, attempt);
+      saveMoves();
+      return { note, leftoverId: forkId };
+    }
+    const known = new Set<string>([
+      ...imp.order,
+      ...imp.createdIds,
+      ...imp.replacedIds,
+      ...imp.backups.map((x) => x.id),
+      ...(imp.olderCopyIds ?? []),
+      ...(imp.forkLeftovers ?? []),
+      attempt.sourceId,
+    ]);
+    let found: { id: string; title: string; location: string | null } | null = null;
+    if (backup) found = await findUnrecordedFork(attempt, backup, known);
+    clearForkAttempt(incoming, attempt);
+    if (!found) {
+      saveMoves();
+      return {};
+    }
+    const note = `found an unrecorded fork chat ${found.id}${found.title ? ` "${found.title}"` : ""}${found.location ? ` at ${found.location}` : ""} with identical content; left it untouched`;
+    addNote(note);
+    noteForkLeftover(incoming, found.id);
+    saveMoves();
+    return { note, leftoverId: found.id };
+  }
+
   async function createOlderCopy(opts: {
+    incoming: IncomingRecord;
     oldId: string;
     oldLocation: string | null;
     title: string;
@@ -4988,9 +7570,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
     expectedTotal: number | undefined;
     targetSessionDir: string;
     stageDir: string;
-  }): Promise<string> {
+  }): Promise<{ id: string; entries: SessionEvidenceEntry[] }> {
+    // Journal the fork intent before calling the engine, then the returned id
+    // right after it, before verification, so cleanup knows the fork.
+    const imp = opts.incoming.journal.imported;
+    let attempt: ForkAttempt | null = null;
+    if (imp) {
+      attempt = {
+        sourceId: opts.oldId,
+        sourceTitle: opts.title,
+        expectedTitle: opts.copyTitle,
+        parentID: opts.expectedParentID ?? null,
+        locationDir: opts.oldLocation ?? opts.targetSessionDir,
+        createdAt: Date.now(),
+      };
+      imp.forkAttempt = attempt;
+      saveMoves();
+    }
     // Prefer the engine's own fork when it preserves the complete text.
-    let forkId = "";
     try {
       let fres = await engineJson(
         `/api/session/${encodeURIComponent(opts.oldId)}/fork`,
@@ -5005,29 +7602,43 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (fres.ok) {
         const root = fres.data && typeof fres.data === "object" ? (fres.data as Record<string, unknown>) : {};
         const info = root.data && typeof root.data === "object" ? (root.data as Record<string, unknown>) : null;
-        forkId = info && typeof info.id === "string" ? info.id : "";
+        const forkId = info && typeof info.id === "string" ? info.id : "";
         if (forkId) {
+          if (attempt && opts.incoming.journal.imported?.forkAttempt) {
+            const cur = opts.incoming.journal.imported.forkAttempt;
+            if (cur.createdAt === attempt.createdAt) {
+              cur.forkId = forkId;
+              if (typeof info?.title === "string") cur.forkTitle = info.title;
+              saveMoves();
+            }
+          }
           const gotParent = info && typeof info.parentID === "string" ? info.parentID : undefined;
           if ((gotParent ?? undefined) !== (opts.expectedParentID ?? undefined)) {
-            await deleteSessionBestEffort(forkId);
-            forkId = "";
+            await cleanupForkAttempt(opts.incoming, true);
           } else {
             const verified = await verifyOlderCopy(forkId, opts.backupMessagesPath, opts.expectedTotal, opts.stageDir);
             if (!verified.ok) {
-              await deleteSessionBestEffort(forkId);
-              forkId = "";
+              await cleanupForkAttempt(opts.incoming, true);
             } else if (!(await renameSessionBestEffort(forkId, opts.copyTitle))) {
-              await deleteSessionBestEffort(forkId);
-              forkId = "";
+              await cleanupForkAttempt(opts.incoming, true);
+            } else {
+              clearForkAttempt(opts.incoming, attempt);
+              saveMoves();
+              return { id: forkId, entries: verified.entries };
             }
           }
+        } else {
+          clearForkAttempt(opts.incoming, attempt);
         }
+      } else {
+        clearForkAttempt(opts.incoming, attempt);
       }
     } catch {
-      if (forkId) await deleteSessionBestEffort(forkId);
-      forkId = "";
+      await cleanupForkAttempt(opts.incoming, true);
     }
-    if (forkId) return forkId;
+    if (opts.incoming.journal.imported?.forkAttempt) {
+      await cleanupForkAttempt(opts.incoming, true);
+    }
 
     // Fallback: import the backed-up transcript under new session and message ids.
     let messages: unknown;
@@ -5062,72 +7673,580 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     const verified = await verifyOlderCopy(newId, opts.backupMessagesPath, opts.expectedTotal, opts.stageDir);
     if (!verified.ok) {
-      await deleteSessionBestEffort(newId);
+      await guardedDeleteSession({
+        incoming: opts.incoming,
+        id: newId,
+        extraAllowedKeys: evidenceKeys(remapped),
+      });
       throw new Error(`copy verification failed (${verified.reason})`);
     }
-    return newId;
+    return { id: newId, entries: verified.entries };
+  }
+
+  interface ImportBackupContent {
+    legacy: boolean;
+    info: Record<string, unknown>;
+    messages: unknown;
+    messagesPath: string | null;
+    locationDir: string;
+  }
+
+  interface RestoreFailure {
+    error: string;
+    reason: RestoreBlockReason;
+    backupPath: string;
+  }
+
+  function isNoSpaceText(text: string): boolean {
+    return /\bENOSPC\b|no space left|not enough (?:free )?(?:disk )?space|disk full|not enough space|quota exceeded/i.test(text);
+  }
+
+  function errnoText(err: unknown): string {
+    if (err instanceof Error) {
+      const code = (err as NodeJS.ErrnoException).code;
+      return `${code ?? ""} ${err.message}`;
+    }
+    return String(err);
+  }
+
+  function isMissingBackupError(err: unknown): boolean {
+    const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return true;
+    return /\bENOENT\b|\bENOTDIR\b|no such file or directory/i.test(errnoText(err));
+  }
+
+  function backupFailureReason(err: unknown): RestoreBlockReason {
+    return isMissingBackupError(err) ? "missing" : "damaged";
+  }
+
+  function engineFailureReason(err: unknown): RestoreBlockReason {
+    const text = err instanceof Error ? err.message : String(err);
+    return isNoSpaceText(text) ? "no-space" : "refused";
+  }
+
+  function restoreReasonText(reason: RestoreBlockReason): string {
+    switch (reason) {
+      case "missing":
+        return "the backup file is missing";
+      case "damaged":
+        return "the backup file is damaged";
+      case "no-space":
+        return "there is no space left on the destination";
+      default:
+        return "OpenCode refuses to import it";
+    }
+  }
+
+  function restoreBlockFromFailures(failures: RestoreFailure[]): RestoreBlock {
+    const self = deps.self();
+    const paths = [...new Set(failures.map((f) => f.backupPath).filter((p) => typeof p === "string" && p.length > 0))];
+    const reason = failures[0]?.reason ?? "refused";
+    return {
+      machineId: self.id,
+      machineName: self.name,
+      reason,
+      backupPath: paths[0] ?? "",
+      ...(paths.length > 1 ? { backupPaths: paths } : {}),
+    };
+  }
+
+  function currentRestoreBlock(incoming: IncomingRecord, rec?: MoveRecord | null): RestoreBlock {
+    const imp = incoming.journal.imported;
+    const pending = (imp?.backups ?? []).filter((b) => !b.restored && !(imp?.createdIds ?? []).includes(b.id));
+    let reason: RestoreBlockReason | null = null;
+    for (const b of pending) {
+      try {
+        readImportBackup(b, incoming.targetSessionDir);
+      } catch (err) {
+        reason = backupFailureReason(err);
+        break;
+      }
+    }
+    if (!reason && rec?.restoreBlock) reason = rec.restoreBlock.reason;
+    if (!reason && imp?.restoreErrors && imp.restoreErrors.length > 0) {
+      const text = imp.restoreErrors.join("; ");
+      reason = isNoSpaceText(text) ? "no-space" : "refused";
+    }
+    const self = deps.self();
+    const paths = pending.map((b) => b.path).filter((p) => typeof p === "string" && p.length > 0);
+    if (paths.length === 0 && rec?.restoreBlock?.backupPath) paths.push(rec.restoreBlock.backupPath);
+    return {
+      machineId: self.id,
+      machineName: self.name,
+      reason: reason ?? rec?.restoreBlock?.reason ?? "refused",
+      backupPath: paths[0] ?? rec?.restoreBlock?.backupPath ?? "",
+      ...(paths.length > 1 ? { backupPaths: paths } : {}),
+    };
+  }
+
+  function setRecordRestoreBlock(rec: MoveRecord | null | undefined, block: RestoreBlock): void {
+    if (!rec) return;
+    rec.restoreBlock = block;
+    rec.updatedAt = Date.now();
+    saveMoves();
+    emitMove(rec);
+  }
+
+  function restorePlan409(block: RestoreBlock, superseded: boolean): string {
+    const prefix = superseded
+      ? "an earlier superseded move still has a destination chat missing"
+      : "an earlier move of this chat left a destination chat missing";
+    const where = `backup at ${block.backupPath || "(unknown path)"}`;
+    return `${prefix}: an older copy of this chat could not be put back on ${block.machineName}; ${restoreReasonText(block.reason)}; ${where}. Try again, or click Continue without it in the browser on ${block.machineName}.`;
+  }
+
+  function readImportBackup(b: NonNullable<Journal["imported"]>["backups"][number], fallbackDir: string): ImportBackupContent {
+    const rawValue: unknown = JSON.parse(readFileSync(b.path, "utf8"));
+    if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) throw new Error("backup file is damaged");
+    const raw = rawValue as Record<string, unknown>;
+    if (raw.version === 2) {
+      if (!raw.info || typeof raw.info !== "object" || Array.isArray(raw.info) || typeof raw.messagesFile !== "string" || !raw.messagesFile) {
+        throw new Error("backup file is damaged");
+      }
+      const messagesPath = join(dirname(b.path), raw.messagesFile);
+      const messages: unknown = JSON.parse(readFileSync(messagesPath, "utf8"));
+      if (!Array.isArray(messages)) throw new Error("backup messages are damaged");
+      const locationDir = b.location || (typeof raw.location === "string" ? raw.location : null) || fallbackDir;
+      return { legacy: false, info: raw.info as Record<string, unknown>, messages, messagesPath, locationDir };
+    }
+    if (raw.version !== undefined && raw.version !== 1) throw new Error("backup file is damaged");
+    const data = raw.data && typeof raw.data === "object" && !Array.isArray(raw.data) ? (raw.data as Record<string, unknown>) : null;
+    if (!data || !data.info || typeof data.info !== "object" || Array.isArray(data.info) || !Array.isArray(data.messages)) {
+      throw new Error("backup file is damaged");
+    }
+    const info = data.info as Record<string, unknown>;
+    const messages = data.messages;
+    return { legacy: true, info, messages, messagesPath: null, locationDir: b.location || fallbackDir };
+  }
+
+  function backupContentMatches(backup: ImportBackupContent, info: Record<string, unknown>, messages: unknown): boolean {
+    try {
+      if (canonicalJson(messages) !== canonicalJson(backup.messages)) return false;
+      const wantTitle = backup.info.title;
+      const gotTitle = info.title;
+      if (typeof wantTitle === "string" && wantTitle.length > 0 && gotTitle !== wantTitle) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function exportCurrentSessionState(
+    id: string,
+  ): Promise<
+    | { kind: "absent" }
+    | { kind: "present"; info: Record<string, unknown>; messages: unknown }
+    | { kind: "error"; error: string }
+  > {
+    let res: Response;
+    try {
+      res = await engineRequest(`/api/experimental/session/${encodeURIComponent(id)}/export`);
+    } catch (err) {
+      return { kind: "error", error: err instanceof Error ? err.message : String(err) };
+    }
+    if (res.status === 404) {
+      await res.text().catch(() => undefined);
+      return { kind: "absent" };
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      return { kind: "error", error: `export failed (HTTP ${res.status}${text ? `: ${text.slice(0, 120)}` : ""})` };
+    }
+    const tmpDir = mkdtempSync(join(tmpdir(), "webui-move-restore-"));
+    try {
+      const tmpMessages = join(tmpDir, "messages.json");
+      const split = await splitSessionExportResponse(res, tmpMessages);
+      const messages = JSON.parse(readFileSync(tmpMessages, "utf8"));
+      return { kind: "present", info: split.info, messages };
+    } catch (err) {
+      return { kind: "error", error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      try {
+        rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        /* best effort own temp dir */
+      }
+    }
+  }
+
+  async function readSessionActiveState(id: string): Promise<{ ok: true; active: boolean } | { ok: false; error: string }> {
+    try {
+      const res = await engineJson("/api/session/active");
+      if (!res.ok) return { ok: false, error: `active check failed (HTTP ${res.status})` };
+      const root = res.data && typeof res.data === "object" ? (res.data as Record<string, unknown>) : {};
+      const data = root.data && typeof root.data === "object" ? (root.data as Record<string, unknown>) : root;
+      return { ok: true, active: Object.prototype.hasOwnProperty.call(data, id) };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async function performEngineDelete(id: string): Promise<{ ok: true } | { ok: false; error: string }> {
+    try {
+      const res = await engineRequest(`/api/session/${encodeURIComponent(id)}`, { method: "DELETE" });
+      await res.text().catch(() => undefined);
+      if (!res.ok && res.status !== 404) return { ok: false, error: `delete failed (HTTP ${res.status})` };
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  type GuardedDeleteOutcome =
+    | { kind: "absent" }
+    | { kind: "deleted" }
+    | { kind: "kept-restored" }
+    | { kind: "kept-newer"; olderCopyId?: string }
+    | { kind: "error"; error: string };
+
+  interface GuardedDeleteOpts {
+    incoming: IncomingRecord;
+    id: string;
+    /** Pre-read backup content for this backup id (avoids a second read). */
+    backupContent?: ImportBackupContent | null;
+    /** Extra allowed keys for a just-created copy not yet in the journal provenance. */
+    extraAllowedKeys?: Set<string>;
+  }
+
+  async function findExistingOlderCopyForBackup(
+    incoming: IncomingRecord,
+    b: NonNullable<Journal["imported"]>["backups"][number],
+    backupContent: ImportBackupContent,
+  ): Promise<{ id: string; title?: string } | null> {
+    const candidates = new Set<string>();
+    if (b.olderCopyId) candidates.add(b.olderCopyId);
+    for (const oc of incoming.olderCopies ?? []) if (oc.originalID === b.id) candidates.add(oc.sessionID);
+    const expected = Array.isArray(backupContent.messages) ? backupContent.messages : [];
+    const expectedSig = textSignature(expected);
+    for (const id of candidates) {
+      const state = await exportCurrentSessionState(id);
+      if (state.kind !== "present" || !Array.isArray(state.messages)) continue;
+      if (state.messages.length !== expected.length) continue;
+      if (textSignature(state.messages) !== expectedSig) continue;
+      return { id, title: typeof state.info.title === "string" ? state.info.title : undefined };
+    }
+    return null;
+  }
+
+  async function createOlderCopyFromBackup(
+    incoming: IncomingRecord,
+    b: NonNullable<Journal["imported"]>["backups"][number],
+    backupContent: ImportBackupContent,
+  ): Promise<{ id: string; title: string }> {
+    const rawTitle =
+      typeof backupContent.info.title === "string" && backupContent.info.title.trim().length > 0
+        ? backupContent.info.title
+        : b.title ?? "";
+    const copyTitle = olderCopyTitle(rawTitle);
+    const messages = Array.isArray(backupContent.messages) ? backupContent.messages : [];
+    const remapped = messages.map((msg) => {
+      if (!msg || typeof msg !== "object" || Array.isArray(msg)) return msg;
+      const copy = { ...(msg as Record<string, unknown>) };
+      if (typeof copy.id === "string") copy.id = genMessageId();
+      return copy;
+    });
+    const newId = genSessionId();
+    const directory = backupContent.locationDir || incoming.targetSessionDir;
+    const info: Record<string, unknown> = {
+      ...backupContent.info,
+      id: newId,
+      title: copyTitle,
+      location: { directory },
+    };
+    const res = await engineJson(
+      "/api/experimental/session/import",
+      jsonRequestInit("POST", { info, messages: remapped, location: { directory } }),
+    );
+    if (!res.ok) throw new Error(`import failed (${errorTextOf(res)})`);
+    const state = await exportCurrentSessionState(newId);
+    if (
+      state.kind !== "present" ||
+      !Array.isArray(state.messages) ||
+      state.messages.length !== messages.length ||
+      textSignature(state.messages) !== textSignature(messages)
+    ) {
+      await guardedDeleteSession({
+        incoming,
+        id: newId,
+        extraAllowedKeys: evidenceKeys(remapped),
+      });
+      throw new Error(
+        state.kind === "present"
+          ? "older copy content differs from backup"
+          : state.kind === "absent"
+            ? "older copy missing after import"
+            : state.error,
+      );
+    }
+    return { id: newId, title: copyTitle };
+  }
+
+  /**
+   * The one guarded DELETE helper for undo, cleanup and boot.
+   * A present chat is deleted only when every message in it is proven by the
+   * backup or by message-id/hash provenance of what this move imported/copied,
+   * and the active state is read directly before the delete. A grown/running
+   * chat stays; any backup content it lacks is kept as an older copy.
+   */
+  async function guardedDeleteSession(opts: GuardedDeleteOpts): Promise<GuardedDeleteOutcome> {
+    const { incoming, id } = opts;
+    const imp = incoming.journal.imported;
+    const rec = findMoveRecord(incoming.moveID);
+    const addNote = (text: string): void => {
+      if (rec) appendRecordNote(rec, text);
+    };
+    const backupEntry = imp?.backups.find((b) => b.id === id);
+    let backupContent: ImportBackupContent | null = opts.backupContent ?? null;
+    if (backupEntry && !backupContent) {
+      try {
+        backupContent = readImportBackup(backupEntry, incoming.targetSessionDir);
+      } catch (err) {
+        const msg = `could not check backup for destination chat ${id}: ${err instanceof Error ? err.message : String(err)}`;
+        addNote(msg);
+        return { kind: "error", error: msg };
+      }
+    }
+    const backupKeys = backupContent ? evidenceKeys(backupContent.messages) : new Set<string>();
+    const importedKeys = readImportProvenanceKeys(incoming, id);
+    const allowedKeys = new Set<string>([...backupKeys, ...importedKeys, ...(opts.extraAllowedKeys ?? [])]);
+
+    const keepPresent = async (reason: "running" | "newer"): Promise<GuardedDeleteOutcome> => {
+      const why = reason === "running" ? "it is running" : "it has newer messages";
+      if (backupEntry && backupContent) {
+        const missingBackup = [...backupKeys].some((k) => !presentKeys.has(k));
+        if (missingBackup) {
+          let preserved = await findExistingOlderCopyForBackup(incoming, backupEntry, backupContent);
+          let created = false;
+          if (!preserved) {
+            try {
+              const made = await createOlderCopyFromBackup(incoming, backupEntry, backupContent);
+              preserved = { id: made.id, title: made.title };
+              created = true;
+            } catch (err) {
+              const msg = `kept destination chat ${id} because ${why}; could not keep its backup as an older copy: ${err instanceof Error ? err.message : String(err)}`;
+              addNote(msg);
+              return { kind: "error", error: msg };
+            }
+          }
+          backupEntry.olderCopyId = preserved.id;
+          backupEntry.restored = true;
+          if (created) {
+            const olderInfo: OlderCopyInfo = {
+              sessionID: preserved.id,
+              originalID: backupEntry.id,
+              title: preserved.title ?? olderCopyTitle(backupContent.info.title ?? backupEntry.title ?? ""),
+              location: backupContent.locationDir ?? null,
+              ...(typeof backupEntry.parentID === "string" ? { parentID: backupEntry.parentID } : {}),
+            };
+            incoming.olderCopies = [...(incoming.olderCopies ?? []), olderInfo];
+            if (rec) rec.olderCopies = [...(rec.olderCopies ?? []), olderInfo];
+          }
+          addNote(
+            `kept destination chat ${id} because ${why}; backup content kept as older copy ${preserved.id}${preserved.title ? ` "${preserved.title}"` : ""}`,
+          );
+          return { kind: "kept-newer", olderCopyId: preserved.id };
+        }
+        backupEntry.restored = true;
+        addNote(`kept destination chat ${id} because ${why}; it already holds every backup message`);
+        return { kind: "kept-newer" };
+      }
+      addNote(`kept destination chat ${id} because ${why}`);
+      return { kind: "kept-newer" };
+    };
+
+    // Read the real state right before deciding/deleting.
+    const before = await exportCurrentSessionState(id);
+    if (before.kind === "error") {
+      const msg = `could not read destination chat ${id}: ${before.error}; nothing deleted`;
+      addNote(msg);
+      return { kind: "error", error: msg };
+    }
+    if (before.kind === "absent") return { kind: "absent" };
+    const presentKeys = evidenceKeys(before.messages);
+
+    // Present holds the whole backup (and possibly more): this IS the restored chat.
+    if (backupEntry && backupContent && [...backupKeys].every((k) => presentKeys.has(k))) {
+      backupEntry.restored = true;
+      if ([...presentKeys].some((k) => !backupKeys.has(k))) {
+        addNote(`kept destination chat ${id} with newer messages; it already includes the backup`);
+      }
+      return { kind: "kept-restored" };
+    }
+
+    const allProven = [...presentKeys].every((k) => allowedKeys.has(k));
+    if (allProven) {
+      // Read active state directly before the delete; failure means no proof it is idle.
+      const active = await readSessionActiveState(id);
+      if (!active.ok) {
+        const msg = `could not check whether destination chat ${id} is running: ${active.error}; nothing deleted`;
+        addNote(msg);
+        return { kind: "error", error: msg };
+      }
+      if (!active.active) {
+        const del = await performEngineDelete(id);
+        if (!del.ok) {
+          const msg = `could not delete destination chat ${id}: ${del.error}`;
+          addNote(msg);
+          return { kind: "error", error: msg };
+        }
+        return { kind: "deleted" };
+      }
+      return await keepPresent("running");
+    }
+    return await keepPresent("newer");
+  }
+
+  async function restoreOneImportBackup(
+    incoming: IncomingRecord,
+    b: NonNullable<Journal["imported"]>["backups"][number],
+  ): Promise<RestoreFailure | null> {
+    let backup: ImportBackupContent;
+    try {
+      backup = readImportBackup(b, incoming.targetSessionDir);
+    } catch (err) {
+      const reason = backupFailureReason(err);
+      return {
+        error: `backup cannot be read: ${err instanceof Error ? err.message : String(err)}`,
+        reason,
+        backupPath: b.path,
+      };
+    }
+    try {
+      for (let round = 0; round < 2; round++) {
+        const guard = await guardedDeleteSession({
+          incoming,
+          id: b.id,
+          backupContent: backup,
+        });
+        if (guard.kind === "error") {
+          return { error: guard.error, reason: engineFailureReason(guard.error), backupPath: b.path };
+        }
+        if (guard.kind === "kept-restored" || guard.kind === "kept-newer") {
+          b.restored = true;
+          return null;
+        }
+        // Absent or safely deleted: import the backup now.
+        let res: { status: number; ok: boolean; data: unknown; text: string };
+        if (!backup.legacy && backup.messagesPath) {
+          res = await importSessionFromMessagesFile(backup.info, backup.messagesPath, backup.locationDir);
+        } else {
+          res = await engineJson(
+            "/api/experimental/session/import",
+            jsonRequestInit("POST", {
+              info: { ...backup.info, location: { directory: backup.locationDir } },
+              messages: backup.messages,
+              location: { directory: backup.locationDir },
+            }),
+          );
+        }
+        if (!res.ok) {
+          const msg = `restore import failed: ${errorTextOf(res)}`;
+          return {
+            error: msg,
+            reason: res.status === 507 || isNoSpaceText(msg) ? "no-space" : "refused",
+            backupPath: b.path,
+          };
+        }
+        // Check once more after it; a late copy must not win and nothing doubled.
+        const after = await exportCurrentSessionState(b.id);
+        if (after.kind === "error") {
+          const msg = `could not verify restored chat: ${after.error}`;
+          return { error: msg, reason: engineFailureReason(msg), backupPath: b.path };
+        }
+        if (after.kind === "absent") {
+          return { error: `chat ${b.id} is missing after restore`, reason: "refused", backupPath: b.path };
+        }
+        if (backupContentMatches(backup, after.info, after.messages)) {
+          b.restored = true;
+          return null;
+        }
+      }
+      return {
+        error: `chat ${b.id} content did not match its backup after restore`,
+        reason: "refused",
+        backupPath: b.path,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { error: msg, reason: engineFailureReason(msg), backupPath: b.path };
+    }
   }
 
   async function rollbackImported(incoming: IncomingRecord): Promise<string | null> {
+    const key = incoming.moveID;
+    const prev = importRestoreChains.get(key) ?? Promise.resolve(null);
+    const run = prev.catch(() => null).then(() => rollbackImportedLocked(incoming));
+    importRestoreChains.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (importRestoreChains.get(key) === run) importRestoreChains.delete(key);
+    }
+  }
+
+  async function rollbackImportedLocked(incoming: IncomingRecord): Promise<string | null> {
     const imp = incoming.journal.imported;
     if (!imp) return null;
-    const errors: string[] = [];
-    const deleteIds = new Set<string>([
-      ...imp.createdIds,
-      ...imp.replacedIds,
-      ...imp.backups.map((b) => b.id),
-      ...(imp.olderCopyIds ?? []),
-    ]);
-    const ordered = [...imp.order].reverse();
-    for (const id of deleteIds) if (!ordered.includes(id)) ordered.unshift(id);
-    for (const id of ordered) {
-      try {
-        const res = await engineRequest(`/api/session/${encodeURIComponent(id)}`, { method: "DELETE" });
-        await res.text().catch(() => undefined);
-      } catch {
-        /* best effort */
-      }
+    if (isSupersededRecord(incoming)) {
+      await withUndoEngineContext(async () => {
+        await cleanupForkAttempt(incoming, false);
+      });
+      const ids = [...new Set([...imp.createdIds, ...imp.replacedIds, ...imp.backups.map((b) => b.id), ...(imp.olderCopyIds ?? [])])];
+      appendRecordNote(
+        findMoveRecord(incoming.moveID),
+        `left destination chat${ids.length === 1 ? "" : "s"} ${ids.join(", ") || "(unnamed)"} untouched (superseded by newer move ${incoming.supersededBy})`,
+      );
+      saveMoves();
+      return null;
     }
-    for (const b of imp.backups) {
-      try {
-        const raw = readFileSync(b.path, "utf8");
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
-        const locationDir =
-          b.location ||
-          (typeof parsed.location === "string" ? parsed.location : null) ||
-          incoming.targetSessionDir;
-        if (parsed.version === 2 && typeof parsed.info === "object" && parsed.info && typeof parsed.messagesFile === "string") {
-          const msgPath = join(dirname(b.path), parsed.messagesFile);
-          const res = await importSessionFromMessagesFile(parsed.info as Record<string, unknown>, msgPath, locationDir);
-          if (!res.ok) errors.push(`restore ${b.id}: ${errorTextOf(res)}`);
-          continue;
+    return await withUndoEngineContext(async () => {
+      imp.restorePending = true;
+      saveMoves();
+      await cleanupForkAttempt(incoming, true);
+      const errors: string[] = [];
+      const failures: RestoreFailure[] = [];
+      const backupIds = new Set(imp.backups.map((b) => b.id));
+      const extraIds = new Set<string>([
+        ...imp.order,
+        ...imp.createdIds,
+        ...(imp.olderCopyIds ?? []),
+        ...imp.replacedIds,
+      ]);
+      for (const id of [...extraIds].reverse()) {
+        if (backupIds.has(id)) continue;
+        const guard = await guardedDeleteSession({ incoming, id });
+        if (guard.kind === "error") errors.push(`chat ${id}: ${guard.error}`);
+      }
+      for (const b of imp.backups) {
+        const fail = await restoreOneImportBackup(incoming, b);
+        if (fail) {
+          b.restored = false;
+          failures.push(fail);
+          errors.push(`chat ${b.id} (backup at ${b.path}): ${fail.error}`);
         }
-        const data = parsed.data && typeof parsed.data === "object" ? (parsed.data as Record<string, unknown>) : {};
-        const info = data.info && typeof data.info === "object" ? (data.info as Record<string, unknown>) : {};
-        const messages = Array.isArray(data.messages) ? data.messages : [];
-        const res = await engineJson(
-          "/api/experimental/session/import",
-          jsonRequestInit("POST", {
-            info: { ...info, location: { directory: locationDir } },
-            messages,
-            location: { directory: locationDir },
-          }),
-        );
-        if (!res.ok) errors.push(`restore ${b.id}: ${errorTextOf(res)}`);
-      } catch (err) {
-        errors.push(`restore ${b.id}: ${err instanceof Error ? err.message : String(err)}`);
       }
-    }
-    incoming.journal.imported = undefined;
-    incoming.olderCopies = undefined;
-    const rec = findMoveRecord(incoming.moveID);
-    if (rec && rec.olderCopies) {
-      delete rec.olderCopies;
+      if (errors.length === 0) {
+        incoming.journal.imported = undefined;
+        const rec = findMoveRecord(incoming.moveID);
+        if (rec && incoming.olderCopies && incoming.olderCopies.length > 0) {
+          rec.olderCopies = incoming.olderCopies;
+        }
+        if (rec && rec.restoreBlock) delete rec.restoreBlock;
+        saveMoves();
+        if (rec) emitMove(rec);
+        removeImportBackupDir(incoming.moveID);
+        return null;
+      }
+      imp.restorePending = true;
+      imp.restoreErrors = errors;
+      const rec = findMoveRecord(incoming.moveID);
+      if (rec) appendRecordNote(rec, importRestorePendingNote(imp));
+      const block = restoreBlockFromFailures(failures);
+      if (rec && failures.length > 0) rec.restoreBlock = block;
       saveMoves();
-    } else {
-      saveMoves();
-    }
-    return errors.length > 0 ? errors.join("; ") : null;
+      if (rec) emitMove(rec);
+      return errors.join("; ");
+    });
   }
 
   async function handleDestImport(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
@@ -5135,8 +8254,39 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
+    if (isSupersededRecord(incoming)) {
+      return Response.json(
+        { error: `this move was superseded by newer move ${incoming.supersededBy}; it can no longer import sessions` },
+        { status: 409 },
+      );
+    }
+    const timeoutMs = moveImportTimeoutMs();
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
+    const controller = new AbortController();
+    const ctx: ImportCallContext = { kind: "import", controller, timeoutMs, deadline, timedOut: false };
+    const timer = setTimeout(() => {
+      ctx.timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    timer.unref?.();
+    liveImports.set(moveID, { startedAt, deadline });
+    try {
+      return await importCallContext.run(ctx, () => handleDestImportRun(body));
+    } finally {
+      clearTimeout(timer);
+      liveImports.delete(moveID);
+    }
+  }
+
+  async function handleDestImportRun(body: Record<string, unknown>): Promise<Response> {
+    const moveID = typeof body.moveID === "string" ? body.moveID : "";
+    const incoming = incomingMap[moveID];
+    if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
     const rec = findMoveRecord(moveID);
     if (rec) updateMove(rec, { step: "session", progress: 60, phase: "importing session" });
+    incoming.journal.importing = true;
+    saveMoves();
     const stageDir = incoming.journal.stageDir;
     if (!stageDir) return Response.json({ error: "session export was not uploaded" }, { status: 400 });
     const sessionsPath = join(stageDir, "sessions.json");
@@ -5186,6 +8336,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       return Response.json({ error: "session export does not match the move" }, { status: 400 });
     }
 
+    const runImport = async (): Promise<Response> => {
     // Existence/replacement rule for every exported session, before deleting anything.
     const existing: Array<{
       id: string;
@@ -5199,22 +8350,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }> = [];
     for (const s of sessions) {
       const id = s.info.id as string;
+      const running = await checkDestinationSessionConflict(id);
+      if (running) return Response.json({ error: running.error }, { status: running.status });
       const st = await engineJson(`/api/session/${encodeURIComponent(id)}`);
       if (st.status === 404) continue;
       if (!st.ok) return Response.json({ error: `destination engine session check failed: ${errorTextOf(st)}` }, { status: 502 });
-      const mark = marksFile.marks[id];
-      const movedWithRoot =
-        id !== incoming.sessionID && marksFile.marks[incoming.sessionID]?.movedTo === incoming.fromId;
-      if (mark?.movedTo !== incoming.fromId && !movedWithRoot) {
-        return Response.json(
-          {
-            error:
-              `destination already has session ${id} and it is not marked as moved away to this machine ` +
-              `(${incoming.fromId}); refusing to overwrite it`,
-          },
-          { status: 409 },
-        );
-      }
       const root = st.data && typeof st.data === "object" ? (st.data as Record<string, unknown>) : {};
       const info = root.data && typeof root.data === "object" ? (root.data as Record<string, unknown>) : {};
       const loc = info.location && typeof info.location === "object" ? (info.location as Record<string, unknown>) : {};
@@ -5234,12 +8374,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
       parentID?: string | null;
       messagesFile?: string;
       stats?: ExportMessageStats;
+      restored?: boolean;
     }> = [];
+    const importBackupRoot = importBackupDir(moveID);
+    try {
+      mkdirSync(importBackupRoot, { recursive: true, mode: 0o700 });
+      chmodSync(importBackupRoot, 0o700);
+    } catch (err) {
+      return Response.json(
+        { error: `could not create backup folder for destination chats: ${err instanceof Error ? err.message : String(err)}` },
+        { status: 500 },
+      );
+    }
     for (const ex of existing) {
       let exp: Response;
       try {
         exp = await engineRequest(`/api/experimental/session/${encodeURIComponent(ex.id)}/export`);
       } catch (err) {
+        removeImportBackupDir(moveID);
         return Response.json(
           { error: `could not back up destination session ${ex.id}: ${err instanceof Error ? err.message : String(err)}` },
           { status: 500 },
@@ -5247,6 +8399,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       if (!exp.ok) {
         const text = await exp.text().catch(() => "");
+        removeImportBackupDir(moveID);
         return Response.json(
           { error: `could not back up destination session ${ex.id}: ${text.slice(0, 200) || `HTTP ${exp.status}`}` },
           { status: 500 },
@@ -5257,23 +8410,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
       let backupInfo: Record<string, unknown>;
       let backupStats: ExportMessageStats;
       try {
-        const split = await splitSessionExportResponse(exp, join(stageDir, msgFile));
+        const split = await splitSessionExportResponse(exp, join(importBackupRoot, msgFile));
         backupInfo = split.info;
         backupStats = split.stats;
       } catch (err) {
+        removeImportBackupDir(moveID);
         return Response.json(
           { error: `could not back up destination session ${ex.id}: ${err instanceof Error ? err.message : String(err)}` },
           { status: 500 },
         );
       }
-      const backupPath = join(stageDir, `backup-${safeId}.json`);
+      const backupPath = join(importBackupRoot, `backup-${safeId}.json`);
       writeFileSync(
         backupPath,
         JSON.stringify({ version: 2, info: backupInfo, messagesFile: msgFile, location: ex.location }),
         { mode: 0o600 },
       );
       ex.backupPath = backupPath;
-      ex.backupMessagesPath = join(stageDir, msgFile);
+      ex.backupMessagesPath = join(importBackupRoot, msgFile);
       ex.messagesFile = msgFile;
       ex.stats = backupStats;
       if (!ex.title && typeof backupInfo.title === "string") ex.title = backupInfo.title;
@@ -5289,23 +8443,60 @@ export function createMoves(deps: MoveDeps): MovesManager {
       });
     }
 
+    const provenance: ImportProvenanceFile = { version: 1, sessions: {} };
+    for (const s of sessions) {
+      const id = String(s.info.id);
+      let msgs: unknown = s.messages ?? [];
+      if (s.messagesFile) {
+        try {
+          msgs = JSON.parse(readFileSync(join(stageDir, s.messagesFile), "utf8"));
+        } catch (err) {
+          removeImportBackupDir(moveID);
+          return Response.json(
+            { error: `could not read session export for ${id}: ${err instanceof Error ? err.message : String(err)}` },
+            { status: 500 },
+          );
+        }
+      }
+      provenance.sessions[id] = evidenceEntries(msgs);
+    }
+    const provenancePath = join(importBackupRoot, "provenance.json");
+    try {
+      writeImportProvenanceFile(provenancePath, provenance);
+    } catch (err) {
+      removeImportBackupDir(moveID);
+      return Response.json(
+        { error: `could not write import provenance: ${err instanceof Error ? err.message : String(err)}` },
+        { status: 500 },
+      );
+    }
+
     incoming.journal.imported = {
       order: sessions.map((s) => s.info.id as string),
       createdIds: [],
       replacedIds: existing.map((e) => e.id),
       backups,
       olderCopyIds: [],
+      provenancePath,
       markPrev: marksFile.marks[incoming.sessionID] ?? null,
       markSet: false,
       noteAdded: false,
     };
     saveMoves();
 
-    // If any destination copy changed (or has no departure record), keep the
-    // old copy as its own chat before replacing the original id.
+    // A copy here is replaced without keeping it only when nothing in it can be
+    // lost: it is still as it left for the source (bring back), or it was never
+    // handed over (an unfinished import) and the arriving chat holds all of it.
+    // Otherwise it is kept as its own chat first.
     const rootMark = marksFile.marks[incoming.sessionID];
     const needsOlderCopy = existing.some((ex) => {
-      const snap = marksFile.marks[ex.id]?.sessions?.[ex.id] ?? rootMark?.sessions?.[ex.id];
+      const mark = marksFile.marks[ex.id] ?? rootMark;
+      if (!mark) {
+        const s = sessions.find((x) => x.info.id === ex.id);
+        return !s || !ex.backupMessagesPath || !arrivingHoldsAll(ex.title, ex.backupMessagesPath, s, stageDir);
+      }
+      const snap =
+        mark.movedTo === incoming.fromId ? (mark.sessions?.[ex.id] ?? rootMark?.sessions?.[ex.id]) : undefined;
       if (!snap || !ex.stats) return true;
       return (
         snap.count !== ex.stats.count ||
@@ -5313,6 +8504,20 @@ export function createMoves(deps: MoveDeps): MovesManager {
         snap.updated !== ex.stats.updated
       );
     });
+    const olderCopyEvidence = new Map<string, SessionEvidenceEntry[]>();
+    const cleanupOlderCopies = async (ids: string[]): Promise<string[]> =>
+      withUndoEngineContext(async () => {
+        const failed: string[] = [];
+        for (const id of [...ids].reverse()) {
+          const res = await guardedDeleteSession({
+            incoming,
+            id,
+            extraAllowedKeys: evidenceKeysFromEntries(olderCopyEvidence.get(id) ?? []),
+          });
+          if (res.kind === "error") failed.push(`chat ${id}: ${res.error}`);
+        }
+        return failed;
+      });
     const olderCopies: OlderCopyInfo[] = [];
     if (needsOlderCopy && existing.length > 0) {
       const copyIdByOldId = new Map<string, string>();
@@ -5331,9 +8536,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
           const oldTitle = ex.title || (typeof backupInfo.title === "string" ? backupInfo.title : "");
           const copyTitle = olderCopyTitle(oldTitle);
           const expectedParentID = ex.parentID ? (copyIdByOldId.get(ex.parentID) ?? ex.parentID) : undefined;
-          let newId: string;
+          let createdCopy: { id: string; entries: SessionEvidenceEntry[] };
           try {
-            newId = await createOlderCopy({
+            createdCopy = await createOlderCopy({
+              incoming,
               oldId: ex.id,
               oldLocation: ex.location,
               title: oldTitle,
@@ -5350,6 +8556,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
               `could not keep the older copy of "${oldTitle || "Untitled"}": ${err instanceof Error ? err.message : String(err)}`,
             );
           }
+          const newId = createdCopy.id;
+          olderCopyEvidence.set(newId, createdCopy.entries);
+          provenance.sessions[newId] = createdCopy.entries;
+          writeImportProvenanceFile(provenancePath, provenance);
           copyIdByOldId.set(ex.id, newId);
           incoming.journal.imported!.olderCopyIds!.push(newId);
           saveMoves();
@@ -5362,21 +8572,100 @@ export function createMoves(deps: MoveDeps): MovesManager {
           });
         }
       } catch (err) {
-        for (const id of [...(incoming.journal.imported?.olderCopyIds ?? [])].reverse()) {
-          await deleteSessionBestEffort(id);
+        const failed = await cleanupOlderCopies(incoming.journal.imported?.olderCopyIds ?? []);
+        if (failed.length > 0 && incoming.journal.imported) {
+          incoming.journal.imported.restorePending = true;
+          incoming.journal.imported.restoreErrors = failed;
+          saveMoves();
+          const msg = err instanceof Error ? err.message : String(err);
+          return Response.json(
+            { error: `${msg}. Older copy cleanup could not finish: ${failed.join("; ")}` },
+            { status: 500 },
+          );
         }
+        const leftoverForks = [...(incoming.journal.imported?.forkLeftovers ?? [])];
         incoming.journal.imported = undefined;
         incoming.olderCopies = undefined;
+        removeImportBackupDir(moveID);
         saveMoves();
         const msg = err instanceof Error ? err.message : String(err);
-        return Response.json(
-          { error: `${msg}. The move stopped and nothing was changed.` },
-          { status: 409 },
-        );
+        const forkNote =
+          leftoverForks.length > 0
+            ? ` The move stopped. Fork chat${leftoverForks.length === 1 ? "" : "s"} ${leftoverForks.join(", ")} remain${leftoverForks.length === 1 ? "s" : ""} untouched.`
+            : " The move stopped and nothing was changed.";
+        return Response.json({ error: `${msg}.${forkNote}` }, { status: 409 });
       }
       incoming.olderCopies = olderCopies;
       if (rec && olderCopies.length > 0) updateMove(rec, { olderCopies }, false);
       saveMoves();
+    }
+
+    // Directly before deleting anything, check again: each copy must not be
+    // running and must still be exactly what was backed up. Otherwise delete
+    // nothing, undo any older copies just created, and stop with a clear message.
+    const abortBeforeDelete = async (why: string): Promise<Response> => {
+      const failed = await cleanupOlderCopies(incoming.journal.imported?.olderCopyIds ?? []);
+      if (failed.length > 0 && incoming.journal.imported) {
+        incoming.journal.imported.restorePending = true;
+        incoming.journal.imported.restoreErrors = failed;
+        const rec = findMoveRecord(moveID);
+        if (rec) appendRecordNote(rec, `older copy cleanup incomplete: ${failed.join("; ")}`);
+        saveMoves();
+        return Response.json({ error: `${why} (${failed.join("; ")})` }, { status: 500 });
+      }
+      incoming.journal.imported = undefined;
+      incoming.olderCopies = undefined;
+      removeImportBackupDir(moveID);
+      saveMoves();
+      return Response.json({ error: why }, { status: 409 });
+    };
+    if (existing.length > 0) {
+      for (const ex of existing) {
+        if (await isSessionActive(ex.id)) {
+          return await abortBeforeDelete(
+            `the copy of this chat on the destination (${ex.id}) started running while the move was importing it; nothing was deleted and the move stopped. Try again when it is idle.`,
+          );
+        }
+        if (!ex.backupMessagesPath) {
+          return await abortBeforeDelete(
+            `the copy of this chat on the destination (${ex.id}) has no backup to compare with; nothing was deleted and the move stopped.`,
+          );
+        }
+        let exp: Response;
+        try {
+          exp = await engineRequest(`/api/experimental/session/${encodeURIComponent(ex.id)}/export`);
+        } catch (err) {
+          return await abortBeforeDelete(
+            `the copy of this chat on the destination (${ex.id}) could not be checked before replacing it (${err instanceof Error ? err.message : String(err)}); nothing was deleted and the move stopped.`,
+          );
+        }
+        if (!exp.ok) {
+          const text = await exp.text().catch(() => "");
+          return await abortBeforeDelete(
+            exp.status === 404
+              ? `the copy of this chat on the destination (${ex.id}) disappeared while the move was importing it; nothing was deleted and the move stopped. Try again.`
+              : `the copy of this chat on the destination (${ex.id}) could not be checked before replacing it (${text.slice(0, 120) || `HTTP ${exp.status}`}); nothing was deleted and the move stopped.`,
+          );
+        }
+        const safeId = ex.id.replace(/[^A-Za-z0-9_-]/g, "_");
+        const checkPath = join(stageDir, `recheck-${safeId}.messages.json`);
+        let same = false;
+        let liveTitle = "";
+        try {
+          const split = await splitSessionExportResponse(exp, checkPath);
+          liveTitle = typeof split.info.title === "string" ? split.info.title : "";
+          same = canonicalJson(JSON.parse(readFileSync(checkPath, "utf8"))) === canonicalJson(JSON.parse(readFileSync(ex.backupMessagesPath, "utf8")));
+        } catch {
+          same = false;
+        } finally {
+          try { rmSync(checkPath, { force: true }); } catch { /* best effort */ }
+        }
+        if (!same || (ex.title && liveTitle && liveTitle !== ex.title)) {
+          return await abortBeforeDelete(
+            `the copy of this chat on the destination (${ex.id}) received a message or was changed while the move was importing it; nothing was deleted, the changed copy was kept, and the move stopped. Try again.`,
+          );
+        }
+      }
     }
 
     try {
@@ -5414,6 +8703,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     if (rec) updateMove(rec, { step: "session", progress: 70, phase: "session imported" });
     return Response.json({ ok: true });
+    };
+    const gateIds = sessions.map((s) => String(s.info.id));
+    for (const id of gateIds) importGates.set(id, { moveID, fromName: incoming.fromName });
+    try {
+      return await runImport();
+    } finally {
+      releaseImportGates(moveID, gateIds);
+    }
   }
 
   async function handleDestMark(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
@@ -5421,6 +8718,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
+    if (isSupersededRecord(incoming)) {
+      return Response.json(
+        { error: `this move was superseded by newer move ${incoming.supersededBy}; it can no longer mark the chat` },
+        { status: 409 },
+      );
+    }
     const sessionID = typeof body.sessionID === "string" ? body.sessionID : incoming.sessionID;
     const at = typeof body.at === "number" ? body.at : Date.now();
     const by = body.by === "agent" ? "agent" : "user";
@@ -5497,6 +8800,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
+    if (isSupersededRecord(incoming)) {
+      return Response.json(
+        { error: `this move was superseded by newer move ${incoming.supersededBy}; it can no longer continue the chat` },
+        { status: 409 },
+      );
+    }
     const sessionID = typeof body.sessionID === "string" ? body.sessionID : incoming.sessionID;
     const instruction = typeof body.instruction === "string" && body.instruction.trim() !== "" ? body.instruction : AGENT_DEFAULT_PROMPT;
     try {
@@ -5512,8 +8821,25 @@ export function createMoves(deps: MoveDeps): MovesManager {
   async function handleDestFinish(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
     const body = preBody ?? (await readJsonBody(req));
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
+    releaseImportGates(moveID);
     const incoming = incomingMap[moveID];
+    const rec = findMoveRecord(moveID);
+    if (incoming && isSupersededRecord(incoming)) {
+      finishSupersededCleanup(incoming, false, "finish ignored");
+      return Response.json({ ok: true, superseded: true });
+    }
     if (incoming) {
+      if (needsImportRestore(incoming.journal.imported)) {
+        const block = currentRestoreBlock(incoming, rec);
+        if (rec) setRecordRestoreBlock(rec, block);
+        return Response.json(
+          {
+            error: `cannot finish the move while a destination chat is still missing: ${importRestorePendingNote(incoming.journal.imported!)}`,
+            restoreBlock: block,
+          },
+          { status: 409 },
+        );
+      }
       if (incoming.journal.stageDir) {
         rmSync(incoming.journal.stageDir, { recursive: true, force: true });
       }
@@ -5521,11 +8847,22 @@ export function createMoves(deps: MoveDeps): MovesManager {
         delete departures[incoming.sessionID];
         saveMoves();
       }
+      if (incoming.journal.indexLock) {
+        releaseIndexLock(incoming.journal.indexLock);
+        incoming.journal.indexLock = undefined;
+      }
+      const pendingImport = needsImportRestore(incoming.journal.imported);
       delete incomingMap[moveID];
+      if (!pendingImport) removeImportBackupDir(moveID);
       saveMoves();
     }
-    const rec = findMoveRecord(moveID);
-    if (rec) updateMove(rec, { step: "done", progress: 100, phase: "done" });
+    if (rec) {
+      updateMove(rec, { step: "done", progress: 100, error: undefined, reason: undefined, phase: "done" });
+      delete rec.error;
+      delete rec.reason;
+      delete rec.restoreBlock;
+      saveMoves();
+    }
     return Response.json({ ok: true });
   }
 
@@ -5585,7 +8922,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  async function removeRecordedCreated(manifestPath: string): Promise<void> {
+  async function removeRecordedCreated(manifestPath: string, incoming?: IncomingRecord): Promise<void> {
+    if (incoming && isSupersededRecord(incoming)) return;
     let root = "";
     let sawMeta = false;
     let sawEnd = false;
@@ -5674,161 +9012,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     }
   }
-  function parseTreeEntries(output: string): Map<string, { mode: string; oid: string }> {
-    const map = new Map<string, { mode: string; oid: string }>();
-    for (const rec of output.split("\0")) {
-      if (!rec) continue;
-      const tab = rec.indexOf("\t");
-      if (tab < 0) continue;
-      const meta = rec.slice(0, tab).split(" ");
-      if (meta.length < 3) continue;
-      map.set(rec.slice(tab + 1), { mode: meta[0]!, oid: meta[2]! });
-    }
-    return map;
-  }
-
-  /** Undo a fast-forward apply without overwriting files the user changed after it. */
-  async function rollbackFf(
-    ff: NonNullable<Journal["ff"]>,
-    moveID: string,
-    j: Journal,
-  ): Promise<void> {
-    const repoRoot = ff.repoRoot;
-    const hooks = journalTempHooks(j);
-    const writeRollbackFile = async (oid: string, abs: string, mode: number): Promise<void> => {
-      for (let attempt = 0; ; attempt++) {
-        const temp = moveTempPathFor(abs, moveID);
-        hooks.beforeTemp(temp);
-        let created = false;
-        let dev = 0;
-        let ino = 0;
-        try {
-          await gitStreamBlobToFile(repoRoot, oid, temp, mode, {
-            onCreated: (d, i) => {
-              created = true;
-              dev = d;
-              ino = i;
-              hooks.createdTemp?.(temp, d, i);
-            },
-          });
-          renameSync(temp, abs);
-          created = false;
-          hooks.afterTemp?.(temp);
-          return;
-        } catch (err) {
-          if (created) removeOwnedTempSync(temp, dev, ino);
-          hooks.discardTemp?.(temp);
-          if (!created && isTempExistsError(err) && attempt + 1 < MAX_TEMP_FILE_ATTEMPTS) continue;
-          throw err;
-        }
-      }
-    };
-    const writeRollbackSymlink = (abs: string, link: string): void => {
-      symlinkAtomicSync(abs, link, moveID, hooks);
-    };
-
-    const diffRes = await gitRun(
-      ["diff-tree", "-r", "--no-commit-id", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", ff.originalHead, ff.workCommit],
-      { cwd: repoRoot, allowFail: true },
-    );
-    const changed = diffRes.code === 0 ? new TextDecoder().decode(diffRes.stdout).split("\0").filter(Boolean) : [];
-    const changedSet = new Set(changed);
-    const origRes = await gitRun(["ls-tree", "-r", "-z", ff.originalHead], { cwd: repoRoot, allowFail: true });
-    const workRes = await gitRun(["ls-tree", "-r", "-z", ff.workCommit], { cwd: repoRoot, allowFail: true });
-    const origTree = origRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(origRes.stdout)) : new Map();
-    const workTree = workRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(workRes.stdout)) : new Map();
-    const relSet = new Set<string>(changed);
-    for (const rel of Object.keys(ff.originalModes ?? {})) relSet.add(rel);
-    for (const rel of Object.keys(ff.appliedModes ?? {})) relSet.add(rel);
-
-    for (const rel of [...relSet].sort()) {
-      const norm = safeRelativePath(rel);
-      if (!norm || norm !== rel) continue;
-      const abs = resolve(repoRoot, norm);
-      if (!isInside(repoRoot, abs) || abs === repoRoot) continue;
-      const expected = workTree.get(norm);
-      const original = origTree.get(norm);
-      let exists = false;
-      let st = null as ReturnType<typeof lstatSync> | null;
-      try {
-        st = lstatSync(abs);
-        exists = true;
-      } catch {
-        exists = false;
-      }
-      const appliedMode =
-        typeof ff.appliedModes?.[norm] === "number" ? ff.appliedModes[norm]! : undefined;
-      const origMode =
-        typeof ff.originalModes?.[norm] === "number"
-          ? ff.originalModes[norm]!
-          : original
-            ? original.mode === "100755"
-              ? 0o755
-              : 0o644
-            : undefined;
-      if (expected) {
-        if (expected.mode === "160000") continue;
-        let contentMatches = false;
-        if (expected.mode === "120000") {
-          if (exists && st!.isSymbolicLink()) {
-            const expectedLink = new TextDecoder().decode(await gitReadBlob(repoRoot, expected.oid));
-            contentMatches = readlinkSync(abs) === expectedLink;
-          }
-        } else if (exists && st!.isFile()) {
-          contentMatches = (await hashFile(abs)) === (await gitBlobSha256(repoRoot, expected.oid));
-        }
-        // Only revert a path whose current content still equals what the move wrote.
-        if (!contentMatches) continue;
-        const sameOriginal =
-          !!original &&
-          original.mode !== "160000" &&
-          original.mode === expected.mode &&
-          original.oid === expected.oid;
-        if (!changedSet.has(norm) && sameOriginal) {
-          // Mode-only path: restore the original mode only if the current mode
-          // is exactly the mode this move applied.
-          if (appliedMode !== undefined && origMode !== undefined && st && st.isFile()) {
-            const curMode = Number(st.mode) & 0o7777;
-            if (curMode === appliedMode && curMode !== origMode) chmodSync(abs, origMode);
-          }
-          continue;
-        }
-        if (appliedMode !== undefined && exists && st && st.isFile() && (Number(st.mode) & 0o7777) !== appliedMode) {
-          // User changed the mode after the move; leave the path untouched.
-          continue;
-        }
-        if (original) {
-          if (exists && st && st.isDirectory() && !st.isSymbolicLink()) continue;
-          ensureCheckoutParents(repoRoot, norm);
-          if (original.mode === "120000") {
-            const link = new TextDecoder().decode(await gitReadBlob(repoRoot, original.oid));
-            writeRollbackSymlink(abs, link);
-          } else if (original.mode !== "160000") {
-            await writeRollbackFile(original.oid, abs, origMode ?? (original.mode === "100755" ? 0o755 : 0o644));
-          }
-        } else if (exists && st) {
-          if (st.isDirectory() && !st.isSymbolicLink()) continue;
-          unlinkSync(abs);
-        }
-      } else if (!exists && original) {
-        // The move deleted this path; restore it only while it is still gone.
-        ensureCheckoutParents(repoRoot, norm);
-        if (original.mode === "120000") {
-          const link = new TextDecoder().decode(await gitReadBlob(repoRoot, original.oid));
-          writeRollbackSymlink(abs, link);
-        } else if (original.mode !== "160000") {
-          await writeRollbackFile(original.oid, abs, origMode ?? (original.mode === "100755" ? 0o755 : 0o644));
-        }
-      }
-    }
-    if (ff.originalBranch) {
-      await gitRun(["update-ref", `refs/heads/${ff.originalBranch}`, ff.originalHead], { cwd: repoRoot, allowFail: true });
-      await gitRun(["symbolic-ref", "HEAD", `refs/heads/${ff.originalBranch}`], { cwd: repoRoot, allowFail: true });
-    } else {
-      await gitRun(["update-ref", "--no-deref", "HEAD", ff.originalHead], { cwd: repoRoot, allowFail: true });
-    }
-    await gitRun(["read-tree", ff.originalHead], { cwd: repoRoot, allowFail: true });
-  }
   /** True when a new checkout contains files this move did not create. */
   async function hasUnexpectedCheckoutFiles(
     root: string,
@@ -5911,12 +9094,16 @@ export function createMoves(deps: MoveDeps): MovesManager {
     error: string | undefined,
     updateRecord = true,
     lockHeld = false,
+    reason?: MoveRecord["reason"],
   ): Promise<void> {
+    if (isSupersededRecord(incoming)) {
+      finishSupersededCleanup(incoming, false, error ? `cleanup: ${error}` : undefined, updateRecord);
+      return;
+    }
     if (incoming.plan.fileKind === "git" && !lockHeld) {
       const j0 = incoming.journal;
       const lockRepo =
         j0.reuse?.repoRoot ??
-        j0.ff?.repoRoot ??
         j0.worktreeAttempt?.repoRoot ??
         j0.worktree?.repoRoot ??
         j0.createdRepo?.path ??
@@ -5924,15 +9111,18 @@ export function createMoves(deps: MoveDeps): MovesManager {
         "";
       if (lockRepo) {
         return await withRepoLock(lockRepo, undefined, () =>
-          cleanupIncoming(incoming, error, updateRecord, true),
+          cleanupIncoming(incoming, error, updateRecord, true, reason),
         );
       }
     }
     const moveID = incoming.moveID;
+    releaseImportGates(moveID);
     const impBefore = incoming.journal.imported;
     // Session rollback first (so restored backups don't get removed with files).
     const rb = await rollbackImported(incoming).catch((err) => (err instanceof Error ? err.message : String(err)));
     if (rb) console.error("[webui] move rollback sessions:", rb);
+    const importRestorePending = needsImportRestore(incoming.journal.imported);
+    const pendingImportNote = importRestorePending ? importRestorePendingNote(incoming.journal.imported!) : "";
     // Mark rollback (previous mark captured before rollback cleared the import journal).
     if (impBefore?.markSet) {
       if (impBefore.markPrev) marksFile.marks[incoming.sessionID] = impBefore.markPrev;
@@ -5940,13 +9130,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
       saveMarks();
     }
     const j = incoming.journal;
+    let leftAtPath: string | undefined;
     if (incoming.plan.fileKind === "non-git" && j.createdRootTemp) {
       removeRecordedTempDir(moveID, j.createdRootTemp);
       j.createdRootTemp = undefined;
     }
     if (incoming.plan.fileKind === "non-git" && j.createdRoot) {
+      if (existsSync(j.createdRoot)) makeTreeDirsWritable(j.createdRoot);
       if (j.createdManifestPath && existsSync(j.createdManifestPath)) {
-        await removeRecordedCreated(j.createdManifestPath).catch(() => undefined);
+        await removeRecordedCreated(j.createdManifestPath, incoming).catch(() => undefined);
       }
       try {
         // Only removes the directory when it is now empty (user files stay).
@@ -5954,9 +9146,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
       } catch {
         /* non-empty or already gone */
       }
+      if (existsSync(j.createdRoot)) leftAtPath = j.createdRoot;
     }
     if (incoming.plan.fileKind === "git") {
-      if (j.reuse) await rollbackReuse(j);
+      const leftNote = rollbackReuse(j, incoming);
+      if (leftNote) {
+        leftAtPath = incoming.plan.repoRoot;
+        error = error ? `${error}; ${leftNote}` : leftNote;
+      }
       if (j.tempRef) {
         await deleteTempRef(j.tempRef.repoRoot, j.tempRef.ref).catch(() => undefined);
         j.tempRef = undefined;
@@ -5965,16 +9162,26 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const attempt = j.worktreeAttempt;
         const repoRoot = attempt?.repoRoot ?? j.worktree?.repoRoot ?? incoming.plan.repoRoot ?? "";
         const wtPath = attempt?.path ?? j.worktree?.path ?? "";
-        const leaveWorktree = wtPath
-          ? await hasUnexpectedCheckoutFiles(
-              wtPath,
-              attempt?.sourceHead ?? incoming.plan.sourceHead ?? undefined,
-              attempt?.workCommit,
-              j.createdManifestPath,
-              incoming.plan.targetSessionDir,
-            ).catch(() => true)
-          : false;
+        const ownershipProblem = attempt && wtPath ? worktreeRepoForeignState(attempt, repoRoot, wtPath) : wtPath ? "repository ownership was not recorded" : null;
+        const leaveWorktree =
+          !!ownershipProblem ||
+          !wtPath ||
+          (await hasUnexpectedCheckoutFiles(
+            wtPath,
+            attempt?.sourceHead ?? incoming.plan.sourceHead ?? undefined,
+            attempt?.workCommit,
+            j.createdManifestPath,
+            incoming.plan.targetSessionDir,
+          ).catch(() => true));
+        if (leaveWorktree && wtPath) {
+          leftAtPath = wtPath;
+          if (ownershipProblem) {
+            const note = `worktree at ${wtPath} left (${ownershipProblem})`;
+            error = error ? `${error}; ${note}` : note;
+          }
+        }
         if (wtPath && !leaveWorktree) {
+          if (existsSync(wtPath)) makeTreeDirsWritable(wtPath);
           if (repoRoot) {
             await gitRun(["worktree", "remove", "--force", wtPath], { cwd: repoRoot, allowFail: true }).catch(() => undefined);
           }
@@ -5986,39 +9193,33 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
         if (repoRoot && !leaveWorktree) {
           await gitRun(["worktree", "prune"], { cwd: repoRoot, allowFail: true }).catch(() => undefined);
-          if (attempt) {
-            if (attempt.branchCreated && attempt.branch) {
-              await gitRun(["branch", "-D", attempt.branch], { cwd: repoRoot, allowFail: true }).catch(() => undefined);
-            } else if (!attempt.branchCreated && attempt.branch && attempt.branchOldHead) {
-              await gitRun(["update-ref", `refs/heads/${attempt.branch}`, attempt.branchOldHead], {
-                cwd: repoRoot,
-                allowFail: true,
-              }).catch(() => undefined);
-            }
+          if (attempt?.branchCreated && attempt.branch && attempt.sourceHead) {
+            // Delete only the ref this worktree created and only at its expected value.
+            await gitRun(
+              ["update-ref", "-d", `refs/heads/${attempt.branch}`, attempt.sourceHead],
+              { cwd: repoRoot, allowFail: true },
+            ).catch(() => undefined);
           }
         }
       }
-      if (j.branchUpdated) {
-        await gitRun(["update-ref", `refs/heads/${j.branchUpdated.branch}`, j.branchUpdated.oldHead], {
-          cwd: j.branchUpdated.repoRoot,
-          allowFail: true,
-        }).catch(() => undefined);
-      }
-      if (j.ff) {
-        await rollbackFf(j.ff, incoming.moveID, j).catch((err) =>
-          console.error("[webui] move ff rollback:", err instanceof Error ? err.message : String(err)),
-        );
-      }
       if (j.createdRepo) {
         const root = j.createdRepo.path;
-        const leaveRepo = await hasUnexpectedCheckoutFiles(
-          root,
-          j.createdRepo.sourceHead,
-          j.createdRepo.workCommit,
-          j.createdManifestPath,
-          incoming.plan.targetSessionDir,
-        ).catch(() => true);
+        const repoProblem = createdRepoForeignState(j.createdRepo, incoming);
+        const leaveRepo =
+          !!repoProblem ||
+          (await hasUnexpectedCheckoutFiles(
+            root,
+            j.createdRepo.sourceHead,
+            j.createdRepo.workCommit,
+            j.createdManifestPath,
+            incoming.plan.targetSessionDir,
+          ).catch(() => true));
+        if (repoProblem) {
+          const note = `repository at ${root} left (${repoProblem})`;
+          error = error ? `${error}; ${note}` : note;
+        }
         if (!leaveRepo) {
+          makeTreeDirsWritable(root);
           if (j.createdRepo.preexistedEmpty) {
             try {
               for (const name of readdirSync(root)) rmSync(join(root, name), { recursive: true, force: true });
@@ -6032,10 +9233,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
               /* ignore */
             }
           }
+        } else {
+          leftAtPath = root;
         }
       }
       if (j.createdManifestPath && existsSync(j.createdManifestPath)) {
-        await removeRecordedCreated(j.createdManifestPath).catch(() => undefined);
+        await removeRecordedCreated(j.createdManifestPath, incoming).catch(() => undefined);
       }
       if (j.createdPathsFile && existsSync(j.createdPathsFile)) {
         try {
@@ -6051,25 +9254,56 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     }
     if (j.stageDir) {
-      try {
-        rmSync(j.stageDir, { recursive: true, force: true });
-      } catch {
-        /* ignore */
+      if (stagingHoldsNeededImportBackup(incoming)) {
+        const recStage = findMoveRecord(moveID);
+        if (recStage) appendRecordNote(recStage, `staging folder left at ${j.stageDir} (holds a backup for a missing chat)`);
+      } else {
+        try {
+          rmSync(j.stageDir, { recursive: true, force: true });
+          const recStage = findMoveRecord(moveID);
+          if (recStage) delete recStage.stagingDir;
+        } catch {
+          /* ignore */
+        }
       }
     }
     if (Array.isArray(j.tempFiles)) {
       for (const p of j.tempFiles) removeRecordedTemp(moveID, p);
       j.tempFiles = [];
     }
-    delete incomingMap[moveID];
+    if (j.indexLock) {
+      releaseIndexLock(j.indexLock);
+      j.indexLock = undefined;
+    }
+    if (!importRestorePending) delete incomingMap[moveID];
     saveMoves();
     if (updateRecord) {
       const rec = findMoveRecord(moveID);
       if (rec && rec.step !== "done") {
+        const cancelled = error?.includes("cancel") === true;
+        const failureReason: MoveRecord["reason"] | undefined = cancelled
+          ? undefined
+          : reason ?? (error ? (isMoveRefusalMessage(error) ? "refused" : "error") : "error");
+        const failError = importRestorePending && rb ? (error ? `${error}; ${rb}` : rb) : error;
+        const notesBefore = rec.error;
+        if (!importRestorePending && rec.restoreBlock) delete rec.restoreBlock;
         updateMove(rec, {
-          step: error?.includes("cancel") ? "cancelled" : "failed",
-          ...(error ? { error } : {}),
+          step: cancelled ? "cancelled" : "failed",
+          ...(failError ? { error: failError } : {}),
+          ...(failureReason ? { reason: failureReason } : {}),
+          ...(leftAtPath ? { leftAt: leftAtPath } : {}),
         });
+        if (importRestorePending && pendingImportNote) {
+          appendRecordNote(rec, pendingImportNote);
+        }
+        if (notesBefore && rec.error !== notesBefore) {
+          const current = rec.error ?? "";
+          for (const segment of notesBefore.split("; ")) {
+            if (segment && !current.includes(segment)) appendRecordNote(rec, segment);
+          }
+        }
+        if (importRestorePending && pendingImportNote) saveMoves();
+        else if (notesBefore && rec.error !== notesBefore) saveMoves();
       }
     }
   }
@@ -6080,8 +9314,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ ok: true, removed: false });
     const error = typeof body.error === "string" ? body.error : "move failed";
-    await cleanupIncoming(incoming, error, true);
-    return Response.json({ ok: true, removed: true });
+    const rawReason = body.reason;
+    const reason: MoveRecord["reason"] | undefined =
+      rawReason === "interrupted" || rawReason === "refused" || rawReason === "error" ? rawReason : undefined;
+    await cleanupIncoming(incoming, error, true, false, reason);
+    return Response.json({ ok: true, removed: incomingMap[moveID] === undefined });
   }
 
   // ---- Request helpers ----------------------------------------------------
@@ -6252,9 +9489,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
       } catch {
         sid = rawId;
       }
+      const tail = sessionRoute[4] ?? "";
+      const replacing = importGates.get(sid);
+      if (replacing) {
+        const readLike =
+          (kind === "session" && method === "POST" && tail === "/view") ||
+          (kind === "experimental/session" && method === "POST" && tail === "/wait");
+        if (!readLike) {
+          return Response.json(
+            {
+              error: `this chat is being replaced by a move from ${replacing.fromName}; changes are refused until the move finishes — try again in a moment`,
+              replacing: true,
+            },
+            { status: 409 },
+          );
+        }
+      }
       const mark = marksFile.marks[sid];
       if (mark?.movedTo) {
-        const tail = sessionRoute[4] ?? "";
         const allowed =
           (kind === "session" && method === "DELETE" && tail === "") ||
           (kind === "session" && method === "POST" && tail === "/view") ||
@@ -6286,6 +9538,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       if (path === "/api/webui/machines/moves") {
         if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+        retireStaleWaiting();
         const moves = movesFile.moves
           .slice()
           .sort((a, b) => b.updatedAt - a.updatedAt)
@@ -6300,6 +9553,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             step: m.step,
             progress: m.progress,
             ...(m.error ? { error: m.error } : {}),
+            ...(m.reason ? { reason: m.reason } : {}),
             by: m.by,
             continue: m.continue,
             ...(m.instruction !== undefined ? { instruction: m.instruction } : {}),
@@ -6315,6 +9569,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
             ...(m.notTransferredSummary ? { notTransferredSummary: m.notTransferredSummary } : {}),
             ...(m.transferredSummary ? { transferredSummary: m.transferredSummary } : {}),
             ...(m.olderCopies && m.olderCopies.length > 0 ? { olderCopies: m.olderCopies } : {}),
+            ...(m.leftAt ? { leftAt: m.leftAt } : {}),
+            ...(m.unfinishedCopy ? { unfinishedCopy: true } : {}),
+            ...(m.restoreBlock ? { restoreBlock: m.restoreBlock } : {}),
           }));
         return Response.json({ moves });
       }
@@ -6339,6 +9596,138 @@ export function createMoves(deps: MoveDeps): MovesManager {
         active.cancelRequested = true;
         active.abort.abort();
         return Response.json({ ok: true, canceling: true, moveID });
+      }
+      const restoreRetryMatch = /^\/api\/webui\/machines\/moves\/([^/]+)\/retry-restore$/.exec(path);
+      if (restoreRetryMatch) {
+        if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+        if (opts?.trusted || opts?.peer || req.headers.get("authorization")) {
+          return Response.json(
+            { error: "this restore action is only available in the logged-in browser on the machine that has the backup" },
+            { status: 403 },
+          );
+        }
+        let moveID: string;
+        try {
+          moveID = decodeURIComponent(restoreRetryMatch[1]!);
+        } catch {
+          return Response.json({ error: "invalid move id" }, { status: 400 });
+        }
+        const incoming = incomingMap[moveID];
+        if (!incoming || !needsImportRestore(incoming.journal.imported)) {
+          return Response.json({ error: "no restore is pending for this move" }, { status: 409 });
+        }
+        const rb = await rollbackImported(incoming);
+        const rec = findMoveRecord(moveID);
+        if (needsImportRestore(incoming.journal.imported)) {
+          const block = currentRestoreBlock(incoming, rec);
+          if (rec) setRecordRestoreBlock(rec, block);
+          return Response.json(
+            {
+              error: `could not put the older copy back on ${block.machineName}: ${restoreReasonText(block.reason)}${rb ? ` (${rb})` : ""}; backup at ${block.backupPath}`,
+              restoreBlock: block,
+            },
+            { status: 409 },
+          );
+        }
+        if (rec) {
+          appendRecordNote(rec, "older copy restored from backup after Try again");
+          delete rec.restoreBlock;
+          rec.updatedAt = Date.now();
+          saveMoves();
+          emitMove(rec);
+        }
+        return Response.json({ ok: true });
+      }
+      const continueWithoutMatch = /^\/api\/webui\/machines\/moves\/([^/]+)\/continue-without-it$/.exec(path);
+      if (continueWithoutMatch) {
+        if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+        if (opts?.trusted || opts?.peer || req.headers.get("authorization")) {
+          return Response.json(
+            { error: "this restore action is only available in the logged-in browser on the machine that has the backup" },
+            { status: 403 },
+          );
+        }
+        let moveID: string;
+        try {
+          moveID = decodeURIComponent(continueWithoutMatch[1]!);
+        } catch {
+          return Response.json({ error: "invalid move id" }, { status: 400 });
+        }
+        const incoming = incomingMap[moveID];
+        if (!incoming || !needsImportRestore(incoming.journal.imported)) {
+          return Response.json({ error: "no restore is pending for this move" }, { status: 409 });
+        }
+        const body = await readJsonBody(req);
+        const imp = incoming.journal.imported!;
+        const backupPaths = (imp.backups ?? []).map((b) => b.path).filter((p) => typeof p === "string" && p.length > 0);
+        const backupPath = backupPaths[0] ?? "";
+        const importDir = importBackupDir(moveID);
+        const keptRoot = join(moveBackupsRoot(), "kept");
+        const keptDir = join(keptRoot, moveID);
+        const relBackup = backupPath && isInside(resolve(importDir), resolve(backupPath))
+          ? resolve(backupPath).slice(resolve(importDir).length + 1)
+          : "";
+        const keptBackupPath = relBackup ? join(keptDir, relBackup) : backupPath;
+        const warning = `The older copy stays as a file at ${backupPath}. It will no longer be restored by itself.`;
+        if (body.confirm !== true) {
+          return Response.json({
+            ok: false,
+            needsConfirm: true,
+            warning,
+            backupPath,
+            keptPath: keptDir,
+            keptBackupPath,
+          });
+        }
+        try {
+          mkdirSync(keptRoot, { recursive: true, mode: 0o700 });
+          chmodSync(keptRoot, 0o700);
+          const importExists = existsSync(importDir);
+          const keptExists = existsSync(keptDir);
+          if (importExists && keptExists) {
+            return Response.json(
+              { error: `kept folder already exists at ${keptDir}; nothing moved` },
+              { status: 409 },
+            );
+          }
+          if (importExists) {
+            const st = lstatSync(importDir);
+            if (!st.isDirectory() || st.isSymbolicLink()) {
+              return Response.json({ error: `backup folder at ${importDir} is not a folder; nothing moved` }, { status: 409 });
+            }
+            renameSync(importDir, keptDir);
+            chmodSync(keptDir, 0o700);
+            try {
+              rmdirSync(dirname(importDir));
+            } catch {
+              /* parent still holds other files or is absent */
+            }
+          } else if (!keptExists) {
+            mkdirSync(keptDir, { recursive: true, mode: 0o700 });
+            chmodSync(keptDir, 0o700);
+          }
+        } catch (err) {
+          return Response.json(
+            { error: `could not keep the backup folder: ${err instanceof Error ? err.message : String(err)}` },
+            { status: 500 },
+          );
+        }
+        // Clear the import journal entry so the chat is free for moves again.
+        delete incoming.journal.imported;
+        saveMoves();
+        const rec = findMoveRecord(moveID);
+        if (rec) {
+          appendRecordNote(rec, `continued without the older copy; backup folder kept at ${keptDir}`);
+          delete rec.restoreBlock;
+          rec.updatedAt = Date.now();
+          saveMoves();
+          emitMove(rec);
+        }
+        return Response.json({
+          ok: true,
+          keptPath: keptDir,
+          ...(backupPath ? { backupPath: keptBackupPath } : {}),
+        });
       }
       if (path === "/api/webui/machines/moved") {
         if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
@@ -6499,21 +9888,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return null;
   }
 
-  // Boot hygiene: remove staging dirs for incoming moves no longer tracked.
-  try {
-    const stagingRoot = join(dirname(movesFilePath(deps.sandbox, deps.port)), "move-staging");
-    if (existsSync(stagingRoot)) {
-      for (const name of readdirSync(stagingRoot)) {
-        if (!incomingMap[name]) rmSync(join(stagingRoot, name), { recursive: true, force: true });
-      }
-    }
-  } catch {
-    /* best effort */
-  }
-
   // Finish any reuse interrupted by a proxy crash before the server starts
   // answering requests, and prune backups older than the 7-day retention.
-  recoverInterruptedReuseAtBoot();
+  const bootPendingImportRestores = recoverInterruptedReuseAtBoot();
+  // Remove exact-named leftover source temp folders and stale staging dirs
+  // (owned by a move in our state or older than 24 h; never active ones).
+  sweepBootLeftovers();
+  if (bootPendingImportRestores.length > 0) {
+    void retryPendingImportRestoresAtBoot(bootPendingImportRestores);
+  }
 
   return { handlePublicRoute, handleAuthedRoute };
 }
