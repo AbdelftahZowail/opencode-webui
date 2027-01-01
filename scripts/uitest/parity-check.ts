@@ -14,7 +14,7 @@
 
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { Reporter, expect, sleep, start, type TestkitHandle } from "../testkit/harness";
+import { Reporter, expect, putSharedSetting, sleep, start, type TestkitHandle } from "../testkit/harness";
 import { createTui, type TuiDriver } from "../testkit/tui";
 import type { MockModelScript } from "../testkit/mockModel";
 
@@ -152,14 +152,17 @@ try {
     await sleep(700);
 
     await h.ui.goto("/");
-    // Timestamps are opt-in in the webui; enable them for this check and keep
-    // every other pref at its default (notably autoAcceptPermissions: false).
-    await h.ui.evaluate(
-      `localStorage.setItem("webui.prefs", JSON.stringify({ ...(JSON.parse(localStorage.getItem("webui.prefs") || "{}")), showTimestamps: true }))`,
-    );
+    // Timestamps are opt-in in the webui; enable them through shared settings
+    // for this check and keep every other pref at its default (notably
+    // autoAcceptPermissions: false).
+    await putSharedSetting(h!.proxy.url, "pref.showTimestamps", true);
     await h.ui.goto(`/session/${alphaID}`);
     await h.ui.waitForSelector("[data-oc-composer-input]", { timeoutMs: 25_000 });
     await h.ui.waitFor(`document.body.innerText.includes("Alpha Session")`);
+    await h.ui.waitFor(
+      `(async () => (await import("/src/prefs.ts")).getPrefs().showTimestamps === true)()`,
+      { timeoutMs: 10_000 },
+    );
     await sleep(700);
 
     await rep.check("webui and TUI open the same shared session", async () => {

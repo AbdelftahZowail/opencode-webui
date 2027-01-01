@@ -13,7 +13,7 @@
  *    final value, never shrinks, and grows to the complete answer
  */
 import { mkdirSync } from "node:fs";
-import { Reporter, ROOT, expect, sleep, start, waitFor, type TestkitHandle } from "../testkit/harness";
+import { Reporter, ROOT, expect, putSharedSetting, sleep, start, waitFor, type TestkitHandle } from "../testkit/harness";
 
 const EVIDENCE = "/tmp/opencode/evidence/checks/stream-latejoin-browser";
 mkdirSync(EVIDENCE, { recursive: true });
@@ -331,12 +331,17 @@ try {
   if (!h.browser.available || !h.mockModel || !h.browser.chromium) throw new Error(h.browser.reason ?? "no browser/mock");
   await h.ui.start();
   await h.ui.goto("/");
-  await h.ui.evaluate(
-    `localStorage.setItem("webui.prefs", JSON.stringify({ ...(JSON.parse(localStorage.getItem("webui.prefs") || "{}")), autoAcceptPermissions: true })); true`,
-  );
+  await putSharedSetting(h!.proxy.url, "pref.autoAcceptPermissions", true);
   const sid = String((await h.client.createSession({ title: "late join" }) as { id: string }).id);
   await h.ui.goto(`/session/${sid}`);
   await h.ui.waitForSelector("[data-oc-composer-input]");
+  await waitFor(
+    async () =>
+      await h!.ui.evaluate<boolean>(
+        `(async () => (await import("/src/prefs.ts")).getPrefs().autoAcceptPermissions === true)()`,
+      ),
+    { timeoutMs: 10_000, intervalMs: 50, label: "shared auto-accept pref loaded" },
+  );
   await waitFor(async () => await h!.ui.evaluate<boolean>(`(async () => (await import("/src/store.ts")).getState().connected === true)()`), {
     timeoutMs: 15000,
     intervalMs: 100,
@@ -346,6 +351,20 @@ try {
 
   await h.ui.fill("[data-oc-composer-input]", "LATE_JOIN_PROMPT");
   await h.ui.press("[data-oc-composer-input]", "Enter");
+  // Start the second browser launch concurrently while the answer streams:
+  // Chromium startup + app boot take seconds, and the fresh pages must still
+  // join mid-text after the second proxy restart.
+  const launcher = h.browser.chromium as unknown as { launch(opts: Record<string, unknown>): Promise<any> };
+  const extraBrowserPromise = launcher
+    .launch({
+      headless: true,
+      args: ["--no-sandbox", "--disable-dev-shm-usage"],
+      ...(h.browser.executablePath ? { executablePath: h.browser.executablePath } : {}),
+    })
+    .then((b) => {
+      extraBrowser = b;
+      return b;
+    });
 
   const liveState = async (sidVal: string) =>
     JSON.parse(
@@ -398,22 +417,21 @@ try {
   // Fresh pages: one normal replay, one with a 700 ms replay delay, one
   // against a simulated old proxy that strips every streamOffset.
   const origin = h.ui.appUrl!;
-  const launcher = h.browser.chromium as unknown as { launch(opts: Record<string, unknown>): Promise<any> };
-  extraBrowser = await launcher.launch({
-    headless: true,
-    args: ["--no-sandbox", "--disable-dev-shm-usage"],
-    ...(h.browser.executablePath ? { executablePath: h.browser.executablePath } : {}),
-  });
+  extraBrowser = await extraBrowserPromise;
   const openFresh = async (name: string, init?: string) => {
     const ctx = await extraBrowser.newContext({ viewport: { width: 1200, height: 900 } });
-    await ctx.addInitScript(
-      `localStorage.setItem("webui.prefs", JSON.stringify({ ...(JSON.parse(localStorage.getItem("webui.prefs") || "{}")), autoAcceptPermissions: true }));`,
-    );
     if (init) await ctx.addInitScript(init);
     const page = await ctx.newPage();
     await page.goto(`${origin}/session/${sid}`, { waitUntil: "domcontentloaded", timeout: 30000 });
     await page.waitForSelector("[data-oc-composer-input]", { timeout: 20000 });
     await installMonitor(page, sid);
+    await waitFor(
+      async () =>
+        await page.evaluate(
+          `(async () => (await import("/src/prefs.ts")).getPrefs().autoAcceptPermissions === true)()`,
+        ),
+      { timeoutMs: 10_000, intervalMs: 50, label: `${name}: shared auto-accept pref loaded` },
+    );
     return { name, page };
   };
   const fresh = await Promise.all([
