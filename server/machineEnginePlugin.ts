@@ -111,6 +111,20 @@ function hasPairedMachines() {
   return Object.keys(peers).length > 0;
 }
 
+function hasBridge() {
+  try { return !!readBridge(); } catch (err) { return false; }
+}
+
+function nearestDir(dir) {
+  var cur = dir;
+  for (;;) {
+    try { if (fs.statSync(cur).isDirectory()) return cur; } catch (err) {}
+    var parent = path.dirname(cur);
+    if (!parent || parent === cur) return cur;
+    cur = parent;
+  }
+}
+
 async function call(method, route, body, signal) {
   var info = agentInfo();
   var res = await fetch(info.url + route, {
@@ -132,6 +146,220 @@ async function call(method, route, body, signal) {
 function outputOf(data) {
   if (data && typeof data.output === "string") return data.output;
   return JSON.stringify(data);
+}
+
+var remoteSessions = {};
+
+function uniqueCallId(context) {
+  var exact = context && (context.toolCallID || context.callID || context.id) ? String(context.toolCallID || context.callID || context.id) : "";
+  if (exact) return exact;
+  var base = context && (context.messageID || context.assistantMessageID) ? String(context.messageID || context.assistantMessageID) : "call";
+  return base + "-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+}
+
+var CONFIG_TOOL_DEFS = [
+  {
+    name: "machine_invite",
+    description: "Create a one-time pairing invite for this machine so another paired-machine setup can join it. Requires the user's confirmation in the webui; never changes the webui password or security settings.",
+    properties: {},
+    required: [],
+    build: function () { return { params: {} }; },
+  },
+  {
+    name: "machine_join",
+    description: "Join another paired machine using its pairing invite code. Requires the user's confirmation in the webui; never changes the webui password or security settings.",
+    properties: { invite: { type: "string", description: "Invite code from the other machine's machine_invite tool." } },
+    required: ["invite"],
+    build: function (args) {
+      var invite = args && typeof args.invite === "string" ? args.invite.trim() : "";
+      return invite ? { params: { invite: invite } } : { error: "invite is required" };
+    },
+  },
+  {
+    name: "machine_rename",
+    description: "Rename this machine in the paired-machines list. Requires the user's confirmation in the webui; never changes the webui password or security settings.",
+    properties: { name: { type: "string", description: "New machine name (1-100 characters)." } },
+    required: ["name"],
+    build: function (args) {
+      var name = args && typeof args.name === "string" ? args.name.trim() : "";
+      if (!name) return { error: "name is required" };
+      if (name.length > 100) return { error: "name must be 1-100 characters" };
+      return { params: { name: name } };
+    },
+  },
+  {
+    name: "machine_unpair",
+    description: "Unpair a paired machine by id or name. Requires the user's confirmation in the webui; never changes the webui password or security settings.",
+    properties: { machine: { type: "string", description: "Machine id or name to unpair." } },
+    required: ["machine"],
+    build: function (args) {
+      var machine = args && typeof args.machine === "string" ? args.machine.trim() : "";
+      return machine ? { params: { machine: machine } } : { error: "machine is required" };
+    },
+  },
+];
+
+function addConfigTools(tools) {
+  for (var i = 0; i < CONFIG_TOOL_DEFS.length; i++) {
+    (function (def) {
+      tools.add({
+        name: def.name,
+        description: def.description,
+        input: {
+          type: "object",
+          properties: def.properties,
+          required: def.required,
+          additionalProperties: false,
+        },
+        output: OUTPUT_SCHEMA,
+        execute: async function (args, context) {
+          try {
+            var built = def.build(args || {});
+            if (built.error) return { output: "Error: " + built.error };
+            var sessionID = context && (context.sessionID || context.sessionId) ? String(context.sessionID || context.sessionId) : "";
+            if (!sessionID) return { output: "Error: this action needs an open chat session for user confirmation" };
+            var asked = await call(
+              "POST",
+              "/api/webui/remote-agent/agent/confirm/ask",
+              { action: def.name, sessionID: sessionID, params: built.params },
+              context && context.signal,
+            );
+            var id = String(asked && asked.id ? asked.id : "");
+            if (!id) throw new Error("confirmation request was not created");
+            var outcome = null;
+            for (;;) {
+              outcome = await call(
+                "GET",
+                "/api/webui/remote-agent/agent/confirm/" + encodeURIComponent(id),
+                undefined,
+                context && context.signal,
+              );
+              if (!outcome || outcome.status !== "pending") break;
+              await new Promise(function (res) { setTimeout(res, 700); });
+            }
+            if (outcome.status === "approved") {
+              if (outcome.resultOk === false || outcome.ok === false) {
+                return { output: "Error: " + String(outcome.error || "the action failed after confirmation") };
+              }
+              return { output: String(outcome.output || "Approved.") };
+            }
+            if (outcome.status === "denied") return { output: "Error: the user denied the request" };
+            if (outcome.status === "expired") return { output: "Error: confirmation expired after 10 minutes" };
+            return { output: "Error: confirmation " + String(outcome.status || "failed") };
+          } catch (err) {
+            return { output: "Error: " + String(err && err.message ? err.message : err) };
+          }
+        },
+      });
+    })(CONFIG_TOOL_DEFS[i]);
+  }
+}
+
+function addSubagentMachine(tools) {
+  try {
+    var S = require("effect/Schema");
+    tools.update("subagent", function (tool) {
+      if (!tool || !tool.input || !tool.input.fields) {
+        throw new Error("subagent input schema is not an object schema");
+      }
+      var fields = {};
+      var names = Object.keys(tool.input.fields);
+      for (var i = 0; i < names.length; i++) fields[names[i]] = tool.input.fields[names[i]];
+      fields.machine = S.optional(S.String).annotate({
+        description: "Paired machine id or name from machines_list, or \\"auto\\" to pick one. Omit for a local helper.",
+      });
+      fields.directory = S.optional(S.String).annotate({
+        description: "Explicit working directory on the remote machine when no matching project exists there. Never guessed.",
+      });
+      tool.input = S.Struct(fields);
+      tool.description = String(tool.description || "") +
+        "\\n\\nRemote helper: set machine (paired machine id, name or \\"auto\\") to run this subagent on that machine in a matching project folder with that machine's model and permissions. Use directory only when no matching project exists there; then follow up with the returned sessionID.";
+      var originalExecute = tool.execute;
+      tool.execute = async function (input, context) {
+        var raw = {};
+        if (input) {
+          for (var k in input) {
+            if (Object.prototype.hasOwnProperty.call(input, k)) raw[k] = input[k];
+          }
+        }
+        var machine = typeof raw.machine === "string" ? raw.machine.trim() : "";
+        var directory = typeof raw.directory === "string" ? raw.directory.trim() : "";
+        delete raw.machine;
+        delete raw.directory;
+        var contextSession = context && (context.sessionID || context.sessionId) ? String(context.sessionID || context.sessionId) : "";
+        var requestId = contextSession + ":" + uniqueCallId(context);
+        var remoteFollow = !!(raw.sessionID && remoteSessions[String(raw.sessionID)]);
+        if (!machine && !remoteFollow) {
+          return originalExecute(raw, context);
+        }
+        try {
+          if (remoteFollow) {
+            var fdata = await call(
+              "POST",
+              "/api/webui/remote-agent/agent/followup",
+              {
+                parentSessionID: contextSession,
+                helperSessionID: raw.sessionID,
+                requestId: requestId,
+                text: raw.prompt,
+              },
+              context && context.signal,
+            );
+            var followText = fdata && typeof fdata.output === "string" ? fdata.output : "Follow-up sent to remote helper " + String(raw.sessionID) + ".";
+            var fstate = fdata && typeof fdata.state === "string" ? fdata.state : "running";
+            var fhelper = fdata && fdata.sessionID ? String(fdata.sessionID) : String(raw.sessionID);
+            remoteSessions[fhelper] = true;
+            return {
+              output: { sessionID: fhelper, status: "running", output: followText },
+              content: followText,
+              metadata: { sessionID: fhelper, status: "running", remote: true, state: fstate },
+            };
+          }
+          var data = await call(
+            "POST",
+            "/api/webui/remote-agent/agent/start",
+            {
+              sessionID: contextSession,
+              requestId: requestId,
+              machine: machine,
+              agent: raw.agent,
+              description: raw.description,
+              prompt: raw.prompt,
+              model: raw.model,
+              directory: directory,
+            },
+            context && context.signal,
+          );
+          if (data && data.local) {
+            return originalExecute(raw, context);
+          }
+          var startedSession = String(data.sessionID);
+          remoteSessions[startedSession] = true;
+          var startText = data && typeof data.output === "string" ? data.output : "Remote helper started on " + String(data.machineName) + ".";
+          return {
+            output: {
+              sessionID: startedSession,
+              status: "running",
+              output: startText,
+            },
+            content: startText,
+            metadata: {
+              sessionID: startedSession,
+              status: "running",
+              machine: data.machineId,
+              machineName: data.machineName,
+              folder: data.folder,
+              remote: true,
+            },
+          };
+        } catch (err) {
+          throw err instanceof Error ? err : new Error(String(err && err.message ? err.message : err));
+        }
+      };
+    });
+  } catch (err) {
+    console.warn("[opencode-webui-machines] could not add the remote machine option to subagent:", err && err.message ? err.message : err);
+  }
 }
 
 ${MACHINE_NOTES_ENGINE_SOURCE}
@@ -250,70 +478,95 @@ function addTools(tools) {
 async function setup(api) {
   if (!api || !api.tool || typeof api.tool.transform !== "function") return undefined;
   var stopped = false;
-  var registration = null;
-  var active = false;
-  var lastPaired = false;
-  var applying = false;
-  var pending = false;
-  var notesHintCleanup = await installNotesHint(api);
-
-  async function applyPairing(force) {
+  await installNotesHint(api);
+  await refreshNotesHint();
+  var builtSignature = "";
+  function addMachineTools(tools) {
     if (stopped) return;
-    if (applying) { pending = true; return; }
-    applying = true;
+    var hasB = false;
+    try { hasB = !!readBridge(); } catch (err) { hasB = false; }
+    if (!hasB) { builtSignature = "--"; return; }
+    addConfigTools(tools);
+    var paired = hasPairedMachines();
+    if (paired) {
+      addTools(tools);
+      addSubagentMachine(tools);
+    }
+    builtSignature = "b" + (paired ? "p" : "-");
+    void refreshNotesHint();
+  }
+  // The engine builds the tool list when a transform is registered/reloaded;
+  // it does not re-run transforms per model request.
+  var registration = await api.tool.transform(addMachineTools);
+  var watcher = null;
+  var watched = "";
+  var signature = builtSignature || "";
+  var rebuilding = false;
+  var pending = false;
+  var dir = path.dirname(bridgeFile());
+  function currentSignature() {
+    return (hasBridge() ? "b" : "-") + (hasPairedMachines() ? "p" : "-");
+  }
+  async function rebuild() {
+    if (stopped) return;
+    if (rebuilding) { pending = true; return; }
+    rebuilding = true;
     try {
-      var paired = hasPairedMachines();
-      if (!force && paired === lastPaired && active === paired) return;
-      lastPaired = paired;
-      var old = registration;
-      registration = null;
-      active = false;
-      if (old) {
-        try { await old.dispose(); } catch (err) {}
-      }
-      if (paired && !stopped) {
-        var reg = await api.tool.transform(function (tools) {
-          if (!stopped && hasPairedMachines()) addTools(tools);
-        });
-        if (stopped) {
-          if (reg && typeof reg.dispose === "function") {
-            try { await reg.dispose(); } catch (err) {}
-          }
-          return;
-        }
-        // Cleanup may have claimed another registration while we awaited.
-        if (registration && registration !== reg) {
+      if (typeof api.tool.reload === "function") {
+        await api.tool.reload();
+      } else {
+        if (registration && typeof registration.dispose === "function") {
           try { await registration.dispose(); } catch (err) {}
         }
-        registration = reg;
-        active = true;
+        if (!stopped) registration = await api.tool.transform(addMachineTools);
       }
     } catch (err) {
-      active = false;
+      console.warn("[opencode-webui-machines] tool reload failed:", err && err.message ? err.message : err);
     } finally {
-      applying = false;
-      if (pending) { pending = false; applyPairing(false).catch(function () {}); }
+      rebuilding = false;
+      if (pending && !stopped) { pending = false; void rebuild(); }
     }
   }
-
-  await applyPairing(true);
-  await refreshNotesHint();
-  // One timer for pairing and the dynamic notes hint (reuse the existing one).
-  var timer = setInterval(function () {
-    applyPairing(false).catch(function () {});
+  function checkPairing() {
     if (stopped) return;
-    void refreshNotesHint();
-  }, 750);
-  if (timer && typeof timer.unref === "function") timer.unref();
+    var next = currentSignature();
+    if (next === signature) return;
+    signature = next;
+    void rebuild();
+  }
+  function watchFolder() {
+    if (stopped) return;
+    var target = nearestDir(dir);
+    if (watcher && watched === target) return;
+    if (watcher) { try { watcher.close(); } catch (err) {} watcher = null; }
+    watched = target;
+    try {
+      watcher = fs.watch(target, function () {
+        if (stopped) return;
+        if (nearestDir(dir) !== watched) watchFolder();
+        checkPairing();
+      });
+      if (watcher && typeof watcher.on === "function") {
+        watcher.on("error", function () {
+          if (watcher) { try { watcher.close(); } catch (err) {} watcher = null; }
+          watched = "";
+          if (!stopped) watchFolder();
+        });
+      }
+      if (watcher && typeof watcher.unref === "function") watcher.unref();
+    } catch (err) {
+      watcher = null;
+      watched = "";
+    }
+  }
+  watchFolder();
+  if (!signature) signature = currentSignature();
+  checkPairing();
   return async function cleanup() {
     stopped = true;
-    if (notesHintCleanup) notesHintCleanup();
-    if (timer) clearInterval(timer);
-    var old = registration;
-    registration = null;
-    active = false;
-    if (old) {
-      try { await old.dispose(); } catch (err) {}
+    if (watcher) { try { watcher.close(); } catch (err) {} watcher = null; }
+    if (registration && typeof registration.dispose === "function") {
+      try { await registration.dispose(); } catch (err) {}
     }
   };
 }

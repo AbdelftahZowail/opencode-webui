@@ -297,7 +297,7 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
 }
 
 // ---------------------------------------------------------------------------
-// machines plugin source — silent until a machine is paired, then three tools
+// machines plugin source — connection tools with the bridge, paired tools once paired
 // ---------------------------------------------------------------------------
 {
   let parses = true;
@@ -357,8 +357,13 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
     );
 
     writeFileSync(stateFile, JSON.stringify({ self: { id: "mch_AAAAAAAAAAAAAAAAAAAAAAAAAA", name: "self" }, peers: {} }));
-    const silent = await runSetup(mod);
-    check("machines: silent (no tools) when nothing is paired", silent.length === 0, `tools=${silent.map((t) => t.name).join(",")}`);
+    const unpaired = await runSetup(mod);
+    const unpairedNames = unpaired.map((t) => t.name).sort().join(",");
+    check(
+      "machines: exposes the connection tools but no paired-only tools when nothing is paired",
+      unpairedNames === "machine_invite,machine_join,machine_rename,machine_unpair",
+      unpairedNames || "(none)",
+    );
 
     writeFileSync(
       stateFile,
@@ -371,9 +376,44 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
     const names = paired.map((t) => t.name).sort().join(",");
     check(
       "machines: registers the four tools once a machine is paired",
-      names === "machine_get_files,machine_notes,machines_list,session_move",
+      names === "machine_get_files,machine_invite,machine_join,machine_notes,machine_rename,machine_unpair,machines_list,session_move",
       names || "(none)",
     );
+  });
+
+  // B3: only literal move-agent.json or WEBUI_MOVE_AGENT_BRIDGE; never scan
+  // sandbox bridge files left beside it.
+  await withEnv({ XDG_STATE_HOME: state, HOME: tmp }, async () => {
+    const normalBridge = join(dirname(stateFile), "move-agent.json");
+    const sandboxBridge = join(dirname(stateFile), "move-agent.sandbox-9999.json");
+    rmSync(normalBridge, { force: true });
+    writeFileSync(
+      sandboxBridge,
+      JSON.stringify({ url: "http://127.0.0.1:1", token: "test", stateFile: "machines.json" }),
+    );
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        self: { id: "mch_AAAAAAAAAAAAAAAAAAAAAAAAAA", name: "self" },
+        peers: { mch_BBBBBBBBBBBBBBBBBBBBBBBBBB: { id: "mch_BBBBBBBBBBBBBBBBBBBBBBBBBB", name: "peer" } },
+      }),
+    );
+    const ignored = await runSetup(load());
+    const ignoredNames = ignored.map((t) => t.name).sort().join(",");
+    check(
+      "machines: ignores sandbox bridge files when move-agent.json is absent",
+      ignoredNames === "",
+      ignoredNames || "(none)",
+    );
+    await withEnv({ WEBUI_MOVE_AGENT_BRIDGE: sandboxBridge }, async () => {
+      const viaEnv = await runSetup(load());
+      const envNames = viaEnv.map((t) => t.name).sort().join(",");
+      check(
+        "machines: WEBUI_MOVE_AGENT_BRIDGE selects the bridge explicitly",
+        envNames === "machine_get_files,machine_invite,machine_join,machine_notes,machine_rename,machine_unpair,machines_list,session_move",
+        envNames || "(none)",
+      );
+    });
   });
   rmSync(tmp, { recursive: true, force: true });
 }

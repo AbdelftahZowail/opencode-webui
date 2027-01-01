@@ -11,12 +11,14 @@ import type { FormField, QuestionAnswer } from "../api/types";
 import {
   cancelPendingRequest,
   pendingRequests,
+  replyConfirmation,
   replyForm,
   replyPermission,
   replyQuestion,
   sessionLabel,
   useStore,
   type PendingRequest,
+  type QueuedConfirmation,
   type QueuedForm,
   type QueuedPermission,
   type QueuedQuestion,
@@ -65,12 +67,14 @@ const ACCENT: Record<PendingRequest["kind"], string> = {
   permission: "var(--surface-critical-strong)",
   question: "var(--text-interactive-base)",
   form: "var(--surface-warning-strong)",
+  confirmation: "var(--surface-warning-strong)",
 };
 
 const KIND_META = {
   permission: { icon: ShieldAlertIcon, label: "Permission required", hint: "esc rejects" },
   question: { icon: CircleHelpIcon, label: "Question", hint: "esc rejects" },
   form: { icon: ClipboardListIcon, label: "Form", hint: "esc cancels" },
+  confirmation: { icon: ShieldAlertIcon, label: "Confirmation required", hint: "esc denies" },
 } as const;
 
 const insetBox =
@@ -92,7 +96,8 @@ function RequestPanel({ item, behind }: { item: PendingRequest; behind: number }
   const boxRef = useRef<HTMLDivElement>(null);
   const label = useStore((s) => sessionLabel(s, item.req.sessionID));
   const { self } = useMachines();
-  const machineID = machineOfSession(item.req.sessionID) ?? self?.id ?? null;
+  const machineID =
+    item.kind === "confirmation" ? item.req.machineId : (machineOfSession(item.req.sessionID) ?? self?.id ?? null);
 
   // R12: a permission prompt may render full-screen (v2
   // `permission.prompt.fullscreen`). The state is seeded from the persisted
@@ -169,6 +174,8 @@ function RequestPanel({ item, behind }: { item: PendingRequest; behind: number }
       <PermissionBody req={item.req} />
     ) : item.kind === "question" ? (
       <QuestionBody req={item.req} />
+    ) : item.kind === "confirmation" ? (
+      <ConfirmationBody req={item.req} />
     ) : (
       <FormBody req={item.req} />
     );
@@ -274,6 +281,53 @@ function RequestPanel({ item, behind }: { item: PendingRequest; behind: number }
 }
 
 // ---- bodies --------------------------------------------------------------
+
+function ConfirmationBody({ req }: { req: QueuedConfirmation }) {
+  const [failed, setFailed] = useState(false);
+  const answer = (decision: "approve" | "deny") => {
+    setFailed(false);
+    void replyConfirmation(req.id, decision).then((ok) => {
+      if (!ok) setFailed(true);
+    });
+  };
+  const minutes = Math.max(1, Math.round((req.expiresAt - Date.now()) / 60_000));
+  return (
+    <>
+      <div className="space-y-1.5 pb-2 font-sans text-xs text-[var(--text-base)]">
+        <p className="font-medium" data-oc-confirmation-summary>{req.summary}</p>
+        <div className="text-[var(--text-weak)]">
+          Machine: <span className="font-mono">{req.machineName}</span> ({req.machineId})
+        </div>
+        <div className="text-[var(--text-weak)]">
+          Chat: {req.chatTitle ? req.chatTitle + " — " : ""}
+          <span className="font-mono">{req.sessionID}</span>
+        </div>
+        <div className="text-[var(--text-weaker)]">
+          Expires in about {minutes} min. Auto-accept and autopilot never answer this.
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-sans text-xs text-[color:var(--text-weak)]">
+          {failed ? (
+            <span className="text-[color:var(--surface-critical-strong)]">
+              confirmation failed — request still open, try again
+            </span>
+          ) : (
+            "Waiting for your confirmation"
+          )}
+        </span>
+        <div className="flex gap-1.5">
+          <Button variant="destructive" size="sm" data-oc-confirmation-deny onClick={() => answer("deny")}>
+            Deny
+          </Button>
+          <Button size="sm" data-oc-confirmation-approve onClick={() => answer("approve")}>
+            Confirm
+          </Button>
+        </div>
+      </div>
+    </>
+  );
+}
 
 function PermissionBody({ req }: { req: QueuedPermission }) {
   // A failed reply leaves the request pending (see `replyPermission`), so say

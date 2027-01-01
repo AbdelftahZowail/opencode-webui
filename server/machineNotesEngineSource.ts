@@ -26,8 +26,6 @@ async function installNotesHint(api) {
       });
     }
   } catch (err) { /* older engines without session.hook: the tool still works */ }
-  void refreshNotesHint();
-  return function () {};
 }
 
 function addNotesTool(tools) {
