@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowRight, ChevronDown, ChevronUp, RefreshCw, X } from "lucide-react";
+import { ArrowRight, ChevronDown, ChevronRight, ChevronUp, RefreshCw, X } from "lucide-react";
 import { autoRegister } from "../../extensions/registry";
 import { cancelMove, startMove, useMachines, useMoves, type Move } from "../../lib/machines";
 import {
@@ -16,6 +16,7 @@ import {
 import { notify } from "../../lib/notify";
 import { loadSessionDetail, selectSession, useStore } from "../../store";
 import { Button } from "../ui/button";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "../ui/sheet";
 
 const TERMINAL = new Set(["done", "failed", "cancelled"]);
 const SUCCESS_HIDE_MS = 8_000;
@@ -30,11 +31,22 @@ export function MoveNotices() {
   const [closed, setClosed] = useState<Set<string>>(() => loadClosedMoveIDs());
   const [expanded, setExpanded] = useState(false);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [phone, setPhone] = useState(
+    () => typeof window !== "undefined" && window.matchMedia("(max-width: 639px)").matches,
+  );
   const [canceling, setCanceling] = useState<string | null>(null);
   const [retrying, setRetrying] = useState<string | null>(null);
   const [, setTick] = useState(0);
   const sessions = useStore((s) => s.sessions);
   const sessionDetails = useStore((s) => s.sessionDetails);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 639px)");
+    const onChange = () => setPhone(mq.matches);
+    onChange();
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
 
   const names = useMemo(() => {
     const map = new Map<string, string>();
@@ -310,113 +322,177 @@ export function MoveNotices() {
     </div>
   );
 
-  const showList = expanded || active.length === 0;
+  const showList = expanded;
   const summaryLabel = finishedMovesLabel(finished.length);
   const firstActive = active[0];
 
+  const finishedList = (
+    <div className="space-y-2">
+      {active.map(renderRunning)}
+      {finished.length > 0 && active.length > 0 && (
+        <div className="px-1 pt-1 text-xs font-medium text-[var(--text-weak)]">{summaryLabel}</div>
+      )}
+      {finished.map((m) => renderOutcome(m))}
+      {finished.length > 0 && (
+        <div className="flex items-center justify-end">
+          <button
+            type="button"
+            data-oc-move-dismiss-all
+            aria-label="Close finished move results"
+            onClick={() => closeMoves(finished.map((m) => m.moveID))}
+            className="cursor-pointer rounded-md px-2 py-1 text-xs text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+          >
+            Close finished
+          </button>
+        </div>
+      )}
+    </div>
+  );
+
+  if (phone) {
+    const lineText = firstActive
+      ? `${infoFor(firstActive).title} · ${Math.round(Math.max(0, Math.min(100, firstActive.progress ?? 0)))} %`
+      : summaryLabel;
+    return (
+      <div data-oc-move-notices className="shrink-0 px-3 pb-1.5 pt-1">
+        <button
+          type="button"
+          data-oc-move-phone-line
+          onClick={() => setSheetOpen(true)}
+          aria-label={`${lineText}. Show move details`}
+          className="flex w-full cursor-pointer items-center gap-2 rounded-lg border border-[var(--border-base)] bg-[var(--surface-float-base)] px-3 py-2 text-left text-sm text-[var(--text-strong)] shadow-sm"
+        >
+          {firstActive ? (
+            <RefreshCw className="size-4 shrink-0 animate-spin text-[var(--text-interactive-base)]" aria-hidden />
+          ) : (
+            <span
+              className={`size-2 shrink-0 rounded-full ${
+                finished.some((m) => infoFor(m).tone === "error")
+                  ? "bg-[var(--surface-critical-strong)]"
+                  : finished.some((m) => infoFor(m).tone === "warning")
+                    ? "bg-[var(--surface-warning-strong)]"
+                    : "bg-[var(--surface-brand-base)]"
+              }`}
+              aria-hidden
+            />
+          )}
+          <span className="min-w-0 flex-1 truncate">{lineText}</span>
+          <ChevronRight className="size-4 shrink-0 text-[var(--text-weak)]" aria-hidden />
+        </button>
+        <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
+          <SheetContent
+            side="bottom"
+            data-oc-move-sheet
+            className="max-h-[80vh] overflow-y-auto p-4 pb-6"
+          >
+            <SheetHeader className="p-0 pr-8">
+              <SheetTitle className="text-sm">Moves</SheetTitle>
+              <SheetDescription className="text-xs text-[var(--text-weak)]">
+                Move progress and finished moves
+              </SheetDescription>
+            </SheetHeader>
+            {finishedList}
+          </SheetContent>
+        </Sheet>
+      </div>
+    );
+  }
+
   return (
-    <div
-      data-oc-move-notices
-      className="pointer-events-none fixed right-4 bottom-20 z-40 flex w-[min(23rem,calc(100vw-2rem))] flex-col"
-    >
-      <div
-        data-oc-move-card
-        className="pointer-events-auto rounded-lg border border-[var(--border-base)] bg-[var(--surface-float-base)] p-2 text-sm text-[var(--text-base)] shadow-lg"
-      >
-        {!showList && firstActive ? (
-          <div className="space-y-2">
-            {renderRunning(firstActive)}
-            {active.length > 1 && (
-              <button
-                type="button"
-                data-oc-move-show-list
-                aria-expanded={expanded}
-                onClick={() => setExpanded(true)}
-                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-sm text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
-              >
-                <span>{active.length - 1} more moving</span>
-                <ChevronDown className="size-4" aria-hidden />
-              </button>
-            )}
-            {finished.length > 0 && (
-              <div className="flex items-center gap-1">
+    <div data-oc-move-notices className="shrink-0 px-3 pb-1.5 pt-1">
+      <div className="mx-auto flex w-full max-w-3xl justify-end">
+        <div
+          data-oc-move-card
+          className="w-[min(24rem,100%)] rounded-lg border border-[var(--border-base)] bg-[var(--surface-float-base)] p-2 text-sm text-[var(--text-base)] shadow-lg"
+        >
+          {!showList ? (
+            <div className="space-y-2">
+              {firstActive && renderRunning(firstActive)}
+              {active.length > 1 && (
                 <button
                   type="button"
-                  data-oc-move-summary
+                  data-oc-move-show-list
                   aria-expanded={expanded}
                   onClick={() => setExpanded(true)}
-                  className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+                  className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-sm text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
                 >
-                  <span>{summaryLabel}</span>
-                  <ChevronDown className="size-4 shrink-0" aria-hidden />
+                  <span>{active.length - 1} more moving</span>
+                  <ChevronDown className="size-4" aria-hidden />
                 </button>
-                <button
-                  type="button"
-                  data-oc-move-dismiss-all
-                  aria-label="Close finished move results"
-                  title="Close finished moves"
-                  onClick={() => closeMoves(finished.map((m) => m.moveID))}
-                  className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
-                >
-                  <X className="size-4" />
-                </button>
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2 px-1">
-              <span className="text-sm font-medium text-[var(--text-strong)]">Moves</span>
-              <div className="flex items-center gap-1">
-                {finished.length > 0 && (
+              )}
+              {finished.length > 0 && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    data-oc-move-summary
+                    aria-expanded={expanded}
+                    onClick={() => setExpanded(true)}
+                    className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span
+                        aria-hidden
+                        className={`size-2 shrink-0 rounded-full ${
+                          finished.some((m) => infoFor(m).tone === "error")
+                            ? "bg-[var(--surface-critical-strong)]"
+                            : finished.some((m) => infoFor(m).tone === "warning")
+                              ? "bg-[var(--surface-warning-strong)]"
+                              : "bg-[var(--surface-brand-base)]"
+                        }`}
+                      />
+                      <span className="truncate">{summaryLabel}</span>
+                    </span>
+                    <ChevronDown className="size-4 shrink-0" aria-hidden />
+                  </button>
                   <button
                     type="button"
                     data-oc-move-dismiss-all
                     aria-label="Close finished move results"
                     title="Close finished moves"
                     onClick={() => closeMoves(finished.map((m) => m.moveID))}
-                    className="flex size-7 cursor-pointer items-center justify-center rounded-md text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+                    className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
                   >
                     <X className="size-4" />
                   </button>
-                )}
-                {expanded && (
-                  <button
-                    type="button"
-                    data-oc-move-collapse
-                    aria-expanded={expanded}
-                    aria-label="Collapse move list"
-                    title="Collapse"
-                    onClick={() => setExpanded(false)}
-                    className="flex size-7 cursor-pointer items-center justify-center rounded-md text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
-                  >
-                    <ChevronUp className="size-4" />
-                  </button>
-                )}
-              </div>
+                </div>
+              )}
             </div>
-            {active.map(renderRunning)}
-            {finished.length > 0 && active.length > 0 && (
-              <div className="px-1 pt-1 text-xs font-medium text-[var(--text-weak)]">
-                {summaryLabel}
+          ) : (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2 px-1">
+                <span className="text-sm font-medium text-[var(--text-strong)]">Moves</span>
+                <div className="flex items-center gap-1">
+                  {finished.length > 0 && (
+                    <button
+                      type="button"
+                      data-oc-move-dismiss-all
+                      aria-label="Close finished move results"
+                      title="Close finished moves"
+                      onClick={() => closeMoves(finished.map((m) => m.moveID))}
+                      className="flex size-7 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+                    >
+                      <X className="size-4" />
+                    </button>
+                  )}
+                  {expanded && (
+                    <button
+                      type="button"
+                      data-oc-move-collapse
+                      aria-expanded={expanded}
+                      aria-label="Collapse move list"
+                      title="Collapse"
+                      onClick={() => setExpanded(false)}
+                      className="flex size-7 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+                    >
+                      <ChevronUp className="size-4" />
+                    </button>
+                  )}
+                </div>
               </div>
-            )}
-            {finished.map((m) => renderOutcome(m))}
-            {finished.length > 0 && (
-              <div className="flex items-center justify-end">
-                <button
-                  type="button"
-                  data-oc-move-dismiss-all
-                  aria-label="Close finished move results"
-                  onClick={() => closeMoves(finished.map((m) => m.moveID))}
-                  className="cursor-pointer rounded-md px-2 py-1 text-xs text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
-                >
-                  Close finished
-                </button>
-              </div>
-            )}
-          </div>
-        )}
+              {finishedList}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
