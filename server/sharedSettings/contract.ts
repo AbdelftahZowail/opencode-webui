@@ -80,6 +80,115 @@ export function parseExtEnabledItemId(id: string): { extId: string } | null {
   return m ? { extId: m[1]! } : null;
 }
 
+
+export type EngineItemKind =
+  | "model"
+  | "small_model"
+  | "permission"
+  | "agent"
+  | "agent-permission"
+  | "mcp"
+  | "plugin";
+
+export interface EngineItemParts {
+  kind: EngineItemKind;
+  name?: string;
+}
+
+const ENGINE_SIMPLE_RE = /^engine\.(model|small_model|permission)$/;
+const ENGINE_NAMED_RE = /^engine\.(agent|mcp)\.([A-Za-z0-9][A-Za-z0-9_.-]{0,99})$/;
+const ENGINE_PLUGIN_RE = /^engine\.plugin\.([A-Za-z0-9][A-Za-z0-9_.:-]{0,180})$/;
+
+export function parseEngineItemId(id: string): EngineItemParts | null {
+  const simple = ENGINE_SIMPLE_RE.exec(id);
+  if (simple) return { kind: simple[1] as EngineItemKind };
+  const named = ENGINE_NAMED_RE.exec(id);
+  if (named) {
+    const kind = named[1] as "agent" | "mcp";
+    const name = named[2]!;
+    if (kind === "agent" && name.endsWith(".permission")) {
+      const base = name.slice(0, -".permission".length);
+      if (base.length > 0) return { kind: "agent-permission", name: base };
+    }
+    return { kind, name };
+  }
+  const plugin = ENGINE_PLUGIN_RE.exec(id);
+  if (plugin) return { kind: "plugin", name: decodeEnginePluginName(plugin[1]!) };
+  return null;
+}
+
+export function encodeEnginePluginName(pkg: string): string {
+  if (/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(pkg)) return pkg;
+  return encodeURIComponent(pkg).replace(/%/g, ":");
+}
+
+function decodeEnginePluginName(encoded: string): string {
+  if (!encoded.includes(":")) return encoded;
+  try {
+    return decodeURIComponent(encoded.replace(/:/g, "%"));
+  } catch {
+    return encoded;
+  }
+}
+
+export function engineItemId(
+  kind: EngineItemKind,
+  nameOrPackage?: string,
+): string {
+  if (kind === "agent-permission") return `engine.agent.${nameOrPackage}.permission`;
+  if (kind === "plugin") return `engine.plugin.${encodeEnginePluginName(nameOrPackage ?? "")}`;
+  if (kind === "agent" || kind === "mcp") return `engine.${kind}.${nameOrPackage}`;
+  return `engine.${kind}`;
+}
+
+export interface EngineItemValue {
+  kind: EngineItemKind;
+  config: unknown;
+  localReasons?: string[];
+  needsKey?: boolean;
+  name?: string;
+  package?: string;
+}
+
+export interface EngineItemStatus {
+  id: string;
+  kind: EngineItemKind;
+  name: string | null;
+  localOnly: boolean;
+  originName: string | null;
+  differs: boolean;
+  notAvailableModel?: string;
+  needsKey: boolean;
+  localReasons: string[];
+  restartNeeded: boolean;
+  manualApply: boolean;
+  error?: string;
+}
+
+export interface EngineSettingsStatus {
+  file: string | null;
+  error?: string;
+  machineName?: string;
+  entries: Record<string, EngineItemStatus>;
+}
+
+export function validateEngineItemValue(id: string, value: unknown): value is EngineItemValue {
+  const parsed = parseEngineItemId(id);
+  if (!parsed) return false;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  if (v.kind !== parsed.kind) return false;
+  if (!Object.prototype.hasOwnProperty.call(v, "config") || v.config === undefined) return false;
+  if (v.localReasons !== undefined) {
+    if (!Array.isArray(v.localReasons) || v.localReasons.length > 20) return false;
+    if (!v.localReasons.every((r) => typeof r === "string" && r.length > 0 && r.length <= 120)) return false;
+  }
+  if (v.needsKey !== undefined && typeof v.needsKey !== "boolean") return false;
+  if (v.name !== undefined && typeof v.name !== "string") return false;
+  if (v.package !== undefined && typeof v.package !== "string") return false;
+  return true;
+}
+
 export interface FileItemEntry {
   path: string;
   sha256: string;
@@ -345,6 +454,7 @@ export function isSharedItemId(id: string): boolean {
     EXT_ITEM_RE.test(id) ||
     FILE_ITEM_RE.test(id) ||
     EXT_ENABLED_RE.test(id) ||
+    parseEngineItemId(id) !== null ||
     parsedPrefixType(id) !== null
   );
 }
@@ -484,6 +594,7 @@ export function validateSharedItemValue(id: string, value: unknown): boolean {
   const extFile = parseExtFileItemId(id);
   if (extFile) return validateFileItemValue(extFile.kind, extFile.name, value);
   if (parseExtEnabledItemId(id)) return typeof value === "boolean";
+  if (parseEngineItemId(id)) return validateEngineItemValue(id, value);
   const registered = parsedPrefixType(id);
   if (registered) {
     try {

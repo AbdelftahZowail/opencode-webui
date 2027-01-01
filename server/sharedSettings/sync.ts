@@ -43,6 +43,11 @@ import type { PeerIdentity } from "../machines/index";
 import { SharedItemValidationError } from "./merge";
 import { createSharedSettingsRoutes } from "./routes";
 import { createFileItems, type FileItemsConfig, type FileItemsManager } from "./fileItems";
+import {
+  createEngineSettings,
+  type EngineSettingsConfig,
+  type EngineSettingsManager,
+} from "./engineSettings";
 
 export interface SharedPeerLinkInfo {
   known: boolean;
@@ -68,6 +73,8 @@ export interface SharedSettingsDeps {
   emitEvent: (event: { type: string; data?: unknown }) => void;
   /** When present, file items (step 2) are scanned and materialized. */
   fileConfig?: FileItemsConfig;
+  /** When present, OpenCode config items (step 4) are scanned and patched. */
+  engineConfig?: EngineSettingsConfig;
 }
 
 export interface SharedReviewDecision {
@@ -152,6 +159,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   const peersAsked = new Set<string>();
   let disposed = false;
   let fileItems: FileItemsManager | null = null;
+  let engineItems: EngineSettingsManager | null = null;
 
   /** Apply a state change to a draft, save it, and only then replace memory. */
   function commit<T>(mutator: (draft: SharedState) => T): T {
@@ -172,6 +180,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
 
   function emitChanged(keys: string[], peerId?: string, review?: boolean): void {
     if (keys.length > 0 && fileItems) fileItems.onItemsChanged(keys, peerId);
+    if (keys.length > 0 && engineItems) engineItems.onItemsChanged(keys);
     const data: Record<string, unknown> = { keys };
     if (peerId) data.peerId = peerId;
     if (review !== undefined) data.review = review;
@@ -308,6 +317,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       peers,
       ...(state.notice ? { notice: state.notice } : {}),
       ...(fileItems ? { files: fileItems.getStatusPayload() } : {}),
+      ...(engineItems ? { engine: engineItems.getStatusPayload() } : {}),
     };
   }
 
@@ -1239,6 +1249,19 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       notifyRefresh: () => emitChanged([]),
     });
   }
+  if (deps.engineConfig) {
+    const engineConfig = deps.engineConfig;
+    engineItems = createEngineSettings({
+      ...engineConfig,
+      stateFile: deps.stateFile,
+      selfId: deps.selfId,
+      selfName: engineConfig.selfName ?? deps.selfName,
+      getItems: () => state.items,
+      putItem,
+      deleteItem,
+      notifyRefresh: () => emitChanged([]),
+    });
+  }
 
   // ---- HTTP entrypoint ------------------------------------------------------
 
@@ -1262,6 +1285,13 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
           setFileConfig: (replaceGit: boolean) => fileItems!.setReplaceGit(replaceGit),
           installFileDeps: (id: string) => fileItems!.installDependencies(id),
           applyFileItem: (id: string) => fileItems!.applyNow(id),
+        }
+      : {}),
+    ...(engineItems
+      ? {
+          getEngineStatus: () => engineItems!.getStatusPayload(),
+          scanEngine: () => engineItems!.scanNow(),
+          applyEngineItem: (id: string) => engineItems!.applyNow(id),
         }
       : {}),
   });

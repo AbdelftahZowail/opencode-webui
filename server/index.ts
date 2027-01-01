@@ -2026,6 +2026,32 @@ machines = createMachines({
   onPeerClose: (peerId) => sharedSettings?.onPeerClose(peerId),
   onPeerRemoved: (peerId) => sharedSettings?.onPeerRemoved(peerId),
 });
+const opencodeConfigDir =
+  process.env.WEBUI_OPENCODE_CONFIG_DIR ||
+  (SANDBOX()
+    ? join(stateBaseDir(), "opencode-webui", "sandbox-config")
+    : join(xdgConfigHome(), "opencode"));
+let engineModelsCache: { at: number; keys: Set<string> } | null = null;
+async function engineModelAvailable(ref: { providerID: string; modelID: string }): Promise<boolean> {
+  if (!engineModelsCache || Date.now() - engineModelsCache.at > 30_000) {
+    try {
+      const ep = await serviceEndpoint();
+      const res = await fetch(`${ep.url}/api/model`, { headers: Service.headers(ep) });
+      if (!res.ok) return true;
+      const json = (await res.json()) as { data?: Array<{ providerID?: string; modelID?: string }> };
+      const keys = new Set<string>();
+      for (const m of json.data ?? []) {
+        if (typeof m.providerID === "string" && typeof m.modelID === "string") {
+          keys.add(`${m.providerID}/${m.modelID}`);
+        }
+      }
+      engineModelsCache = { at: Date.now(), keys };
+    } catch {
+      return true;
+    }
+  }
+  return engineModelsCache.keys.has(`${ref.providerID}/${ref.modelID}`);
+}
 sharedSettings = createSharedSettings({
   stateFile: sharedSettingsPath(SANDBOX(), PROXY_PORT),
   selfId: () => machines!.getSelfIdentity().id,
@@ -2035,16 +2061,16 @@ sharedSettings = createSharedSettings({
   peerRequest: (peerId, method, path, body) => machines!.peerRequest(peerId, method, path, body),
   emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
   fileConfig: {
-    configDir:
-      process.env.WEBUI_OPENCODE_CONFIG_DIR ||
-      (SANDBOX()
-        ? join(stateBaseDir(), "opencode-webui", "sandbox-config")
-        : join(xdgConfigHome(), "opencode")),
+    configDir: opencodeConfigDir,
     extensionDir: globalUserExtensionsDir(),
     applyExtensionEnabled: async (extId, enabled) => {
       const result = setExtensionDisabled(extId, !enabled);
       if (result.ok) await checkExtensionManifest(true);
     },
+  },
+  engineConfig: {
+    configDir: opencodeConfigDir,
+    isModelAvailable: engineModelAvailable,
   },
 });
 readState = createReadState({ stateFile: readStatePath(SANDBOX(), PROXY_PORT) });
