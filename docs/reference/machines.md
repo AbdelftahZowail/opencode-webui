@@ -738,10 +738,12 @@ When the session directory is inside a git repository:
   mutation. Only paths in the departure record made when the session left may
   be replaced or deleted, and immediately before each rename/deletion the path
   is checked synchronously against its recorded departure hash/mode/target (a
-  path created by the return must still be absent). If anything else appears
-  or differs, the move stops, rolls the original checkout back from the
-  manifest (keeping the user's changed path) and finishes in a separate
-  worktree beside it without overwriting it. The backup is kept for 7 days and its path
+  path created by the return must still be absent). If one of those paths
+  differs or is occupied, the move stops, rolls the original checkout back
+  from the manifest (keeping the user's changed path) and finishes in a
+  separate worktree beside it without overwriting it. A new unrelated file the
+  user creates during the apply is not touched: it stays as an untracked file
+  in the original checkout beside the moved files. The backup is kept for 7 days and its path
   is returned on the move record (`backupPath`), rather than deleted on success.
   If the proxy is killed after the backup, halfway through writing, or before
   committing refs/index, the next start restores the backed-up files/symlinks,
