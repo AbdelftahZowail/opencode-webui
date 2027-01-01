@@ -160,7 +160,7 @@ Control messages:
 
 | Message | Purpose |
 | --- | --- |
-| `http.req { sid, method, path, headers, target?, relayed?, from? }` | request head; `target` names a direct peer for one-hop relay; relayed requests carry `relayed: true` and original sender `from` |
+| `http.req { sid, method, path, headers, target?, relayed?, from?, everyHopEncrypted? }` | request head; `target` names a direct peer for one-hop relay; relayed requests carry `relayed: true`, original sender `from`, and `everyHopEncrypted: true` only when every hop is encrypted |
 | `http.res { sid, status, statusText, headers }` | response head (headers as `[name, value][]`) |
 | `http.end { sid }` | body end in the sender's direction |
 | `http.cancel { sid }` | abort/cancel in either direction (aborts the other side's fetch/signal) |
@@ -200,14 +200,18 @@ enter the recorder/replay buffer, the extension event tap, or local state.
 
 The link layer passes an internal request identity in
 `handleRequest`/`handleAuthedRoute` opts as
-`peer?: { id: string; encrypted: boolean }`; it is filled only by the link
-layer from the connection the request arrived on, never from a body, query
-field, or header. For a direct link, `id` is the machine authenticated by the
-link and `encrypted` is that link's authenticated transport bit. For a
-relayed request, `id` is the original sender as stated by the relay and
-`encrypted` is always false (the end-to-end path is not verified). Local
-browser requests have no `peer`. WebSocket routes carry the same identity
-(including through relay bridges).
+`peer?: { id: string; encrypted: boolean; everyHopEncrypted?: boolean }`; it
+is filled only by the link layer from the connection the request arrived on,
+never from a body, query field, or header. For a direct link, `id` is the
+machine authenticated by the link, `encrypted` is that link's authenticated
+transport bit, and `everyHopEncrypted` equals it. For a relayed request, `id`
+is the original sender as stated by the relay and `encrypted` is always
+false (the end-to-end path is not verified). `everyHopEncrypted` is a
+separate fact only the notes route reads: true only when the receiving hop
+is encrypted and the relay asserted that its incoming hop to the sender was
+also encrypted and trusted. It does not loosen `encrypted` for anything else.
+Local browser requests have no `peer`. WebSocket routes carry the same
+identity (including through relay bridges).
 
 Relayed link requests and WebSocket opens are always marked explicitly with
 `relayed: true` and `from: <original sender id>`. A request marked relayed is
@@ -220,10 +224,11 @@ never gets relayed-sender identity.
 ## Relay and machine list
 
 Each link announces the machine's **other directly paired machines** as
-`{ id, name, online }`. Receivers expose those as one-hop relay targets
-(`via: <relay machine id>`); relay announcements are not re-announced, so
-there is never more than one hop and no loops. A direct link always wins over
-a relayed entry for the same machine id.
+`{ id, name, online, encrypted }` (the relay's own link encryption bit).
+Receivers expose those as one-hop relay targets (`via: <relay machine id>`);
+relay announcements are not re-announced, so there is never more than one hop
+and no loops. A direct link always wins over a relayed entry for the same
+machine id.
 
 `GET /api/webui/machines` (cookie auth) returns:
 
@@ -232,14 +237,17 @@ a relayed entry for the same machine id.
   "self": { "id": "mch_…", "name": "…", "version": "…", "platform": "…", "home": "…" },
   "machines": [
     { "id": "mch_…", "name": "…", "online": true, "via": null, "encrypted": true,
-      "version": "…", "platform": "…", "home": "…", "lastSeen": 1730000000000 }
+      "everyHopEncrypted": true, "version": "…", "platform": "…", "home": "…",
+      "lastSeen": 1730000000000 }
   ]
 }
 ```
 
 Relayed entries carry `via: <id>`; their metadata (`version`, `platform`,
 `home`, `lastSeen`) is null and `encrypted` is false because the end-to-end
-path is not verified.
+path is not verified. They carry a separate `everyHopEncrypted` fact (true
+only when the receiving hop and the relay's hop to that machine are both
+encrypted); only the notes feature reads it.
 
 Other browser-facing routes (cookie auth):
 
@@ -303,11 +311,15 @@ Other browser-facing routes (cookie auth):
   - `POST /api/webui/machines/notes/<id>/restore` with
     `{ version, baseVersion }` — restores an earlier version as a new version.
   - Internal peer route `GET/POST /api/webui/move/notes/owner` (requires the
-    link-layer `peer` identity and `peer.encrypted === true`; browser requests
-    or unencrypted links get 403 `{ error: "connect encrypted to see notes" }`)
-    serves the owner payload `{ note, facts, guidance, agentsMdBlock }` and
-    accepts update / restore edits with the same base-version and secret
-    checks. The owner ignores any `by` field from a peer link and derives
+    link-layer `peer` identity; browser requests, unencrypted links, and
+    mixed chain hops get 403 `{ error: "connect encrypted to see notes" }`)
+    serves the owner payload `{ note, facts, guidance, agentsMdBlock }` on GET
+    to direct encrypted peers and to a relayed request whose every hop is
+    encrypted and trusted. POST update / restore edits are accepted only from
+    a direct encrypted peer (`peer.encrypted === true`); edits arriving over a
+    relay get 403 `{ error: "editing a note over a relay is refused; edit it
+    on the machine itself or connect directly", relayed: true }`. The owner
+    ignores any `by` field from a peer link and derives
     `<session> on <machine>` / `you on <machine>` from the authenticated peer.
   - Agent routes (loopback + bearer token only): `GET
     /api/webui/move/agent/notes` / `POST /api/webui/move/agent/notes` (read
@@ -356,13 +368,23 @@ machine owns **one** short Markdown note with fixed headings:
 - **Limits and ownership.** The rendered note is capped at 8 KB (fixed
   headings included). The owner stores its note and peer copies in
   `machines.notes.json` (mode `0600`, beside the machine state file). A note
-  edit made on a peer is sent to the owner over an **encrypted** link; if the
-  owner is offline the edit is refused with 503 and the cached copy stays
-  readable. Notes, facts and guidance never travel over an unencrypted link:
-  the peer route and the `note` control message are refused/ignored, remote
-  views report `encrypted: false` with “connect encrypted to see notes”, the
-  agent tool says the same, and `machines_list`/hint say “connect encrypted to see
-  notes” instead of an unencrypted peer’s `Good for`/`Do not`.
+  edit made on a peer is sent to the owner over an **encrypted** direct link;
+  if the owner is offline the edit is refused with 503 and the cached copy
+  stays readable. Notes, facts and guidance never travel over an unencrypted
+  link: the peer route and the `note` control message are refused/ignored,
+  remote views report `encrypted: false` with “connect encrypted to see notes”,
+  the agent tool says the same, and `machines_list`/hint say “connect
+  encrypted to see notes” instead of an unencrypted peer’s `Good for`/`Do not`.
+- **One relay hop for notes only.** In a chain A - B - C, C can read A's note
+  through B when **every hop** is an encrypted trusted link (C-B encrypted and
+  B's own link to A encrypted, announced by B in its peers list as
+  `encrypted`); mixed chains stay as above. The relayed note is read live via
+  the normal owner route (GET only), labelled `via <B>` in the note view,
+  agent output, hint and `machines_list`, and cached with its age. A machine
+  in the middle cannot be proven honest, so edits (browser PUT/POST, restore,
+  agent write) over a relay are refused with a clear sentence; keys, files,
+  moves, remote agents and accounts never use the relay fact and stay
+  limited to direct encrypted links.
 - **Versions and conflicts.** Every edit carries `baseVersion`; when it does
   not match the owner's current version the owner answers 409 with
   `conflict: true`, `current`, `currentMarkdown` (agent errors embed the
@@ -833,7 +855,9 @@ engine for it. While paired it registers:
   of the five fixed headings); a 409 conflict error includes the current
   Markdown to merge, and secret-like text is refused. Reading or writing a
   paired machine over an unencrypted link returns “connect encrypted to see
-  notes”.
+  notes”; a relayed note on a chain with every hop encrypted is readable and
+  says `via <B>`, while writing it over the relay is refused with a clear
+  sentence.
   Writes record the calling `sessionID` as `changedBy` (or `<session> on
   <machine>` when the owner is remote). The plugin adds a system hint
   through the same context-hook pattern as the shelf hint: ≤5 lines when

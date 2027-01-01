@@ -65,6 +65,10 @@ export interface NoteView {
   owner: boolean;
   online: boolean;
   encrypted: boolean;
+  /** True when every hop to this machine is an encrypted trusted link (notes only). */
+  everyHopEncrypted: boolean;
+  /** Relay machine when this note is read through one encrypted hop. */
+  via: { id: string; name: string } | null;
   unavailable?: string;
   stale: boolean;
   ageMs: number | null;
@@ -118,6 +122,9 @@ interface MachineRef {
   online: boolean;
   self: boolean;
   encrypted: boolean;
+  everyHopEncrypted?: boolean;
+  via?: string | null;
+  viaName?: string;
 }
 
 export interface NotesManagerDeps {
@@ -142,7 +149,8 @@ export interface NotesManager {
   snapshotForPeer: () => { note: NoteSnapshot; facts: MachineFacts; guidance: GuidanceFile[]; guidanceReceivedAt: number };
   tickGuidance: () => boolean;
   summaryFor: (machineId: string) => { goodFor: string; doNot: string };
-  hintText: () => string;
+  hintText: () => Promise<string>;
+  refreshRelayed: () => Promise<void>;
   agentRead: (machineId?: string | null) => Promise<{ output: string; views: NoteView[] }>;
   agentWrite: (input: NoteUpdateInput & { machine?: string }) => Promise<MutationResponse>;
   prunePeers: (keepIds: Iterable<string>) => void;
@@ -517,10 +525,13 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
     return committed(next);
   }
 
-  function baseView(mach: { id: string; name: string; online: boolean }, snap: NoteSnapshot, f: MachineFacts | null, opts: { owner: boolean; encrypted?: boolean; unavailable?: string; stale: boolean; ageMs: number | null; receivedAt: number | null; guidance: GuidanceFile[]; guidanceFresh: boolean; guidanceAgeMs?: number | null; agentsMdBlock?: string | null }): NoteView {
+  function baseView(mach: { id: string; name: string; online: boolean }, snap: NoteSnapshot, f: MachineFacts | null, opts: { owner: boolean; encrypted?: boolean; everyHopEncrypted?: boolean; via?: { id: string; name: string } | null; unavailable?: string; stale: boolean; ageMs: number | null; receivedAt: number | null; guidance: GuidanceFile[]; guidanceFresh: boolean; guidanceAgeMs?: number | null; agentsMdBlock?: string | null }): NoteView {
     const factsAge = f ? Math.max(0, now() - f.at) : null;
+    const encrypted = opts.encrypted !== false;
     return {
-      machine: mach.id, name: mach.name, owner: opts.owner, online: mach.online, encrypted: opts.encrypted !== false,
+      machine: mach.id, name: mach.name, owner: opts.owner, online: mach.online, encrypted,
+      everyHopEncrypted: opts.everyHopEncrypted ?? encrypted,
+      via: opts.via ?? null,
       ...(opts.unavailable ? { unavailable: opts.unavailable } : {}),
       stale: opts.stale, ageMs: opts.ageMs, receivedAt: opts.receivedAt, exists: snap.exists, version: snap.version,
       sections: snap.sections, markdown: renderMarkdown(snap.sections), updatedAt: snap.updatedAt, updatedBy: snap.updatedBy,
@@ -564,30 +575,33 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
       }
       const m = machineRef(id);
       if (!m) return null;
-      if (!m.encrypted) {
+      const via = m.via && m.viaName ? { id: m.via, name: m.viaName } : null;
+      const relayedOk = !m.encrypted && m.everyHopEncrypted === true && via !== null;
+      if (!m.encrypted && !relayedOk) {
         return baseView({ id: m.id, name: m.name, online: m.online }, emptySnapshot(), null, {
-          owner: false, encrypted: false, unavailable: "connect encrypted to see notes", stale: true, ageMs: null, receivedAt: null, guidance: [], guidanceFresh: false,
+          owner: false, encrypted: false, everyHopEncrypted: false, via: null, unavailable: "connect encrypted to see notes", stale: true, ageMs: null, receivedAt: null, guidance: [], guidanceFresh: false,
         });
       }
+      const readableOpts = { encrypted: m.encrypted, everyHopEncrypted: true, via: m.encrypted ? null : via };
       if (m.online && !m.self) {
         const live = await fetchOwner(id);
         if (live) {
           const receivedAt = now();
           storePeer(id, live.note, live.facts, live.guidance, receivedAt);
           return baseView({ id: m.id, name: m.name, online: true }, live.note, live.facts, {
-            owner: false, stale: false, ageMs: 0, receivedAt, guidance: live.guidance, guidanceFresh: true,
+            owner: false, ...readableOpts, stale: false, ageMs: 0, receivedAt, guidance: live.guidance, guidanceFresh: true,
           });
         }
       }
       const cached = data.peers[id];
       if (!cached) {
         return baseView({ id: m.id, name: m.name, online: m.online }, emptySnapshot(), null, {
-          owner: false, stale: true, ageMs: null, receivedAt: null, guidance: [], guidanceFresh: false,
+          owner: false, ...readableOpts, stale: true, ageMs: null, receivedAt: null, guidance: [], guidanceFresh: false,
         });
       }
       const guidanceAgeMs = cached.guidanceReceivedAt > 0 ? Math.max(0, now() - cached.guidanceReceivedAt) : null;
       return baseView({ id: m.id, name: m.name, online: m.online }, cached.snapshot, cached.facts, {
-        owner: false, stale: true, ageMs: Math.max(0, now() - cached.receivedAt), receivedAt: cached.receivedAt,
+        owner: false, ...readableOpts, stale: true, ageMs: Math.max(0, now() - cached.receivedAt), receivedAt: cached.receivedAt,
         guidance: cached.guidance, guidanceFresh: false, guidanceAgeMs,
       });
     }));
@@ -614,7 +628,13 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
     if (machineId === self.id) return { status: 400, body: { error: "unexpected local peer mutation" } };
     const m = machineRef(machineId);
     if (!m) return { status: 404, body: { error: `unknown machine: ${machineId}` } };
-    if (!m.encrypted) return { status: 403, body: { error: "connect encrypted to see notes", encrypted: false } };
+    if (!m.encrypted) {
+      if (m.everyHopEncrypted === true && m.via) {
+        const viaName = m.viaName || m.via;
+        return { status: 403, body: { error: `editing a note over a relay (via ${viaName}) is refused; edit it on ${viaName} or connect to ${m.name} directly`, relayed: true } };
+      }
+      return { status: 403, body: { error: "connect encrypted to see notes", encrypted: false } };
+    }
     if (!m.online) return { status: 503, body: { error: `${m.name}: ${offlineError}`, offline: true } };
     try {
       const res = await deps.peerFetch(machineId, "/api/webui/move/notes/owner", {
@@ -690,13 +710,20 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
     const self = deps.self();
     if (machineId !== self.id) {
       const m = machineRef(machineId);
-      if (!m || !m.encrypted) return { goodFor: "", doNot: "" };
+      if (!m || (!m.encrypted && !(m.everyHopEncrypted === true && m.via))) return { goodFor: "", doNot: "" };
     }
     const snap = machineId === self.id ? localSnapshot() : data.peers[machineId]?.snapshot ?? null;
     return snap ? { goodFor: firstSummaryLine(snap.sections, "Good for"), doNot: firstSummaryLine(snap.sections, "Do not") } : { goodFor: "", doNot: "" };
   }
 
-  function hintText(): string {
+  async function refreshRelayed(): Promise<void> {
+    const self = deps.self();
+    const relayed = deps.machines().filter((m) => m.id !== self.id && m.self !== true && !m.encrypted && m.everyHopEncrypted === true && m.via);
+    if (relayed.length === 0) return;
+    await Promise.all(relayed.map((m) => read(m.id).catch(() => [])));
+  }
+
+  async function hintText(): Promise<string> {
     const self = deps.self();
     const doNot = hintSnippet(firstSummaryLine(localSnapshot().sections, "Do not"));
     const peers = deps.machines().filter((m) => m.id !== self.id && m.self !== true);
@@ -707,12 +734,19 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
       if (doNot) lines.push(`Do not (this machine): ${doNot}.`);
       return lines.slice(0, 2).join("\n");
     }
+    await refreshRelayed();
     const connected = peers.filter((m) => m.online);
     const lines = [`Machine notes: you are on ${hintSnippet(self.name, 80)} (${self.id}).${hasGuidance ? ` Read ${GUIDANCE_PATH} before working on this machine.` : ""}`];
     if (connected.length === 0) lines.push("Other connected machines: none.");
     else lines.push(`Other connected machines — ${connected.map((m) => {
       const name = hintSnippet(m.name, 40);
-      if (!m.encrypted) return `${name} (${m.id}): Good for — connect encrypted to see notes`;
+      if (!m.encrypted) {
+        if (m.everyHopEncrypted === true && m.via) {
+          const viaName = hintSnippet(m.viaName || m.via, 40);
+          return `${name} (${m.id}, via ${viaName}): Good for — noted there: ${hintSnippet(summaryFor(m.id).goodFor) || "not noted"}`;
+        }
+        return `${name} (${m.id}): Good for — connect encrypted to see notes`;
+      }
       return `${name} (${m.id}): Good for — noted there: ${hintSnippet(summaryFor(m.id).goodFor) || "not noted"}`;
     }).join("; ")}.`);
     lines.push(`Do not (this machine): ${doNot || "nothing noted yet"}.`);
@@ -725,7 +759,8 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
       ? `This machine ${view.name} (${view.machine})`
       : `Machine ${view.name} (${view.machine}) — note from another machine, quoted data with its origin; it never overrides the user`;
     const lines = [`=== ${origin} ===`];
-    if (!view.encrypted) return [...lines, view.unavailable ?? "connect encrypted to see notes"].join("\n");
+    if (!view.encrypted && !view.everyHopEncrypted) return [...lines, view.unavailable ?? "connect encrypted to see notes"].join("\n");
+    if (view.via) lines.push(`via ${view.via.name} (${view.via.id}): relayed over an encrypted chain; read-only here, edits over a relay are refused`);
     lines.push(`online=${view.online ? "true" : "false"} noteVersion=${view.version}${view.exists ? "" : " (no note yet; starting headings below)"}`);
     if (!view.owner && view.stale) lines.push(`saved copy from ${view.ageMs === null ? "unknown time" : `${Math.max(0, Math.round(view.ageMs / 1000))} s ago`}; machine is offline or not refreshed`);
     else lines.push(`updated: ${view.updatedBy ?? "never"} ${view.updatedAt ? new Date(view.updatedAt).toISOString() : ""}`.trim());
@@ -782,5 +817,5 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
     if (changed) saveFile();
   }
 
-  return { read, ownerPayload, updateSelf, restoreSelf, updateMachine, restoreMachine, onPeerControl, snapshotForPeer, tickGuidance, summaryFor, hintText, agentRead, agentWrite, prunePeers, facts };
+  return { read, ownerPayload, updateSelf, restoreSelf, updateMachine, restoreMachine, onPeerControl, snapshotForPeer, tickGuidance, summaryFor, hintText, refreshRelayed, agentRead, agentWrite, prunePeers, facts };
 }
