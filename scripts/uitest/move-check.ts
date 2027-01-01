@@ -1170,7 +1170,7 @@ async function run(): Promise<void> {
       const status = runGit(loc, ["status", "--porcelain", "--untracked-files=all"]);
       check(
         "diverged destination: worktree is on a new branch at source head with source uncommitted change",
-        runGit(loc, ["rev-parse", "HEAD"]) === srcHead && runGit(loc, ["symbolic-ref", "--short", "HEAD"]).includes("-move-") && status.includes(" M file.txt") && readFileSync(join(loc, "file.txt"), "utf8") === "source dirty\n",
+        runGit(loc, ["rev-parse", "HEAD"]) === srcHead && runGit(loc, ["symbolic-ref", "--short", "HEAD"]).includes("-from-") && status.includes(" M file.txt") && readFileSync(join(loc, "file.txt"), "utf8") === "source dirty\n",
         `branch=${runGit(loc, ["symbolic-ref", "--short", "HEAD"])} status=${status.replace(/\n/g, " | ")}`,
       );
     }

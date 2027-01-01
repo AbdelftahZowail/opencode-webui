@@ -2314,13 +2314,13 @@ export async function chooseWorktreePath(repoRoot: string, branch: string | null
   return candidate;
 }
 
-export async function chooseNewBranchName(repoRoot: string, sourceBranch: string, moveID: string): Promise<string> {
-  const shortId = shortMoveId(moveID);
-  let name = `${sourceBranch}-move-${shortId}`;
+export async function chooseNewBranchName(repoRoot: string, sourceBranch: string, fromMachine: string): Promise<string> {
+  const from = sanitizePathPart(fromMachine);
+  let name = `${sourceBranch}-from-${from}`;
   for (let i = 2; ; i++) {
     const r = await gitRun(["show-ref", "--verify", "--quiet", `refs/heads/${name}`], { cwd: repoRoot, allowFail: true });
     if (r.code !== 0) return name;
-    name = `${sourceBranch}-move-${shortId}-${i}`;
+    name = `${sourceBranch}-from-${from}-${i}`;
   }
 }
 

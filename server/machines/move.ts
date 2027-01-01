@@ -192,13 +192,11 @@ interface Journal {
     path: string;
     branch: string | null;
     branchCreated: boolean;
-    branchOldHead: string | null;
     sourceHead?: string;
     workCommit?: string;
     stagedTree?: string;
   };
   worktree?: { repoRoot: string; path: string };
-  branchUpdated?: { repoRoot: string; branch: string; oldHead: string };
   createdPaths: string[];
   createdPathsFile?: string;
   createdManifestPath?: string;
@@ -2053,9 +2051,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (branchRef.checkedOut) branchAction = "new-branch";
       else if (
         branchRef.head &&
-        (branchRef.head === gitInfo.head ||
-          ((await gitHeadExists(gitInfo.repoRoot, branchRef.head)) &&
-            (await gitIsAncestor(gitInfo.repoRoot, branchRef.head, gitInfo.head))))
+        branchRef.head === gitInfo.head
       ) {
         branchAction = "existing-branch";
       } else branchAction = "new-branch";
@@ -3157,7 +3153,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             targetRepoRoot: repoRoot,
           });
         } else {
-          const branchAction = typeof repoChoice.branchAction === "string" ? repoChoice.branchAction : "new-branch";
+          let branchAction = typeof repoChoice.branchAction === "string" ? repoChoice.branchAction : "new-branch";
           if (branchAction === "existing-branch") {
             if (!branchRef.exists || branchRef.checkedOut) {
               return Response.json({ error: "destination branch state changed during planning" }, { status: 409 });
@@ -3166,12 +3162,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
             if (expectedRefHead && branchRef.head !== expectedRefHead) {
               return Response.json({ error: "destination branch changed during planning" }, { status: 409 });
             }
+            // Never advance an existing branch: take it only when it already
+            // points at the source commit; otherwise treat it as a name collision.
+            if (branchRef.head !== sourceHead) branchAction = "new-branch";
           }
           const worktreePath = await chooseWorktreePath(repoRoot, sourceBranch, moveID);
           let branchName: string | null = null;
           if (branchAction === "detached" || !sourceBranch) branchName = null;
           else if (branchAction === "existing-branch" || branchAction === "create-branch") branchName = sourceBranch;
-          else branchName = await chooseNewBranchName(repoRoot, sourceBranch, moveID);
+          else branchName = await chooseNewBranchName(repoRoot, sourceBranch, fromName);
           const target = join(worktreePath, sessionRelInRepo);
           if (!isInside(worktreePath, target)) return Response.json({ error: "invalid session path in worktree" }, { status: 400 });
           targetSessionDir = target;
@@ -4932,7 +4931,30 @@ export function createMoves(deps: MoveDeps): MovesManager {
       note: `worktree left at ${wtPath} (${reason})`,
     });
     if (!attempt || !attempt.sourceHead || !attempt.workCommit) return leave("missing recorded worktree state");
-    if (!existsSync(wtPath)) return leave("worktree folder is missing");
+    // Only refs this move created are removed, and only while they still
+    // point at the source commit; an existing branch is never advanced or
+    // rewritten by a worktree move.
+    const removeCreatedBranch = (): string | undefined => {
+      if (!attempt.branch || !attempt.branchCreated) return undefined;
+      const ref = `refs/heads/${attempt.branch}`;
+      const cur = gitSyncRefValue(repoRoot, ref);
+      if (cur === null) return undefined;
+      if (cur !== attempt.sourceHead) return `branch ${attempt.branch} left as is (changed after the move)`;
+      const wl = gitSync(["worktree", "list", "--porcelain"], repoRoot);
+      if (wl.code === 0 && new TextDecoder().decode(wl.stdout).includes(`branch ${ref}\n`)) {
+        return `branch ${attempt.branch} left as is (checked out)`;
+      }
+      const del = gitSync(["update-ref", "-d", ref, attempt.sourceHead], repoRoot);
+      if (del.code !== 0) return `branch ${attempt.branch} left as is`;
+      return undefined;
+    };
+    if (!existsSync(wtPath)) {
+      gitSync(["worktree", "prune"], repoRoot);
+      const branchNote = removeCreatedBranch();
+      j.worktree = undefined;
+      j.worktreeAttempt = undefined;
+      return { note: branchNote ?? "worktree rolled back" };
+    }
     const head = gitSyncRefValue(wtPath, "HEAD");
     if (head !== attempt.sourceHead) return leave("branch changed after the move");
     if (attempt.branch) {
@@ -4953,24 +4975,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     gitSync(["worktree", "prune"], repoRoot);
     if (existsSync(wtPath)) return leave("worktree could not be removed");
-    if (attempt.branch) {
-      if (attempt.branchCreated) {
-        const del = gitSync(["update-ref", "-d", `refs/heads/${attempt.branch}`, attempt.sourceHead], repoRoot);
-        if (del.code !== 0) return { note: `worktree removed; branch ${attempt.branch} left as is` };
-      } else if (attempt.branchOldHead) {
-        const upd = gitSync(
-          ["update-ref", `refs/heads/${attempt.branch}`, attempt.branchOldHead, attempt.sourceHead],
-          repoRoot,
-        );
-        if (upd.code !== 0) return { note: `worktree removed; branch ${attempt.branch} left as is` };
-      } else {
-        return { note: `worktree removed; branch ${attempt.branch} left as is (old head unknown)` };
-      }
-    }
+    const branchNote = removeCreatedBranch();
     j.worktree = undefined;
     j.worktreeAttempt = undefined;
-    j.branchUpdated = undefined;
-    return { note: "worktree rolled back" };
+    return { note: branchNote ? `worktree removed; ${branchNote}` : "worktree rolled back" };
   }
 
   function recoverInterruptedReuseAtBoot(): void {
@@ -5158,19 +5166,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (!branch) branchAction = "detached";
     else if (ref.exists) {
       if (ref.checkedOut) branchAction = "new-branch";
-      else if (
-        ref.head &&
-        (ref.head === sourceHead ||
-          ((await gitHeadExists(repoRoot, ref.head)) && (await gitIsAncestor(repoRoot, ref.head, sourceHead))))
-      ) {
-        branchAction = "existing-branch";
-      } else branchAction = "new-branch";
+      else if (ref.head && ref.head === sourceHead) branchAction = "existing-branch";
+      else branchAction = "new-branch";
     } else branchAction = "create-branch";
     const worktreePath = await chooseWorktreePath(repoRoot, branch, incoming.moveID);
     let branchName: string | null = null;
     if (branchAction === "detached" || !branch) branchName = null;
     else if (branchAction === "existing-branch" || branchAction === "create-branch") branchName = branch;
-    else branchName = await chooseNewBranchName(repoRoot, branch, incoming.moveID);
+    else branchName = await chooseNewBranchName(repoRoot, branch, incoming.fromName);
     const target = join(worktreePath, plan.sessionRelInRepo ?? "");
     if (!isInside(worktreePath, target)) throw new Error("invalid session path in worktree");
     plan.gitMode = "worktree";
@@ -5584,8 +5587,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         repoRoot,
         path: worktreePath,
         branch: plan.branchName ?? null,
-        branchCreated: plan.branchAction !== "existing-branch",
-        branchOldHead: null,
+        branchCreated: plan.branchAction === "create-branch" || plan.branchAction === "new-branch",
         sourceHead,
         workCommit,
         stagedTree,
@@ -5596,11 +5598,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const branch = plan.branchName ?? "";
         const ref = await inspectBranchRef(repoRoot, branch);
         if (!ref.exists || ref.checkedOut || !ref.head) throw new Error("destination branch is no longer available");
-        attempt.branchOldHead = ref.head;
-        saveMoves();
-        await gitRun(["update-ref", `refs/heads/${branch}`, sourceHead, ref.head], { cwd: repoRoot });
-        j.branchUpdated = { repoRoot, branch, oldHead: ref.head };
-        saveMoves();
+        if (ref.head !== sourceHead) throw new Error("destination branch no longer points at the source commit");
         await deleteTempRef(repoRoot, tempRef);
         j.tempRef = undefined;
         saveMoves();
@@ -5616,7 +5614,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
       } else if (plan.branchAction === "new-branch") {
         const branch = plan.branchName ?? "";
         await gitRun(["worktree", "add", "--no-checkout", "-b", branch, worktreePath, sourceHead], { cwd: repoRoot, timeoutMs: 120_000 });
-        attempt.branchCreated = true;
         await deleteTempRef(repoRoot, tempRef);
         j.tempRef = undefined;
         saveMoves();
@@ -7149,23 +7146,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
         if (repoRoot && !leaveWorktree) {
           await gitRun(["worktree", "prune"], { cwd: repoRoot, allowFail: true }).catch(() => undefined);
-          if (attempt) {
-            if (attempt.branchCreated && attempt.branch) {
-              await gitRun(["branch", "-D", attempt.branch], { cwd: repoRoot, allowFail: true }).catch(() => undefined);
-            } else if (!attempt.branchCreated && attempt.branch && attempt.branchOldHead) {
-              await gitRun(["update-ref", `refs/heads/${attempt.branch}`, attempt.branchOldHead], {
-                cwd: repoRoot,
-                allowFail: true,
-              }).catch(() => undefined);
-            }
+          if (attempt?.branchCreated && attempt.branch && attempt.sourceHead) {
+            // Delete only the ref this worktree created and only at its expected value.
+            await gitRun(
+              ["update-ref", "-d", `refs/heads/${attempt.branch}`, attempt.sourceHead],
+              { cwd: repoRoot, allowFail: true },
+            ).catch(() => undefined);
           }
         }
-      }
-      if (j.branchUpdated) {
-        await gitRun(["update-ref", `refs/heads/${j.branchUpdated.branch}`, j.branchUpdated.oldHead], {
-          cwd: j.branchUpdated.repoRoot,
-          allowFail: true,
-        }).catch(() => undefined);
       }
       if (j.createdRepo) {
         const root = j.createdRepo.path;
