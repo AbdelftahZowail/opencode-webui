@@ -1,5 +1,13 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { ChevronRight } from "lucide-react";
+import {
+  memo,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { Check, ChevronRight, Copy } from "lucide-react";
 import type { MessageInfo, ToolPart, ToolState } from "../api/types";
 import {
   Target,
@@ -13,11 +21,9 @@ import { getPrefs, subscribePrefs } from "../prefs";
 import { api } from "../api/client";
 import { looksLikeImagePath, mimeFromName } from "../lib/attachments";
 import { errorDiagnostics, extractDiagnostics, type ToolDiagnostic } from "../lib/diagnostics";
+import { subscribeEvents } from "../lib/eventBus";
 import {
   acquireShellOutput,
-  collapseText,
-  COLLAPSE_CHAR_BUDGET,
-  EXECUTE_COLLAPSE_LINES,
   extractShellRef,
   getShellOutput,
   subscribeShellOutput,
@@ -25,6 +31,8 @@ import {
 } from "../lib/toolOutput";
 import { DiffView } from "./DiffView";
 import { openImage } from "./ImageViewer";
+import { CodeBlock as HighlightedCodeBlock } from "./markdown";
+import { copyText } from "./markdown/clipboard";
 import { Spinner } from "./ui";
 // Side-effect imports: the new bodies self-register `tool.patch`,
 // `tool.question`, and `tool.skill` (parity R10). ToolCard only routes to
@@ -52,7 +60,13 @@ function rememberToolDisclosure(key: string, value: boolean) {
  * rich results get a titled block: edit/patch show the actual code diff,
  * write shows the written file, shell shows command + output.
  */
-export function ToolCard({ part, stateKey }: { part: ToolPart; stateKey?: string }) {
+export const ToolCard = memo(function ToolCard({
+  part,
+  stateKey,
+}: {
+  part: ToolPart;
+  stateKey?: string;
+}) {
   const [showDetails, setShowDetails] = useState(getPrefs().showToolDetails);
   useEffect(() => subscribePrefs(() => setShowDetails(getPrefs().showToolDetails)), []);
   // Repaint trigger for `replace`/`wrap` registrations on `tool:<name>` —
@@ -120,6 +134,7 @@ export function ToolCard({ part, stateKey }: { part: ToolPart; stateKey?: string
           {...props}
           icon="✱"
           pending="Searching content…"
+          detail={toolDetailFor(props)}
           label={
             <>
               Grep "{input.pattern}" <Path value={input.path} prefix="in " />
@@ -136,6 +151,7 @@ export function ToolCard({ part, stateKey }: { part: ToolPart; stateKey?: string
           {...props}
           icon="✱"
           pending="Finding files…"
+          detail={toolDetailFor(props)}
           label={
             <>
               Glob "{input.pattern}" <Path value={input.path} prefix="in " />
@@ -150,6 +166,7 @@ export function ToolCard({ part, stateKey }: { part: ToolPart; stateKey?: string
           {...props}
           icon="%"
           pending="Fetching from the web…"
+          detail={toolDetailFor(props)}
           label={<>{part.name} {input.url}</>}
         />
       );
@@ -159,6 +176,7 @@ export function ToolCard({ part, stateKey }: { part: ToolPart; stateKey?: string
           {...props}
           icon="◈"
           pending="Searching web…"
+          detail={toolDetailFor(props)}
           label={<>Search "{input.query}"</>}
         />
       );
@@ -184,7 +202,7 @@ export function ToolCard({ part, stateKey }: { part: ToolPart; stateKey?: string
       />
     </div>
   );
-}
+});
 
 interface ToolProps {
   part: ToolPart;
@@ -272,6 +290,516 @@ function useShellOutput(
   return id ? getShellOutput(id) : undefined;
 }
 
+function useToolDisclosure(key: string | undefined, fallback = false): [boolean, () => void] {
+  const [open, setOpen] = useState(() => (key ? toolDisclosureState.get(key) ?? fallback : fallback));
+  const toggle = () => {
+    setOpen((prev) => {
+      const next = !prev;
+      if (key) rememberToolDisclosure(key, next);
+      return next;
+    });
+  };
+  return [open, toggle];
+}
+
+function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1_000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1_000).toFixed(ms < 10_000 ? 2 : 1)} s`;
+  const total = Math.round(ms / 1_000);
+  return `${Math.floor(total / 60)}m ${total % 60}s`;
+}
+
+function toolDurationMs(part: ToolPart): number | undefined {
+  const t = part.time;
+  if (!t || typeof t.completed !== "number") return undefined;
+  const start = typeof t.ran === "number" ? t.ran : typeof t.created === "number" ? t.created : undefined;
+  if (start === undefined || t.completed < start) return undefined;
+  return t.completed - start;
+}
+
+function durationText(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return formatDuration(value);
+  if (typeof value === "string" && value.trim()) return value.trim();
+  return undefined;
+}
+
+function parseMcpName(name: string): { server: string; tool: string } | null {
+  if (!name.startsWith("mcp__")) return null;
+  const rest = name.slice("mcp__".length);
+  const sep = rest.indexOf("__");
+  if (sep <= 0 || sep + 2 >= rest.length) return null;
+  const server = rest.slice(0, sep);
+  const tool = rest.slice(sep + 2);
+  return server && tool ? { server, tool } : null;
+}
+
+function toolTitleInfo(name: string): { server?: string; tool: string; full: string } {
+  const mcp = parseMcpName(name);
+  return mcp
+    ? { server: mcp.server, tool: mcp.tool, full: `${mcp.server} › ${mcp.tool}` }
+    : { tool: name, full: name };
+}
+
+function requestPayload(props: Pick<ToolProps, "input" | "streamingText">): unknown {
+  const input = props.input;
+  if (input && Object.keys(input).length > 0) return input;
+  if (props.streamingText && props.streamingText.trim()) return props.streamingText;
+  return input;
+}
+
+type DetailError = { type?: string; message?: string } | string;
+
+function errorTextOf(error: DetailError | undefined): string | undefined {
+  if (error == null) return undefined;
+  if (typeof error === "string") return error.trim() || undefined;
+  const message = typeof error.message === "string" ? error.message.trim() : "";
+  const type = typeof error.type === "string" ? error.type.trim() : "";
+  if (!message && !type) return undefined;
+  return type && message ? `${type}: ${message}` : message || type;
+}
+
+interface FormattedPayload {
+  text: string;
+  json: boolean;
+}
+
+function formatPayload(value: unknown): FormattedPayload | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string") {
+    if (!value.trim()) return undefined;
+    if (!value.includes("\n")) {
+      const trimmed = value.trim();
+      if (
+        (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+        (trimmed.startsWith("[") && trimmed.endsWith("]"))
+      ) {
+        try {
+          const parsed: unknown = JSON.parse(trimmed);
+          if (parsed && typeof parsed === "object") {
+            const pretty = JSON.stringify(parsed, null, 2);
+            if (pretty) return { text: pretty, json: true };
+          }
+        } catch {
+          /* plain text that happens to start with a bracket */
+        }
+      }
+    }
+    return { text: value, json: false };
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return { text: String(value), json: false };
+  }
+  if (typeof value === "object") {
+    try {
+      const pretty = JSON.stringify(value, null, 2);
+      if (pretty) return { text: pretty, json: true };
+    } catch {
+      /* cyclic / BigInt */
+    }
+  }
+  return { text: String(value), json: false };
+}
+
+function DetailCopyButton({ text, kind }: { text: string; kind: string }) {
+  const [copied, setCopied] = useState(false);
+  if (!text) return null;
+  return (
+    <button
+      type="button"
+      data-oc-tool-copy={kind}
+      title={`Copy ${kind}`}
+      aria-label={`Copy ${kind}`}
+      onClick={(event) => {
+        event.stopPropagation();
+        void copyText(text).then((ok) => {
+          if (!ok) return;
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 1_200);
+        });
+      }}
+      className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--text-weaker)] transition-colors hover:bg-[color:var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+    >
+      {copied ? <Check className="size-3" /> : <Copy className="size-3" />}
+    </button>
+  );
+}
+
+function ClampedText({
+  formatted,
+  errorText,
+  variant,
+  defaultExpanded = false,
+  emptyText,
+  tone = "default",
+}: {
+  formatted?: FormattedPayload;
+  errorText?: string;
+  variant: "result" | "request";
+  defaultExpanded?: boolean;
+  emptyText?: string;
+  tone?: "default" | "error";
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  const [overflow, setOverflow] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const previousDefault = useRef(defaultExpanded);
+  useEffect(() => {
+    if (previousDefault.current === defaultExpanded) return;
+    previousDefault.current = defaultExpanded;
+    setExpanded(defaultExpanded);
+  }, [defaultExpanded]);
+  useLayoutEffect(() => {
+    if (expanded) return;
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => setOverflow(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [formatted?.text, errorText, expanded, variant]);
+  if (!formatted && !errorText) {
+    return (
+      <div data-oc-tool-empty className="text-xs text-[var(--text-weaker)]">
+        {emptyText ?? "(no result)"}
+      </div>
+    );
+  }
+  const collapsedClass =
+    variant === "request" ? "max-h-14 overflow-hidden" : "max-h-64 overflow-hidden";
+  return (
+    <div data-oc-tool-payload={variant}>
+      <div
+        ref={ref}
+        className={
+          expanded ? "max-h-[60vh] overflow-auto" : collapsedClass
+        }
+      >
+        {errorText && (
+          <pre
+            data-oc-tool-result-error
+            className="m-0 whitespace-pre-wrap break-words rounded-md border border-[color-mix(in_oklch,var(--surface-critical-strong)_30%,transparent)] bg-[var(--surface-critical-weak)] p-2 font-mono text-[11px] leading-relaxed text-[color:var(--surface-critical-strong)]"
+          >
+            {errorText}
+          </pre>
+        )}
+        {formatted &&
+          (formatted.json ? (
+            <HighlightedCodeBlock code={formatted.text} lang="json" />
+          ) : (
+            <pre
+              className={`m-0 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed ${
+                tone === "error"
+                  ? "text-[color:var(--surface-critical-strong)]"
+                  : "text-[var(--text-base)]"
+              }`}
+            >
+              {formatted.text}
+            </pre>
+          ))}
+      </div>
+      {overflow && (
+        <button
+          type="button"
+          data-oc-tool-show-all
+          onClick={() => setExpanded((value) => !value)}
+          className="mt-1 cursor-pointer rounded px-1 text-[11px] font-medium text-[var(--text-interactive-base)] hover:underline"
+        >
+          {expanded ? "Show less" : "Show all"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function DetailSection({
+  label,
+  copyText: text,
+  dataOc,
+  children,
+}: {
+  label: string;
+  copyText?: string;
+  dataOc?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section
+      data-oc-tool-section={dataOc ?? label.toLowerCase()}
+      className="border-t border-[var(--border-weak-base)] px-2.5 py-2"
+    >
+      <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-weak)]">
+        <span className="min-w-0 flex-1 truncate">{label}</span>
+        {text ? <DetailCopyButton text={text} kind={label.toLowerCase()} /> : null}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function ToolDetailHeader({
+  server,
+  tool,
+  status,
+  running,
+  duration,
+}: {
+  server?: string;
+  tool: string;
+  status?: string;
+  running: boolean;
+  duration?: string;
+}) {
+  const shownStatus = running ? "running" : status ?? "completed";
+  const statusClass =
+    shownStatus === "error"
+      ? "text-[color:var(--surface-critical-strong)]"
+      : shownStatus === "running"
+        ? "text-[var(--text-base)]"
+        : "text-[var(--text-weaker)]";
+  return (
+    <div
+      data-oc-tool-detail-header
+      className="flex min-w-0 items-center gap-2 px-2.5 py-1.5 text-[11px] text-[var(--text-weak)]"
+    >
+      <span className="min-w-0 flex-1 truncate font-mono">
+        {server ? (
+          <>
+            <span className="text-[var(--text-base)]">{server}</span>
+            <span className="text-[var(--text-weaker)]"> › </span>
+            <span>{tool}</span>
+          </>
+        ) : (
+          tool
+        )}
+      </span>
+      {running && <Spinner className="size-3 shrink-0 motion-reduce:animate-none" />}
+      <span className={`shrink-0 font-mono ${statusClass}`}>{shownStatus}</span>
+      {duration && (
+        <span className="shrink-0 font-mono text-[10px] text-[var(--text-weaker)]">
+          {duration}
+        </span>
+      )}
+    </div>
+  );
+}
+
+interface ToolDetailCall {
+  tool: string;
+  server?: string;
+  status?: string;
+  duration?: string;
+  running?: boolean;
+  request?: unknown;
+  result?: unknown;
+  error?: DetailError;
+  emptyResultText?: string;
+}
+
+interface ToolDetailProps {
+  server?: string;
+  tool: string;
+  status?: string;
+  duration?: string;
+  running?: boolean;
+  result?: unknown;
+  error?: DetailError;
+  request?: unknown;
+  showRequest?: boolean;
+  emptyResultText?: string;
+  code?: string;
+  codeLang?: string;
+  calls?: ToolDetailCall[];
+  stateKey?: string;
+}
+
+/** One shared detail view: Result first, then Request; execute adds Code + Calls above. */
+const ToolDetail = memo(function ToolDetail({
+  server,
+  tool,
+  status,
+  duration,
+  running = false,
+  result,
+  error,
+  request,
+  showRequest = true,
+  emptyResultText,
+  code,
+  codeLang,
+  calls,
+  stateKey,
+}: ToolDetailProps) {
+  const formattedResult = useMemo(
+    () => (running ? undefined : formatPayload(result)),
+    [running, result],
+  );
+  const formattedRequest = useMemo(() => formatPayload(request), [request]);
+  const errorString = errorTextOf(error);
+  const resultCopyText = running
+    ? ""
+    : [errorString, formattedResult?.text].filter(Boolean).join("\n\n");
+  const requestCopyText = formattedRequest?.text ?? "";
+  const resultTone = status === "error" || errorString ? "error" : "default";
+  const callList = Array.isArray(calls) ? calls : [];
+  const hasCode = typeof code === "string" && code.length > 0;
+  return (
+    <div
+      data-oc-tool-detail
+      className="my-1 overflow-hidden rounded-lg border border-[var(--border-weak-base)] bg-[var(--background-strong)]"
+    >
+      <ToolDetailHeader server={server} tool={tool} status={status} running={running} duration={duration} />
+      {hasCode && (
+        <section data-oc-tool-code className="border-t border-[var(--border-weak-base)]">
+          <div className="flex items-center gap-1.5 px-2.5 pt-2 pb-1 text-[11px] font-medium text-[var(--text-weak)]">
+            <span className="min-w-0 flex-1 truncate">Code</span>
+            <DetailCopyButton text={code} kind="code" />
+          </div>
+          <div className="px-2.5 pb-2">
+            <HighlightedCodeBlock code={code} lang={codeLang ?? "javascript"} />
+          </div>
+        </section>
+      )}
+      {callList.length > 0 && (
+        <section data-oc-tool-calls className="border-t border-[var(--border-weak-base)] py-1">
+          <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--text-weak)]">
+            Calls <span className="font-normal text-[var(--text-weaker)]">({callList.length})</span>
+          </div>
+          {callList.map((call, index) => (
+            <ToolCallRow key={index} call={call} index={index} parentKey={stateKey} />
+          ))}
+        </section>
+      )}
+      <DetailSection label="Result" copyText={resultCopyText} dataOc="result">
+        {running ? (
+          <div
+            data-oc-tool-result-running
+            className="flex items-center gap-2 text-xs text-[var(--text-weak)]"
+          >
+            <Spinner className="size-3 motion-reduce:animate-none" />
+            <span>Still running…</span>
+          </div>
+        ) : (
+          <ClampedText
+            formatted={formattedResult}
+            errorText={errorString}
+            variant="result"
+            tone={resultTone}
+            emptyText={emptyResultText ?? "(no result)"}
+          />
+        )}
+      </DetailSection>
+      {showRequest && (
+        <DetailSection label="Request" copyText={requestCopyText} dataOc="request">
+          <ClampedText
+            formatted={formattedRequest}
+            variant="request"
+            defaultExpanded={running}
+            emptyText="(no arguments)"
+          />
+        </DetailSection>
+      )}
+    </div>
+  );
+});
+
+const ToolCallRow = memo(function ToolCallRow({
+  call,
+  index,
+  parentKey,
+}: {
+  call: ToolDetailCall;
+  index: number;
+  parentKey?: string;
+}) {
+  const key = parentKey ? `${parentKey}:call:${index}` : undefined;
+  const [open, setOpen] = useState(() => (key ? toolDisclosureState.get(key) ?? false : false));
+  const toggle = () =>
+    setOpen((prev) => {
+      const next = !prev;
+      if (key) rememberToolDisclosure(key, next);
+      return next;
+    });
+  const mcp = parseMcpName(call.tool);
+  const toolLabel = mcp ? mcp.tool : call.tool;
+  const server = call.server ?? mcp?.server;
+  const running = call.running ?? (call.status === "running" || call.status === "streaming");
+  const statusClass =
+    call.status === "error"
+      ? "text-[color:var(--surface-critical-strong)]"
+      : "text-[var(--text-weaker)]";
+  return (
+    <div data-oc-tool-call-row className="text-xs">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={toggle}
+        className="flex w-full min-w-0 cursor-pointer items-center gap-1 rounded px-2.5 py-0.5 pl-5 text-left transition-colors hover:bg-[color:var(--surface-base-hover)]"
+      >
+        <ChevronRight
+          className={`size-3 shrink-0 text-[var(--text-weaker)] transition-transform ${open ? "rotate-90" : ""}`}
+        />
+        <span className="min-w-0 flex-1 truncate text-[var(--text-base)]">
+          <span className="text-[var(--text-weaker)]">↳ </span>
+          {server ? (
+            <>
+              <span className="font-medium">{server}</span>
+              <span className="text-[var(--text-weaker)]"> › </span>
+              <span>{toolLabel}</span>
+            </>
+          ) : (
+            <span>{toolLabel}</span>
+          )}
+        </span>
+        {call.duration && (
+          <span className="shrink-0 font-mono text-[10px] text-[var(--text-weaker)]">
+            {call.duration}
+          </span>
+        )}
+        {call.status && (
+          <span className={`shrink-0 font-mono text-[10px] ${statusClass}`}>{call.status}</span>
+        )}
+      </button>
+      {open && (
+        <div className="ml-4">
+          <ToolDetail
+            server={server}
+            tool={toolLabel}
+            status={call.status}
+            duration={call.duration}
+            running={running}
+            result={call.result}
+            error={call.error}
+            request={call.request}
+            showRequest
+            emptyResultText={call.emptyResultText ?? "not recorded"}
+          />
+        </div>
+      )}
+    </div>
+  );
+});
+
+function toolDetailFor(props: ToolProps, opts?: { server?: string; tool?: string }): ReactNode {
+  const running = props.state.status === "running" || props.state.status === "streaming";
+  return (
+    <ToolDetail
+      server={opts?.server}
+      tool={opts?.tool ?? props.part.name}
+      status={props.state.status}
+      duration={durationText(toolDurationMs(props.part))}
+      running={running}
+      result={props.output}
+      error={props.error}
+      request={requestPayload(props)}
+      showRequest
+      emptyResultText="(no result)"
+    />
+  );
+}
+
 function BackgroundBadge() {
   return (
     <span
@@ -281,6 +809,100 @@ function BackgroundBadge() {
       Background
     </span>
   );
+}
+
+// ---- shared shell runtime status ------------------------------------------
+//
+// Tool shells backgrounded by the engine stay in the shell store after the
+// tool call itself completes. The store's status is learned from the once-
+// per-location shell list plus the engine's shell lifecycle events — never a
+// poller per card.
+
+const shellRuntimeStatus = new Map<string, string>();
+const shellStatusListeners = new Set<() => void>();
+const shellStatusLoadedLocations = new Set<string>();
+const shellStatusLoads = new Map<string, Promise<void>>();
+let shellEventBridgeReady = false;
+
+function notifyShellStatus(): void {
+  for (const listener of [...shellStatusListeners]) listener();
+}
+
+function setShellRuntimeStatus(id: string, status: string): void {
+  if (!id || shellRuntimeStatus.get(id) === status) return;
+  shellRuntimeStatus.set(id, status);
+  notifyShellStatus();
+}
+
+function ensureShellEventBridge(): void {
+  if (shellEventBridgeReady || typeof window === "undefined") return;
+  shellEventBridgeReady = true;
+  const onEvent = (payload: unknown) => {
+    if (!payload || typeof payload !== "object") return;
+    const p = payload as Record<string, unknown>;
+    const shell =
+      p.shell && typeof p.shell === "object" ? (p.shell as Record<string, unknown>) : undefined;
+    const info =
+      p.info && typeof p.info === "object" ? (p.info as Record<string, unknown>) : undefined;
+    const id = str(p.id) ?? str(shell?.id) ?? str(info?.id);
+    const status = str(p.status) ?? str(shell?.status) ?? str(info?.status);
+    if (!id) return;
+    setShellRuntimeStatus(id, status ?? "exited");
+  };
+  for (const name of [
+    "shell.created",
+    "shell.exited",
+    "shell.deleted",
+    "session.shell.started",
+    "session.shell.ended",
+  ]) {
+    subscribeEvents(name, (event) => onEvent(event.payload));
+  }
+}
+
+function loadShellStatuses(location: string): void {
+  ensureShellEventBridge();
+  if (shellStatusLoadedLocations.has(location) || shellStatusLoads.has(location)) return;
+  const request = api
+    .shellList({ directory: location })
+    .then((res) => {
+      for (const shell of res.data ?? []) {
+        if (shell && typeof shell.id === "string" && typeof shell.status === "string") {
+          shellRuntimeStatus.set(shell.id, shell.status);
+        }
+      }
+    })
+    .catch(() => {
+      /* keep optimistic running state when the list is unavailable */
+    })
+    .finally(() => {
+      shellStatusLoadedLocations.add(location);
+      shellStatusLoads.delete(location);
+      notifyShellStatus();
+    });
+  shellStatusLoads.set(location, request);
+}
+
+function useShellRuntimeStatus(
+  id: string | undefined,
+  active: boolean,
+  location: string | undefined,
+): { status?: string; known: boolean } {
+  const [, force] = useState(0);
+  useEffect(() => {
+    if (!active || !id) return;
+    ensureShellEventBridge();
+    const listener = () => force((value) => value + 1);
+    shellStatusListeners.add(listener);
+    if (location && !shellRuntimeStatus.has(id)) loadShellStatuses(location);
+    return () => {
+      shellStatusListeners.delete(listener);
+    };
+  }, [active, id, location]);
+  const status = id ? shellRuntimeStatus.get(id) : undefined;
+  const known =
+    !!id && (status !== undefined || (!!location && shellStatusLoadedLocations.has(location)));
+  return { status, known };
 }
 
 
@@ -316,6 +938,8 @@ function InlineTool({
   runningIcon,
   input,
   part,
+  detail,
+  stateKey,
 }: ToolProps & {
   icon: string;
   label?: ReactNode;
@@ -332,84 +956,125 @@ function InlineTool({
   runningLabel?: ReactNode;
   /** In-flight gutter replacement — e.g. a Spinner in place of the "│". */
   runningIcon?: ReactNode;
+  /** Opens the shared detail view inline under the row when provided. */
+  detail?: ReactNode;
 }) {
   const [showError, setShowError] = useState(false);
   const [showStreaming, setShowStreaming] = useState(false);
+  const [detailOpen, toggleDetail] = useToolDisclosure(stateKey, false);
+  const hasDetail = detail !== undefined;
   const failed = !!error;
   const running = state.status === "running";
   const inFlight = running || state.status === "streaming";
-  const streamingPreview = (() => {
-    const entries = Object.entries((input ?? {}) as Record<string, unknown>).filter(([, v]) => v !== undefined && v !== null && v !== "");
-    if (entries.length > 0) {
-      const pairs: string[] = [];
-      for (const [k, v] of entries) {
-        if (pairs.length >= 3) break;
-        const raw = typeof v === "string" ? v : (() => { try { return JSON.stringify(v) ?? String(v); } catch { return String(v); } })();
-        if (!raw || raw === "{}" || raw === "[]") continue;
-        pairs.push(`[${k}=${oneLine(raw, 40)}]`);
-      }
-      if (pairs.length > 0) return pairs.join(" ");
-    }
-    if (streamingText && streamingText.trim()) return oneLine(streamingText, 80);
-    return undefined;
-  })();
-  const body = inFlight && runningLabel !== undefined ? (
-    <span className="text-[var(--text-base)]">{runningLabel}</span>
-  ) : inFlight ? (
-    <span className="flex items-center gap-2 text-[var(--text-base)]">
-      <Spinner className="size-3" />
-      <span className="font-medium">{part.name}</span>
-      {streamingPreview ? (
-        <span className="truncate font-mono text-[var(--text-weaker)]">{streamingPreview}</span>
-      ) : (
-        <span className="text-[var(--text-weaker)]">{pending}</span>
+  const streamingPreview = inFlight
+    ? (() => {
+        const entries = Object.entries((input ?? {}) as Record<string, unknown>).filter(
+          ([, v]) => v !== undefined && v !== null && v !== "",
+        );
+        if (entries.length > 0) {
+          const pairs: string[] = [];
+          for (const [k, v] of entries) {
+            if (pairs.length >= 3) break;
+            const raw =
+              typeof v === "string"
+                ? v
+                : (() => {
+                    try {
+                      return JSON.stringify(v) ?? String(v);
+                    } catch {
+                      return String(v);
+                    }
+                  })();
+            if (!raw || raw === "{}" || raw === "[]") continue;
+            pairs.push(`[${k}=${oneLine(raw, 40)}]`);
+          }
+          if (pairs.length > 0) return pairs.join(" ");
+        }
+        if (streamingText && streamingText.trim()) return oneLine(streamingText, 80);
+        return undefined;
+      })()
+    : undefined;
+  const body =
+    inFlight && runningLabel !== undefined ? (
+      <span className="text-[var(--text-base)]">{runningLabel}</span>
+    ) : inFlight ? (
+      <span className="flex items-center gap-2 text-[var(--text-base)]">
+        <Spinner className="size-3 shrink-0 motion-reduce:animate-none" />
+        <span className="font-medium">{part.name}</span>
+        {streamingPreview ? (
+          <span className="truncate font-mono text-[var(--text-weaker)]">{streamingPreview}</span>
+        ) : (
+          <span className="text-[var(--text-weaker)]">{pending}</span>
+        )}
+      </span>
+    ) : (
+      <span className={failed ? "" : complete ? "text-[var(--text-weak)]" : "text-[var(--text-base)]"}>
+        {label ?? children}
+      </span>
+    );
+  const expandableStreaming =
+    !hasDetail && !failed && !onClick && streamingText !== undefined && streamingText.trim().length > 0;
+  const clickable = !!(hasDetail || onClick || failed || expandableStreaming);
+  const activate = () => {
+    if (hasDetail) toggleDetail();
+    else if (failed) setShowError((v) => !v);
+    else if (expandableStreaming) setShowStreaming((v) => !v);
+    else onClick?.();
+  };
+  const rowClassName = `flex min-w-0 items-center gap-2 text-left ${
+    clickable ? "w-full cursor-pointer rounded px-1 -mx-1 hover:bg-[color:var(--surface-base-hover)]" : ""
+  } ${failed ? "text-[color:var(--surface-critical-strong)]" : ""}`;
+  const rowContent = (
+    <>
+      <span
+        className={`w-3 shrink-0 text-center font-mono ${
+          failed ? "text-[color:var(--surface-critical-strong)]" : "text-[var(--text-weaker)]"
+        }`}
+      >
+        {inFlight && runningIcon !== undefined ? runningIcon : icon}
+      </span>
+      <span className="min-w-0 flex-1 truncate">{body}</span>
+      {(hasDetail || expandableStreaming) && (
+        <ChevronRight
+          className={`size-3 shrink-0 text-[var(--text-weaker)] transition-transform ${
+            (hasDetail ? detailOpen : showStreaming) ? "rotate-90" : ""
+          }`}
+        />
       )}
-    </span>
-  ) : (
-    <span className={failed ? "" : complete ? "text-[var(--text-weak)]" : "text-[var(--text-base)]"}>
-      {label ?? children}
-    </span>
+    </>
   );
-  const expandableStreaming = !failed && !onClick && streamingText !== undefined && streamingText.trim().length > 0;
-  const clickable = !!(onClick || failed || expandableStreaming);
 
   return (
     <div className="py-0.5 pl-1 text-xs">
-      <div
-        role={clickable ? "button" : undefined}
-        onClick={() => {
-          if (failed) setShowError((v) => !v);
-          else if (expandableStreaming) setShowStreaming((v) => !v);
-          else onClick?.();
-        }}
-        className={`flex min-w-0 items-center gap-2 ${
-          clickable ? "cursor-pointer rounded px-1 -mx-1 hover:bg-[color:var(--surface-base-hover)]" : ""
-        } ${failed ? "text-[color:var(--surface-critical-strong)]" : ""}`}
-      >
-        <span
-          className={`w-3 shrink-0 text-center font-mono ${
-            failed ? "text-[color:var(--surface-critical-strong)]" : "text-[var(--text-weaker)]"
-          }`}
+      {clickable ? (
+        <button
+          type="button"
+          aria-expanded={hasDetail ? detailOpen : undefined}
+          onClick={activate}
+          className={rowClassName}
         >
-          {inFlight && runningIcon !== undefined ? runningIcon : icon}
-        </span>
-        <span className="min-w-0 flex-1 truncate">{body}</span>
-        {expandableStreaming && (
-          <ChevronRight className={`size-3 shrink-0 text-[var(--text-weaker)] transition-transform ${showStreaming ? "rotate-90" : ""}`} />
-        )}
-      </div>
-      {failed && showError && (
+          {rowContent}
+        </button>
+      ) : (
+        <div className={rowClassName}>{rowContent}</div>
+      )}
+      {!hasDetail && failed && showError && (
         <pre className="ml-5 mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded-md border border-[color-mix(in_oklch,var(--surface-critical-strong)_30%,transparent)] bg-[var(--surface-critical-weak)] p-2 font-mono text-[10px] text-[color:var(--surface-critical-strong)]">
           {error!.type}: {error!.message}
         </pre>
       )}
       {/* Failed tools often carry partial output before dying — the TUI keeps
            it visible (capped) instead of dropping the lines entirely. */}
-      {failed && !showError && output && <FailedOutput output={output} />}
+      {!hasDetail && failed && !showError && output && <FailedOutput output={output} />}
       {expandableStreaming && showStreaming && (
         <pre className="ml-5 mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded-md border border-[color-mix(in_oklch,var(--border-selected)_20%,transparent)] bg-[var(--background-strong)] p-2 font-mono text-[10px] leading-relaxed text-[var(--text-weak)]">
           {streamingText}
         </pre>
+      )}
+      {hasDetail && detailOpen && (
+        <div className="ml-5" data-oc-tool-detail-wrap>
+          {detail}
+        </div>
       )}
     </div>
   );
@@ -554,6 +1219,7 @@ function ReadTool(props: ToolProps) {
         {...props}
         icon="→"
         pending="Reading file…"
+        detail={toolDetailFor(props)}
         label={
           <>
             Read <Path value={props.input.path} />
@@ -745,11 +1411,28 @@ function ShellTool(props: ToolProps) {
   const location = useStore(
     (s) => s.sessions.find((x) => x.id === s.currentSessionID)?.location?.directory,
   );
+  // A backgrounded tool call completes while its shell keeps running: the
+  // engine leaves `metadata.status: "running"` and a shell id. Its live/
+  // finished state comes from the shell store (one list load per location)
+  // and shell lifecycle events — never from a new poller per card.
+  const backgroundCandidate =
+    !inFlight && props.state.status === "completed" && props.meta.status === "running";
+  const runtime = useShellRuntimeStatus(
+    backgroundCandidate ? shellRef.id : undefined,
+    backgroundCandidate,
+    location,
+  );
+  const backgroundRunning =
+    backgroundCandidate && (!runtime.known || runtime.status === "running");
+  const running = inFlight || backgroundRunning;
+  const liveBackground =
+    backgroundCandidate && runtime.known && runtime.status === "running";
+  const liveId = inFlight || liveBackground ? shellRef.id : undefined;
   // Poll the shell store for live output while the call runs. The engine emits
   // the `shellID` from `session.tool.progress` for EVERY shell it runs, so a
   // foreground call is pollable too — not just a backgrounded one. The final
   // `state.content` supersedes the buffer once the call lands.
-  const shellState = useShellOutput(inFlight ? shellRef.id : undefined, inFlight, location);
+  const shellState = useShellOutput(liveId, !!liveId, location);
   const liveOutput = shellState?.output;
   const output = liveOutput && liveOutput.length > 0 ? liveOutput : props.output;
   const error = props.state.status === "error" ? props.state.error : undefined;
@@ -761,7 +1444,7 @@ function ShellTool(props: ToolProps) {
   return (
     <ShellCard
       command={commandText}
-      inFlight={inFlight}
+      running={running}
       background={background}
       exit={typeof exit === "number" ? exit : undefined}
       error={error}
@@ -780,7 +1463,7 @@ function ShellTool(props: ToolProps) {
  */
 function ShellCard({
   command,
-  inFlight,
+  running,
   background,
   exit,
   error,
@@ -788,7 +1471,7 @@ function ShellCard({
   stateKey,
 }: {
   command?: string;
-  inFlight: boolean;
+  running: boolean;
   background: boolean;
   exit?: number;
   error?: { type: string; message: string };
@@ -826,7 +1509,15 @@ function ShellCard({
           <span className={`font-mono ${accent}`}>$ </span>
           {command ?? "…"}
         </span>
-        {inFlight && <Spinner className="mt-0.5 size-3 shrink-0" />}
+        {running && (
+          <span
+            data-oc-tool-running
+            className="mt-0.5 flex shrink-0 items-center gap-1 font-mono text-[10px] text-[var(--text-weak)]"
+          >
+            <Spinner className="size-3 shrink-0 motion-reduce:animate-none" />
+            <span>Running</span>
+          </span>
+        )}
         {background && <BackgroundBadge />}
         {exit !== undefined && exit !== 0 && (
           <span className="shrink-0 font-mono text-[10px] text-[color:var(--surface-critical-strong)]">
@@ -848,7 +1539,7 @@ function ShellCard({
           ) : (
             !error && (
               <p className="px-2.5 py-2 text-xs text-[var(--text-weaker)]">
-                {inFlight ? (background ? "(running in the background…)" : "(running…)") : "(no output)"}
+                {running ? (background ? "(running in the background…)" : "(running…)") : "(no output)"}
               </p>
             )
           )}
@@ -936,9 +1627,9 @@ function SubagentTool(props: ToolProps) {
 // ---- execute (multi-tool runner) -------------------------------------------
 
 /**
- * Nested tool-call entry inside an execute run. Runtime entries carry more
- * fields (input/output/error) than the static shape shows — everything is
- * parsed defensively so an unexpected shape just renders `↳ tool`.
+ * Nested tool-call entry inside an execute run. The engine currently records
+ * tool/status/input (plus tool metadata); output/result/error/duration are
+ * accepted defensively for engines that add them later.
  */
 type ExecuteCall = {
   tool?: string;
@@ -947,51 +1638,13 @@ type ExecuteCall = {
   output?: unknown;
   result?: unknown;
   error?: unknown;
+  duration?: unknown;
+  durationMs?: unknown;
+  time?: unknown;
+  metadata?: unknown;
 };
 
-/** JSON.stringify that never throws (cyclic/BigInt input → String()). */
-function jsonText(value: unknown): string {
-  try {
-    return JSON.stringify(value) ?? String(value);
-  } catch {
-    return String(value);
-  }
-}
-
-/** ` [k=oneLine(v)]` argument preview for a nested call (max 3 pairs; empty
- *  values skipped) — the row's truncate class clips any overflow. */
-function executeArgPreview(input: unknown): string {
-  if (input == null) return "";
-  const entries: [string, unknown][] =
-    typeof input === "object" && !Array.isArray(input)
-      ? Object.entries(input as Record<string, unknown>)
-      : [["input", input]];
-  const pairs: string[] = [];
-  for (const [key, value] of entries) {
-    if (pairs.length >= 3) break;
-    if (value === undefined || value === null || value === "") continue;
-    const raw = typeof value === "string" ? value : jsonText(value);
-    if (!raw || raw === "{}" || raw === "[]") continue;
-    pairs.push(`[${key}=${oneLine(raw, 80)}]`);
-  }
-  return pairs.length > 0 ? ` ${pairs.join(" ")}` : "";
-}
-
-/** Full input text for the expanded view: pretty JSON, or the raw string. */
-function executeInputText(input: unknown): string | undefined {
-  if (typeof input === "string") return input.trim() || undefined;
-  if (input == null) return undefined;
-  try {
-    const pretty = JSON.stringify(input, null, 2);
-    return pretty && pretty !== "{}" ? pretty : undefined;
-  } catch {
-    return jsonText(input);
-  }
-}
-
-/** Output/result text: plain string, arbitrary JSON, or an array of
- *  {type:"text",text} parts — flattened to displayable text. */
-function executeOutputText(value: unknown): string | undefined {
+function executeValue(value: unknown): unknown {
   if (value == null) return undefined;
   if (Array.isArray(value)) {
     const text = value
@@ -1001,23 +1654,21 @@ function executeOutputText(value: unknown): string | undefined {
           const t = (part as { text?: unknown }).text;
           if (typeof t === "string") return t;
         }
-        return jsonText(part);
+        try {
+          return JSON.stringify(part) ?? String(part);
+        } catch {
+          return String(part);
+        }
       })
       .join("\n")
       .trim();
     return text || undefined;
   }
   if (typeof value === "string") return value.trim() || undefined;
-  try {
-    const pretty = JSON.stringify(value, null, 2);
-    return pretty && pretty !== "{}" ? pretty : undefined;
-  } catch {
-    return String(value);
-  }
+  return value;
 }
 
-/** Error detail from a call's own error field (string | {type,message} | …). */
-function executeErrorText(value: unknown): string | undefined {
+function executeCallError(value: unknown): string | undefined {
   if (value == null || value === false) return undefined;
   if (typeof value === "string") return value.trim() || undefined;
   if (typeof value === "object") {
@@ -1027,84 +1678,48 @@ function executeErrorText(value: unknown): string | undefined {
       const type = str(e.type);
       return type ? `${type}: ${message}` : message;
     }
-    return executeOutputText(value);
+    const nested = executeValue(value);
+    return typeof nested === "string" ? nested : undefined;
   }
   return String(value);
 }
 
-const EXECUTE_BLOCK_CLASSES =
-  "ml-5 mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded-md border border-[color-mix(in_oklch,var(--border-selected)_20%,transparent)] bg-[var(--background-strong)] p-2 font-mono text-[10px] leading-relaxed text-[var(--text-weak)]";
+function executeCallDuration(call: ExecuteCall): string | undefined {
+  for (const candidate of [call.durationMs, call.duration]) {
+    const text = durationText(candidate);
+    if (text) return text;
+  }
+  const time = call.time;
+  if (time && typeof time === "object") {
+    const t = time as { started?: unknown; start?: unknown; completed?: unknown; end?: unknown };
+    const start = typeof t.started === "number" ? t.started : typeof t.start === "number" ? t.start : undefined;
+    const end = typeof t.completed === "number" ? t.completed : typeof t.end === "number" ? t.end : undefined;
+    if (start !== undefined && end !== undefined && end >= start) return formatDuration(end - start);
+  }
+  return undefined;
+}
 
-/** One nested call row: `↳ tool [k=v] …` — clickable to reveal full
- *  input/output/error when the entry carries any; static text otherwise. */
-function ExecuteCallRow({
-  call,
-  index,
-  stateKey,
-}: {
-  call: ExecuteCall;
-  index: number;
-  stateKey?: string;
-}) {
-  // Persist per-row open state only when the parent gave us a stable key.
-  const key = stateKey ? `${stateKey}:call:${index}` : undefined;
-  const [open, setOpen] = useState(() => (key ? toolDisclosureState.get(key) ?? false : false));
-
-  const inputText = executeInputText(call.input);
-  const outputText = executeOutputText(call.output ?? call.result);
-  const errorText = executeErrorText(call.error);
-  const expandable = !!(inputText || outputText || errorText);
-
-  return (
-    <div>
-      <div
-        role={expandable ? "button" : undefined}
-        onClick={
-          expandable
-            ? () => {
-                setOpen((v) => {
-                  if (key) rememberToolDisclosure(key, !v);
-                  return !v;
-                });
-              }
-            : undefined
-        }
-        className={`flex min-w-0 items-center gap-1 ${
-          expandable
-            ? "-mx-1 cursor-pointer rounded px-1 transition-colors hover:bg-[color:var(--surface-base-hover)]"
-            : ""
-        }`}
-      >
-        <span className="ml-5 min-w-0 flex-1 truncate text-[var(--text-weaker)]">
-          ↳ {str(call.tool) ?? "tool"}
-          {executeArgPreview(call.input)}
-          {call.status === "error" && (
-            <span className="text-[color:var(--surface-critical-strong)]"> (failed)</span>
-          )}
-        </span>
-        {expandable && (
-          <ChevronRight
-            className={`size-3 shrink-0 text-[var(--text-weaker)] transition-transform ${open ? "rotate-90" : ""}`}
-          />
-        )}
-      </div>
-      {expandable && open && (
-        <>
-          {inputText && <pre className={EXECUTE_BLOCK_CLASSES}>{inputText}</pre>}
-          {outputText && <pre className={EXECUTE_BLOCK_CLASSES}>{outputText}</pre>}
-          {errorText && (
-            <pre className="ml-5 mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded-md border border-[color-mix(in_oklch,var(--surface-critical-strong)_30%,transparent)] bg-[var(--surface-critical-weak)] p-2 font-mono text-[10px] text-[color:var(--surface-critical-strong)]">
-              {errorText}
-            </pre>
-          )}
-        </>
-      )}
-    </div>
-  );
+function executeDetailCalls(raw: unknown[]): ToolDetailCall[] {
+  return raw.map((entry) => {
+    const call = (entry && typeof entry === "object" ? entry : {}) as ExecuteCall;
+    const name = str(call.tool) ?? "tool";
+    const mcp = parseMcpName(name);
+    return {
+      tool: mcp ? mcp.tool : name,
+      server: mcp?.server,
+      status: str(call.status),
+      duration: executeCallDuration(call),
+      running: call.status === "running" || call.status === "streaming",
+      request: call.input,
+      result: executeValue(call.output ?? call.result),
+      error: executeCallError(call.error),
+      emptyResultText: "not recorded",
+    };
+  });
 }
 
 function ExecuteTool(props: ToolProps) {
-  const calls = Array.isArray(props.meta.toolCalls) ? (props.meta.toolCalls as ExecuteCall[]) : [];
+  const [open, toggleOpen] = useToolDisclosure(props.stateKey, false);
   // metadata.error arrives as a boolean flag OR an object ({type,message})
   // depending on which layer produced the failure — handle both.
   const metaError =
@@ -1112,17 +1727,43 @@ function ExecuteTool(props: ToolProps) {
       ? (props.meta.error as { type?: string; message?: string })
       : undefined;
   const hasError = props.meta.error === true || !!metaError?.message || !!props.error;
-  // The state-level error is the authoritative detail; metadata.error is the
-  // fallback when only metadata carried it.
-  const errorDetail = props.error ?? (metaError?.message ? { type: metaError.type ?? "error", message: metaError.message } : undefined);
-  // Execute output collapses past the execute line budget (parity R10).
-  const collapsedOutput = props.output
-    ? collapseText(props.output, { maxLines: EXECUTE_COLLAPSE_LINES, maxChars: COLLAPSE_CHAR_BUDGET })
-    : undefined;
-
+  const running = props.state.status === "running" || props.state.status === "streaming";
+  const errorDetail = props.error
+    ? errorTextOf(props.error)
+    : metaError?.message
+      ? metaError.type
+        ? `${metaError.type}: ${metaError.message}`
+        : metaError.message
+      : undefined;
+  const rawCalls = Array.isArray(props.meta.toolCalls) ? (props.meta.toolCalls as unknown[]) : [];
+  const calls = useMemo(() => (open ? executeDetailCalls(rawCalls) : []), [open, rawCalls]);
+  const code =
+    str(props.input.code) ??
+    (props.state.status === "streaming" ? str(props.streamingText) : undefined);
+  const detail = (
+    <ToolDetail
+      tool="execute"
+      status={hasError ? "error" : props.state.status}
+      duration={durationText(toolDurationMs(props.part))}
+      running={running}
+      code={code}
+      codeLang="javascript"
+      calls={calls}
+      result={props.output}
+      error={errorDetail}
+      showRequest={false}
+      stateKey={props.stateKey}
+      emptyResultText="(no result)"
+    />
+  );
   return (
-    <div className="py-0.5 pl-1 text-xs">
-      <div className="flex min-w-0 items-center gap-2">
+    <div className="py-0.5 pl-1 text-xs" data-oc-tool-execute>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={toggleOpen}
+        className="-mx-1 flex w-[calc(100%+0.5rem)] min-w-0 cursor-pointer items-center gap-2 rounded px-1 text-left hover:bg-[color:var(--surface-base-hover)]"
+      >
         <span
           className={`w-3 shrink-0 text-center font-mono ${
             hasError ? "text-[color:var(--surface-critical-strong)]" : "text-[var(--text-weaker)]"
@@ -1130,62 +1771,75 @@ function ExecuteTool(props: ToolProps) {
         >
           {hasError ? "✗" : props.state.status === "completed" ? "✓" : "│"}
         </span>
-        {props.state.status === "completed" ? (
-          <span className="text-[var(--text-weak)]">execute</span>
-        ) : (
-          <span className="flex items-center gap-2 text-[var(--text-base)]">
-            <Spinner className="size-3" /> execute
+        {running ? (
+          <span className="flex min-w-0 flex-1 items-center gap-2 text-[var(--text-base)]">
+            <Spinner className="size-3 shrink-0 motion-reduce:animate-none" /> execute
           </span>
+        ) : (
+          <span className="min-w-0 flex-1 truncate text-[var(--text-weak)]">execute</span>
         )}
-      </div>
-      {calls.map((call, i) => (
-        <ExecuteCallRow key={i} call={call} index={i} stateKey={props.stateKey} />
-      ))}
-      {errorDetail && (
-        <pre className="ml-5 mt-1 max-h-24 overflow-auto whitespace-pre-wrap font-mono text-[10px] text-[color:var(--surface-critical-strong)]">
-          {errorDetail.type}: {errorDetail.message}
-        </pre>
-      )}
-      {hasError && collapsedOutput && errorDetail === undefined && (
-        <pre className="ml-5 mt-1 max-h-24 overflow-auto whitespace-pre-wrap font-mono text-[10px] text-[color:var(--surface-critical-strong)]">
-          {collapsedOutput.text}
-          {collapsedOutput.collapsed ? "\n…" : ""}
-        </pre>
-      )}
+        <ChevronRight
+          className={`size-3 shrink-0 text-[var(--text-weaker)] transition-transform ${open ? "rotate-90" : ""}`}
+        />
+      </button>
+      {open && <div className="ml-5">{detail}</div>}
     </div>
   );
 }
 
-function GenericTool(props: ToolProps & { name: string }) {
-  const summary = Object.entries(props.input)
-    .filter(([, v]) => typeof v === "string" || typeof v === "number")
-    .slice(0, 2)
-    .map(([k, v]) => `${k}: ${oneLine(String(v), 40)}`)
-    .join("  ");
-
+const GenericTool = memo(function GenericTool(props: ToolProps & { name: string }) {
+  const info = toolTitleInfo(props.name);
+  const summary = useMemo(
+    () =>
+      Object.entries(props.input)
+        .filter(([, v]) => typeof v === "string" || typeof v === "number")
+        .slice(0, 2)
+        .map(([k, v]) => `${k}: ${oneLine(String(v), 40)}`)
+        .join("  "),
+    [props.input],
+  );
+  const running = props.state.status === "running" || props.state.status === "streaming";
+  const titleNode = info.server ? (
+    <>
+      <span className="font-medium">{info.server}</span>
+      <span className="text-[var(--text-weaker)]"> › </span>
+      <span className="font-medium">{info.tool}</span>
+    </>
+  ) : (
+    <span className="font-medium">{info.tool}</span>
+  );
+  const pending = `${info.full}…`;
+  const detail = (
+    <ToolDetail
+      server={info.server}
+      tool={info.tool}
+      status={props.state.status}
+      duration={durationText(toolDurationMs(props.part))}
+      running={running}
+      result={props.output}
+      error={props.error}
+      request={requestPayload(props)}
+      showRequest
+      emptyResultText="(no result)"
+    />
+  );
   return (
-    <div>
-      <InlineTool
-        {...props}
-        icon="⚙"
-        pending={`${props.name}…`}
-        label={
-          <>
-            <span className="font-medium">{props.name}</span>
-            {summary && <span className="font-mono text-[var(--text-weaker)]"> {summary}</span>}
-          </>
-        }
-      />
-      {props.state.status === "completed" && props.output && (
-        <BlockTool title={`${props.name} output`} collapsible stateKey={props.stateKey}>
-          <pre className="max-h-64 overflow-auto whitespace-pre-wrap px-2.5 py-2 font-mono text-xs leading-relaxed text-[var(--text-base)]">
-            {props.output}
-          </pre>
-        </BlockTool>
-      )}
-    </div>
+    <InlineTool
+      {...props}
+      icon="⚙"
+      pending={pending}
+      runningIcon={<Spinner className="size-3 motion-reduce:animate-none" />}
+      runningLabel={<span className="font-medium">{info.full}</span>}
+      label={
+        <>
+          {titleNode}
+          {summary && <span className="font-mono text-[var(--text-weaker)]"> {summary}</span>}
+        </>
+      }
+      detail={detail}
+    />
   );
-}
+});
 
 function CodeBlock({ code }: { code: string }) {
   const lines = code.split("\n");
