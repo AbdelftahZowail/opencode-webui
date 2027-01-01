@@ -44,15 +44,14 @@ function useWorkspaceGroups(): SessionGroup[] {
     if (!paired || activeMachineFilter === "all") return sessions;
     return sessions.filter(
       (s) =>
-        ((s as SessionInfo & { machine?: string }).machine ?? machineOfSession(s.id) ?? self?.id) === activeMachineFilter,
+        (machineOfSession(s.id) ?? self?.id) === activeMachineFilter,
     );
   }, [sessions, paired, activeMachineFilter, self?.id]);
   const home = useMemo(() => findHome(visibleSessions.map((s) => s.location?.directory)), [visibleSessions]);
 
   return useMemo(() => {
     const buckets = new Map<string, typeof sessions>();
-    const machineOf = (s: SessionInfo) =>
-      (s as SessionInfo & { machine?: string }).machine ?? machineOfSession(s.id) ?? null;
+    const machineOf = (s: SessionInfo) => machineOfSession(s.id) ?? null;
     for (const s of visibleSessions) {
       if (s.parentID) continue;
       const key = `${machineOf(s) ?? ""}\u0000${workspaceName(s.location?.directory, home)}`;

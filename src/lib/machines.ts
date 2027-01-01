@@ -461,9 +461,18 @@ export function isLocalWebuiPath(path: string): boolean {
   );
 }
 
+/** Validate an explicit machine id: null/undefined = local, self id = local,
+ * a currently paired id = remote; anything else is refused, never routed. */
+export function requireKnownMachine(machineId: string | null | undefined): string | null {
+  if (machineId === null || machineId === undefined) return null;
+  if (snapshot.self && snapshot.self.id === machineId) return null;
+  if (snapshot.machines.some((m) => m.id === machineId)) return machineId;
+  throw new Error(`Machine is not paired: ${machineId}`);
+}
+
 /** Prefix `/api/webui/m/<id>` when `machineId` is a remote machine. */
 export function machineUrl(path: string, machineId?: string | null): string {
-  const remote = remoteMachineId(machineId);
+  const remote = requireKnownMachine(machineId);
   if (!remote) return path;
   if (path.startsWith("/api/webui/m/")) return path;
   const normalized = path.startsWith("/") ? path : `/${path}`;
@@ -538,7 +547,7 @@ export function resolveRequestMachine(
   explicit?: string | null,
 ): string | null {
   if (isLocalWebuiPath(path)) return null;
-  if (explicit !== undefined) return remoteMachineId(explicit);
+  if (explicit !== undefined) return requireKnownMachine(explicit);
   const sid = sessionIDFromPath(path) ?? sessionIDFromBody(init?.body);
   const machine = sid ? machineOfSession(sid) : getFocusedMachine();
   if (machine === undefined) {

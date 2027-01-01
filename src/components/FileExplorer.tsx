@@ -13,7 +13,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { api } from "../api/client";
-import { getFocusedMachine } from "../lib/machines";
+import { getFocusedMachine, machineOfSession } from "../lib/machines";
 import type { FsEntry } from "../api/client";
 import { isDraftSession, openDiffViewer, useStore } from "../store";
 import {
@@ -247,9 +247,9 @@ export function FileExplorer({
   );
   const sessionLocation = currentSession?.location?.directory;
   const currentSessionID = useStore((s) => s.currentSessionID);
-  const sessionMachine =
-    currentSession?.machine ??
-    (isDraftSession(currentSessionID) ? getFocusedMachine() : null);
+  const sessionMachine = isDraftSession(currentSessionID)
+    ? getFocusedMachine()
+    : machineOfSession(currentSessionID);
   // `contextMenu.file` contributions (registry-reactive, like MessageItem's).
   const registryVersion = useRegistryVersion();
   const fileMenus = useMemo(

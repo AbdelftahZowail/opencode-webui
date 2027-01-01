@@ -86,7 +86,7 @@ function SplitPickerDialog() {
   const currentSessionID = useStore((s) => s.currentSessionID);
   const focusedDir = focusedSession?.location?.directory;
   const focusedMachine = focusedSession
-    ? (focusedSession.machine ?? machineOfSession(focusedSession.id) ?? null)
+    ? machineOfSession(focusedSession.id)
     : isDraftSession(currentSessionID)
       ? newSessionMachine()
       : null;
@@ -96,6 +96,10 @@ function SplitPickerDialog() {
   function enterWorkspaces() {
     setMode("workspace");
     setError(null);
+    if (focusedSession && focusedMachine === undefined) {
+      setError("Session owner is unknown");
+      return;
+    }
     if (wsLoadedRef.current) return;
     wsLoadedRef.current = true;
     setWsLoading(true);
@@ -121,6 +125,10 @@ function SplitPickerDialog() {
 
   async function chooseWorkspace(key: string, directory: string | null) {
     if (busyKey) return; // double-submit guard
+    if (focusedSession && focusedMachine === undefined) {
+      setError("Session owner is unknown");
+      return;
+    }
     setBusyKey(key);
     setError(null);
     try {

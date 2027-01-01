@@ -267,7 +267,7 @@ export function SearchPanel({ open, onClose }: SearchPanelProps) {
           title={s.title ?? "Untitled session"}
           updated={s.time.updated}
           selected={s.id === current}
-          machine={(s as SessionInfo & { machine?: string }).machine ?? machineOfSession(s.id) ?? undefined}
+          machine={machineOfSession(s.id) ?? undefined}
           onSelect={() => {
             void selectSession(s.id);
             onClose();

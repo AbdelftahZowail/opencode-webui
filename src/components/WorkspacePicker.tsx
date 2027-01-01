@@ -44,7 +44,7 @@ export function WorkspacePicker({ sessionID }: { sessionID: string }) {
 
   const dir = session?.location.directory ?? location?.directory;
   // Preserve undefined (unknown owner) — never coerce it to local null.
-  const machine = session?.machine ?? machineOfSession(sessionID);
+  const machine = machineOfSession(sessionID);
 
   function refresh() {
     if (machine === undefined) {
