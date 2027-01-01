@@ -20,6 +20,25 @@ export type MoveStep =
   | "failed"
   | "cancelled";
 
+export interface OriginRepoRecord {
+  path: string;
+  dev: number;
+  ino: number;
+  rootCommit: string;
+  /** Machine id that received the session when this original folder was left. */
+  receivedBy?: string;
+}
+
+export type RestoreBlockReason = "missing" | "damaged" | "refused" | "no-space";
+
+export interface RestoreBlock {
+  machineId: string;
+  machineName: string;
+  reason: RestoreBlockReason;
+  backupPath: string;
+  backupPaths?: string[];
+}
+
 export interface MoveRecord {
   moveID: string;
   sessionID: string;
@@ -45,6 +64,25 @@ export interface MoveRecord {
   notTransferredSummary?: string[];
   transferredSummary?: string[];
   olderCopies?: OlderCopyInfo[];
+  /** Internal: active source temp folder recorded for boot cleanup. */
+  tempDir?: string;
+  /** Proof of ownership for boot cleanup: path + device + inode written when created. */
+  tempDirIdentity?: { path: string; dev: number; ino: number };
+  /** Destination staging dir proof of ownership (path + device + inode). */
+  stagingDir?: { path: string; dev: number; ino: number };
+  /** Proxy process that owns this move (pid + /proc start time). */
+  ownerPid?: number;
+  ownerStart?: string;
+  /** Source-side repository identity recorded for bring-back matching. */
+  originRepo?: OriginRepoRecord;
+  /** Absolute path of a project folder left on the destination because it changed. */
+  leftAt?: string;
+  /** Source side: an import that did not finish may have left a copy on the destination. */
+  unfinishedCopy?: boolean;
+  /** Failure classification: interrupted by restart, deliberate refusal, or error. */
+  reason?: "interrupted" | "refused" | "error";
+  /** A destination restore is pending and cannot succeed yet. */
+  restoreBlock?: RestoreBlock;
 }
 
 export interface SessionStateSnapshot {
@@ -84,6 +122,8 @@ export interface CheckoutFingerprint {
   stagedTree: string;
   workTree: string;
   modes: Record<string, number>;
+  /** Directory modes keyed by repo-relative directory path. */
+  dirModes?: Record<string, number>;
 }
 
 export interface DepartureRecord extends CheckoutFingerprint {
@@ -272,6 +312,49 @@ function validDeparture(raw: unknown): DepartureRecord | null {
   };
 }
 
+function validIdentity(raw: unknown): { path: string; dev: number; ino: number } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.path !== "string" || r.path.length === 0) return null;
+  if (typeof r.dev !== "number" || !Number.isFinite(r.dev)) return null;
+  if (typeof r.ino !== "number" || !Number.isFinite(r.ino)) return null;
+  return { path: r.path, dev: r.dev, ino: r.ino };
+}
+
+function validOriginRepo(raw: unknown): OriginRepoRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.path !== "string" || r.path.length === 0) return null;
+  if (typeof r.dev !== "number" || !Number.isFinite(r.dev)) return null;
+  if (typeof r.ino !== "number" || !Number.isFinite(r.ino)) return null;
+  if (typeof r.rootCommit !== "string" || r.rootCommit.length === 0) return null;
+  return {
+    path: r.path,
+    dev: r.dev,
+    ino: r.ino,
+    rootCommit: r.rootCommit,
+    ...(typeof r.receivedBy === "string" && r.receivedBy.length > 0 ? { receivedBy: r.receivedBy } : {}),
+  };
+}
+
+function validRestoreBlock(raw: unknown): RestoreBlock | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const reason = r.reason;
+  if (reason !== "missing" && reason !== "damaged" && reason !== "refused" && reason !== "no-space") return null;
+  if (typeof r.machineId !== "string" || typeof r.machineName !== "string" || typeof r.backupPath !== "string") return null;
+  const paths = Array.isArray(r.backupPaths)
+    ? r.backupPaths.filter((p): p is string => typeof p === "string" && p.length > 0)
+    : undefined;
+  return {
+    machineId: r.machineId,
+    machineName: r.machineName,
+    reason,
+    backupPath: r.backupPath,
+    ...(paths && paths.length > 0 ? { backupPaths: paths } : {}),
+  };
+}
+
 function validMoveRecord(raw: unknown): MoveRecord | null {
   if (!raw || typeof raw !== "object") return null;
   const m = raw as Record<string, unknown>;
@@ -307,6 +390,16 @@ function validMoveRecord(raw: unknown): MoveRecord | null {
     ...(typeof m.notTransferredPath === "string" ? { notTransferredPath: m.notTransferredPath } : {}),
     ...(Array.isArray(m.notTransferredSummary) ? { notTransferredSummary: m.notTransferredSummary.map(String) } : {}),
     ...(Array.isArray(m.transferredSummary) ? { transferredSummary: m.transferredSummary.map(String) } : {}),
+    ...(typeof m.tempDir === "string" && m.tempDir.length > 0 ? { tempDir: m.tempDir } : {}),
+    ...(validIdentity(m.tempDirIdentity) ? { tempDirIdentity: validIdentity(m.tempDirIdentity)! } : {}),
+    ...(validIdentity(m.stagingDir) ? { stagingDir: validIdentity(m.stagingDir)! } : {}),
+    ...(typeof m.ownerPid === "number" && Number.isInteger(m.ownerPid) && m.ownerPid > 0 ? { ownerPid: m.ownerPid } : {}),
+    ...(typeof m.ownerStart === "string" && m.ownerStart.length > 0 ? { ownerStart: m.ownerStart } : {}),
+    ...(validOriginRepo(m.originRepo) ? { originRepo: validOriginRepo(m.originRepo)! } : {}),
+    ...(typeof m.leftAt === "string" && m.leftAt.length > 0 ? { leftAt: m.leftAt } : {}),
+    ...(m.unfinishedCopy === true ? { unfinishedCopy: true } : {}),
+    ...(m.reason === "interrupted" || m.reason === "refused" || m.reason === "error" ? { reason: m.reason } : {}),
+    ...(validRestoreBlock(m.restoreBlock) ? { restoreBlock: validRestoreBlock(m.restoreBlock)! } : {}),
     ...(() => {
       if (!Array.isArray(m.olderCopies)) return {};
       const olderCopies: OlderCopyInfo[] = [];

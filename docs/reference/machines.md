@@ -154,7 +154,9 @@ After authentication both sides may open streams on the single connection:
   the receiver returns `{ t: "flow", sid, bytes }` as its consumer pulls data.
   A slow reader therefore applies backpressure instead of growing memory, and
   the receive window is enforced: a peer that buffers past 1 MB has that
-  stream canceled.
+  stream canceled. (The window stays at 1 MB: the second real test measured
+  plain ssh at ~4.05 MB/s versus ~3.78 MB/s through the link, so the window
+  was not the limit; there is no adaptive credit.)
 
 Control messages:
 
@@ -551,6 +553,28 @@ latest values. Cancelling aborts the active upload within a couple of seconds
 and removes the destination's partial staging file; a dropped link mid-upload
 retries cleanly from byte zero (the destination writes to a temporary name and
 renames only a complete staging file, so a half-written result is never used).
+An upload never continues across a restart: at destination start all
+`.part-*` files of our exact staging naming are removed at once (folders and
+other files are not touched). A new move of the same chat from the same source
+retires the older record there only while it is purely in the upload phase (no
+live transfer or active move, and nothing applied, imported, backed up, forked,
+or journaled as reuse/worktree/created root/lock): its own staging folder is
+removed, its incoming entry is gone, and the record becomes `failed`. Every
+older incoming record of the same chat (any source) that is past the upload
+phase gets `supersededBy` set to the new move id, saved before the new plan
+creates anything. A superseded record may only remove its own staging folder,
+its own proven temp files and its own proven index lock; it never again
+deletes or restores a chat, mark, repository, worktree, folder, branch or
+checkout on any path (boot recovery, 24 hour retirement, cleanup, the direct
+cleanup route, Try again or cancel). What it leaves untouched is named in its
+record note and `leftAt`. Before superseding a half-done in-place checkout,
+the existing rollback runs; if it cannot restore every path, ref and the index
+the new plan is refused with a sentence naming the backup folder. A record
+with a live owner (import, file apply or upload transfer) refuses the new plan
+with `409`; a live-apply marker also covers the window before the first
+journal write. A record still waiting for a source that stays silent for 24
+hours is retired the same way, and a live upload is never retired by the
+clock.
 
 ### Steps and failure cleanup
 
@@ -558,9 +582,11 @@ Steps are `waiting` → `preflight` (destination online, protocol version,
 destination engine reachable, disk space) → `files` → `session` → `mark` →
 `continue` → `done` (or `failed` / `cancelled`). Before transferring files the
 move estimates the tree and checks free space on both machines: source needs
-the staging copy, destination needs the staging copy plus the in-place reuse
-backup (estimated tree plus a small margin); failure is reported clearly with
-the needed and free bytes. Any failure leaves the source
+the staging copy, destination needs the staging copy plus any in-place
+bring-back backup. The snapshot bundle is uncompressed, so the staging estimate
+counts the new working blobs plus the old committed HEAD versions that can
+travel in it (both a simple upper estimate, no extra scan, plus a small
+margin); failure is reported clearly with the needed and free bytes. Any failure leaves the source
 fully usable and unmarked and removes only what this move created on the
 destination (new worktrees/new repos/non-git directories, imported sessions
 and restored older copies, marks and notes on temporary destination records,
@@ -571,7 +597,7 @@ from its path-scoped backup
 manifest instead of clearing the checkout, and an interrupted reuse is
 restored from that manifest on the next proxy start; the backup directory
 itself is retained for 7 days. Every file or symlink written into a destination
-checkout (reuse, fast-forward, worktree, and rollback restores) goes through a
+checkout (bring-back reuse, worktree, and rollback restores) goes through a
 sibling temp file named with the move id, created exclusively (`wx` or
 `symlink`), recorded in the journal before it is created and again with its
 device+inode after a successful create, fsynced, then renamed into place. A
@@ -583,8 +609,28 @@ recorded device+inode still matches. A name that already exists is never
 deleted: the helper retries with a new random generated name. Only names in
 the exact generated form `.webui-move-tmp-<tag>-<16 hex>.tmp` are treated as
 move temps (walkers, snapshots, git staging and unexpected-file checks); any
-other name sharing the prefix is an ordinary user file and travels. Boot
-recovery and cleanup remove a recorded temp file only when it has the exact
+other name sharing the prefix is an ordinary user file and travels. A new
+non-git folder is written into its temp folder without per-file fsync, then
+one filesystem sync (`sync -f`; else all files fsynced in parallel batches)
+runs before its final rename. Existing-checkout writes (git blobs, copied
+ignored files, atomic ignored-tar extraction) record the batch of temp paths
+and inodes durably first, fsync the temp files in parallel batches before any
+rename, then rename the batch; a crash leaves only complete old/new files and
+boot recovery removes the recorded temps. After the renames each touched
+folder is fsynced once (and the parent of a new folder after its final rename)
+before the move reports done; only "not supported" fsync errors are ignored. Boot sweeps only paths written in
+our own move record with device+inode: source temp folders carry a marker
+file with the move id when created and are removed only when that directory
+still matches its recorded path+device+inode and the marker names this move
+(otherwise left); a destination `move-staging/<moveID>` dir is removed only
+when its recorded path+device+inode matches. Unowned or same-looking
+directories are never touched (the only age rule is the 24-hour retirement of
+an upload-phase incoming record whose source stayed silent). Every
+move record stores the proxy's pid and process start time; a record whose
+owner process is still alive (or unproven, e.g. missing owner fields) is never
+touched by another process at boot. A permission error (`EPERM`) on the
+liveness probe means the process exists (alive), and an unreadable `/proc`
+entry (hidepid) never proves an owner dead. Boot recovery and cleanup remove a recorded temp file only when it has the exact
 generated name for that move id: a regular file with a recorded device+inode
 must match that inode, and without one only an empty regular file is removed
 (the inode is recorded before the first byte is written); a symlink is removed
@@ -599,10 +645,19 @@ back to a worktree if it no longer matches. Cancelling while waiting for the
 lock and a failure thrown inside the lock both release it. Rollback removes only paths this apply created
 (recorded with their expected content before writing) whose content still
 matches; a path the user changed meanwhile is never overwritten or deleted, and
-fast-forward rollback is content/mode-checked the same way. Before a
-fast-forward apply, the original mode is recorded for every path in the
-incoming modes list; rollback restores a mode-only change when the current
-mode still equals the applied mode. Move protocol version is `2` (independent of the link protocol
+in-place updates use the same content/mode-checked rollback. There is one
+way of writing into an existing checkout: return-to-original, through the
+path-scoped reuse manifest, backup and rollback. Before that check the
+destination acquires the repository's own `.git/index.lock` exclusively
+(`O_EXCL`, with unique content), holds it through the check, apply and the
+rest of the move, and releases it on finish or rollback; if another git
+process holds the lock the move uses a worktree beside the checkout instead.
+A temporary `GIT_INDEX_FILE` builds the replacement index while our lock is
+held, then replaces the index atomically. The lock's path and exact content
+(intent) are journaled before the file is created. A restart removes the lock
+only when its content is exactly ours, or when it is an empty file at the
+recorded intent path from the same uid shortly after the intent time; any
+other lock is left untouched and its path is named on the move card. Move protocol version is `2` (independent of the link protocol
 version).
 
 Lists that permit deletion or overwrite — the not-sent list, departure
@@ -624,25 +679,61 @@ When the session directory is inside a git repository:
 
 - The same repository is matched on the destination by root commit id plus
   remote URL compared both as configured and after `url.*.insteadOf` expansion
-  (equal on either matches; no network lookup) among the destination's known project directories
-  (then the same home-relative repository path). If none matches, a new
-  repository is created at the same home-relative path from a git bundle; an
-  existing non-empty directory there is never used (a suffixed name is).
+  (equal on either matches; no network lookup; two repositories without a
+  remote are never matched by similarity) among the destination's known
+  project directories (then the same home-relative repository path). Bring-back
+  can also find its folder from our own record of the earlier move (same
+  session, original path, the folder's device+inode, root commit still equal,
+  and the asking machine is the one that received the move); forward moves
+  without a remote never match an existing folder by themselves. A moved or
+  renamed original folder becomes a new folder and the move report says so.
+  If none matches, a new repository is created at the same home-relative path
+  from a git bundle; an existing non-empty directory there is never used (a
+  suffixed name is). A created copy gets the source's remotes (names,
+  configured fetch and push URLs, URL values only, no other config keys, plus
+  the standard fetch refspec), and the same URL parser runs on both sides.
+  http(s)/git URLs never carry user info; any query or fragment is dropped
+  whole and reported; ssh/scp keep only a plain login user name and never a
+  password part. Remote addresses are an allow-list: only `https://`,
+  `http://`, `ssh://`, `git://` and scp-like `[user@]host:path` with a plain
+  host name (`[A-Za-z0-9.-]`) or a bracketed IPv6 literal are carried.
+  Everything else — local and Windows drive paths (`C:repo.git`; a one-letter
+  host is a drive), `file://`, other schemes, any `::` outside an IPv6 bracket
+  (remote helpers such as `ext::`/`pwn::`), and scp-like addresses containing
+  `?` or `#` — is not carried and is listed in the not-sent list. The receiving side refuses any URL the same function would
+  change. Remote URLs beginning with `-` are refused outright.
 - Missing commits are sent as a bundle built from a throwaway bare repo
   (objects written to a temporary object directory with the source repo as an
   alternate), so the source's index, HEAD, branches, stash, and object store
   stay untouched. Uncommitted changes are snapshotted into synthetic commits
   with a temporary `GIT_INDEX_FILE`: a working-tree tree (staged, unstaged,
   untracked, deletions, binary and mode changes) and a staged tree. Bundle
-  creation uses normal delta compression (a thin pack may use a real
-  prerequisite as its base) and times out only when `--progress` output stops,
-  not at a fixed total duration.
-- If the matching destination checkout is clean, on the same branch, and its
-  HEAD is an ancestor of or equal to the source's HEAD, it is fast-forwarded
-  and used. Otherwise a new git worktree is created beside it as
-  `<repo>-<branch>-<short id>`, with a new branch if the branch is checked out
-  or diverged. Uncommitted changes are restored as uncommitted (index set to
-  the staged tree, working tree patched, exact file modes restored).
+  creation uses no compression and no delta window in the temporary bundle (a
+  thin pack may still use a real prerequisite as its base) and times out only
+  when `--progress` output stops, not at a fixed total duration.
+- A forward move never writes into an existing checkout. When the matching
+  destination checkout exists, a new git worktree is created beside it as
+  `<repo>-<branch>-<short id>`; otherwise a new repository is created. The
+  only in-place write is bringing a chat back into the folder named by this
+  machine's own departure record, through the reuse
+  manifest/backup/rollback path (the original checkout is backed up first,
+  every changed/untracked path is journaled, and the branch ref is updated
+  last with its expected old value). A worktree never advances an existing branch:
+  an existing branch with the source branch's name is used only when it
+  already points at the source commit; otherwise the worktree gets a new
+  branch `<branch>-from-<source machine name>` (suffixed `-2`, `-3`, ... on
+  collisions). Every such name is checked with `git check-ref-format --branch`;
+  a name that is not valid (odd machine names like `..` or `foo.lock`) falls
+  back to `<branch>-from-<machine id>`. Uncommitted changes are restored as uncommitted (index set to
+  the staged tree, working tree materialized, exact file modes restored).
+  Directory modes of the working tree (tracked and untracked directories,
+  recorded next to file modes in the modes file; ignored directories in their
+  tar) are restored on create, worktree and in-place reuse too, and existing
+  directory modes changed by in-place reuse are restored on rollback.
+  Folder modes are applied last, deepest first; every folder is owner-writable
+  during work, and rollback makes folders writable first and restores their
+  modes at the end (extraction, reuse, worktree and rollback alike). Sticky
+  and setgid bits on directories are not carried over.
 - When moving back, the source machine records a departure fingerprint of the
   checkout the session sent: HEAD, branch, staged tree, working-tree tree,
   every tracked/untracked file mode, and the exact list of files actually sent
@@ -669,15 +760,114 @@ When the session directory is inside a git repository:
   `backup.json`, hash-verified copies of every file/symlink about to be
   replaced or deleted, and the original index). It then re-verifies the
   checkout directly and verifies every backup hash again before the first
-  mutation. Each replacement or deletion is checked against its backup entry;
-  if a file appeared or changed in the meantime, reuse falls back to a separate
-  worktree without overwriting it. The backup is kept for 7 days and its path
+  mutation. Only paths in the departure record made when the session left may
+  be replaced or deleted, and immediately before each rename/deletion the path
+  is checked synchronously against its recorded departure hash/mode/target (a
+  path created by the return must still be absent). If one of those paths
+  differs or is occupied, the move stops, rolls the original checkout back
+  from the manifest (keeping the user's changed path) and finishes in a
+  separate worktree beside it without overwriting it. A new unrelated file the
+  user creates during the apply is not touched: it stays as an untracked file
+  in the original checkout beside the moved files. The backup is kept for 7 days and its path
   is returned on the move record (`backupPath`), rather than deleted on success.
   If the proxy is killed after the backup, halfway through writing, or before
   committing refs/index, the next start restores the backed-up files/symlinks,
   removes only paths this reuse created, restores the original index and
-  HEAD/branch, cleans staging, and marks the interrupted move failed. A later
+  HEAD/branch, removes our index lock only if its content is exactly ours (or
+  an empty file at our recorded intent path from the same uid within the
+  intent window; otherwise it is left and named on the card), cleans staging,
+  and marks the interrupted move failed. A later
   failure (for example session import) rolls back from the same manifest.
+- Boot recovery also cleans a destination move interrupted after files were
+  applied or session import began (for example killed during import): it
+  removes staging files, removes created files whose recorded content still
+  matches, removes an empty target folder only when its recorded device+inode
+  still matches (or an originally empty created repo's contents), and marks
+  the move failed interrupted. A repository created by the move is deleted
+  only when HEAD, the index tree, and every file (including untracked and
+  ignored files/symlinks with hashes and modes) exactly equal what the move
+  wrote, and it has no worktree, branch, ref, stash or commit the record did
+  not create itself; otherwise it is left and the move card names its path. A
+  move killed after a worktree apply but before session import is rolled back
+  on start only when the files still exactly equal what the move wrote and
+  the repository has no worktree, branch, ref, stash or commit the record did
+  not create; a created worktree branch is removed only while it still equals
+  the source commit, and an existing branch is never advanced or restored. An in-place update is
+  rolled back from its reuse manifest (same expected-old-value ref updates).
+  Otherwise the checkout is left and the card names its path. When a project
+  folder, repository or worktree is left behind because it changed, the move
+  record also carries `leftAt` (absolute path) and the interrupted card shows
+  that the folder stayed on the destination at that path because it was
+  changed. Nothing deletes a chat automatically: a chat imported by an
+  interrupted move stays on the destination, and the source card says that an
+  unfinished copy may be there and that Try again replaces it. Only an
+  explicit retry (or a new move of the same chat from the same source) may
+  replace it, through the same older-copy routine used for bring-back, and
+  only while the copy is still running-free, unmarked and holds the arriving
+  chat's title and every one of its messages unchanged; otherwise the
+  existing copy is kept as its own chat (`older copy from this machine`) and
+  the new chat is imported beside it. Upload-phase
+  incoming moves stay for a source retry; partial `.part-*` upload files are
+  removed at start, an empty staging folder is removed and recreated on
+  demand, a new move of the same chat from the same source retires the older
+  record only while it is purely in the upload phase (staging removed, record
+  failed), a source silent for 24 hours is retired the same way, and a live
+  upload or import is never retired. A new plan during a running older import
+  of the same chat is refused with `409` until it finishes; the refusal says
+  when that import started and the latest time it will end. Engine calls made
+  by an import have a time limit (10 minutes by default, testable through
+  `WEBUI_MOVE_IMPORT_TIMEOUT_MS`): if the destination engine does not answer
+  in time the import aborts through the normal failure path and releases the
+  chat gate and live-import marker. Losing the source request alone does not
+  abort a running import. Before replacing a destination chat the import copies
+  its full transcript into `move-backups/<moveID>/import/`, outside staging.
+  Undo and restore engine calls run outside the aborted import context, each
+  with its own fresh limit (2 minutes by default, testable through
+  `WEBUI_MOVE_UNDO_TIMEOUT_MS`). A restore reads the real destination state
+  before restoring and again afterwards, so a late finish of the aborted
+  import cannot leave a wrong or doubled copy, and a deleted chat is only
+  counted restored when its content equals the backup. If any restore fails,
+  the import journal entry and backup files stay, the move record names each
+  missing chat and its backup path, and the restore is tried again at Try
+  again, at destination start and on cleanup. Superseding, retirement, the
+  24-hour sweep and the backup pruner never delete a backup that is still
+  referenced or needed. Every engine delete in undo, cleanup and boot goes
+  through one guarded delete: a chat is deleted only when every message in it
+  is provably also in the backup or in content this move imported or copied
+  itself (compared by message id and a canonical-content SHA-256; a strict
+  subset counts), the chat is not running, and both are read directly before
+  the delete. Imported and copied message ids/hashes are stored per session in
+  `move-backups/<moveID>/import/provenance.json` (never a second copy of the
+  messages). If the present chat already holds the whole backup it is the
+  restored chat and nothing is written. If it holds imported content plus newer
+  messages or is running, it is kept as it is and the backup content is kept as
+  its own chat `<title> (older copy from this machine)` when it has messages
+  the kept one lacks; the move record says so. If the chat cannot be read,
+  nothing is deleted and the restore stays pending. The import's own
+  pre-delete check (recheck equals the backup) is unchanged. When a pending
+  restore cannot succeed, the move card (destination, and the source card when
+  Try again is refused) shows in plain text that an older copy could not be put
+  back on the destination machine, the reason (backup file missing or damaged,
+  OpenCode refuses it, no space) and the backup path, with Try again and
+  Continue without it. Continue without it asks once more, then moves the
+  backup folder to `move-backups/kept/<moveID>/` (0700, never pruned), clears
+  the import journal entry so the chat is free for moves again, and notes it
+  on the record; it leaves everything in place and also works for a superseded
+  pending record. Both actions are accepted only from the logged-in browser on
+  the machine holding the backup, never through an agent token or a paired
+  link; the source card says on which machine to click. The 409 from a refused
+  plan names the cause instead of saying to wait for the engine. Older-copy
+  cleanup runs under the undo engine context, not the aborted import deadline.
+  Before `/fork` the journal records the source id and expected title, and the
+  returned fork id is recorded right after the call before verification, so
+  cleanup knows the fork; if it died in between, cleanup searches chats in the
+  same folder with the intended parent/title and identical content and only
+  names the match in the note, never deleting it. The stop message says
+  nothing was changed only when no such fork remains. A move that later
+  finishes `done` clears its old `error` and `reason`. Move records carry an
+  optional `reason` field: `interrupted` (stopped by a proxy restart),
+  `refused` (a deliberate precondition refusal), or `error` (any other
+  failure).
 - There are no file-size, total-size, file-count or skipped-directory limits.
   Ignored directories and files (`node_modules`, `dist`, `.venv`, caches,
   `.env*`, everything) are sent in full over a link marked encrypted. Untracked
@@ -762,16 +952,19 @@ small `{ version: 2, sessions: [{ info, messagesFile }] }` index, so very long
 chats never have to fit in a JSON control message. The destination imports the
 messages by streaming each file as the import request body with the new
 directory as its location (legacy v1 `sessions.json` exports are still
-accepted). If the destination already has one of those
-session ids, it is replaced only when its copy is marked as moved away to the
-source machine (`{ movedTo: <source id> }`; a child of a moved root inherits
-that rule); otherwise the move fails with a clear 409 message.
+accepted). If the destination already has one of those session ids, it never
+deletes it and never fails for that reason alone: a copy that is running there
+refuses the move (`stop it and try again`); any other copy is replaced or kept
+as its own chat first, as below.
 
-Before replacing an existing destination chat, the move compares the
-destination copy with the `sessions` snapshot taken when it left this machine
-(message count, last message id, last update; move-generated synthetic notes
-are ignored). An unchanged copy is replaced as before. A changed copy, or one
-with no departure record, is first preserved as its own chat: the move uses
+An existing destination copy is replaced in place only when nothing in it can
+be lost: either it is marked as moved away to the source machine
+(`{ movedTo: <source id> }`; a child of a moved root inherits that rule) and
+still matches the `sessions` snapshot taken when it left (message count, last
+message id, last update; move-generated synthetic notes are ignored), or it
+has no mark at all (an unfinished copy of an interrupted import from this
+machine) and the arriving chat holds its title and every one of its messages
+unchanged. Every other copy is first preserved as its own chat: the move uses
 the engine's fork endpoint (`/api/session/<id>/fork`) when exporting the fork
 proves it has the complete text; if the fork fails, has a different parent, or
 does not match the backup, it is deleted and the move falls back to importing
@@ -1282,13 +1475,29 @@ to a later change.
   "Bring back" (newer work comes home via a normal move); "Use the old copy
   here" stays as the second action with one sentence on what is left behind.
   Offline offers only the old copy and says why.
-- `move.notices` — no props. Active move progress cards (phase, percent,
-  bytes, cancel; incoming moves read "Bringing session from <machine>"), a
-  dismissible outcome card for a refused or failed move in plain words
-  (including a repository refused over an unencrypted link because its history
-  contains committed secrets), files that stayed on the source machine, and an
-  older copy kept as its own chat (its title, session id and location), and a
-  dismissible notice for agent-made moves.
+- `move.notices` — no props. Rendered in normal flow above the focused pane's
+  composer (never over the composer, Send/Stop or header; works with split view
+  and the runs panel open). One card only: running moves first, finished
+  results grouped behind counts ("1 finished, 3 failed") whose toggle opens
+  the list (failed results first). Successful results hide themselves after 8
+  seconds unless files stayed behind; failures stay until closed. Closing a result is remembered in this
+  browser (localStorage), so it survives reloads; the server has no per-device
+  dismiss state. Phone width shows one slim line above the message box
+  (`Moving '<title>' to <machine> · 42 %`) and tapping it opens a bottom sheet
+  with the same list. All card wording comes from one helper: the chat title is
+  always named, machines use names (never ids), restarts/link drops read
+  `was interrupted: the chat and files are still on <machine>` with `Try
+  again` (or, when `leftAt` is set, `the project folder stayed on <machine> at
+  <path> because you changed it`), `was refused` is used only for real
+  refusals; the progress percent
+  and the byte line come from the same byte numbers when bytes are shown (for example committed
+  secrets over an unencrypted link or an occupied destination), phases are
+  plain words (packing, sending, unpacking, finishing), and the raw server
+  error sits behind `Details`. Files that stayed on the source machine and
+  older copies kept as their own chat (title and location, no ids shown) are
+  listed; agent-made moves appear in the same list with Open session. Progress
+  is announced to screen readers only when the move, plain phase or 25 %
+  bucket changes.
 - `message.markdown` also takes `machine: string | null` so shelf links in
   remote transcripts resolve through `/api/webui/m/<id>/api/shelf/file/...`.
 
@@ -1337,15 +1546,27 @@ to a later change.
 - Move UI: `data-oc-move-menu`, `data-oc-move-to` (`= target machine id`),
   `data-oc-move-dialog`, `data-oc-move-target`, `data-oc-move-continue`,
   `data-oc-move-instruction`, `data-oc-move-start`, `data-oc-move-error`,
-  `data-oc-move-notices`, `data-oc-move-progress` (`= moveID`),
-  `data-oc-move-step`, `data-oc-move-phase`, `data-oc-move-cancel`,
+  `data-oc-move-notices`, `data-oc-move-card`, `data-oc-move-progress`
+  (`= moveID`), `data-oc-move-step`, `data-oc-move-phase`,
+  `data-oc-move-cancel` (`= moveID`), `data-oc-move-summary`,
+  `data-oc-move-show-list`, `data-oc-move-collapse`, `data-oc-move-dismiss-all`,
   `data-oc-move-outcome` (`= moveID`), `data-oc-move-outcome-step`,
   `data-oc-move-outcome-title`, `data-oc-move-outcome-error`,
+  `data-oc-move-details`, `data-oc-move-try-again` (`= moveID`),
   `data-oc-move-outcome-stayed`, `data-oc-move-outcome-older-copy`,
   `data-oc-move-older-copy` (`= older copy session id`),
-  `data-oc-move-agent-notice`,
-  `data-oc-move-notice-dismiss`, `data-oc-move-notice-open`,
-  `data-oc-moved-banner`,
+  `data-oc-move-restore` (`= moveID`), `data-oc-move-restore-sentence`,
+  `data-oc-move-restore-reason`, `data-oc-move-restore-path`,
+  `data-oc-move-restore-try` (`= moveID`),
+  `data-oc-move-restore-continue` (`= moveID`),
+  `data-oc-move-restore-confirm-box`, `data-oc-move-restore-warning`,
+  `data-oc-move-restore-confirm` (`= moveID`),
+  `data-oc-move-restore-cancel` (`= moveID`),
+  `data-oc-move-restore-elsewhere`,
+  `data-oc-move-agent-notice` (`= moveID`),
+  `data-oc-move-notice-dismiss` (`= moveID`), `data-oc-move-notice-open`
+  (`= moveID`), `data-oc-move-phone-line`, `data-oc-move-sheet`,
+  `data-oc-move-live`, `data-oc-moved-banner`,
   `data-oc-moved-from-banner`, `data-oc-moved-warning`,
   `data-oc-move-open-there`, `data-oc-move-bring-back`,
   `data-oc-move-use-old`, `data-oc-move-take-back`.
