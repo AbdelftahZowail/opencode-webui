@@ -62,16 +62,24 @@ export async function gitRun(args: string[], opts: GitRunOptions = {}): Promise<
   Object.assign(env, GIT_BASE_ENV, opts.env ?? {});
   const configArgs: string[] = [];
   for (const [k, v] of Object.entries(opts.config ?? {})) configArgs.push("-c", `${k}=${v}`);
-  const proc = Bun.spawn(
-    ["git", "-c", "core.hooksPath=/dev/null", ...configArgs, ...args],
-    {
-      cwd: opts.cwd,
-      env,
-      stdin: opts.input !== undefined ? (typeof opts.input === "string" ? new TextEncoder().encode(opts.input) : opts.input) : "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
+  let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
+  try {
+    proc = Bun.spawn(
+      ["git", "-c", "core.hooksPath=/dev/null", ...configArgs, ...args],
+      {
+        cwd: opts.cwd,
+        env,
+        stdin: opts.input !== undefined ? (typeof opts.input === "string" ? new TextEncoder().encode(opts.input) : opts.input) : "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err);
+    const stderr = `git ${args.slice(0, 3).join(" ")} could not start in ${opts.cwd ?? "."}: ${why}`;
+    if (!opts.allowFail) throw new Error(stderr);
+    return { code: 1, stdout: new Uint8Array(0), stderr };
+  }
   let timedOut = false;
   const timer = opts.timeoutMs
     ? setTimeout(() => {

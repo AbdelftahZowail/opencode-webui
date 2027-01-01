@@ -2213,6 +2213,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const seenRoots = new Set<string>();
       for (const dir of dirs) {
         if (typeof dir !== "string" || dir.length === 0) continue;
+        if (!existsSync(dir)) continue;
         const root = await gitRepoRoot(dir);
         if (!root || seenRoots.has(root)) continue;
         seenRoots.add(root);
