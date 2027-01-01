@@ -47,6 +47,13 @@ export interface MoveRecord {
   olderCopies?: OlderCopyInfo[];
   /** Internal: active source temp folder recorded for boot cleanup. */
   tempDir?: string;
+  /** Proof of ownership for boot cleanup: path + device + inode written when created. */
+  tempDirIdentity?: { path: string; dev: number; ino: number };
+  /** Destination staging dir proof of ownership (path + device + inode). */
+  stagingDir?: { path: string; dev: number; ino: number };
+  /** Proxy process that owns this move (pid + /proc start time). */
+  ownerPid?: number;
+  ownerStart?: string;
   /** Failure classification: interrupted by restart, deliberate refusal, or error. */
   reason?: "interrupted" | "refused" | "error";
 }
@@ -278,6 +285,15 @@ function validDeparture(raw: unknown): DepartureRecord | null {
   };
 }
 
+function validIdentity(raw: unknown): { path: string; dev: number; ino: number } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.path !== "string" || r.path.length === 0) return null;
+  if (typeof r.dev !== "number" || !Number.isFinite(r.dev)) return null;
+  if (typeof r.ino !== "number" || !Number.isFinite(r.ino)) return null;
+  return { path: r.path, dev: r.dev, ino: r.ino };
+}
+
 function validMoveRecord(raw: unknown): MoveRecord | null {
   if (!raw || typeof raw !== "object") return null;
   const m = raw as Record<string, unknown>;
@@ -314,6 +330,10 @@ function validMoveRecord(raw: unknown): MoveRecord | null {
     ...(Array.isArray(m.notTransferredSummary) ? { notTransferredSummary: m.notTransferredSummary.map(String) } : {}),
     ...(Array.isArray(m.transferredSummary) ? { transferredSummary: m.transferredSummary.map(String) } : {}),
     ...(typeof m.tempDir === "string" && m.tempDir.length > 0 ? { tempDir: m.tempDir } : {}),
+    ...(validIdentity(m.tempDirIdentity) ? { tempDirIdentity: validIdentity(m.tempDirIdentity)! } : {}),
+    ...(validIdentity(m.stagingDir) ? { stagingDir: validIdentity(m.stagingDir)! } : {}),
+    ...(typeof m.ownerPid === "number" && Number.isInteger(m.ownerPid) && m.ownerPid > 0 ? { ownerPid: m.ownerPid } : {}),
+    ...(typeof m.ownerStart === "string" && m.ownerStart.length > 0 ? { ownerStart: m.ownerStart } : {}),
     ...(m.reason === "interrupted" || m.reason === "refused" || m.reason === "error" ? { reason: m.reason } : {}),
     ...(() => {
       if (!Array.isArray(m.olderCopies)) return {};

@@ -259,6 +259,8 @@ interface IncomingRecord {
   journal: Journal;
   backupPath?: string;
   olderCopies?: OlderCopyInfo[];
+  ownerPid?: number;
+  ownerStart?: string;
 }
 
 export interface ReuseAppliedExpectation {
@@ -326,9 +328,69 @@ interface ActiveMove {
 type ArchiveEntryLike = { abs: string; name: string };
 const AGENT_DEFAULT_PROMPT = "Briefly say what was in flight, then continue.";
 const MOVE_ID_RE = /^mov_[A-Za-z0-9_-]{8,64}$/;
-const MOVE_STALE_TEMP_MS = 24 * 60 * 60 * 1000;
-/** Exact mkdtemp-generated names used for source-side move temp folders. */
-const MOVE_SOURCE_TEMP_RE = /^(?:webui-move-[A-Za-z0-9]{6}|webui-move-(?:export|history|fp)-[A-Za-z0-9]{6})$/;
+
+/** Linux /proc start time (field 22) for a live (non-zombie) pid, else null. */
+function procStartTime(pid: number): string | null {
+  if (process.platform !== "linux") return null;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const close = stat.lastIndexOf(")");
+    if (close < 0) return null;
+    const parts = stat.slice(close + 2).trim().split(/\s+/);
+    if (!parts[0] || parts[0] === "Z" || parts[0] === "X") return null;
+    return parts[19] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function currentOwnerFields(): { ownerPid: number; ownerStart?: string } {
+  const start = procStartTime(process.pid);
+  return { ownerPid: process.pid, ...(start ? { ownerStart: start } : {}) };
+}
+
+/** True only when the record names its owner process and that exact process is gone. */
+function ownerProvablyDead(rec: { ownerPid?: unknown; ownerStart?: unknown } | null | undefined): boolean {
+  if (!rec) return false;
+  const pid = rec.ownerPid;
+  const start = rec.ownerStart;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  if (typeof start !== "string" || start.length === 0) return false;
+  if (process.platform !== "linux") {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+  const now = procStartTime(pid);
+  if (now === null) return true;
+  return now !== start;
+}
+
+/** Only top-level entries a source move temp folder can generate are removed. */
+function isKnownSourceTempEntry(name: string): boolean {
+  if (
+    [
+      "non-git.tar",
+      "ignored.tar",
+      "repo.bundle",
+      "modes.jsonl",
+      "ignored-present.jsonl",
+      "ignored-sent.jsonl",
+      "not-transferred.txt",
+      "sessions.json",
+      "objects",
+      "bundle-repo",
+      "staged.index",
+      "work.index",
+    ].includes(name)
+  ) {
+    return true;
+  }
+  return /^session-\d+\.messages\.json$/.test(name) || name.startsWith("reuse-ignored-");
+}
 
 type CaptureName = "info" | "messages";
 
@@ -1068,16 +1130,20 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  // Any moves left mid-flight by a restart cannot resume.
+  // Any moves left mid-flight by a dead owner cannot resume. A record whose
+  // owner process is alive (or unproven) is never touched by another process.
+  let markedInterrupted = false;
   for (const rec of movesFile.moves) {
     if (["waiting", "preflight", "files", "session", "mark", "continue"].includes(rec.step)) {
+      if (!ownerProvablyDead(rec)) continue;
       rec.step = "failed";
       rec.error = rec.error ?? "interrupted by proxy restart";
       rec.reason = "interrupted";
       rec.updatedAt = Date.now();
+      markedInterrupted = true;
     }
   }
-  saveMoves();
+  if (markedInterrupted) saveMoves();
 
   function emitMove(rec: MoveRecord): void {
     const data: Record<string, unknown> = {
@@ -1896,6 +1962,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         startedAt: now,
         updatedAt: now,
         role: "source",
+        ...currentOwnerFields(),
       };
       addMoveRecord(record);
       saveMoves();
@@ -1915,6 +1982,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
+  function recordMoveTempDir(rec: MoveRecord, dir: string): void {
+    rec.tempDir = dir;
+    try {
+      const st = lstatSync(dir);
+      rec.tempDirIdentity = { path: dir, dev: st.dev, ino: st.ino };
+    } catch {
+      delete rec.tempDirIdentity;
+    }
+    saveMoves();
+  }
+
   function cleanupLocalTemp(active: ActiveMove): void {
     if (active.tempDir) {
       try {
@@ -1922,7 +2000,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
       } catch {
         /* ignore */
       }
-      if (active.record.tempDir === active.tempDir) delete active.record.tempDir;
+      if (active.record.tempDir === active.tempDir) {
+        delete active.record.tempDir;
+        delete active.record.tempDirIdentity;
+      }
       active.tempDir = null;
     }
   }
@@ -2012,8 +2093,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const rec = active.record;
     const tempDir = mkdtempSync(join(tmpdir(), "webui-move-"));
     active.tempDir = tempDir;
-    rec.tempDir = tempDir;
-    saveMoves();
+    recordMoveTempDir(rec, tempDir);
     const trackedKeyLikeSent =
       gitInfo && !encrypted ? await listTrackedKeyLikePaths(gitInfo.repoRoot) : [];
     const reportDir = moveReportDir(rec.moveID);
@@ -2491,8 +2571,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       setPhase(active, "exporting session");
       const exportDir = mkdtempSync(join(tmpdir(), "webui-move-export-"));
       active.tempDir = exportDir;
-      rec.tempDir = exportDir;
-      saveMoves();
+      recordMoveTempDir(rec, exportDir);
       try {
         const exported = await exportSessionTreeToFiles(rec.sessionID, exportDir, active);
         checkCancel(active);
@@ -3004,6 +3083,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       plan: incomingPlan,
       knownShas,
       journal: { stagedFiles: [], createdPaths: [] },
+      ...currentOwnerFields(),
     };
     incomingMap[moveID] = incoming;
     const destRecord: MoveRecord = {
@@ -3024,6 +3104,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       startedAt: Date.now(),
       updatedAt: Date.now(),
       role: "destination",
+      ...currentOwnerFields(),
     };
     addMoveRecord(destRecord);
     saveMoves();
@@ -3047,10 +3128,25 @@ export function createMoves(deps: MoveDeps): MovesManager {
   }
 
   async function ensureStageDir(incoming: IncomingRecord): Promise<string> {
-    if (incoming.journal.stageDir) return incoming.journal.stageDir;
+    const recordStageIdentity = (dir: string): void => {
+      const rec = findMoveRecord(incoming.moveID);
+      if (!rec) return;
+      try {
+        const st = lstatSync(dir);
+        rec.stagingDir = { path: dir, dev: st.dev, ino: st.ino };
+      } catch {
+        /* ignore */
+      }
+    };
+    if (incoming.journal.stageDir) {
+      recordStageIdentity(incoming.journal.stageDir);
+      saveMoves();
+      return incoming.journal.stageDir;
+    }
     const dir = join(dirname(movesFilePath(deps.sandbox, deps.port)), "move-staging", incoming.moveID);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     incoming.journal.stageDir = dir;
+    recordStageIdentity(dir);
     saveMoves();
     return dir;
   }
@@ -3208,91 +3304,112 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  /** Boot cleanup for exact-named source temp folders and stale destination staging dirs. */
-  function sweepBootLeftovers(): void {
-    const now = Date.now();
-    const activeTempPaths = new Set<string>();
-    for (const active of activeMoves.values()) {
-      if (active.tempDir) activeTempPaths.add(resolve(active.tempDir));
-    }
-    const ownedTempPaths = new Set<string>();
-    for (const m of movesFile.moves) {
-      if (typeof m.tempDir === "string" && m.tempDir.length > 0) ownedTempPaths.add(resolve(m.tempDir));
-    }
-    let tmpRoot = "";
+  function appendRecordNote(rec: MoveRecord | undefined, note: string): void {
+    if (!rec) return;
+    if (rec.error && rec.error.includes(note)) return;
+    rec.error = rec.error ? `${rec.error}; ${note}` : note;
+  }
+
+  function removeKnownSourceTempDir(dir: string): boolean {
+    let names: string[];
     try {
-      tmpRoot = resolve(tmpdir());
+      names = readdirSync(dir);
     } catch {
-      tmpRoot = "";
+      return false;
     }
-    if (tmpRoot && existsSync(tmpRoot)) {
-      let names: string[] = [];
-      try {
-        names = readdirSync(tmpRoot);
-      } catch {
-        names = [];
-      }
-      for (const name of names) {
-        if (!MOVE_SOURCE_TEMP_RE.test(name)) continue;
-        const abs = join(tmpRoot, name);
-        if (activeTempPaths.has(abs)) continue;
+    if (!names.every((n) => isKnownSourceTempEntry(n))) return false;
+    try {
+      for (const name of names) rmSync(join(dir, name), { recursive: true, force: true });
+      rmdirSync(dir);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function stagingIdentityMatches(moveID: string, dir: string): boolean {
+    const rec = movesFile.moves.find((m) => m.moveID === moveID);
+    const id = rec?.stagingDir;
+    if (!id || resolve(id.path) !== resolve(dir)) return false;
+    try {
+      const st = lstatSync(dir);
+      return st.isDirectory() && !st.isSymbolicLink() && st.dev === id.dev && st.ino === id.ino;
+    } catch {
+      return false;
+    }
+  }
+
+  function incomingOwnerProvablyDead(moveID: string, incoming: IncomingRecord): boolean {
+    if (
+      (typeof incoming.ownerPid === "number" && incoming.ownerPid > 0) ||
+      (typeof incoming.ownerStart === "string" && incoming.ownerStart.length > 0)
+    ) {
+      return ownerProvablyDead(incoming);
+    }
+    const rec = movesFile.moves.find((m) => m.moveID === moveID);
+    return ownerProvablyDead(rec);
+  }
+
+  /** Boot cleanup for recorded source temp folders and destination staging dirs. */
+  function sweepBootLeftovers(): void {
+    let touched = false;
+    for (const m of movesFile.moves) {
+      if (activeMoves.has(m.moveID)) continue;
+      if (!ownerProvablyDead(m)) continue;
+      if (m.tempDirIdentity) {
+        const id = m.tempDirIdentity;
         let st;
         try {
-          st = lstatSync(abs);
+          st = lstatSync(id.path);
         } catch {
-          continue;
+          st = null;
         }
-        if (!st.isDirectory() || st.isSymbolicLink()) continue;
-        const owned = ownedTempPaths.has(abs);
-        if (!owned && !(st.mtimeMs < now - MOVE_STALE_TEMP_MS)) continue;
-        try {
-          rmSync(abs, { recursive: true, force: true });
-          let recordChanged = false;
-          for (const m of movesFile.moves) {
-            if (typeof m.tempDir === "string" && resolve(m.tempDir) === abs) {
-              delete m.tempDir;
-              recordChanged = true;
-            }
+        if (!st) {
+          delete m.tempDir;
+          delete m.tempDirIdentity;
+          touched = true;
+        } else if (st.isDirectory() && !st.isSymbolicLink() && st.dev === id.dev && st.ino === id.ino) {
+          if (removeKnownSourceTempDir(id.path)) {
+            delete m.tempDir;
+            delete m.tempDirIdentity;
+            touched = true;
+          } else {
+            appendRecordNote(m, `left temp folder at ${id.path} (unexpected entries)`);
+            touched = true;
           }
-          if (recordChanged) saveMoves();
-        } catch {
-          /* best effort */
+        } else {
+          appendRecordNote(m, `left temp folder at ${id.path} (changed since recorded)`);
+          touched = true;
         }
       }
-    }
-    const stagingRoot = join(dirname(movesFilePath(deps.sandbox, deps.port)), "move-staging");
-    if (existsSync(stagingRoot)) {
-      let names: string[] = [];
-      try {
-        names = readdirSync(stagingRoot);
-      } catch {
-        names = [];
-      }
-      for (const name of names) {
-        if (!MOVE_ID_RE.test(name)) continue;
-        if (activeMoves.has(name)) continue;
-        // An incoming move kept for a source upload retry still needs its
-        // non-empty staging files; empty ones were cleared above.
-        if (Object.prototype.hasOwnProperty.call(incomingMap, name)) continue;
-        const abs = join(stagingRoot, name);
+      if (m.stagingDir) {
+        if (Object.prototype.hasOwnProperty.call(incomingMap, m.moveID)) continue;
+        const id = m.stagingDir;
         let st;
         try {
-          st = lstatSync(abs);
+          st = lstatSync(id.path);
         } catch {
-          continue;
+          st = null;
         }
-        if (!st.isDirectory() || st.isSymbolicLink()) continue;
-        const owned =
-          movesFile.moves.some((m) => m.moveID === name) ||
-          Object.prototype.hasOwnProperty.call(incomingMap, name);
-        if (!owned && !(st.mtimeMs < now - MOVE_STALE_TEMP_MS)) continue;
-        try {
-          rmSync(abs, { recursive: true, force: true });
-        } catch {
-          /* best effort */
+        if (!st) {
+          delete m.stagingDir;
+          touched = true;
+        } else if (st.isDirectory() && !st.isSymbolicLink() && st.dev === id.dev && st.ino === id.ino) {
+          try {
+            rmSync(id.path, { recursive: true, force: true });
+            delete m.stagingDir;
+            touched = true;
+          } catch {
+            appendRecordNote(m, `left staging folder at ${id.path}`);
+            touched = true;
+          }
+        } else {
+          appendRecordNote(m, `left staging folder at ${id.path} (changed since recorded)`);
+          touched = true;
         }
       }
     }
+    if (touched) saveMoves();
   }
 
   async function reuseHook(phase: string): Promise<void> {
@@ -4340,6 +4457,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const incoming = raw as IncomingRecord;
       const j = incoming?.journal;
       if (!j) continue;
+      if (activeMoves.has(moveID)) continue;
+      if (!incomingOwnerProvablyDead(moveID, incoming)) continue;
       let changed = false;
       // Remove exactly the temp paths this move recorded before making them.
       if (Array.isArray(j.tempFiles) && j.tempFiles.length > 0) {
@@ -4368,15 +4487,19 @@ export function createMoves(deps: MoveDeps): MovesManager {
         // remove an empty staging folder and let ensureStageDir recreate it.
         if (j.stageDir) {
           const dir = j.stageDir;
-          try {
-            const st = lstatSync(dir);
-            if (st.isDirectory() && !st.isSymbolicLink() && readdirSync(dir).length === 0) {
-              rmdirSync(dir);
-              j.stageDir = undefined;
-              changed = true;
+          if (stagingIdentityMatches(moveID, dir)) {
+            try {
+              const st = lstatSync(dir);
+              if (st.isDirectory() && !st.isSymbolicLink() && readdirSync(dir).length === 0) {
+                rmdirSync(dir);
+                j.stageDir = undefined;
+                const rec = movesFile.moves.find((m) => m.moveID === moveID);
+                if (rec) delete rec.stagingDir;
+                changed = true;
+              }
+            } catch {
+              /* absent or unreadable */
             }
-          } catch {
-            /* absent or unreadable */
           }
         }
         if (changed) touched = true;
@@ -4448,13 +4571,20 @@ export function createMoves(deps: MoveDeps): MovesManager {
           removeEmptyCreatedDirSync(p, j.createdDirInodes?.[p]);
         }
       }
+      const recBeforeStage = movesFile.moves.find((m) => m.moveID === moveID);
       if (j.stageDir) {
-        try {
-          rmSync(j.stageDir, { recursive: true, force: true });
-        } catch {
-          /* best effort */
+        const dir = j.stageDir;
+        if (stagingIdentityMatches(moveID, dir)) {
+          try {
+            rmSync(dir, { recursive: true, force: true });
+            if (recBeforeStage) delete recBeforeStage.stagingDir;
+          } catch {
+            appendRecordNote(recBeforeStage, `left staging folder at ${dir}`);
+          }
+          j.stageDir = undefined;
+        } else {
+          appendRecordNote(recBeforeStage, `left staging folder at ${dir} (unproven)`);
         }
-        j.stageDir = undefined;
       }
       delete incomingMap[moveID];
       const rec = movesFile.moves.find((m) => m.moveID === moveID);

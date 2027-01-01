@@ -414,13 +414,16 @@ runs before its final rename. Existing-checkout writes (git blobs, copied
 ignored files, atomic ignored-tar extraction) record the batch of temp paths
 and inodes durably first, fsync the temp files in parallel batches before any
 rename, then rename the batch; a crash leaves only complete old/new files and
-boot recovery removes the recorded temps. Boot also sweeps source-side
-`$TMPDIR` folders with exact mkdtemp names (`webui-move-<6 alnum>` and the
-exact `webui-move-export-`, `webui-move-history-`, `webui-move-fp-` forms) and
-destination `move-staging/<moveID>` dirs with exact generated move ids: only
-when owned by a move in our state (recorded source temp path / known move id)
-or older than 24 h, never a symlink and never while that move is running.
-Boot recovery and cleanup remove a recorded temp file only when it has the exact
+boot recovery removes the recorded temps. Boot sweeps only paths written in
+our own move record with device+inode: source temp folders are recorded with
+their path+device+inode when created and removed only when that directory
+still matches and holds only known move temp entries (otherwise left); a
+destination `move-staging/<moveID>` dir is removed only when its recorded
+path+device+inode matches. Unowned or same-looking directories are never
+touched and there is no age/wall-clock heuristic. Every move record stores the
+proxy's pid and process start time; a record whose owner process is still
+alive (or unproven, e.g. missing owner fields) is never touched by another
+process at boot. Boot recovery and cleanup remove a recorded temp file only when it has the exact
 generated name for that move id: a regular file with a recorded device+inode
 must match that inode, and without one only an empty regular file is removed
 (the inode is recorded before the first byte is written); a symlink is removed
