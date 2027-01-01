@@ -50,6 +50,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmdirSync,
   rmSync,
@@ -88,6 +89,25 @@ const REPO_URL = "https://github.com/AbdelftahZowail/opencode-webui";
 const RELEASES_URL = `${REPO_URL}/releases/latest`;
 const MANAGED_MARK = "managed by opencode-webui";
 const PLUGIN_MARKER = ".opencode-webui.json";
+const ENTRY_MARKER = ".opencode-webui-entry.json";
+
+function entryMarkerContent(version: string): string {
+  return JSON.stringify({ managed: true, managedBy: SERVICE_NAME, version }) + "\n";
+}
+
+/** True only for a real directory created by stabilizeEntryUrl for this version. */
+function entryVersionDirIsOurs(dir: string, version: string): boolean {
+  if (!isRealDir(dir)) return false;
+  try {
+    const marker = join(dir, ENTRY_MARKER);
+    const st = lstatSync(marker);
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    const parsed = JSON.parse(readFileSync(marker, "utf8")) as { managed?: unknown; managedBy?: unknown; version?: unknown };
+    return parsed?.managed === true && parsed.managedBy === SERVICE_NAME && parsed.version === version;
+  } catch {
+    return false;
+  }
+}
 
 export type SetupStatus =
   | "installed"
@@ -290,6 +310,7 @@ export function stabilizeEntryUrl(
     mkdirSync(entryDir, { recursive: true, mode: 0o700 });
     sweepStaleStaging(entryDir);
     mirrorInstall(layout.root, staging);
+    writeFileSync(join(staging, ENTRY_MARKER), entryMarkerContent(version));
     try {
       renameSync(staging, destRoot);
     } catch (renameErr) {
@@ -712,9 +733,13 @@ export function clearPidFile(): void {
 
 export function readPidFile(): { pid: number; port: number | null } | null {
   try {
-    const parsed = JSON.parse(readFileSync(pidFilePath(), "utf8")) as { pid?: number; port?: number };
-    if (typeof parsed.pid === "number") {
-      return { pid: parsed.pid, port: typeof parsed.port === "number" ? parsed.port : null };
+    const parsed = JSON.parse(readFileSync(pidFilePath(), "utf8")) as { pid?: unknown; port?: unknown };
+    if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+      const port =
+        typeof parsed.port === "number" && Number.isInteger(parsed.port) && parsed.port > 0 && parsed.port <= 65535
+          ? parsed.port
+          : null;
+      return { pid: parsed.pid, port };
     }
   } catch {
     /* absent/corrupt */
@@ -723,25 +748,147 @@ export function readPidFile(): { pid: number; port: number | null } | null {
 }
 
 function isAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
-    return true;
+  } catch {
+    return false;
+  }
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const close = stat.lastIndexOf(")");
+      if (close >= 0 && stat.charAt(close + 2) === "Z") return false;
+    } catch {
+      /* raced with exit; keep the conservative answer below */
+    }
+  }
+  return true;
+}
+
+/** True when the path is an opencode-webui package's server/index.ts. */
+function isOurEntryScript(scriptPath: string): boolean {
+  let resolved: string;
+  try {
+    resolved = realpathSync(scriptPath);
+  } catch {
+    return false;
+  }
+  if (basename(resolved) !== "index.ts" || basename(dirname(resolved)) !== "server") return false;
+  try {
+    const pkg = JSON.parse(readFileSync(join(dirname(dirname(resolved)), "package.json"), "utf8")) as { name?: unknown };
+    return pkg?.name === SERVICE_NAME;
   } catch {
     return false;
   }
 }
 
-/** Linux: confirm the pid is actually a webui before signaling it. */
-function pidLooksLikeOurs(pid: number): boolean {
+/** The compiled executable itself (or a launch.json binary with no script arg). */
+function isOurBinary(exe: string): boolean {
+  let resolved = exe;
   try {
-    if (process.platform === "linux") {
-      const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8");
-      return cmdline.includes(SERVICE_NAME) || cmdline.includes("server/index");
+    resolved = realpathSync(exe);
+  } catch {
+    /* keep the given path */
+  }
+  const base = basename(resolved).toLowerCase();
+  if (base === SERVICE_NAME || base.startsWith(`${SERVICE_NAME}-`) || base.startsWith(`${SERVICE_NAME}.`)) return true;
+  const launch = readLaunchConfig();
+  const cmd0 = launch && launch.cmd.length === 1 ? launch.cmd[0] : undefined;
+  if (cmd0) {
+    try {
+      return resolve(cmd0) === resolve(resolved);
+    } catch {
+      return false;
     }
+  }
+  return false;
+}
+
+/** The script argument of a JS runtime command line, not just any argument. */
+function runtimeScriptArg(argv: string[]): string | null {
+  const rejectsEval = (arg: string): boolean =>
+    arg === "-e" ||
+    arg === "--eval" ||
+    arg.startsWith("--eval=") ||
+    arg === "-p" ||
+    arg === "--print" ||
+    arg.startsWith("--print=");
+  let i = 1;
+  for (;;) {
+    const arg = argv[i];
+    if (!arg || !arg.startsWith("-")) break;
+    if (arg === "--") { i++; break; }
+    if (rejectsEval(arg)) return null;
+    i++;
+  }
+  if (argv[i] === "run") {
+    i++;
+    for (;;) {
+      const arg = argv[i];
+      if (!arg || !arg.startsWith("-")) break;
+      if (arg === "--") { i++; break; }
+      if (rejectsEval(arg)) return null;
+      i++;
+    }
+  }
+  const script = argv[i];
+  if (!script || script.startsWith("-")) return null;
+  return script;
+}
+
+/** Linux: verify the executable/script argument, not a substring of any arg. */
+function linuxProcessLooksLikeOurs(pid: number): boolean {
+  let exe: string;
+  try {
+    exe = readlinkSync(`/proc/${pid}/exe`);
   } catch {
     return false;
   }
-  return true;
+  if (exe.endsWith(" (deleted)")) return false;
+  if (isOurBinary(exe)) return true;
+  if (!/^(bun|bunx|node|nodejs|deno)(\.exe)?$/i.test(basename(exe))) return false;
+  let argv: string[];
+  try {
+    argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+  } catch {
+    return false;
+  }
+  if (argv.length > 0 && argv[argv.length - 1] === "") argv.pop();
+  if (argv.length === 0) return false;
+  const script = runtimeScriptArg(argv);
+  if (!script) return false;
+  let scriptPath = script;
+  if (!isAbsolute(scriptPath)) {
+    try {
+      scriptPath = resolve(readlinkSync(`/proc/${pid}/cwd`), scriptPath);
+    } catch {
+      return false;
+    }
+  }
+  return isOurEntryScript(scriptPath);
+}
+
+/** macOS/Windows fallback: the pidfile port must answer as our webui. */
+function portAnswersAsOurWebui(port: number | null): boolean {
+  if (port === null || !Number.isInteger(port) || port <= 0 || port > 65535) return false;
+  try {
+    const res = Bun.spawnSync(
+      ["curl", "--noproxy", "*", "-fsS", "--max-time", "1", `http://127.0.0.1:${port}/login`],
+      { stdout: "pipe", stderr: "ignore", timeout: 2000 },
+    );
+    if (res.exitCode !== 0) return false;
+    return res.stdout.toString().includes("opencode webui");
+  } catch {
+    return false;
+  }
+}
+
+/** Confirm the pid is really our webui before ever signaling it. */
+function pidLooksLikeOurs(pid: number, port: number | null): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (process.platform === "linux") return linuxProcessLooksLikeOurs(pid);
+  return portAnswersAsOurWebui(port);
 }
 
 export type StopResult = {
@@ -752,9 +899,13 @@ export type StopResult = {
   unverified?: boolean;
 };
 
-function removePidFileIfPresent(): string | undefined {
+function removePidFileIfPresent(expectedPid?: number): string | undefined {
   const file = pidFilePath();
   if (!existsSync(file)) return undefined;
+  if (expectedPid !== undefined) {
+    const current = readPidFile();
+    if (!current || current.pid !== expectedPid) return undefined;
+  }
   try {
     rmSync(file, { force: true });
     return file;
@@ -776,10 +927,10 @@ export function stopServer(): StopResult {
     return { status: "not-running", ...(removed ? { removedPidFile: removed } : {}) };
   }
   if (!isAlive(info.pid)) {
-    const removed = removePidFileIfPresent();
+    const removed = removePidFileIfPresent(info.pid);
     return { status: "not-running", ...(removed ? { removedPidFile: removed } : {}) };
   }
-  if (!pidLooksLikeOurs(info.pid)) {
+  if (!pidLooksLikeOurs(info.pid, info.port)) {
     // Alive but not recognisably our webui (for example a renamed binary or a
     // reused pid): do not signal it and never drop the pidfile.
     return { status: "still-running", pid: info.pid, keptPidFile: file, unverified: true };
@@ -791,15 +942,18 @@ export function stopServer(): StopResult {
   }
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline && isAlive(info.pid)) Bun.sleepSync(50);
-  if (isAlive(info.pid) && pidLooksLikeOurs(info.pid)) {
+  // Still alive after the wait (even if it no longer matches): keep the pidfile.
+  if (isAlive(info.pid)) {
     return { status: "still-running", pid: info.pid, keptPidFile: file };
   }
   // Confirmed gone. A newer instance may have claimed the pidfile meanwhile.
   const current = readPidFile();
-  if (current && current.pid !== info.pid && isAlive(current.pid) && pidLooksLikeOurs(current.pid)) {
-    return { status: "stopped", pid: info.pid };
+  if (current && current.pid !== info.pid) {
+    if (isAlive(current.pid)) return { status: "stopped", pid: info.pid };
+    const removed = removePidFileIfPresent(current.pid);
+    return { status: "stopped", pid: info.pid, ...(removed ? { removedPidFile: removed } : {}) };
   }
-  const removed = removePidFileIfPresent();
+  const removed = removePidFileIfPresent(info.pid);
   return { status: "stopped", pid: info.pid, ...(removed ? { removedPidFile: removed } : {}) };
 }
 
@@ -838,7 +992,7 @@ async function waitForNewPid(prev: number | null, timeoutMs = 10_000): Promise<n
   const deadline = Date.now() + timeoutMs;
   do {
     const info = readPidFile();
-    if (info && info.pid !== prev && isAlive(info.pid) && pidLooksLikeOurs(info.pid)) return info.pid;
+    if (info && info.pid !== prev && isAlive(info.pid) && pidLooksLikeOurs(info.pid, info.port)) return info.pid;
     await Bun.sleep(250);
   } while (Date.now() < deadline);
   return null;
@@ -1030,8 +1184,24 @@ export function uninstallSetup(): UninstallResult {
   const entry = join(stateDir(), "entry");
   if (existsSync(entry)) {
     try {
-      rmSync(entry, { recursive: true, force: true });
-      removed.push(entry);
+      const est = lstatSync(entry);
+      if (est.isSymbolicLink() || !est.isDirectory()) {
+        problems.push(`left ${entry} untouched (not a regular directory)`);
+      } else {
+        for (const name of readdirSync(entry)) {
+          const dir = join(entry, name);
+          if (!entryVersionDirIsOurs(dir, name)) continue;
+          rmSync(dir, { recursive: true, force: true });
+          removed.push(dir);
+        }
+        const remaining = readdirSync(entry);
+        if (remaining.length === 0) {
+          rmdirSync(entry);
+          removed.push(entry);
+        } else {
+          problems.push(`left ${entry} (kept entries not ours: ${remaining.join(", ")})`);
+        }
+      }
     } catch (err) {
       problems.push(errorText(err));
     }
@@ -1347,7 +1517,7 @@ export async function runSetupCli(action: string | undefined, entryUrl: string, 
       );
       for (const problem of result.problems) console.error(`  ${problem}`);
       console.log("  the next boot will NOT reinstall (declined); `opencode-webui setup` re-enables");
-      return 0;
+      return result.problems.length > 0 ? 1 : 0;
     }
     case "setup": {
       const version = readOwnVersion();

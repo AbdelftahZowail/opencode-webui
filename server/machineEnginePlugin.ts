@@ -214,9 +214,20 @@ async function setup(api) {
         try { await old.dispose(); } catch (err) {}
       }
       if (paired && !stopped) {
-        registration = await api.tool.transform(function (tools) {
-          if (hasPairedMachines()) addTools(tools);
+        var reg = await api.tool.transform(function (tools) {
+          if (!stopped && hasPairedMachines()) addTools(tools);
         });
+        if (stopped) {
+          if (reg && typeof reg.dispose === "function") {
+            try { await reg.dispose(); } catch (err) {}
+          }
+          return;
+        }
+        // Cleanup may have claimed another registration while we awaited.
+        if (registration && registration !== reg) {
+          try { await registration.dispose(); } catch (err) {}
+        }
+        registration = reg;
         active = true;
       }
     } catch (err) {

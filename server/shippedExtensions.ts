@@ -20,7 +20,22 @@ import { dirname, join } from "node:path";
 type EmbeddedShipped = Record<string, Record<string, string>>;
 
 const SHIPPED_PREFIX = "opencode-webui-shipped-";
+const UNPACK_MARKER = ".opencode-webui-unpack.json";
+const UNPACK_MARKER_CONTENT = JSON.stringify({ managed: true, managedBy: "opencode-webui" }) + "\n";
 let materialized: string | null | undefined;
+
+/** True only when dir carries our regular marker file. */
+function unpackDirIsOurs(dir: string): boolean {
+  try {
+    const marker = join(dir, UNPACK_MARKER);
+    const st = lstatSync(marker);
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    const parsed = JSON.parse(readFileSync(marker, "utf8")) as { managed?: unknown; managedBy?: unknown };
+    return parsed?.managed === true && parsed.managedBy === "opencode-webui";
+  } catch {
+    return false;
+  }
+}
 
 function pidAlive(pid: number): boolean {
   try {
@@ -59,6 +74,7 @@ function sweepStaleShippedDirs(): void {
     }
     if (!st.isDirectory() || st.isSymbolicLink()) continue;
     if (uid !== null && typeof st.uid === "number" && st.uid !== uid) continue;
+    if (!unpackDirIsOurs(full)) continue;
     try {
       rmSync(full, { recursive: true, force: true });
     } catch {
@@ -78,6 +94,7 @@ export function embeddedShippedExtensionsDir(): string | null {
   try {
     sweepStaleShippedDirs();
     dir = mkdtempSync(join(tmpdir(), SHIPPED_PREFIX + process.pid + "-"));
+    writeFileSync(join(dir, UNPACK_MARKER), UNPACK_MARKER_CONTENT);
     for (const folder of Object.keys(map)) {
       const files = map[folder];
       if (!files || typeof files !== "object") continue;
