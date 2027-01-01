@@ -30,7 +30,6 @@
     "webui-extensions/README.md",
     "webui-extensions/_shared",
     "webui-extensions/ask-user",
-    "webui-extensions/complaints",
     "webui-extensions/groq-voice",
     "webui-extensions/report",
     "webui-extensions/status"

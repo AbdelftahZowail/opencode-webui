@@ -184,7 +184,7 @@ Additive contract extension for the composer round-3 work (no registry shape or
 
 ### 5.7 Addendum — store facade actions + page badge (2026-12-31)
 
-Additive contract extension for the Complaints and Voice input extensions (no
+Additive contract extension for Voice input and personal extensions (no
 registry kind or item shape removed; existing v3 code keeps working):
 
 - **`EXT_API_VERSION` 4** — `store` facade actions:

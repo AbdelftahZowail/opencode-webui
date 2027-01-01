@@ -68,7 +68,7 @@ extension code is not sandboxed (same model as host plugins).
 > declared settings, thin slots, manifest `requires` diagnostics, peer
 > composition, the code-block renderer seam (R14), and additive facade actions
 > `setHighlightMessage` / `prepareNewChat` / `appendDraft` (v4, used by
-> Complaints and Voice input). The contract below is what that work converged
+> Voice input). The contract below is what that work converged
 > on — write to it.
 
 ## Choosing a stratum (framing rule)
