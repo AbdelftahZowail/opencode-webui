@@ -831,11 +831,24 @@ When the session directory is inside a git repository:
   missing chat and its backup path, and the restore is tried again at Try
   again, at destination start and on cleanup. Superseding, retirement, the
   24-hour sweep and the backup pruner never delete a backup that is still
-  referenced or needed. A move that later finishes `done` clears
-  its old `error` and `reason`. Move
-  records carry an optional `reason` field: `interrupted` (stopped by a proxy
-  restart), `refused` (a deliberate precondition refusal), or `error` (any
-  other failure).
+  referenced or needed. Every engine delete in undo, cleanup and boot goes
+  through one guarded delete: a chat is deleted only when every message in it
+  is provably also in the backup or in content this move imported or copied
+  itself (compared by message id and a canonical-content SHA-256; a strict
+  subset counts), the chat is not running, and both are read directly before
+  the delete. Imported and copied message ids/hashes are stored per session in
+  `move-backups/<moveID>/import/provenance.json` (never a second copy of the
+  messages). If the present chat already holds the whole backup it is the
+  restored chat and nothing is written. If it holds imported content plus newer
+  messages or is running, it is kept as it is and the backup content is kept as
+  its own chat `<title> (older copy from this machine)` when it has messages
+  the kept one lacks; the move record says so. If the chat cannot be read,
+  nothing is deleted and the restore stays pending. The import's own
+  pre-delete check (recheck equals the backup) is unchanged. A move that later
+  finishes `done` clears its old `error` and `reason`. Move records carry an
+  optional `reason` field: `interrupted` (stopped by a proxy restart),
+  `refused` (a deliberate precondition refusal), or `error` (any other
+  failure).
 - There are no file-size, total-size, file-count or skipped-directory limits.
   Ignored directories and files (`node_modules`, `dist`, `.venv`, caches,
   `.env*`, everything) are sent in full over a link marked encrypted. Untracked
