@@ -5,10 +5,28 @@ import type { IntegrationInfo, IntegrationMethod } from "../../api/client";
 import { api } from "../../api/client";
 import { Badge } from "../ui";
 import { Button } from "../ui/button";
+import { Switch } from "../ui/switch";
 import { Dialog, DialogClose, DialogFooter, DialogHeader, DialogOverlay, DialogPortal, DialogTitle } from "../ui/dialog";
 import { CopyButton, Empty, ErrorNote, SectionHeader, inputCls, useAsync } from "./shared";
 import { registerPoller } from "../../lib/scheduler";
 import { notify } from "../../lib/notify";
+import {
+  accountDisplayLabel,
+  activateAccount,
+  connectAccountKey,
+  providerDisplayName,
+  refreshAccountsEngine,
+  relabelAccount,
+  rememberIntegrationNames,
+  removeAccount,
+  requestAccountKey,
+  setAccountLocalOnly,
+  setSwitchLocalOnly,
+  useAccounts,
+  useProviderNamesRevision,
+  type AccountView,
+} from "../../lib/accounts";
+import { AccountsSigninWarnings, AccountsSwitchNotices } from "./SharedAccountsSection";
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -211,12 +229,13 @@ function KeyDialog({
               onClick={() => {
                 setBusy(true);
                 setError(null);
-                api
-                  .integrationConnectKey(integration.id, {
-                    key: key.trim(),
-                    label: label.trim() || null,
-                  })
+                connectAccountKey(integration.id, {
+                  key: key.trim(),
+                  label: label.trim() || null,
+                })
                   .then(() => {
+                    setKey("");
+                    setLabel("");
                     onClose();
                     onDone();
                   })
@@ -243,12 +262,26 @@ export function IntegrationsSection() {
   const { data, error, loading, refresh } = useAsync(() =>
     api.integrationList().then((r) => r.data),
   );
+  const accountsSnap = useAccounts();
+  useProviderNamesRevision();
+  const refreshAll = () => {
+    refresh();
+  };
   const [open, setOpen] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   // Model counts per provider come from two one-shot catalogs; a failure is
   // not an integration-list failure, so it degrades to "no counts shown".
   const models = useAsync(() => api.models());
   const providers = useAsync(() => api.providerList().then((r) => r.data));
+  useEffect(() => {
+    // Settings › Providers is the one surface allowed to ask the engine when
+    // no machines are paired (app boot stays inert).
+    void refreshAccountsEngine();
+  }, []);
+  useEffect(() => {
+    if (data) rememberIntegrationNames(data);
+    if (providers.data) rememberIntegrationNames(providers.data);
+  }, [data, providers.data]);
   const [keyDialog, setKeyDialog] = useState<{
     integration: IntegrationInfo;
     method: Extract<IntegrationMethod, { type: "key" }>;
@@ -265,7 +298,7 @@ export function IntegrationsSection() {
         instructions: r.data.instructions,
       })),
     (t, attemptID) => api.integrationOauthAttempt(t.integrationID, attemptID).then((r) => r.data),
-    refresh,
+    refreshAll,
   );
 
   const commandState = useAttempt(
@@ -275,7 +308,7 @@ export function IntegrationsSection() {
         attemptID: r.data.attemptID,
       })),
     (t, attemptID) => api.integrationCommandAttempt(t.integrationID, attemptID).then((r) => r.data),
-    refresh,
+    refreshAll,
   );
 
   // integration → provider(s) via ProviderInfo.integrationID; models per
@@ -326,9 +359,11 @@ export function IntegrationsSection() {
       <SectionHeader
         title="Providers"
         note="API keys · OAuth · CLI commands"
-        onRefresh={refresh}
+        onRefresh={refreshAll}
         loading={loading}
       />
+      <AccountsSwitchNotices className="mb-2" />
+      <AccountsSigninWarnings className="mb-2" />
       <p className="-mt-1 mb-2 text-xs text-[var(--text-weaker)]">
         An integration is how the engine authenticates to a model provider. Connect one to enable its models.
       </p>
@@ -352,7 +387,24 @@ export function IntegrationsSection() {
         <Empty>No integrations match “{query.trim()}”.</Empty>
       )}
       <div className="space-y-1">
-        {filtered.map((it) => (
+        {filtered.map((it) => {
+          const accountsUsable =
+            accountsSnap.loaded &&
+            !accountsSnap.error &&
+            !accountsSnap.checking &&
+            accountsSnap.engineReady;
+          const keyAccounts = accountsUsable ? accountsSnap.accounts.filter((a) => a.integrationID === it.id) : [];
+          const keyLabels = new Set(keyAccounts.map((a) => a.label));
+          const otherConnections = it.connections.filter((c) => {
+            if (c.type !== "credential") return true;
+            const method = (c as { method?: unknown }).method;
+            if (!accountsUsable) return true;
+            if (method === "key") return false;
+            return !keyLabels.has(c.label);
+          });
+          const sw = accountsSnap.switches[it.id];
+          const hasPeers = accountsSnap.peers.length > 0;
+          return (
           <div key={it.id}>
             <button
               type="button"
@@ -390,12 +442,37 @@ export function IntegrationsSection() {
             </button>
             {open === it.id && (
               <div className="mt-1 ml-4 space-y-1.5 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-base)] p-2.5">
-                {it.connections.length === 0 && (
+                {keyAccounts.length > 0 && (
+                  <div data-oc-accounts-integration={it.id} className="space-y-1">
+                    {keyAccounts.map((account) => {
+                      const foreignSource =
+                        account.origin && account.origin !== accountsSnap.selfId && account.originName
+                          ? { id: account.origin, name: account.originName }
+                          : null;
+                      const peer =
+                        accountsSnap.peers.find((p) => p.localConsent && p.peerConsent && p.online) ??
+                        accountsSnap.peers[0];
+                      const keySource =
+                        foreignSource ?? (peer ? { id: peer.id, name: peer.name } : null);
+                      return (
+                        <SharedAccountRow
+                          key={account.uid}
+                          account={account}
+                          duplicate={accountsSnap.accounts.filter((a) => a.label === account.label).length > 1}
+                          selfId={accountsSnap.selfId}
+                          keySource={keySource}
+                          onChanged={refreshAll}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
+                {otherConnections.length === 0 && keyAccounts.length === 0 && (
                   <p className="text-xs text-[var(--text-weaker)]">No connections yet.</p>
                 )}
-                {it.connections.length > 0 && (
+                {otherConnections.length > 0 && (
                   <div className="space-y-1">
-                    {it.connections.map((c, i) => (
+                    {otherConnections.map((c, i) => (
                       <div key={i} className="flex items-center gap-2 text-xs">
                         <Badge tone={c.type === "credential" ? "blue" : "neutral"}>
                           {c.type === "credential" ? "credential" : "env"}
@@ -409,10 +486,43 @@ export function IntegrationsSection() {
                           </span>
                         )}
                         {c.type === "credential" && (
-                          <CredentialActions credentialID={c.id} label={c.label} onChanged={refresh} />
+                          <CredentialActions credentialID={c.id} label={c.label} onChanged={refreshAll} />
                         )}
                       </div>
                     ))}
+                  </div>
+                )}
+                {hasPeers && (
+                  <div
+                    data-oc-accounts-switch-line={it.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2 py-1.5 text-[11px] text-[var(--text-base)]"
+                  >
+                    <span className="min-w-0">
+                      Active account switches apply on paired machines by default.
+                      {sw?.missing && (
+                        <span data-oc-accounts-missing-switch={it.id} className="ml-1 text-[var(--surface-warning-strong)]">
+                          Another machine switched to {sw.targetLabel ?? "an account"} —{" "}
+                          {sw.keyMissing
+                            ? "key missing on this machine; keeping this machine's active account and trying again when the key is back."
+                            : "not on this machine; keeping this machine's active account."}
+                        </span>
+                      )}
+                      {!sw?.missing && sw?.targetLabel && (
+                        <span className="ml-1 text-[var(--text-weaker)]">
+                          shared active: {sw.targetLabel}
+                          {sw.targetSuffix ? ` ••••${sw.targetSuffix}` : ""}
+                        </span>
+                      )}
+                    </span>
+                    <label className="flex shrink-0 items-center gap-1.5 text-[10px] text-[var(--text-weaker)]">
+                      <span>Only this machine</span>
+                      <Switch
+                        size="sm"
+                        data-oc-accounts-switch-localonly={it.id}
+                        checked={sw?.localOnly ?? false}
+                        onCheckedChange={(checked) => void setSwitchLocalOnly(it.id, checked)}
+                      />
+                    </label>
                   </div>
                 )}
                 <div className="flex flex-wrap items-center gap-1.5 pt-1">
@@ -458,7 +568,8 @@ export function IntegrationsSection() {
               </div>
             )}
           </div>
-        ))}
+          );
+        })}
       </div>
       {keyDialog && (
         <KeyDialog
@@ -468,6 +579,187 @@ export function IntegrationsSection() {
           onClose={() => setKeyDialog(null)}
           onDone={refresh}
         />
+      )}
+    </div>
+  );
+}
+
+function SharedAccountRow({
+  account,
+  duplicate,
+  selfId,
+  keySource,
+  onChanged,
+}: {
+  account: AccountView;
+  duplicate: boolean;
+  selfId: string | null;
+  keySource: { id: string; name: string } | null;
+  onChanged: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [draft, setDraft] = useState(account.label);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const label = accountDisplayLabel(account.label, account.suffix);
+
+  const run = (action: () => Promise<void>, failure: string) => {
+    setBusy(true);
+    void action()
+      .then(() => {
+        onChanged();
+      })
+      .catch((e: unknown) => notify({ title: failure, description: errMsg(e), variant: "destructive" }))
+      .finally(() => setBusy(false));
+  };
+
+  if (renaming) {
+    const save = () => {
+      const next = draft.trim();
+      if (!next || next === account.label) {
+        setRenaming(false);
+        setDraft(account.label);
+        return;
+      }
+      setRenaming(false);
+      run(() => relabelAccount(account.uid, next), "Rename failed");
+    };
+    return (
+      <div data-oc-account-row={account.uid} className="flex items-center gap-2 text-xs">
+        <input
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") save();
+            if (e.key === "Escape") {
+              setRenaming(false);
+              setDraft(account.label);
+            }
+          }}
+          autoFocus
+          className={`${inputCls} h-6 w-36 px-1.5 py-0 text-[11px]`}
+        />
+        <button
+          type="button"
+          disabled={busy}
+          className="rounded border border-[var(--border-weak-base)] px-1.5 py-0.5 text-[10px] text-[var(--text-weak)] hover:text-[var(--text-strong)] disabled:opacity-50"
+          onClick={save}
+        >
+          save
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div data-oc-account-row={account.uid} className="flex flex-wrap items-center gap-1.5 text-xs">
+      <Badge tone={account.active ? "green" : "blue"}>{account.active ? "active" : "key"}</Badge>
+      <span data-oc-account-label className="font-mono text-[var(--text-base)]">
+        {label}
+      </span>
+      <span className="text-[10px] text-[var(--text-weaker)]">{providerDisplayName(account.integrationID)}</span>
+      {account.keyMissing && (
+        <>
+          <span data-oc-account-key-missing={account.uid} className="text-[10px] text-[var(--surface-warning-strong)]">
+            key missing on this machine
+          </span>
+          {keySource ? (
+            <button
+              type="button"
+              data-oc-account-get-key={account.uid}
+              disabled={busy}
+              className="rounded border border-[var(--border-weak-base)] px-1.5 py-0.5 text-[10px] text-[var(--text-base)] transition-colors hover:bg-[var(--surface-raised-base-hover)] hover:text-[var(--text-strong)] disabled:opacity-50"
+              onClick={() => run(() => requestAccountKey(account.uid, keySource.id), "Get key failed")}
+            >
+              Get it from {keySource.name}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            data-oc-account-key-remove={account.uid}
+            disabled={busy}
+            className="rounded border border-[var(--border-weak-base)] px-1.5 py-0.5 text-[10px] text-[var(--text-weak)] transition-colors hover:text-[var(--text-strong)] disabled:opacity-50"
+            onClick={() => run(() => removeAccount(account.uid, "here"), "Remove failed")}
+          >
+            Remove
+          </button>
+        </>
+      )}
+      {(account.origin !== selfId || duplicate) && (
+        <span data-oc-account-origin={account.uid} className="text-[10px] text-[var(--text-weaker)]">
+          {account.origin !== selfId ? `added on ${account.originName ?? "another machine"}` : "this machine"}
+        </span>
+      )}
+      <button
+        type="button"
+        data-oc-account-activate={account.uid}
+        disabled={busy || account.active || !!account.keyMissing}
+        title={account.keyMissing ? "key missing on this machine" : "Switch active account (applies on all paired machines)"}
+        className="rounded border border-[var(--border-weak-base)] px-1.5 py-0.5 text-[10px] text-[var(--text-weak)] transition-colors hover:bg-[var(--surface-raised-base-hover)] hover:text-[var(--text-strong)] disabled:opacity-50"
+        onClick={() => run(() => activateAccount(account.uid), "Activate failed")}
+      >
+        {busy ? "…" : "activate"}
+      </button>
+      <button
+        type="button"
+        disabled={busy}
+        className="rounded border border-[var(--border-weak-base)] px-1.5 py-0.5 text-[10px] text-[var(--text-weak)] transition-colors hover:bg-[var(--surface-raised-base-hover)] hover:text-[var(--text-strong)] disabled:opacity-50"
+        onClick={() => {
+          setDraft(account.label);
+          setRenaming(true);
+        }}
+      >
+        rename
+      </button>
+      <label className="flex items-center gap-1 text-[10px] text-[var(--text-weaker)]">
+        <span>Only this machine</span>
+        <Switch
+          size="sm"
+          data-oc-account-localonly={account.uid}
+          checked={account.localOnly}
+          onCheckedChange={(checked) => run(() => setAccountLocalOnly(account.uid, checked), "Share toggle failed")}
+        />
+      </label>
+      {confirmRemove ? (
+        <span className="flex items-center gap-1" data-oc-account-remove-confirm={account.uid}>
+          <button
+            type="button"
+            data-oc-account-remove-here={account.uid}
+            disabled={busy}
+            className="rounded border border-[var(--border-weak-base)] px-1.5 py-0.5 text-[10px] text-[var(--text-weak)] hover:text-[var(--text-strong)] disabled:opacity-50"
+            onClick={() => run(() => removeAccount(account.uid, "here"), "Remove failed")}
+          >
+            Remove here
+          </button>
+          <button
+            type="button"
+            data-oc-account-remove-everywhere={account.uid}
+            disabled={busy}
+            className="rounded border border-[var(--surface-critical-base)] px-1.5 py-0.5 text-[10px] text-[var(--surface-critical-strong)] disabled:opacity-50"
+            onClick={() => run(() => removeAccount(account.uid, "everywhere"), "Remove failed")}
+          >
+            Remove everywhere
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            className="rounded border border-[var(--border-weak-base)] px-1.5 py-0.5 text-[10px] text-[var(--text-weak)] disabled:opacity-50"
+            onClick={() => setConfirmRemove(false)}
+          >
+            Cancel
+          </button>
+        </span>
+      ) : (
+        <button
+          type="button"
+          data-oc-account-remove={account.uid}
+          disabled={busy}
+          title="Remove this credential"
+          className="rounded border border-[var(--border-weak-base)] px-1.5 py-0.5 text-[10px] text-[var(--text-weak)] transition-colors hover:text-[var(--surface-critical-strong)] disabled:opacity-50"
+          onClick={() => setConfirmRemove(true)}
+        >
+          remove
+        </button>
       )}
     </div>
   );

@@ -167,6 +167,40 @@ export function isDefaultLocalOnlyForState(state: SharedState, id: string): bool
   return defaultLocalOnlyForItem(id, state.localOnlyHints);
 }
 
+function restoredAfterOfValue(value: unknown): SharedRev | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const r = (value as Record<string, unknown>).restoredAfter;
+  return validSharedRev(r) ? { n: Math.floor(r.n), by: r.by } : null;
+}
+
+interface AccountCandidate {
+  deleted: boolean;
+  rev: SharedRev;
+  restoredAfter: SharedRev | null;
+}
+
+/** Total order for account.* merge: a tombstone beats every live item unless
+ * the live item's restoredAfter is that or a newer tombstone revision. */
+export function compareAccountMergeItems(a: AccountCandidate, b: AccountCandidate): number {
+  if (a.deleted && b.deleted) return compareSharedRev(a.rev, b.rev);
+  if (!a.deleted && !b.deleted) {
+    if (a.restoredAfter && b.restoredAfter) {
+      const c = compareSharedRev(a.restoredAfter, b.restoredAfter);
+      if (c !== 0) return c;
+    } else if (a.restoredAfter) return 1;
+    else if (b.restoredAfter) return -1;
+    return compareSharedRev(a.rev, b.rev);
+  }
+  const live = a.deleted ? b : a;
+  const tomb = a.deleted ? a : b;
+  const liveWins = !!live.restoredAfter && compareSharedRev(live.restoredAfter, tomb.rev) >= 0;
+  const order = liveWins ? 1 : -1;
+  return a.deleted ? -order : order;
+}
+function accountCand(item: { deleted: boolean; rev: SharedRev; value?: unknown }): AccountCandidate {
+  return { deleted: item.deleted, rev: item.rev, restoredAfter: item.deleted ? null : restoredAfterOfValue(item.value) };
+}
+
 export interface MergeResult {
   changed: string[];
   clockWrong: boolean;
@@ -315,7 +349,10 @@ export function mergeIncomingWireItems(
     // Two browser seeds (n = 0) never overwrite each other; a real change
     // (n > 0) or the user's pairing choice decides.
     const bothSeeded = existing.rev.n === 0 && incoming.rev.n === 0;
-    if (!bothSeeded && compareSharedRev(incoming.rev, existing.rev) > 0) {
+    const incomingWins = id.startsWith("account.")
+      ? !bothSeeded && compareAccountMergeItems(accountCand(incoming), accountCand(existing)) > 0
+      : !bothSeeded && compareSharedRev(incoming.rev, existing.rev) > 0;
+    if (incomingWins) {
       pushBackup(existing);
       existing.v = incoming.v;
       existing.rev = { ...incoming.rev };
@@ -464,8 +501,19 @@ export function applyReviewDecisions(
       changed.add(id);
       continue;
     }
+    if (id.startsWith("account.") && local && remote) {
+      const remoteWins = compareAccountMergeItems(accountCand(remote), accountCand(local)) > 0;
+      if (choice === "local" && remoteWins) { overwriteFrom(remote, false); continue; }
+      if (choice === "remote" && !remoteWins) continue;
+    }
     if (choice === "local") {
-      if (local && !local.deleted) {
+      if (id.startsWith("account.") && local && local.deleted) {
+        // "Use this machine's" keeps an account tombstone (Rule A); it never
+        // turns into a local-only never-here marker.
+        if (local.localOnly) local.localOnly = false;
+        setKnown(local, opts.selfId, knownOf(local));
+        changed.add(id);
+      } else if (local && !local.deleted) {
         // Choosing a seeded value in the pairing choice does not promote it:
         // it keeps the lowest revision so a later real change still wins.
         if (local.rev.n > 0) {
@@ -492,7 +540,10 @@ export function applyReviewDecisions(
       continue;
     }
     const bothSeeded = !!local && local.rev.n === 0 && !!remote && remote.rev.n === 0;
-    if (remote && !bothSeeded && (!local || compareSharedRev(remote.rev, local.rev) > 0)) {
+    const remoteWins = !!remote && (!local || (id.startsWith("account.")
+      ? compareAccountMergeItems(accountCand(remote), accountCand(local)) > 0
+      : compareSharedRev(remote.rev, local.rev) > 0));
+    if (!bothSeeded && remoteWins) {
       overwriteFrom(remote, false);
     }
     // Otherwise local is already newest (or absent with nothing to apply): no change.

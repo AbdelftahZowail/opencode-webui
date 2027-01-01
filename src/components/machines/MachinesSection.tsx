@@ -21,6 +21,9 @@ import { timeAgo } from "../ui";
 import { Button } from "../ui/button";
 import { ErrorNote, SectionHeader, inputCls } from "../settings/shared";
 import { SharedSettingsSection } from "../settings/SharedSettingsSection";
+import { SharedAccountsSection } from "../settings/SharedAccountsSection";
+import { useSharedSettings } from "../../lib/sharedSettings";
+import { useAccounts } from "../../lib/accounts";
 
 /**
  * Settings › Machines — pair this webui with other webui proxies.
@@ -29,6 +32,8 @@ import { SharedSettingsSection } from "../settings/SharedSettingsSection";
 
 export function MachinesSection() {
   const { self, machines, paired } = useMachines();
+  const sharedSnap = useSharedSettings();
+  const accountsSnap = useAccounts();
   const [name, setName] = useState("");
   const [nameBusy, setNameBusy] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
@@ -109,6 +114,24 @@ export function MachinesSection() {
     for (const m of machines) map.set(m.id, m.name);
     return map;
   }, [self, machines]);
+
+  const sharedItemCount = Object.keys(sharedSnap.items).filter(
+    (id) => !id.startsWith("account.") && !id.startsWith("accountactive."),
+  ).length;
+  const pendingReviews = sharedSnap.peers.filter((p) => !p.reviewed && p.pendingReview).length;
+  const sharedSummary =
+    sharedSnap.peers.length === 0
+      ? "pair a machine to share settings"
+      : pendingReviews > 0
+        ? `needs review with ${pendingReviews} machine${pendingReviews === 1 ? "" : "s"}`
+        : `${sharedItemCount} shared item${sharedItemCount === 1 ? "" : "s"} · ${sharedSnap.peers.length} machine${sharedSnap.peers.length === 1 ? "" : "s"}`;
+  const missingSwitches = Object.values(accountsSnap.switches).filter((sw) => sw.missing && !sw.deleted).length;
+  const accountsSummary =
+    accountsSnap.accounts.length === 0
+      ? "no key accounts on this machine"
+      : `${accountsSnap.accounts.length} key account${accountsSnap.accounts.length === 1 ? "" : "s"}${
+          missingSwitches > 0 ? ` · ${missingSwitches} switch not here` : ""
+        }`;
 
   async function saveName() {
     const trimmed = name.trim();
@@ -280,7 +303,7 @@ export function MachinesSection() {
         ) : (
           <div className="space-y-1.5">
             {machines.map((m) => {
-              const viaName = m.via ? (machineName.get(m.via) ?? m.via.slice(0, 10)) : null;
+              const viaName = m.via ? (machineName.get(m.via) ?? "another machine") : null;
               const confirming = confirmUnpair === m.id;
               return (
                 <div
@@ -330,6 +353,7 @@ export function MachinesSection() {
                       {m.lastSeen ? `last seen ${timeAgo(m.lastSeen)}` : "never seen"}
                     </span>
                   </div>
+
                   {loadLines[m.id] && (
                     <p
                       data-oc-machine-load={m.id}
@@ -389,7 +413,29 @@ export function MachinesSection() {
         )}
       </section>
 
-      <SharedSettingsSection />
+      <details data-oc-machine-fold="shared-settings" className="rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-2">
+        <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[12px] font-medium text-[var(--text-strong)]">
+          <span>Shared settings</span>
+          <span data-oc-shared-summary className="text-[10px] font-normal text-[var(--text-weaker)]">
+            {sharedSummary}
+          </span>
+        </summary>
+        <div className="mt-2">
+          <SharedSettingsSection embedded />
+        </div>
+      </details>
+
+      <details data-oc-machine-fold="accounts" className="rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-2">
+        <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[12px] font-medium text-[var(--text-strong)]">
+          <span>Accounts</span>
+          <span data-oc-accounts-summary className="text-[10px] font-normal text-[var(--text-weaker)]">
+            {accountsSummary}
+          </span>
+        </summary>
+        <div className="mt-2">
+          <SharedAccountsSection embedded />
+        </div>
+      </details>
 
       <section data-oc-machine-add className="space-y-3">
         <h4 className="text-[12px] font-medium text-[var(--text-strong)]">Add a machine</h4>

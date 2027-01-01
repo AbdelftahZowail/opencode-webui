@@ -5,6 +5,14 @@ import { Switch } from "../ui/switch";
 import { timeAgo } from "../ui";
 import { ErrorNote, SectionHeader } from "./shared";
 import {
+  accountDisplayLabel,
+  agreeAccounts,
+  providerDisplayName,
+  setAccountLocalOnly,
+  useAccountProviderNames,
+  useAccounts,
+} from "../../lib/accounts";
+import {
   deleteSharedItem,
   formatSharedValue,
   hasPairedSharedPeer,
@@ -68,6 +76,16 @@ function itemLabel(id: string): string {
   if (enabled) return `Extension on/off: ${enabled.extId}`;
   if (isEngineItemId(id)) return engineItemLabel(id);
   return id;
+}
+
+function isAccountItemId(id: string): boolean {
+  return id.startsWith("account.") || id.startsWith("accountactive.");
+}
+
+function reviewItemLabel(id: string): string {
+  if (id.startsWith("accountactive.")) return id.slice("accountactive.".length) + " active account";
+  if (id.startsWith("account.")) return "Key account";
+  return itemLabel(id);
 }
 
 function compatText(status: SharedApplyStatus | null): string | null {
@@ -251,8 +269,10 @@ type GlobalChoice = "local" | "remote" | "local-only" | "newest";
  * Settings › Machines › Shared settings: peer status, first-pairing review,
  * backups and the fallback table of every shared item.
  */
-export function SharedSettingsSection() {
+export function SharedSettingsSection({ embedded = false }: { embedded?: boolean } = {}) {
   const snap = useSharedSettings();
+  const accountsSnap = useAccounts();
+  useAccountProviderNames();
   const [syncBusy, setSyncBusy] = useState<string | null>(null);
   const [reviewBusy, setReviewBusy] = useState<string | null>(null);
   const [reviewChoice, setReviewChoice] = useState<Record<string, GlobalChoice>>({});
@@ -268,16 +288,18 @@ export function SharedSettingsSection() {
   };
 
   const pendingPeers = snap.peers.filter(
-    (p) => !p.reviewed && p.pendingReview && p.pendingReview.items.length > 0,
+    (p) => !p.reviewed && p.pendingReview,
   );
 
   const ids = [
     ...Object.keys(ITEM_LABELS),
     ...Object.keys(snap.items)
-      .filter((id) => !ITEM_LABELS[id])
+      .filter((id) => !ITEM_LABELS[id] && !isAccountItemId(id))
       .sort(),
   ];
-  const backupItems = Object.entries(snap.items).filter(([, item]) => item.backups.length > 0);
+  const backupItems = Object.entries(snap.items).filter(
+    ([id, item]) => item.backups.length > 0 && !isAccountItemId(id),
+  );
 
   async function doSync(peerId: string): Promise<void> {
     setSyncBusy(peerId);
@@ -294,6 +316,7 @@ export function SharedSettingsSection() {
     try {
       const ok = await reviewSharedSettings(peer.id, [], choice);
       if (ok) {
+        await agreeAccounts(peer.id).catch(() => undefined);
         setReviewExpanded((prev) => ({ ...prev, [peer.id]: false }));
       }
     } finally {
@@ -313,10 +336,12 @@ export function SharedSettingsSection() {
 
   return (
     <section data-oc-shared-settings className="space-y-3">
-      <SectionHeader
-        title="Shared settings"
-        note="appearance, notifications, permissions, sidebar and extension settings"
-      />
+      {!embedded && (
+        <SectionHeader
+          title="Shared settings"
+          note="appearance, notifications, permissions, sidebar and extension settings"
+        />
+      )}
       {snap.error && <ErrorNote message={snap.error} />}
       {snap.notice && (
         <div
@@ -396,6 +421,9 @@ export function SharedSettingsSection() {
             const listed = [...remoteById.keys()]
               .filter((id) => snap.items[id]?.localOnly !== true)
               .sort();
+            const settingsIds = listed.filter((id) => !isAccountItemId(id) && !id.startsWith("ext."));
+            const accountIds = listed.filter((id) => isAccountItemId(id));
+            const extIds = listed.filter((id) => id.startsWith("ext."));
             return (
               <section
                 key={peer.id}
@@ -403,11 +431,12 @@ export function SharedSettingsSection() {
                 className="space-y-2 rounded-md border border-[var(--surface-warning-base)] bg-[var(--surface-warning-weak)] px-2.5 py-2"
               >
                 <div className="text-[12px] font-medium text-[var(--text-strong)]">
-                  Review shared settings with {peer.name}
+                  Review sharing with {peer.name}
                 </div>
                 <p className="text-[11px] text-[var(--text-base)]">
-                  Choose one for all settings. Nothing is applied until you apply; old values are kept in
-                  backups.
+                  One OK covers settings and API keys. Nothing is applied until you press Apply; old values are
+                  kept in backups. Keys are copied to {peer.name}'s own engine only over the encrypted link after
+                  both machines apply.
                 </p>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {(
@@ -450,32 +479,109 @@ export function SharedSettingsSection() {
                     {expanded ? "Hide items" : `Show items (${pending.items.length})`}
                   </Button>
                 </div>
+
+                <div
+                  data-oc-review-section="accounts"
+                  className="space-y-1 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-base)] px-2 py-1.5"
+                >
+                  <div className="text-[11px] font-medium text-[var(--text-strong)]">Accounts</div>
+                  <p className="text-[10px] text-[var(--text-weak)]">
+                    API keys on this machine: each can stay only here. The key itself is sent over the
+                    encrypted link after both machines press Apply.
+                  </p>
+                  {accountsSnap.accounts.length === 0 ? (
+                    <p className="text-[10px] text-[var(--text-weaker)]">No key accounts on this machine yet.</p>
+                  ) : (
+                    accountsSnap.accounts.map((account) => (
+                      <div
+                        key={account.uid}
+                        data-oc-review-account={account.uid}
+                        className="flex items-center justify-between gap-2 text-[11px]"
+                      >
+                        <span className="min-w-0 truncate text-[var(--text-strong)]">
+                          {accountDisplayLabel(account.label, account.suffix)}
+                          <span className="ml-1 text-[10px] text-[var(--text-weaker)]">
+                            {providerDisplayName(account.integrationID)}
+                          </span>
+                        </span>
+                        <label className="flex shrink-0 items-center gap-1.5 text-[10px] text-[var(--text-weak)]">
+                          <span>Only this machine</span>
+                          <Switch
+                            size="sm"
+                            data-oc-review-account-local-only={account.uid}
+                            checked={account.localOnly}
+                            onCheckedChange={(checked) => void setAccountLocalOnly(account.uid, checked)}
+                          />
+                        </label>
+                      </div>
+                    ))
+                  )}
+                  {accountsSnap.removedAccounts.map((r) => (
+                    <div key={r.uid} data-oc-review-account-removed={r.uid} className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="min-w-0 truncate text-[var(--text-weak)]">
+                        {accountDisplayLabel(r.label, r.suffix)}
+                        <span className="ml-1 text-[10px] text-[var(--text-weaker)]">
+                          removed here on {new Date(r.removedAt).toLocaleDateString()}
+                        </span>
+                      </span>
+                      <Switch size="sm" checked={false} disabled aria-label="Removed account stays off" />
+                    </div>
+                  ))}
+                </div>
+
                 {expanded && (
-                  <div data-oc-shared-review-items={peer.id} className="space-y-1 border-t border-[var(--border-weak-base)] pt-1.5">
-                    {listed.map((id) => {
-                      const local = snap.items[id];
-                      const remote = remoteById.get(id);
-                      return (
-                        <div
-                          key={id}
-                          data-oc-shared-review-item={id}
-                          className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-2 text-[10px]"
-                        >
-                          <div className="min-w-0">
-                            <div className="font-medium text-[var(--text-strong)]">{itemLabel(id)}</div>
-                            <div className="truncate text-[var(--text-base)]">
-                              {selfName}: {local && !local.localOnly ? formatSharedValue(id, local.value, local.deleted) : "Not set here"}
-                            </div>
-                          </div>
-                          <div className="min-w-0">
-                            <div className="truncate text-[var(--text-base)]">
-                              {peer.name}:{" "}
-                              {remote ? formatSharedValue(id, remote.value, remote.deleted) : "Not set"}
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
+                  <div data-oc-shared-review-items={peer.id} className="space-y-2 border-t border-[var(--border-weak-base)] pt-1.5">
+                    {[
+                      { key: "settings", title: "Settings", ids: settingsIds },
+                      { key: "accounts", title: "Accounts from " + peer.name, ids: accountIds },
+                      { key: "extensions", title: "Extensions", ids: extIds },
+                    ].map((section) => (
+                      <div key={section.key} data-oc-review-section={section.key} className="space-y-1">
+                        <div className="text-[10px] font-medium text-[var(--text-weak)]">{section.title}</div>
+                        {section.ids.length === 0 ? (
+                          <div className="text-[10px] text-[var(--text-weaker)]">No items</div>
+                        ) : (
+                          section.ids.map((id) => {
+                            const local = snap.items[id];
+                            const remote = remoteById.get(id);
+                            const remoteMeta = remote && typeof remote.value === "object" && remote.value
+                              ? (remote.value as Record<string, unknown>)
+                              : null;
+                            const remoteLabel =
+                              typeof remoteMeta?.label === "string"
+                                ? `${remoteMeta.label}${typeof remoteMeta.suffix === "string" && remoteMeta.suffix ? ` ••••${remoteMeta.suffix}` : ""}`
+                                : remote && typeof remote.value === "string"
+                                  ? remote.value
+                                  : null;
+                            return (
+                              <div
+                                key={id}
+                                data-oc-shared-review-item={id}
+                                className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-2 text-[10px]"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-medium text-[var(--text-strong)]">{reviewItemLabel(id)}</div>
+                                  <div className="truncate text-[var(--text-base)]">
+                                    {selfName}:{" "}
+                                    {local && !local.localOnly
+                                      ? formatSharedValue(id, local.value, local.deleted)
+                                      : "Not set here"}
+                                  </div>
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="truncate text-[var(--text-base)]">
+                                    {peer.name}:{" "}
+                                    {remote
+                                      ? remoteLabel ?? formatSharedValue(id, remote.value, remote.deleted)
+                                      : "Not set"}
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    ))}
                   </div>
                 )}
               </section>

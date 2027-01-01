@@ -46,7 +46,7 @@ export interface SharedSettingsRoutes {
   ) => Promise<Response | null>;
 }
 
-async function readJsonLimited(
+export async function readJsonLimited(
   req: Request,
   max: number,
   allowEmpty = false,
@@ -234,6 +234,10 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
         const action = itemMatch[2];
         if (!isSharedItemId(id) && !(!action && method === "DELETE")) {
           return Response.json({ error: "unknown shared setting id" }, { status: 400 });
+        }
+        const accountOwned = id.startsWith("account.") || id.startsWith("accountactive.");
+        if (accountOwned && (method === "PUT" || (action === "restore" && method === "POST"))) {
+          return Response.json({ error: "account items are managed by shared accounts" }, { status: 400 });
         }
         if (!action && method === "PUT") {
           const body = await readJsonLimited(req, MAX_SHARED_PEER_BODY_BYTES);

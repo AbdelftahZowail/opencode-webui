@@ -84,6 +84,8 @@ export interface SharedState {
   peers: Record<string, SharedPeerRecord>;
   /** Item ids whose manifest/schema made them start as "only this machine". */
   localOnlyHints: string[];
+  /** Machine-local cache keyed by feature (never synced, kept by backups). */
+  local: Record<string, unknown>;
   /** Recovery message shown in Settings after a corrupt state file. */
   notice?: string;
 }
@@ -102,7 +104,7 @@ export function lastGoodSharedSettingsPath(path: string): string {
 }
 
 export function emptySharedState(): SharedState {
-  return { v: SHARED_FILE_V, clock: 0, items: nullRecord(), peers: nullRecord(), localOnlyHints: [] };
+  return { v: SHARED_FILE_V, clock: 0, items: nullRecord(), peers: nullRecord(), localOnlyHints: [], local: nullRecord() };
 }
 
 function validRev(raw: unknown): raw is SharedRev {
@@ -247,6 +249,11 @@ function normalizeSharedState(input: Record<string, unknown>): SharedState {
       if (typeof raw === "string" && isSharedItemId(raw)) hints.add(raw);
     }
     state.localOnlyHints = [...hints].sort();
+  }
+  if (input.local && typeof input.local === "object" && !Array.isArray(input.local)) {
+    for (const [key, value] of Object.entries(input.local as Record<string, unknown>)) {
+      if (key && key.length <= 100) state.local[key] = value;
+    }
   }
   if (typeof input.notice === "string" && input.notice.length > 0) {
     state.notice = input.notice.slice(0, 500);
