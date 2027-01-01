@@ -111,7 +111,7 @@ import {
 import { machineStatePath } from "./machines/state";
 import { createSharedSettings, type SharedSettingsManager } from "./sharedSettings/sync";
 import { sharedSettingsPath } from "./sharedSettings/store";
-import { createAccounts, sharedAccountsPath, type AccountsManager } from "./accounts";
+import { createAccounts, type AccountsManager } from "./accounts";
 import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager } from "./readState";
 import { createSessionFlags, parseFlagsBody, sessionFlagsPath, type SessionFlagsManager } from "./sessionFlags";
 import { readBodyLimited } from "./machines/transport";
@@ -2054,6 +2054,7 @@ sharedSettings = createSharedSettings({
   getPeerLinkInfo: (peerId) => machines!.getPeerLinkInfo(peerId),
   peerRequest: (peerId, method, path, body) => machines!.peerRequest(peerId, method, path, body),
   emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
+  onChange: (detail) => accounts?.onSharedChange(detail),
 });
 async function accountsEngineRequest(path: string, init: RequestInit = {}): Promise<Response> {
   const ep = await serviceEndpoint();
@@ -2067,7 +2068,6 @@ async function accountsEngineRequest(path: string, init: RequestInit = {}): Prom
   });
 }
 accounts = createAccounts({
-  stateFile: sharedAccountsPath(SANDBOX(), PROXY_PORT),
   selfId: () => machines!.getSelfIdentity().id,
   listDirectPeers: () => machines!.listDirectPeers(),
   getPeerLinkInfo: (peerId) => machines!.getPeerLinkInfo(peerId),
@@ -2075,6 +2075,7 @@ accounts = createAccounts({
   peerRequest: (peerId, method, path, body) => machines!.peerRequest(peerId, method, path, body),
   engineRequest: accountsEngineRequest,
   emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
+  shared: sharedSettings!,
 });
 accounts.initialize();
 readState = createReadState({ stateFile: readStatePath(SANDBOX(), PROXY_PORT) });

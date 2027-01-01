@@ -20,7 +20,7 @@ import {
   useAccounts,
   type AccountView,
 } from "../../lib/accounts";
-import { AccountsConsentPanel, AccountsSigninWarnings } from "./SharedAccountsSection";
+import { AccountsSigninWarnings } from "./SharedAccountsSection";
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -340,7 +340,6 @@ export function IntegrationsSection() {
 
   return (
     <div>
-      <AccountsConsentPanel className="mb-3" />
       <SectionHeader
         title="Providers"
         note="API keys · OAuth · CLI commands"

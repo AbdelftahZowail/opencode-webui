@@ -217,6 +217,10 @@ export function startAccounts(): void {
     if (event.machine) return;
     void refreshAccounts();
   });
+  subscribeEvents("webui.sharedSettings.changed", (event) => {
+    if (event.machine) return;
+    void refreshAccounts();
+  });
   void refreshAccounts();
 }
 
@@ -272,10 +276,6 @@ export function setSwitchLocalOnly(integrationID: string, localOnly: boolean): P
   return mutate(() =>
     post("/api/webui/shared-accounts/switch/local-only", { integrationID, localOnly }),
   );
-}
-
-export function consentKeySharing(peerId: string): Promise<void> {
-  return mutate(() => post("/api/webui/shared-accounts/consent", { peerId }));
 }
 
 export function syncAccountsNow(peerId?: string): Promise<void> {

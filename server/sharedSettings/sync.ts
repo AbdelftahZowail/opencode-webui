@@ -64,6 +64,18 @@ export interface SharedSettingsDeps {
   getPeerLinkInfo: (peerId: string) => SharedPeerLinkInfo;
   peerRequest: (peerId: string, method: string, path: string, body?: string) => Promise<Response>;
   emitEvent: (event: { type: string; data?: unknown }) => void;
+  /** Local change hook for other proxy features using the same store. */
+  onChange?: (detail: { keys: string[]; peerId?: string; review?: boolean }) => void;
+}
+
+export interface SharedPeerViewState {
+  id: string;
+  name: string;
+  online: boolean;
+  encrypted: boolean;
+  reviewed: boolean;
+  status: string;
+  pendingReview?: SharedPeerRecord["pendingReview"];
 }
 
 export interface SharedReviewDecision {
@@ -80,6 +92,16 @@ export interface SharedSettingsManager {
   onPeerLink: (peerId: string) => void;
   onPeerClose: (peerId: string) => void;
   onPeerRemoved: (peerId: string) => void;
+  getItem: (id: string) => SharedItem | undefined;
+  listItems: () => Array<{ id: string; item: SharedItem }>;
+  putItem: (id: string, value: unknown, opts?: { localOnly?: boolean }) => SharedItem;
+  deleteItem: (id: string, opts?: { localOnly?: boolean }) => SharedItem;
+  setLocalOnly: (id: string, localOnly: boolean) => SharedItem;
+  restoreBackup: (id: string, backupIndex: number) => SharedItem;
+  getPeer: (peerId: string) => SharedPeerViewState | undefined;
+  getLocal: <T = unknown>(key: string) => T | undefined;
+  setLocal: (key: string, value: unknown) => void;
+  syncNow: (peerId?: string) => Promise<{ ok: true }>;
 }
 
 const PUSH_DEBOUNCE_MS = 100;
@@ -168,6 +190,11 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     if (peerId) data.peerId = peerId;
     if (review !== undefined) data.review = review;
     deps.emitEvent({ type: "webui.sharedSettings.changed", data });
+    try {
+      deps.onChange?.({ keys, ...(peerId ? { peerId } : {}), ...(review !== undefined ? { review } : {}) });
+    } catch {
+      /* other features must never disturb the store */
+    }
   }
 
   function peerName(peerId: string): string {
@@ -657,12 +684,19 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   function snapshotsIdenticalDraft(draft: SharedState, remoteItems: SharedWireItem[]): boolean {
     const localShared = new Map<string, SharedWireItem>();
     for (const w of nonLocalOnlyWireItems(draft)) localShared.set(w.id, w);
+    const remoteShared = new Map<string, SharedWireItem>();
     for (const remote of remoteItems) {
       if (hasOwn(draft.items, remote.id) && draft.items[remote.id]?.localOnly === true) continue;
+      remoteShared.set(remote.id, remote);
       const local = localShared.get(remote.id);
       if (!local) return false;
       if (local.deleted !== remote.deleted) return false;
       if (!local.deleted && !deepEqual(local.value, remote.value)) return false;
+    }
+    // A machine with local shared items also gets the one consent screen so it
+    // can mark items only-this-machine before the first exchange.
+    for (const local of localShared.values()) {
+      if (!remoteShared.has(local.id)) return false;
     }
     return true;
   }
@@ -726,9 +760,9 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       return { changed, reviewed, unknown: sanitized.unknown, clockWrong };
     });
     if (result.changed.length > 0) schedulePush(result.changed, senderId);
-    if (result.changed.length > 0 || result.clockWrong || !result.reviewed) {
-      emitChanged(result.changed, senderId, !result.reviewed ? true : undefined);
-    }
+    // Always tell local features that a peer snapshot arrived (link open,
+    // review state and later key exchange react to it).
+    emitChanged(result.changed, senderId, !result.reviewed ? true : undefined);
     return result;
   }
 
@@ -1212,6 +1246,53 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     return { ok: true };
   }
 
+  function getItem(id: string): SharedItem | undefined {
+    return hasOwn(state.items, id) ? structuredClone(state.items[id]!) : undefined;
+  }
+
+  function listItems(): Array<{ id: string; item: SharedItem }> {
+    return Object.entries(state.items).map(([id, item]) => ({ id, item: structuredClone(item) }));
+  }
+
+  function getPeer(peerId: string): SharedPeerViewState | undefined {
+    const direct = deps.listDirectPeers().find((p) => p.id === peerId);
+    if (!direct) return undefined;
+    const rec = hasOwn(state.peers, peerId) ? state.peers[peerId] : undefined;
+    return {
+      id: direct.id,
+      name: direct.name,
+      online: direct.online,
+      encrypted: direct.online ? direct.encrypted : (rec?.encrypted ?? false),
+      reviewed: rec?.reviewed === true,
+      status: peerStatus(direct, rec),
+      ...(rec?.pendingReview ? { pendingReview: structuredClone(rec.pendingReview) } : {}),
+    };
+  }
+
+  function getLocal<T = unknown>(key: string): T | undefined {
+    if (!key || !hasOwn(state.local, key)) return undefined;
+    return structuredClone(state.local[key]) as T;
+  }
+
+  function setLocal(key: string, value: unknown): void {
+    if (!key || key.length > 100) throw new SharedItemValidationError("invalid local cache key", 400);
+    if (value !== undefined) {
+      let text = "";
+      try {
+        text = JSON.stringify(value);
+      } catch {
+        throw new SharedItemValidationError("local cache value must be JSON", 400);
+      }
+      if (text === undefined || new TextEncoder().encode(text).length > MAX_SHARED_ITEM_BYTES) {
+        throw new SharedItemValidationError("local cache value too large", 413);
+      }
+    }
+    commit((draft) => {
+      if (value === undefined) delete draft.local[key];
+      else draft.local[key] = structuredClone(value);
+    });
+  }
+
   // ---- HTTP entrypoint ------------------------------------------------------
 
   const routes = createSharedSettingsRoutes({
@@ -1233,5 +1314,15 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     onPeerLink,
     onPeerClose,
     onPeerRemoved,
+    getItem,
+    listItems,
+    putItem,
+    deleteItem,
+    setLocalOnly,
+    restoreBackup,
+    getPeer,
+    getLocal,
+    setLocal,
+    syncNow,
   };
 }
