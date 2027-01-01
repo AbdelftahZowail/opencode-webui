@@ -418,7 +418,10 @@ When the session directory is inside a git repository:
   alternate), so the source's index, HEAD, branches, stash, and object store
   stay untouched. Uncommitted changes are snapshotted into synthetic commits
   with a temporary `GIT_INDEX_FILE`: a working-tree tree (staged, unstaged,
-  untracked, deletions, binary and mode changes) and a staged tree.
+  untracked, deletions, binary and mode changes) and a staged tree. Bundle
+  creation uses normal delta compression (a thin pack may use a real
+  prerequisite as its base) and times out only when `--progress` output stops,
+  not at a fixed total duration.
 - If the matching destination checkout is clean, on the same branch, and its
   HEAD is an ancestor of or equal to the source's HEAD, it is fast-forwarded
   and used. Otherwise a new git worktree is created beside it as
@@ -474,8 +477,11 @@ When the session directory is inside a git repository:
   carries only commits/synthetic tips on top of it). The history check and
   `git bundle create --not` use exactly that same list; the check streams every
   path in every traveling commit (renames, merges, root commits and synthetic
-  commits) via `git log -m --root --no-renames --diff-filter=d --name-only -z
-  --format=`, with no other exclusions. So a `.env` added under any commit that
+  commits) through plumbing that ignores user `log.*`/`diff.*` settings:
+  `git rev-list <tips> --not <prereqs>` piped into `git diff-tree --stdin -r -m
+  --root --no-renames --diff-filter=d --no-commit-id --name-only -z --no-ext-diff
+  --no-textconv`; any non-zero exit of either command refuses the move rather
+  than reporting nothing found. So a `.env` added under any commit that
   travels to the destination is refused before any transfer, listing up to five
   paths and telling you to pair over https or Tailscale (or remove the committed
   secret first); it is never reported as not sent when it would have been sent.
