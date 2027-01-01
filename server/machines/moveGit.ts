@@ -23,7 +23,7 @@ import {
   type SkippedItem,
 } from "./moveFiles";
 import type { CheckoutFingerprint, DepartureRecord, SentFileRecord } from "./moveState";
-import { isMoveTempName, MOVE_TEMP_PREFIX } from "./moveAtomic";
+import { isMoveTempName, removeOwnedTempSync } from "./moveAtomic";
 
 export interface GitRunOptions {
   cwd?: string;
@@ -344,19 +344,25 @@ async function nestedRepoExclusions(repoRoot: string, signal?: AbortSignal): Pro
 
 async function addWorktreeFiles(repoRoot: string, env: Record<string, string>, signal?: AbortSignal): Promise<void> {
   const excluded = await nestedRepoExclusions(repoRoot, signal);
-  const tempExcludes = [
-    `:(exclude,glob)${MOVE_TEMP_PREFIX}*`,
-    `:(exclude,glob)**/${MOVE_TEMP_PREFIX}*`,
-  ];
   const args = [
     "add",
     "-A",
     "--",
     ".",
     ...excluded.map((rel) => `:(exclude,literal)${rel}`),
-    ...tempExcludes,
   ];
   await gitRun(args, { cwd: repoRoot, env, timeoutMs: 120_000, config: RAW_WORKTREE_CONFIG });
+  // Exclude only exact generated move temp names (never ordinary user files
+  // that merely share the prefix) from the snapshot index.
+  const staged = await gitRun(["ls-files", "-z"], { cwd: repoRoot, env, timeoutMs: 60_000 });
+  for (const rel of text(staged).split("\0")) {
+    if (!rel || !rel.split("/").some(isMoveTempName)) continue;
+    await gitRun(["update-index", "--force-remove", "--", rel], {
+      cwd: repoRoot,
+      env,
+      allowFail: true,
+    });
+  }
 }
 
 export interface GitSnapshot {
@@ -375,6 +381,8 @@ export interface GitSnapshot {
   bundleBytes: number;
   /** Untracked .env* paths left out when the link is unencrypted. */
   excludedEnvPaths?: string[];
+  /** Exact prerequisites passed to bundle --not (shared with the history check). */
+  prerequisites: string[];
 }
 
 function moveEnv(tempObjects: string, sourceObjects: string): Record<string, string> {
@@ -382,6 +390,35 @@ function moveEnv(tempObjects: string, sourceObjects: string): Record<string, str
     GIT_OBJECT_DIRECTORY: tempObjects,
     GIT_ALTERNATE_OBJECT_DIRECTORIES: sourceObjects,
   };
+}
+
+export async function isShallowRepository(repoRoot: string): Promise<boolean> {
+  const r = await gitRun(["rev-parse", "--is-shallow-repository"], { cwd: repoRoot, allowFail: true });
+  return r.code === 0 && trimText(r) === "true";
+}
+
+/**
+ * The one place that decides bundle prerequisites. Both `git bundle create
+ * --not ...` and the unencrypted history check use exactly this result.
+ * sourceHead is a prerequisite like any other when the destination claims it;
+ * a false claim is caught by bundle verify/fetch at the destination and the
+ * bundle then carries only the synthetic commits on top of it.
+ */
+export async function computeBundlePrerequisites(
+  repoRoot: string,
+  destinationKnownShas: string[],
+): Promise<string[]> {
+  const candidates = new Set<string>();
+  for (const raw of destinationKnownShas) {
+    if (typeof raw !== "string" || !/^[0-9a-f]{40,64}$/i.test(raw)) continue;
+    candidates.add(raw.toLowerCase());
+  }
+  const out: string[] = [];
+  for (const sha of candidates) {
+    if (await gitHeadExists(repoRoot, sha)) out.push(sha);
+  }
+  out.sort();
+  return out;
 }
 
 /**
@@ -403,6 +440,11 @@ export async function buildGitSnapshot(
 ): Promise<GitSnapshot> {
   const sourceHead = await gitHead(repoRoot);
   if (!sourceHead) throw new Error("repository has no commits to move");
+  if (await isShallowRepository(repoRoot)) {
+    throw new Error(
+      "cannot move a shallow repository: unshallow or deepen the clone before moving (for example git fetch --unshallow)",
+    );
+  }
   const sourceBranch = await gitBranch(repoRoot);
   const rootCommit = await gitRootCommit(repoRoot);
   const remote = await gitCanonicalRemote(repoRoot);
@@ -507,13 +549,7 @@ export async function buildGitSnapshot(
     }),
   );
 
-  const prereqs: string[] = [];
-  for (const sha of destinationKnownShas) {
-    // Never exclude HEAD itself: a bundle with no advertised ref is refused by
-    // git even when it only needs to carry the synthetic snapshot commits.
-    if (sha === sourceHead) continue;
-    if (/^[0-9a-f]{40,64}$/i.test(sha) && (await gitHeadExists(repoRoot, sha))) prereqs.push(sha);
-  }
+  const prereqs = await computeBundlePrerequisites(repoRoot, destinationKnownShas);
   const modesResult = await gitRun(
     ["diff-tree", "-r", "--no-renames", "--name-only", "-z", sourceHead, workCommit],
     { cwd: repoRoot, env: baseEnv },
@@ -528,6 +564,20 @@ export async function buildGitSnapshot(
       if (st.isFile()) workModes[clean] = st.mode & 0o777;
     } catch {
       /* deleted */
+    }
+  }
+  if (opts.encrypted === false) {
+    // Scan every commit tip that will be in the bundle (synthetic commits
+    // included) using exactly the same prerequisites as bundle --not.
+    const sensitive = await findSensitivePathsInCommits(repoRoot, [stagedCommit], prereqs, {
+      signal: opts.signal,
+      env: baseEnv,
+    });
+    if (sensitive.length > 0) {
+      throw new Error(
+        `unencrypted link cannot carry repository history containing sensitive paths: ${sensitive.join(", ")}. ` +
+          `Pair over https or Tailscale to move them encrypted, or remove the committed secrets from the repository history before moving.`,
+      );
     }
   }
   // Advertise the snapshot chain from a throwaway bare repo so the bundle has
@@ -546,6 +596,9 @@ export async function buildGitSnapshot(
     cwd: tempDir,
     env: bundleEnv,
     timeoutMs: 180_000,
+    // Keep the bundle pack self-contained (no thin delta against prerequisite
+    // objects, which could otherwise be appended back by fetch --fix-thin).
+    config: { "pack.window": "0", "pack.depth": "0" },
   });
   const bundleBytes = statSync(bundlePath).size;
   return {
@@ -562,50 +615,44 @@ export async function buildGitSnapshot(
     workModes,
     bundlePath,
     bundleBytes,
+    prerequisites: prereqs,
     ...(excludedEnvPaths.length > 0 ? { excludedEnvPaths } : {}),
   };
 }
 
-/** Split a rev-list object line into its path ("" for commits). */
-function objectLinePath(line: string): string {
-  const sp = line.indexOf(" ");
-  return sp < 0 ? "" : line.slice(sp + 1);
-}
-
-/**
- * Stream `git rev-list --objects <sourceHead> --not <destination hashes>`
- * and return up to five sensitive paths that would travel in the bundle.
- * Yields between chunks and every few hundred lines for large repositories.
- */
-export async function findSensitiveBundlePaths(
+async function findSensitivePathsInCommits(
   repoRoot: string,
-  sourceHead: string,
-  destinationKnownShas: string[],
-  opts: { signal?: AbortSignal } = {},
+  tips: string[],
+  prerequisites: string[],
+  opts: { signal?: AbortSignal; env?: Record<string, string> } = {},
 ): Promise<string[]> {
-  if (!/^[0-9a-f]{40,64}$/i.test(sourceHead)) return [];
-  const known: string[] = [];
-  for (const sha of destinationKnownShas) {
-    if (!/^[0-9a-f]{40,64}$/i.test(sha)) continue;
-    if (await gitObjectExists(repoRoot, sha)) known.push(sha);
-  }
   const args = [
     "-c",
     "core.hooksPath=/dev/null",
-    "rev-list",
-    "--objects",
-    sourceHead,
-    ...(known.length > 0 ? ["--not", ...known] : []),
+    "log",
+    "-m",
+    "--root",
+    "--no-renames",
+    "--diff-filter=d",
+    "--name-only",
+    "-z",
+    "--format=",
+    ...tips,
   ];
+  if (prerequisites.length > 0) args.push("--not", ...prerequisites);
+  const env: Record<string, string> = { ...process.env } as Record<string, string>;
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  Object.assign(env, opts.env ?? {}, {
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_OPTIONAL_LOCKS: "0",
+    LC_ALL: "C",
+    GIT_CONFIG_NOSYSTEM: "0",
+  });
   const proc = Bun.spawn(["git", ...args], {
     cwd: repoRoot,
-    env: {
-      ...process.env,
-      GIT_TERMINAL_PROMPT: "0",
-      GIT_OPTIONAL_LOCKS: "0",
-      LC_ALL: "C",
-      GIT_CONFIG_NOSYSTEM: "0",
-    },
+    env,
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -613,35 +660,36 @@ export async function findSensitiveBundlePaths(
   const found: string[] = [];
   const seen = new Set<string>();
   let buffer = "";
-  let lineCount = 0;
+  let pathCount = 0;
   let stopped = false;
+  const reader = proc.stdout.getReader();
+  const decoder = new TextDecoder();
+  const checkPath = (path: string): boolean => {
+    if (!path || !isSensitivePath(path) || seen.has(path)) return false;
+    seen.add(path);
+    found.push(path);
+    return found.length >= 5;
+  };
   try {
-    const reader = proc.stdout.getReader();
-    const decoder = new TextDecoder();
     for (;;) {
       if (opts.signal?.aborted) {
-        try { proc.kill(); } catch { /* ignore */ }
+        try { proc.kill("SIGKILL"); } catch { /* ignore */ }
         throw new Error("aborted");
       }
       const { done, value } = await reader.read();
       if (done) break;
       if (value && value.byteLength > 0) {
         buffer += decoder.decode(value, { stream: true });
-        let nl: number;
-        while ((nl = buffer.indexOf("\n")) >= 0) {
-          const line = buffer.slice(0, nl);
-          buffer = buffer.slice(nl + 1);
-          if (++lineCount % 512 === 0) await yieldEventLoop();
-          const path = objectLinePath(line);
-          if (path && isSensitivePath(path) && !seen.has(path)) {
-            seen.add(path);
-            found.push(path);
-            if (found.length >= 5) {
-              stopped = true;
-              try { proc.kill(); } catch { /* ignore */ }
-              await reader.cancel().catch(() => undefined);
-              break;
-            }
+        let cut: number;
+        while ((cut = buffer.indexOf("\0")) >= 0) {
+          const path = buffer.slice(0, cut);
+          buffer = buffer.slice(cut + 1);
+          if (++pathCount % 512 === 0) await yieldEventLoop();
+          if (checkPath(path)) {
+            stopped = true;
+            try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+            await reader.cancel().catch(() => undefined);
+            break;
           }
         }
         if (stopped) break;
@@ -650,31 +698,41 @@ export async function findSensitiveBundlePaths(
     }
     if (!stopped) {
       buffer += decoder.decode();
-      if (buffer) {
-        const path = objectLinePath(buffer);
-        if (path && isSensitivePath(path) && !seen.has(path) && found.length < 5) found.push(path);
-      }
+      if (buffer && checkPath(buffer)) stopped = true;
     }
   } finally {
-    try { await readerCancelSafe(proc); } catch { /* ignore */ }
+    try { await reader.cancel(); } catch { /* ignore */ }
   }
-  if (stopped) return found;
+  if (stopped) {
+    await proc.exited.catch(() => undefined);
+    return found;
+  }
   const [errText, code] = await Promise.all([
     new Response(proc.stderr).text().catch(() => ""),
     proc.exited,
   ]);
   if (code !== 0) {
-    throw new Error(`could not inspect repository history for the unencrypted move: ${errText.trim().slice(0, 200) || `git exit ${code}`}`);
+    throw new Error(
+      `could not inspect repository history for the unencrypted move: ${errText.trim().slice(0, 300) || `git exit ${code}`}`,
+    );
   }
   return found;
 }
 
-async function readerCancelSafe(proc: ReturnType<typeof Bun.spawn>): Promise<void> {
-  try {
-    await proc.exited;
-  } catch {
-    /* ignore */
-  }
+/**
+ * Return up to five sensitive paths that would travel in an unencrypted
+ * bundle. Scans every path in every commit (renames, merges, root commits)
+ * using the exact prerequisites the bundle build will use.
+ */
+export async function findSensitiveBundlePaths(
+  repoRoot: string,
+  sourceHead: string,
+  destinationKnownShas: string[],
+  opts: { signal?: AbortSignal } = {},
+): Promise<string[]> {
+  if (!/^[0-9a-f]{40,64}$/i.test(sourceHead)) return [];
+  const prereqs = await computeBundlePrerequisites(repoRoot, destinationKnownShas);
+  return await findSensitivePathsInCommits(repoRoot, [sourceHead], prereqs, { signal: opts.signal });
 }
 
 export interface IgnoredCollection {
@@ -1540,18 +1598,26 @@ export async function gitStreamBlobToFile(
   sha: string,
   destAbs: string,
   mode: number,
-  opts: { signal?: AbortSignal } = {},
+  opts: { signal?: AbortSignal; onCreated?: (dev: number, ino: number) => void } = {},
 ): Promise<number> {
-  const proc = Bun.spawn(["git", "-c", "core.hooksPath=/dev/null", "cat-file", "blob", sha], {
-    cwd: repoRoot,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" },
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const fh = await open(destAbs, "w", mode);
+  const fh = await open(destAbs, "wx", mode);
+  let created = true;
+  let dev = 0;
+  let ino = 0;
+  let proc: Bun.Subprocess<"ignore", "pipe", "pipe"> | null = null;
   let total = 0;
   try {
+    const st = await fh.stat();
+    dev = st.dev;
+    ino = st.ino;
+    opts.onCreated?.(dev, ino);
+    proc = Bun.spawn(["git", "-c", "core.hooksPath=/dev/null", "cat-file", "blob", sha], {
+      cwd: repoRoot,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     const reader = proc.stdout.getReader();
     for (;;) {
       if (opts.signal?.aborted) {
@@ -1572,12 +1638,19 @@ export async function gitStreamBlobToFile(
     }
     chmodSync(destAbs, mode);
     await fh.sync();
-  } finally {
+    await fh.close();
+    const [code, err] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+    if (code !== 0) throw new Error(`git cat-file blob failed (${code}): ${err.trim().slice(0, 200)}`);
+    created = false;
+    return total;
+  } catch (err) {
     await fh.close().catch(() => undefined);
+    if (proc) {
+      try { proc.kill(); } catch { /* ignore */ }
+    }
+    if (created) removeOwnedTempSync(destAbs, dev, ino);
+    throw err;
   }
-  const [code, err] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
-  if (code !== 0) throw new Error(`git cat-file blob failed (${code}): ${err.trim().slice(0, 200)}`);
-  return total;
 }
 
 export interface RepoInspection {
@@ -1675,6 +1748,15 @@ export async function fetchBundleToTempRef(
   bundlePath: string,
   moveID: string,
 ): Promise<string> {
+  const verify = await gitRun(["bundle", "verify", bundlePath], { cwd: repoRoot, allowFail: true });
+  if (verify.code !== 0) {
+    const detail = verify.stderr.trim();
+    const missing = /Repository lacks these prerequisite commits:\s*([^\n]+)/i.exec(detail);
+    if (missing) {
+      throw new Error(`destination lacks prerequisite commit(s) required by this bundle: ${missing[1]!.trim()}`);
+    }
+    throw new Error(`bundle verify failed: ${detail.slice(0, 300) || `git exit ${verify.code}`}`);
+  }
   const tempRef = `refs/opencode-webui-move/${moveID}`;
   await gitRun(
     ["fetch", "--no-tags", "--no-write-fetch-head", bundlePath, `+HEAD:${tempRef}`],

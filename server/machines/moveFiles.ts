@@ -6,10 +6,16 @@
  */
 
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, chmodSync, symlinkSync, unlinkSync } from "node:fs";
+import { lstatSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, chmodSync, symlinkSync } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
-import { isMoveTempName, moveTempPathFor } from "./moveAtomic";
+import { isMoveTempName, moveTempPathFor, removeOwnedTempSync } from "./moveAtomic";
+
+function isExistsError(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException | null)?.code === "EEXIST";
+}
+
+const MAX_TEMP_ATTEMPTS = 32;
 
 export interface SkippedItem {
   path: string;
@@ -363,14 +369,40 @@ export async function hashFile(abs: string, opts: { signal?: AbortSignal; onByte
 export async function copyFileStreaming(
   src: string,
   dest: string,
-  opts: { mode?: number; signal?: AbortSignal; hash?: boolean; fsync?: boolean; onBytes?: (n: number) => void } = {},
+  opts: {
+    mode?: number;
+    signal?: AbortSignal;
+    hash?: boolean;
+    fsync?: boolean;
+    onBytes?: (n: number) => void;
+    /** Create dest exclusively ("wx") instead of truncating ("w"). */
+    exclusive?: boolean;
+    /** Called after an exclusive create succeeded, with the created inode. */
+    onCreated?: (dev: number, ino: number) => void;
+  } = {},
 ): Promise<string | null> {
   const srcFh = await open(src, "r");
-  const destFh = await open(dest, "w", opts.mode ?? 0o600);
+  let destFh: Awaited<ReturnType<typeof open>>;
+  try {
+    destFh = await open(dest, opts.exclusive ? "wx" : "w", opts.mode ?? 0o600);
+  } catch (err) {
+    await srcFh.close().catch(() => undefined);
+    throw err;
+  }
+  let created = false;
+  let dev = 0;
+  let ino = 0;
   const hash = opts.hash ? createHash("sha256") : null;
   const buf = new Uint8Array(1024 * 1024);
   let total = 0;
   try {
+    if (opts.exclusive) {
+      const st = await destFh.stat();
+      dev = st.dev;
+      ino = st.ino;
+      created = true;
+      opts.onCreated?.(dev, ino);
+    }
     for (;;) {
       throwIfAborted(opts.signal);
       const { bytesRead } = await srcFh.read(buf, 0, buf.length, null);
@@ -389,6 +421,11 @@ export async function copyFileStreaming(
     }
     if (opts.mode !== undefined) chmodSync(dest, opts.mode);
     if (opts.fsync) await destFh.sync();
+  } catch (err) {
+    await destFh.close().catch(() => undefined);
+    await srcFh.close().catch(() => undefined);
+    if (created) removeOwnedTempSync(dest, dev, ino);
+    throw err;
   } finally {
     await srcFh.close().catch(() => undefined);
     await destFh.close().catch(() => undefined);
@@ -941,6 +978,10 @@ export interface ExtractAtomicOptions {
   moveID: string;
   /** Called durably before each temp file/symlink/dir is created. */
   beforeTemp: (tempPath: string) => void;
+  /** Called after an exclusive temp create succeeded, with the created inode. */
+  createdTemp?: (tempPath: string, dev: number, ino: number) => void;
+  /** Called when a temp attempt is abandoned (never deletes a file). */
+  discardTemp?: (tempPath: string) => void;
   afterTemp?: (tempPath: string) => void;
 }
 
@@ -1171,15 +1212,35 @@ export async function extractTarSafely(
         if (!isInside(root, resolvedLink)) throw new Error("symlink escapes destination");
         await ensureParents(rel);
         if (opts.atomic) {
-          const temp = moveTempPathFor(dest, opts.atomic.moveID);
-          opts.atomic.beforeTemp(temp);
+          let temp = "";
+          for (let attempt = 0; ; attempt++) {
+            temp = moveTempPathFor(dest, opts.atomic.moveID);
+            opts.atomic.beforeTemp(temp);
+            try {
+              symlinkSync(rawLink, temp);
+              break;
+            } catch (err) {
+              opts.atomic.discardTemp?.(temp);
+              if (isExistsError(err) && attempt + 1 < MAX_TEMP_ATTEMPTS) continue;
+              throw err;
+            }
+          }
+          let tempCreated = true;
+          let tempDev = 0;
+          let tempIno = 0;
           try {
-            symlinkSync(rawLink, temp);
+            const st = lstatSync(temp);
+            tempDev = st.dev;
+            tempIno = st.ino;
+            opts.atomic.createdTemp?.(temp, tempDev, tempIno);
             if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
             renameSync(temp, dest);
+            tempCreated = false;
             opts.atomic.afterTemp?.(temp);
           } catch (err) {
-            try { unlinkSync(temp); } catch { /* absent */ }
+            if (tempCreated && removeOwnedTempSync(temp, tempDev, tempIno)) {
+              opts.atomic.discardTemp?.(temp);
+            }
             throw err;
           }
         } else {
@@ -1193,19 +1254,35 @@ export async function extractTarSafely(
       if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
       await ensureParents(rel);
       const fileMode = (mode & 0o777) || 0o644;
-      const tempPath = opts.atomic ? moveTempPathFor(dest, opts.atomic.moveID) : "";
-      if (opts.atomic) opts.atomic.beforeTemp(tempPath);
+      let tempPath = "";
       let fh: Awaited<ReturnType<typeof open>>;
-      try {
-        fh = await open(opts.atomic ? tempPath : dest, "wx", fileMode);
-      } catch (err) {
-        if (opts.atomic) {
-          try { unlinkSync(tempPath); } catch { /* absent */ }
+      if (opts.atomic) {
+        for (let attempt = 0; ; attempt++) {
+          tempPath = moveTempPathFor(dest, opts.atomic.moveID);
+          opts.atomic.beforeTemp(tempPath);
+          try {
+            fh = await open(tempPath, "wx", fileMode);
+            break;
+          } catch (err) {
+            opts.atomic.discardTemp?.(tempPath);
+            if (isExistsError(err) && attempt + 1 < MAX_TEMP_ATTEMPTS) continue;
+            throw err;
+          }
         }
-        throw err;
+      } else {
+        fh = await open(dest, "wx", fileMode);
       }
       let finalized = false;
+      let tempCreated = !!opts.atomic;
+      let tempDev = 0;
+      let tempIno = 0;
       try {
+        if (opts.atomic) {
+          const st = await fh.stat();
+          tempDev = st.dev;
+          tempIno = st.ino;
+          opts.atomic.createdTemp?.(tempPath, tempDev, tempIno);
+        }
         const chunk = new Uint8Array(1024 * 1024);
         if (typeflag === "S") {
           const map = sparseMap ?? [];
@@ -1267,12 +1344,13 @@ export async function extractTarSafely(
         if (opts.atomic) {
           if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
           renameSync(tempPath, dest);
+          tempCreated = false;
         }
         created.push(dest);
       } catch (err) {
         if (!finalized) await fh.close().catch(() => undefined);
-        if (opts.atomic) {
-          try { unlinkSync(tempPath); } catch { /* absent */ }
+        if (opts.atomic && tempCreated && removeOwnedTempSync(tempPath, tempDev, tempIno)) {
+          opts.atomic.discardTemp?.(tempPath);
         }
         throw err;
       }

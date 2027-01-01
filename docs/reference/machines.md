@@ -369,16 +369,24 @@ manifest instead of clearing the checkout, and an interrupted reuse is
 restored from that manifest on the next proxy start; the backup directory
 itself is retained for 7 days. Every file or symlink written into a destination
 checkout (reuse, fast-forward, worktree, non-git, and rollback restores) goes
-through a sibling temp file named with the move id, recorded in the journal
-before it is created, fsynced, then renamed into place; temp files are excluded
-from snapshots, walks and not-sent lists, and boot recovery removes exactly the
-recorded temp paths. Rename replaces a symlink target itself and never follows
-it; replacing a hardlinked file breaks the link (other links keep the old
-inode). Destination planning and apply/rollback take one in-process lock per
-real repository common git dir (shared by linked worktrees), covering the
-checkout check, backup, mutation, commit and failure rollback; a second move
-waits (abortably) and re-checks the checkout, falling back to a worktree if it
-no longer matches. Rollback removes only paths this apply created
+through a sibling temp file named with the move id, created exclusively
+(`wx` or `symlink`), recorded in the journal before it is created and again
+with its device+inode after a successful create, fsynced, then renamed into
+place. A name that already exists is never deleted: the helper retries with a
+new random generated name. Only names in the exact generated form
+`.webui-move-tmp-<tag>-<16 hex>.tmp` are treated as move temps (walkers,
+snapshots, git staging and unexpected-file checks); any other name sharing the
+prefix is an ordinary user file and travels. Boot recovery and cleanup remove
+a recorded temp only when it has the exact generated name for that move id, is
+a regular file or symlink, and (when recorded) still matches the recorded
+device+inode; directories are never removed. Rename replaces a symlink target
+itself and never follows it; replacing a hardlinked file breaks the link (other
+links keep the old inode). Destination planning and apply/rollback take one
+in-process lock per real repository common git dir (shared by linked
+worktrees), covering the checkout check, backup, mutation, commit and failure
+rollback; a second move waits (abortably) and re-checks the checkout, falling
+back to a worktree if it no longer matches. Cancelling while waiting for the
+lock and a failure thrown inside the lock both release it. Rollback removes only paths this apply created
 (recorded with their expected content before writing) whose content still
 matches; a path the user changed meanwhile is never overwritten or deleted, and
 fast-forward rollback is content/mode-checked the same way. Before a
@@ -464,20 +472,30 @@ When the session directory is inside a git repository:
   `.env.defaults` — are handled by one shared predicate in git trees, untracked
   files, non-git walks, `machine_get_files` and history checks. Over an
   unencrypted link, sensitive paths are excluded from the staged and working
-  trees before the bundle is built, so no such blob or index entry is sent. If
-  repository history reachable from the source HEAD (minus what the destination
-  already has) contains a sensitive path, the move is refused in preflight
-  before any transfer, listing up to five paths and telling you to pair over
-  https or Tailscale (or remove the committed secret first); it is never
-  reported as not sent when it would have been sent. Over an unencrypted link,
+  trees before the bundle is built, so no such blob or index entry is sent.
+  One shared function decides the bundle prerequisites (`sourceHead` is a
+  prerequisite like any other when the destination claims it; then the bundle
+  carries only commits/synthetic tips on top of it). The history check and
+  `git bundle create --not` use exactly that same list; the check streams every
+  path in every traveling commit (renames, merges, root commits and synthetic
+  commits) via `git log -m --root --no-renames --diff-filter=d --name-only -z
+  --format=`, with no other exclusions. So a `.env` added under any commit that
+  travels to the destination is refused before any transfer, listing up to five
+  paths and telling you to pair over https or Tailscale (or remove the committed
+  secret first); it is never reported as not sent when it would have been sent.
+  Committed content already present in a claimed prerequisite does not travel,
+  so an unencrypted there-and-back with a shared historical `.env` works; if
+  the destination's prerequisite claim is false, the destination's bundle
+  verify fails clearly and nothing secret is in the bundle. Moving a shallow
+  repository is refused with a plain message (unshallow or deepen first).
+  Over an unencrypted link,
   untracked key-like files (`id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*`
   except `*.pub`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`, `*.jks`,
   `credentials.json`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`) are
   treated like `.env*`: not sent, listed as not transferred, and never deleted
   on return. Tracked files of those kinds are sent because the repository may
-  need them, and the move report/note names them as sent unencrypted. A `.env`
-  renamed to an ordinary filename is no longer identifiable. Ignored entries
-  and nested/submodule contents are reported instead.
+  need them, and the move report/note names them as sent unencrypted. Ignored
+  entries and nested/submodule contents are reported instead.
 - Ignored directories keep their empty directories, exact modes and safe
   symlinks (for example `node_modules/.bin/...`). Directory symlinks whose
   target resolves inside the moved repository arrive as symlinks; escaping
