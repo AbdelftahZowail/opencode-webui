@@ -67,10 +67,15 @@ $XDG_STATE_HOME/opencode-webui/groq-voice/recordings/
 
 `GROQ_VOICE_RECORDINGS_DIR` overrides the directory. Caps (`GROQ_VOICE_MAX_RECORDINGS`,
 `GROQ_VOICE_MAX_BYTES` -> KV -> 200 recordings / 512 MiB) prune oldest first,
-always keep the newest, and reclaim orphans. The recording engine lives at
-module scope, so a permission/question prompt replacing the composer does not
-stop or discard a recording; a bar in `composer.above` keeps it visible and
-stoppable while the composer is gone.
+always keep the newest, and reclaim orphans. The extension follows the audio
+container (a WebM stream with an Opus codec is saved as `.webm`, not `.ogg`);
+already saved recordings stay readable through their sidecar's `audio` name.
+The recording engine lives at module scope, so a permission/question prompt
+replacing the composer does not stop or discard a recording; a bar in
+`composer.above` keeps it visible and stoppable while the composer is gone.
+Each pane's microphone records for its own session, and a transcript finishing
+while that session's composer is unmounted is written to the composer draft
+store the composer renders from.
 
 ## Routes
 

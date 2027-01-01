@@ -336,6 +336,8 @@ function caps(ctx: any): { maxRecordings: number; maxBytes: number } {
 function extForMime(mime: string): string {
   const m = (mime || "").toLowerCase();
   if (m.includes("mp4") || m.includes("m4a") || m.includes("aac")) return "m4a";
+  // The container decides: `audio/webm;codecs=opus` is WebM, not Ogg.
+  if (m.includes("webm")) return "webm";
   if (m.includes("ogg") || m.includes("opus")) return "ogg";
   if (m.includes("wav")) return "wav";
   if (m.includes("mpeg") || m.includes("mp3")) return "mp3";

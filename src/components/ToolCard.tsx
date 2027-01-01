@@ -281,14 +281,37 @@ function useShellOutput(
   location?: string,
 ): ShellOutputState | undefined {
   const [, force] = useState(0);
+  const ranId = useRef<string | undefined>(undefined);
+  // Stay subscribed while the id is shown so the one final read after the
+  // shell stops repaints the card with the last output.
   useEffect(() => {
-    if (!id || !running) return;
-    const release = acquireShellOutput(id, location);
-    const unsubscribe = subscribeShellOutput(id, () => force((v) => v + 1));
-    return () => {
-      unsubscribe();
-      release();
+    if (!id) return;
+    return subscribeShellOutput(id, () => force((v) => v + 1));
+  }, [id]);
+  useEffect(() => {
+    if (!id) {
+      ranId.current = undefined;
+      return;
+    }
+    if (running) {
+      ranId.current = id;
+      return acquireShellOutput(id, location);
+    }
+    if (ranId.current !== id) return;
+    ranId.current = undefined;
+    // Shell just stopped: one last fetch of the remaining output, then stop.
+    let release: (() => void) | undefined;
+    let stopped = false;
+    let unsubscribe: (() => void) | undefined;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      unsubscribe?.();
+      release?.();
     };
+    unsubscribe = subscribeShellOutput(id, stop);
+    release = acquireShellOutput(id, location);
+    return stop;
   }, [id, running, location]);
   return id ? getShellOutput(id) : undefined;
 }
@@ -1456,14 +1479,13 @@ function ShellTool(props: ToolProps) {
   const backgroundRunning =
     backgroundCandidate && (!runtime.known || runtime.status === "running");
   const running = inFlight || backgroundRunning;
-  const liveBackground =
-    backgroundCandidate && runtime.known && runtime.status === "running";
-  const liveId = inFlight || liveBackground ? shellRef.id : undefined;
+  const liveId = inFlight || backgroundCandidate ? shellRef.id : undefined;
   // Poll the shell store for live output while the call runs. The engine emits
   // the `shellID` from `session.tool.progress` for EVERY shell it runs, so a
   // foreground call is pollable too — not just a backgrounded one. The final
-  // `state.content` supersedes the buffer once the call lands.
-  const shellState = useShellOutput(liveId, !!liveId, location);
+  // `state.content` supersedes the buffer once the call lands. A background
+  // shell keeps its id after exit so the last accumulated output stays shown.
+  const shellState = useShellOutput(liveId, !!running, location);
   const liveOutput = shellState?.output;
   const output = liveOutput && liveOutput.length > 0 ? liveOutput : props.output;
   const error = props.state.status === "error" ? props.state.error : undefined;

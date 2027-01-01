@@ -264,6 +264,11 @@ try {
     await h!.ui.clickText("Settings", { timeoutMs: 15_000 }).catch(async () => {
       await h!.ui.evaluate(`document.querySelector('button[title="Settings"]')?.click()`);
     });
+    await h!.ui.waitForSelector(
+      '[data-oc-ext-index-row][data-oc-ext-id="ask-user"] [data-oc-ext-open]',
+      { timeoutMs: 15_000 },
+    );
+    await h!.ui.click('[data-oc-ext-index-row][data-oc-ext-id="ask-user"] [data-oc-ext-open]');
     await h!.ui.waitFor(`document.body.innerText.includes("Ask user webhook & agent tool")`, { timeoutMs: 15_000 });
     await h!.ui.waitForSelector("[data-ask-user-engine]", { timeoutMs: 10_000 });
     await h!.ui.waitFor(
@@ -1008,6 +1013,11 @@ try {
     await h!.ui.clickText("Settings", { timeoutMs: 15_000 }).catch(async () => {
       await h!.ui.evaluate(`document.querySelector('button[title="Settings"]')?.click()`);
     });
+    await h!.ui.waitForSelector(
+      '[data-oc-ext-index-row][data-oc-ext-id="ask-user"] [data-oc-ext-open]',
+      { timeoutMs: 15_000 },
+    );
+    await h!.ui.click('[data-oc-ext-index-row][data-oc-ext-id="ask-user"] [data-oc-ext-open]');
     await h!.ui.waitFor(`document.body.innerText.includes("Ask user webhook")`, { timeoutMs: 15_000 });
     await h!.ui.waitForSelector("[data-ask-user-webhook-test]", { timeoutMs: 10_000 });
     const settingsShot = await h!.ui.screenshot(join(EVIDENCE, "settings-webhook.png"));

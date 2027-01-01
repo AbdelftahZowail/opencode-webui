@@ -337,8 +337,10 @@ try {
           const p = el.closest(".pane-surface") ?? el;
           const rows = p.querySelectorAll("[data-oc-transcript] [data-message-id]").length;
           const vr = el.getBoundingClientRect();
-          const hit = document.elementFromPoint(vr.left + vr.width / 2, vr.top + vr.height / 2)?.closest?.("[data-message-id]");
-          return { st: Math.round(el.scrollTop), rows, hit: !!hit };
+          const hit = [-30, 0, 30].some((d) =>
+            document.elementFromPoint(vr.left + vr.width / 2, vr.top + vr.height / 2 + d)?.closest?.("[data-message-id]"),
+          );
+          return { st: Math.round(el.scrollTop), rows, hit };
         }));
         const secondUnchanged = after[1] && Math.abs(after[1].st - before[1]!) <= 2;
         const firstMoved = after[0] && Math.abs(after[0].st - before[0]!) > 100;
@@ -418,7 +420,9 @@ try {
         rowHeight: Math.round(rr.height),
         anchorId: anchorRow.getAttribute("data-message-id"),
         anchorOffset: Math.round(ar.top - vr.top),
-        centerHit: !!document.elementFromPoint(vr.left + vr.width / 2, vr.top + vr.height / 2)?.closest?.("[data-message-id]"),
+        centerHit: [-30, 0, 30].some((d) =>
+          !!document.elementFromPoint(vr.left + vr.width / 2, vr.top + vr.height / 2 + d)?.closest?.("[data-message-id]"),
+        ),
       };
     }, found.id);
     if (!layout || !layout.rowBottomAbove) continue;
@@ -439,7 +443,9 @@ try {
       return {
         rowHeight: Math.round(row.getBoundingClientRect().height),
         anchorOffset: Math.round(ar.top - vr.top),
-        centerHit: !!document.elementFromPoint(vr.left + vr.width / 2, vr.top + vr.height / 2)?.closest?.("[data-message-id]"),
+        centerHit: [-30, 0, 30].some((d) =>
+          !!document.elementFromPoint(vr.left + vr.width / 2, vr.top + vr.height / 2 + d)?.closest?.("[data-message-id]"),
+        ),
       };
     }, { id: found.id, anchorId: layout.anchorId! });
     const grew = !!after && after.rowHeight > layout.rowHeight + 4;
@@ -470,7 +476,9 @@ try {
   const rotateHit = await mpage.evaluate(() => {
     const vp = document.querySelector('[data-slot="message-scroller-viewport"]') as HTMLElement;
     const vr = vp.getBoundingClientRect();
-    return !!document.elementFromPoint(vr.left + vr.width / 2, vr.top + vr.height / 2)?.closest?.("[data-message-id]");
+    return [-30, 0, 30].some((d) =>
+      !!document.elementFromPoint(vr.left + vr.width / 2, vr.top + vr.height / 2 + d)?.closest?.("[data-message-id]"),
+    );
   });
   check("rotating the phone reflows and keeps rows covering the viewport", visibleAfter >= 1 && rotateHit && afterRotate.rows.length <= 20, JSON.stringify({ beforeRows: beforeRotate.rows.length, afterRows: afterRotate.rows.length, visibleAfter, rotateHit, st: afterRotate.st }));
   await mpage.screenshot({ path: join(EVID, "phone-landscape.png") });

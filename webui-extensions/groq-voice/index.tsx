@@ -39,12 +39,12 @@
  * released only on a REAL extension teardown (activate's `ctx.onDispose` —
  * disable / delete / hot-swap) or after MAX_RECORD_MS, and a finished
  * transcript is delivered live when the composer is mounted, else merged into
- * the per-session localStorage draft the composer restores on remount.
+ * the per-session composer draft store the composer renders from.
  *
  * `slot:composer.above` is the placement core renders OUTSIDE the composer
  * swap on purpose (Conversation.tsx: "a permission countdown unmounting the
  * instant a permission arrives"). The bar contributed there shows only while
- * a recording is in flight AND the composer is gone (`liveInserter === null`),
+ * a recording is in flight AND the composer for that recording's session is gone,
  * so the user always has a visible, stoppable recording — never a silent hot
  * mic behind a permission dialog.
  *
@@ -122,7 +122,6 @@ function VInput(props: any) {
 // session cookie, so this is the documented way to reach the proxy stratum.
 const EXT_BASE = "/api/webui/ext/groq-voice";
 const STATUS_MS = 6000; // transient status auto-clear
-const DRAFTS_STORAGE = "webui.drafts"; // src/lib/drafts.ts — fallback path only
 
 // ---------- shared provider config + key status (never the key itself) ----------
 type ProviderId = "groq" | "openai" | "other";
@@ -553,27 +552,6 @@ async function testProviderKey(provider: ProviderId): Promise<KeyTest> {
   }
 }
 
-// ---------- draft fallback (used ONLY when core predates the appendDraft prop) ----------
-// The live path is the `appendDraft` rich prop on the `composer.sendActions`
-// target (it flows into the composer's `text` state + refocus). This fallback
-// merges into the localStorage draft map directly — the composer only picks
-// it up on session switch, so it is strictly degraded.
-function fallbackAppendDraft(sessionID: string, text: string): boolean {
-  try {
-    const raw = window.localStorage.getItem(DRAFTS_STORAGE);
-    const map = (raw ? JSON.parse(raw) : {}) as Record<string, { text: string; at: number }>;
-    const prev = typeof map[sessionID]?.text === "string" ? (map[sessionID]?.text as string) : "";
-    const base = prev.replace(/\s+$/, "");
-    map[sessionID] = { text: base === "" ? text : `${base} ${text}`, at: Date.now() };
-    window.localStorage.setItem(DRAFTS_STORAGE, JSON.stringify(map));
-    const area = document.querySelector("[data-oc-composer-input]");
-    if (area instanceof HTMLTextAreaElement) area.focus();
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 // ---------- voice settings section (Settings › Extensions) ----------
 // Rendered inline in the Extensions tab via the "settings" collection — NOT
 // a dialog in the composer. Provider, model, address (Other) and one key per
@@ -959,7 +937,7 @@ function GroqVoiceSettingsSection() {
 // unmount WITHOUT stopping it; only a real extension teardown (activate's
 // ctx.onDispose) or MAX_RECORD_MS stops the mic. A finished transcript is
 // inserted live when a composer is mounted for its session, else merged into
-// the localStorage draft the composer restores on remount — never lost.
+// the composer draft store — never lost.
 type VoicePhase = "idle" | "recording" | "transcribing";
 
 /** Hard cap so a recording can never buffer forever behind a stuck panel. */
@@ -978,12 +956,13 @@ let voiceGen = 0; // invalidates a stale async getUserMedia callback
 let voiceDisposed = false;
 
 /**
- * The mounted composer's draft inserter (its `appendDraft` rich prop), or null
- * while the composer is swapped out. The status bar keys off this: a live
- * inserter means the mic button already shows the recording, so the bar stays
- * hidden; null means the composer is gone and the bar must take over.
+ * One mounted composer's draft inserter (its `appendDraft` rich prop) per
+ * session, so split panes keep their own. Returns true when the live
+ * composer's appendDraft took the text (it also refocuses); false when the
+ * mounted composer has no appendDraft prop or none is mounted for the session.
  */
-let liveInserter: { sessionID: string; append: (text: string) => void } | null = null;
+type VoiceInserter = (text: string) => boolean;
+const inserterBySession = new Map<string, VoiceInserter>();
 
 const voiceListeners = new Set<() => void>();
 function notifyVoice(): void {
@@ -1006,7 +985,9 @@ function subscribeVoice(fn: () => void): () => void {
 function useVoice(): { phase: VoicePhase; elapsed: number; hasInserter: boolean } {
   const [, force] = useState(0);
   useEffect(() => subscribeVoice(() => force((v) => v + 1)), []);
-  return { phase: voicePhase, elapsed: voiceElapsed, hasInserter: liveInserter !== null };
+  const hasInserter =
+    voiceSession !== "" ? inserterBySession.has(voiceSession) : inserterBySession.size > 0;
+  return { phase: voicePhase, elapsed: voiceElapsed, hasInserter };
 }
 
 function setVoicePhase(phase: VoicePhase): void {
@@ -1015,42 +996,37 @@ function setVoicePhase(phase: VoicePhase): void {
 }
 
 /** Register the mounted view's inserter; returns a detach for the unmount. */
-function attachInserter(sessionID: string, append: (text: string) => void): () => void {
-  const entry = { sessionID, append };
-  liveInserter = entry;
+function attachInserter(sessionID: string, append: VoiceInserter): () => void {
+  inserterBySession.set(sessionID, append);
   notifyVoice();
   return () => {
-    if (liveInserter === entry) {
-      liveInserter = null;
+    if (inserterBySession.get(sessionID) === append) {
+      inserterBySession.delete(sessionID);
       notifyVoice();
     }
   };
 }
 
 /**
- * Hand a transcript to the composer. The per-session localStorage draft is the
- * durable copy (the composer seeds its `text` from it on every mount/switch), so
- * it is written FIRST — that alone survives the composer swapping out in the
- * same tick this insert resolves. When a composer is mounted for the SAME
- * session, nudge it live via its `appendDraft` rich prop so the text appears
- * without waiting for a remount; the composer's own draft-persist effect then
- * writes the same value, so the transcript can never be duplicated.
+ * Hand a transcript to the composer of `sessionID`. A mounted composer for
+ * that session takes it live via its `appendDraft` rich prop (which updates
+ * the draft store and refocuses); otherwise the draft store itself is updated,
+ * so the composer renders the transcript when it mounts again.
  */
 function deliverTranscript(sessionID: string, text: string): boolean {
-  const live = liveInserter && liveInserter.sessionID === sessionID ? liveInserter : null;
-  // Durable copy FIRST: the composer seeds its `text` from the localStorage
-  // draft on every mount/switch, so this survives the composer unmounting in
-  // the same tick this insert resolves.
-  const saved = fallbackAppendDraft(sessionID, text);
+  const clean = text.trim();
+  if (!sessionID || !clean) return false;
+  const live = inserterBySession.get(sessionID);
   if (live) {
     try {
-      live.append(text); // nudge the mounted composer (its appendDraft rich prop)
-      return true;
+      if (live(clean)) return true;
     } catch {
-      return saved;
+      /* fall through to the draft store */
     }
   }
-  return saved;
+  // Without a mounted composer for the session, the public store facade's
+  // appendDraft updates the same draft store the next mounted composer reads.
+  return ext.store.appendDraft(sessionID, clean);
 }
 
 /** Release recorder + mic + timer; leaves voicePhase for the caller to set. */
@@ -1069,7 +1045,7 @@ function resetVoiceRecorder(): void {
 /** Show a status inline when the composer is present, toast it when it is not. */
 function reportStatus(status: VoiceStatus, ms: number = STATUS_MS): void {
   showTransient(status, ms);
-  if (liveInserter === null && status.kind === "error") {
+  if (inserterBySession.size === 0 && status.kind === "error") {
     try {
       ext.notify({ title: "Voice input", description: status.text, variant: "destructive" });
     } catch {
@@ -1096,7 +1072,7 @@ function stopVoiceRecording(): void {
   }
 }
 
-function startVoiceRecording(): void {
+function startVoiceRecording(sessionID: string): void {
   if (voicePhase !== "idle") return;
   if (
     typeof navigator === "undefined" ||
@@ -1129,7 +1105,7 @@ function startVoiceRecording(): void {
     }
   }
   const gen = ++voiceGen;
-  voiceSession = liveInserter?.sessionID ?? "";
+  voiceSession = sessionID;
   setVoicePhase("recording");
   let pending: Promise<MediaStream>;
   try {
@@ -1262,7 +1238,7 @@ function disposeVoiceEngine(): void {
   } else {
     resetVoiceRecorder();
   }
-  liveInserter = null;
+  inserterBySession.clear();
   clearStatus();
   setVoicePhase("idle");
 }
@@ -1288,11 +1264,15 @@ function GroqVoiceCluster({
   useEffect(() => {
     const unsubscribe = subscribeStatus(setStatusState);
     if (voiceConfig === null) void refreshVoiceConfig();
-    // The inserter only nudges the MOUNTED composer via its `appendDraft` rich
-    // prop; it never writes the draft store itself (deliverTranscript owns the
-    // single durable write, so a live insert can't double-append).
+    // The inserter nudges the MOUNTED composer via its `appendDraft` rich
+    // prop (which updates the draft store and refocuses); deliverTranscript
+    // only falls back to store.appendDraft when no mounted inserter takes it,
+    // so a live insert can't double-append.
     const detach = attachInserter(sessionID, (text) => {
-      appendRef.current?.(text);
+      const append = appendRef.current;
+      if (!append) return false;
+      append(text);
+      return true;
     });
     return () => {
       unsubscribe();
@@ -1331,7 +1311,7 @@ function GroqVoiceCluster({
           title={title}
           disabled={phase === "transcribing"}
           onMouseDown={(e: { preventDefault: () => void }) => e.preventDefault()} // keep composer focus (mirrors send button)
-          onClick={startVoiceRecording}
+          onClick={() => startVoiceRecording(sessionID)}
         >
           {phase === "transcribing" ? <LoaderIcon className="animate-spin" /> : <MicIcon />}
         </VButton>

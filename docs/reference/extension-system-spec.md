@@ -184,14 +184,17 @@ Additive contract extension for the composer round-3 work (no registry shape or
 
 ### 5.7 Addendum — store facade actions + page badge (2026-12-31)
 
-Additive contract extension for the Complaints extension (no registry kind or
-item shape removed; existing v3 code keeps working):
+Additive contract extension for the Complaints and Voice input extensions (no
+registry kind or item shape removed; existing v3 code keeps working):
 
 - **`EXT_API_VERSION` 4** — `store` facade actions:
   - `setHighlightMessage(sessionID, messageID, query?)` — highlight/scroll to
     a message (the same action search uses).
   - `prepareNewChat(text)` — open the free draft (`/new-session`) with `text`
     already in the composer; never sends it.
+  - `appendDraft(sessionID, text)` — space-join `text` onto that session's
+    draft through the draft store, whether or not its composer is mounted;
+    returns false for empty text.
 - **`pages` item** gains optional `badge?: number` — a quiet count rendered
   beside the page entry in the sidebar More menu when positive; re-registering
   the page id updates it (no pop-up).
