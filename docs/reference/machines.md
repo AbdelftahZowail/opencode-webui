@@ -771,6 +771,37 @@ before memory changes and an over-limit peer write answers 413.
   Unpairing removes the peer record and its known values, and an in-flight
   sync for a removed peer is ignored.
 
+### Shared file items (extensions, plugins, skills, commands, themes)
+
+Each folder (extension, skill, plugin) or single command/theme file is one
+item in the same store: `extfile.<kind>.<name>` with a manifest of file hashes
+and sizes. The bytes travel as a validated tar over the encrypted machine link
+(`GET /api/webui/shared-settings/peer/file`), received into a sibling staging
+folder, verified file-by-file and only then renamed into place. The previous
+unit is kept in the last 5 backups and restorable through the normal backup
+button. Never sent: `node_modules`, `.git`, build output, extension
+config/state files, `.env*`, key files, symlinks and files over 20 MB (they are
+listed as "not sent"). Generated (`opencode-webui*`, `managed: true`) and npm
+plugin folders are never shared as files.
+
+- **Git sync stays untouched**: `sync.sh` is not edited. In a Git checkout with
+  a remote, or for any tracked path, the feature starts in compare mode: it
+  shows differences but writes nothing for tracked paths. Host-only (ignored)
+  paths start as "only this machine". Settings › Machines › Shared files has
+  the one switch **"Share through the WebUI instead of Git"** (off by
+  default); switching it on lets the WebUI write tracked paths with backups.
+- **Dependencies and requirements**: a folder with `package.json`
+  dependencies shows "needs: bun install" and installs only after the user
+  clicks Install; nothing runs automatically. Missing platform/program
+  requirements (`requires.platforms`/`platforms`, `requires.programs`/`bins`)
+  are shown as "missing here" and the extension stays switched off there.
+  Engine plugins show "active after the next restart of OpenCode"; the proxy
+  never restarts the engine by itself.
+- **Enabled state separately**: extension on/off is the boolean item
+  `ext.enabled.<id>` (seeded from `manifest.json` `disabled`), so the folder
+  can be present while paused on one machine; the extension manifest hash
+  ignores `disabled`.
+
 UI: Settings › Machines holds the shared-settings table (all known items,
 including unknown local items with Remove), peer status/review, backups and
 the notice. Inline row controls (Only this machine, peer diffs, "Use
