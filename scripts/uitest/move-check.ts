@@ -24,6 +24,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -218,6 +219,12 @@ class FakeMoveEngine {
   prompts = new Map<string, string[]>();
   synthetics = new Map<string, string[]>();
   failImportIds = new Set<string>();
+  importFailMessages = new Map<string, string>();
+  failImportTitleIncludes: string | null = null;
+  failExportIds = new Set<string>();
+  exportHoldIds = new Set<string>();
+  exportReached = new Set<string>();
+  private exportWaiters = new Map<string, Array<() => void>>();
   holdImport = false;
   holdImportOnce = false;
   holdImportOnceUsed = false;
@@ -228,8 +235,11 @@ class FakeMoveEngine {
   allHangWaiters: Array<() => void> = [];
   afterImportWriteHook: ((id: string) => void | Promise<void>) | null = null;
   forkHold = false;
+  forkSucceeds = false;
+  forkCounter = 0;
   forkReached = false;
   forkHook: ((id: string) => void | Promise<void>) | null = null;
+  forkPostHook: ((forkId: string) => void) | null = null;
   private forkRelease: (() => void) | null = null;
   private idCounter = 0;
 
@@ -237,6 +247,15 @@ class FakeMoveEngine {
     const release = this.forkRelease;
     this.forkRelease = null;
     if (release) release();
+  }
+
+  releaseHeldExports(id?: string): void {
+    const ids = id ? [id] : [...this.exportWaiters.keys()];
+    for (const key of ids) {
+      const waiters = this.exportWaiters.get(key) ?? [];
+      this.exportWaiters.delete(key);
+      for (const release of waiters) release();
+    }
   }
 
   constructor(name: string) {
@@ -365,6 +384,18 @@ class FakeMoveEngine {
         this.holdImport = false;
       }
       if (!id) return Response.json({ error: "missing session id" }, { status: 400 });
+      const titleStr = typeof info.title === "string" ? info.title : "";
+      const failMsg =
+        this.importFailMessages.get(id) ??
+        (this.failImportTitleIncludes && titleStr.includes(this.failImportTitleIncludes)
+          ? `injected import failure for ${titleStr}`
+          : "");
+      if (failMsg) {
+        return Response.json(
+          { error: failMsg },
+          { status: /no space|ENOSPC|disk full|not enough disk/i.test(failMsg) ? 507 : 500 },
+        );
+      }
       if (this.failImportIds.has(id)) {
         return Response.json({ error: `injected import failure for ${id}` }, { status: 500 });
       }
@@ -389,6 +420,17 @@ class FakeMoveEngine {
     const m = /^\/api\/experimental\/session\/([^/]+)\/export$/.exec(path);
     if (m && method === "GET") {
       const id = decodeURIComponent(m[1]!);
+      if (this.exportHoldIds.has(id)) {
+        this.exportReached.add(id);
+        await new Promise<void>((res) => {
+          const list = this.exportWaiters.get(id) ?? [];
+          list.push(res);
+          this.exportWaiters.set(id, list);
+        });
+      }
+      if (this.failExportIds.has(id)) {
+        return Response.json({ error: "injected export failure" }, { status: 500 });
+      }
       const s = this.sessions.get(id);
       if (!s) return Response.json({ error: "SessionNotFoundError" }, { status: 404 });
       return Response.json({ data: JSON.parse(JSON.stringify({ info: s.info, messages: s.messages })) });
@@ -400,6 +442,13 @@ class FakeMoveEngine {
       if (!sub && method === "GET") {
         const s = this.sessions.get(id);
         if (!s) return Response.json({ error: "SessionNotFoundError" }, { status: 404 });
+        return Response.json({ data: s.info });
+      }
+      if (!sub && method === "PATCH") {
+        const s = this.sessions.get(id);
+        if (!s) return Response.json({ error: "SessionNotFoundError" }, { status: 404 });
+        const body = await this.readJson(req);
+        if (typeof body.title === "string") s.info.title = body.title;
         return Response.json({ data: s.info });
       }
       if (!sub && method === "DELETE") {
@@ -444,7 +493,27 @@ class FakeMoveEngine {
           });
         }
         if (this.forkHook) await this.forkHook(id);
-        return Response.json({ error: "fork not available in fake" }, { status: 404 });
+        if (!this.forkSucceeds) {
+          return Response.json({ error: "fork not available in fake" }, { status: 404 });
+        }
+        const src = this.sessions.get(id);
+        if (!src) return Response.json({ error: "SessionNotFoundError" }, { status: 404 });
+        this.forkCounter++;
+        const newId = `ses_fork_${this.forkCounter}`;
+        const baseTitle = String(src.info.title ?? "");
+        const forkTitle = `${baseTitle} (fork #${this.forkCounter})`;
+        const newMsgs = src.messages.map((msg, idx) => ({
+          ...(JSON.parse(JSON.stringify(msg)) as Record<string, unknown>),
+          id: `msg_fork_${this.forkCounter}_${idx}`,
+        }));
+        const info = {
+          ...(JSON.parse(JSON.stringify(src.info)) as Record<string, unknown>),
+          id: newId,
+          title: forkTitle,
+        };
+        this.sessions.set(newId, { info, messages: newMsgs });
+        this.forkPostHook?.(newId);
+        return Response.json({ data: info });
       }
       if (sub === "prompt" && method === "POST") {
         const s = this.sessions.get(id);
@@ -5016,6 +5085,767 @@ async function run(): Promise<void> {
       );
     });
 
+    // R21-1: destination card, 409 wording by cause, browser-only retry restore.
+    await withDirect("r21-restore-exit", async (ctx) => {
+      const sid = "ses_r21_restore_exit";
+      const moveID = "mov_R21RESTORE1";
+      ctx.eng.createSession(sid, "/src");
+      ctx.eng.appendMessage(sid, { id: "msg_r21_re_old", type: "user", text: "OLD RESTORE", time: { created: 2 } });
+      ctx.eng.sessions.get(sid)!.info.title = "chat";
+      const oldMsgs = ctx.eng.cloneMessages(sid);
+      const p = await directPlan(ctx, moveID, sid);
+      await directUploadSession(ctx, moveID, sid, [
+        { id: "msg_r21_re_new", type: "user", text: "NEW RESTORE", time: { created: 3 } },
+      ]);
+      ctx.eng.importFailMessages.set(sid, "No space left on device");
+      const imp = await directImport(ctx, moveID);
+      const st = readDirectMoves(ctx);
+      const rec = st.moves.find((m) => m.moveID === moveID) as Record<string, unknown> | undefined;
+      const block = rec?.restoreBlock as Record<string, unknown> | undefined;
+      const backupPath = String(block?.backupPath ?? "");
+      const backupDir = backupPath ? dirname(backupPath) : "";
+      const backupRaw = backupPath && existsSync(backupPath) ? readFileSync(backupPath, "utf8") : "";
+      const backupObj = backupRaw ? (JSON.parse(backupRaw) as { messagesFile?: string }) : {};
+      const backupMsgsPath = backupObj.messagesFile ? join(backupDir, backupObj.messagesFile) : "";
+      const backupFilesPresent = !!backupPath && existsSync(backupPath) && !!backupMsgsPath && existsSync(backupMsgsPath);
+      const cardRec = rec ? { ...(rec as Record<string, unknown>), step: "failed" } : null;
+      const descDest = cardRec
+        ? describeMove(
+            { ...cardRec, role: "destination" } as unknown as Parameters<typeof describeMove>[0],
+            { chatTitle: "chat", fromName: "A", toName: "B" },
+          )
+        : null;
+      const descSource = cardRec
+        ? describeMove(
+            { ...cardRec, role: "source" } as unknown as Parameters<typeof describeMove>[0],
+            { chatTitle: "chat", fromName: "A", toName: "B" },
+          )
+        : null;
+      const restoreDest = descDest?.restore;
+      const restoreSource = descSource?.restore;
+      const cardOk =
+        !!restoreDest &&
+        restoreDest.sentence === "An older copy of this chat could not be put back on B." &&
+        restoreDest.reason === "There is no space left on the machine." &&
+        restoreDest.path === backupPath &&
+        restoreDest.warning ===
+          `The older copy stays as a file at ${backupPath}. It will no longer be restored by itself.` &&
+        restoreDest.canActHere === true &&
+        !!restoreSource &&
+        restoreSource.canActHere === false &&
+        restoreSource.elsewhere.includes("Continue without it on B") &&
+        descDest?.rawError !== undefined;
+      const planNoSpace = await directPlan(ctx, "mov_R21RESTORE2", sid);
+      const noSpaceWording =
+        planNoSpace.status === 409 &&
+        String(planNoSpace.body.error ?? "").includes("there is no space left on the destination") &&
+        !String(planNoSpace.body.error ?? "").includes("when the engine answers") &&
+        String(planNoSpace.body.error ?? "").includes(backupPath) &&
+        (planNoSpace.body.restoreBlock as Record<string, unknown> | undefined)?.reason === "no-space";
+      rmSync(backupPath, { force: true });
+      const planMissing = await directPlan(ctx, "mov_R21RESTORE3", sid);
+      const missingWording =
+        planMissing.status === 409 &&
+        String(planMissing.body.error ?? "").includes("the backup file is missing") &&
+        (planMissing.body.restoreBlock as Record<string, unknown> | undefined)?.reason === "missing";
+      writeFileSync(backupPath, "{ not valid json");
+      const planDamaged = await directPlan(ctx, "mov_R21RESTORE4", sid);
+      const damagedWording =
+        planDamaged.status === 409 &&
+        String(planDamaged.body.error ?? "").includes("the backup file is damaged") &&
+        (planDamaged.body.restoreBlock as Record<string, unknown> | undefined)?.reason === "damaged";
+      writeFileSync(backupPath, backupRaw);
+      ctx.eng.importFailMessages.set(sid, "engine refuses restore import");
+      const planRefused = await directPlan(ctx, "mov_R21RESTORE5", sid);
+      const refusedWording =
+        planRefused.status === 409 &&
+        String(planRefused.body.error ?? "").includes("OpenCode refuses to import it") &&
+        (planRefused.body.restoreBlock as Record<string, unknown> | undefined)?.reason === "refused";
+      const retryPath = `/api/webui/machines/moves/${moveID}/retry-restore`;
+      const retryTrusted = await directRaw(ctx.manager, retryPath, { method: "POST" }, { trusted: true });
+      const retryPeer = await directRaw(
+        ctx.manager,
+        retryPath,
+        { method: "POST" },
+        { peer: { id: "mA", encrypted: true } },
+      );
+      const retryAuth = await directRaw(
+        ctx.manager,
+        retryPath,
+        { method: "POST", headers: { authorization: "Bearer test-token" } },
+        {},
+      );
+      const browserOnly = retryTrusted.status === 403 && retryPeer.status === 403 && retryAuth.status === 403;
+      ctx.eng.importFailMessages.delete(sid);
+      const retryOk = await directRaw(ctx.manager, retryPath, { method: "POST" }, {});
+      const final = readDirectMoves(ctx);
+      const recAfter = final.moves.find((m) => m.moveID === moveID) as Record<string, unknown> | undefined;
+      const incAfter = final.incoming[moveID] as { journal?: { imported?: unknown } } | undefined;
+      const texts = ctx.eng.cloneMessages(sid).map((m) => String(m.text ?? ""));
+      check(
+        "R21 restore exit: plain card sentence, reason and path; 409 by cause; browser-only Try again restores chat",
+        p.status === 200 &&
+          imp.status === 500 &&
+          block?.reason === "no-space" &&
+          backupPath.length > 0 &&
+          backupFilesPresent &&
+          cardOk &&
+          noSpaceWording &&
+          missingWording &&
+          damagedWording &&
+          refusedWording &&
+          browserOnly &&
+          retryOk.status === 200 &&
+          texts.includes("OLD RESTORE") &&
+          !texts.includes("NEW RESTORE") &&
+          recAfter?.restoreBlock === undefined &&
+          incAfter?.journal?.imported === undefined &&
+          String(recAfter?.error ?? "").includes("restored from backup after Try again"),
+        `plan=${p.status} imp=${imp.status} block=${JSON.stringify(block)} card=${cardOk}/${JSON.stringify(restoreDest)} source=${JSON.stringify(restoreSource)} planW=${noSpaceWording}/${String(planNoSpace.body.error ?? "")} miss=${missingWording} dmg=${damagedWording} ref=${refusedWording} guard=${browserOnly}|${retryTrusted.status},${retryPeer.status},${retryAuth.status} retry=${retryOk.status}/${String(retryOk.body.error ?? "")} texts=${texts.join("|")} rec=${String(recAfter?.error ?? "")}`,
+      );
+      void oldMsgs;
+    });
+
+    // R21-1a: source card gets the same restore block when Try again is refused by the destination.
+    await withDirect("r21-source-card-refused", async (ctx) => {
+      const sid = "ses_r21_source_refused";
+      const targetSid = "ses_r21_target_chat";
+      ctx.eng.createSession(sid, "/src");
+      const sp = freePort();
+      const planBlock = {
+        machineId: "mB",
+        machineName: "B",
+        reason: "missing",
+        backupPath: "/dest/state/move-backups/mov_R21REFUSED1/import/backup-safe.json",
+      };
+      const sourceManager = createMoves({
+        sandbox: true,
+        port: sp,
+        self: () => ({ id: "mA", name: "A", home: "/src" }),
+        machineList: () => ({
+          self: { id: "mA", name: "A", version: "1", platform: "linux", home: "/src" },
+          machines: [{ id: "mB", name: "B" }],
+        }),
+        machineEncrypted: () => true,
+        localRequest: (path, init) => fetch(ctx.eng.url + path, init),
+        peerFetch: async (_machineId, path) => {
+          if (path.endsWith("/dest/preflight")) {
+            return Response.json({
+              ok: true,
+              protocolVersion: MOVE_PROTOCOL_VERSION,
+              freeBytes: 1_000_000_000,
+              destinationHome: "/src",
+              candidates: [],
+            });
+          }
+          if (path.endsWith("/dest/plan")) {
+            return Response.json(
+              {
+                error:
+                  "an earlier move of this chat left a destination chat missing: an older copy of this chat could not be put back on B; the backup file is missing; backup at /dest/state/move-backups/mov_R21REFUSED1/import/backup-safe.json. Try again, or click Continue without it in the browser on B.",
+                restoreBlock: planBlock,
+              },
+              { status: 409 },
+            );
+          }
+          if (path.endsWith("/dest/cleanup")) return Response.json({ ok: true, removed: false });
+          return Response.json({ ok: true });
+        },
+        emitEvent: () => undefined,
+      });
+      const startUrl = new URL("http://127.0.0.1/api/webui/machines/move");
+      const startRes = await sourceManager.handleAuthedRoute(
+        new Request(startUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ sessionID: sid, to: "mB", continue: false }),
+        }),
+        startUrl,
+        null,
+        {},
+      );
+      const startBody = startRes ? ((await startRes.json()) as Record<string, unknown>) : {};
+      const srcMovesPath = join(ctx.base, "state", "opencode-webui", `moves.sandbox-${sp}.json`);
+      const settled = await pollUntil(() => {
+        try {
+          const st = JSON.parse(readFileSync(srcMovesPath, "utf8")) as { moves?: Array<Record<string, unknown>> };
+          return (st.moves ?? []).some((m) => m.step === "failed");
+        } catch {
+          return false;
+        }
+      }, 5000, 10);
+      const srcMoves = JSON.parse(readFileSync(srcMovesPath, "utf8")) as { moves?: Array<Record<string, unknown>> };
+      const rec = (srcMoves.moves ?? []).find((m) => m.step === "failed");
+      const desc = rec
+        ? describeMove(rec as unknown as Parameters<typeof describeMove>[0], {
+            chatTitle: "chat",
+            fromName: "A",
+            toName: "B",
+          })
+        : null;
+      const r = desc?.restore;
+      check(
+        "R21 source card when Try again is refused: plain restore sentence, reason, path and click-on-B instruction",
+        startRes?.status === 200 &&
+          settled &&
+          rec?.role === "source" &&
+          (rec?.restoreBlock as Record<string, unknown> | undefined)?.machineId === "mB" &&
+          (rec?.restoreBlock as Record<string, unknown> | undefined)?.reason === "missing" &&
+          !!r &&
+          r.canActHere === false &&
+          r.sentence === "An older copy of this chat could not be put back on B." &&
+          r.reason === "The backup file is missing." &&
+          r.path === planBlock.backupPath &&
+          r.elsewhere === "To continue without it, click Continue without it on B." &&
+          String(rec?.error ?? "").includes("the backup file is missing") &&
+          !String(rec?.error ?? "").includes("when the engine answers"),
+        `start=${startRes?.status} settled=${settled} role=${String(rec?.role ?? "")} block=${JSON.stringify(rec?.restoreBlock ?? null)} desc=${JSON.stringify(r)} err=${String(rec?.error ?? "")}`,
+      );
+      void targetSid;
+      void startBody;
+    });
+
+    // R21-1b: Continue without it asks once more, keeps the backup folder, clears the block and frees the chat.
+    await withDirect("r21-continue-without", async (ctx) => {
+      const sid = "ses_r21_continue";
+      const moveID = "mov_R21CONTIN1";
+      ctx.eng.createSession(sid, "/src");
+      ctx.eng.appendMessage(sid, { id: "msg_r21_ct_old", type: "user", text: "OLD CONTINUE", time: { created: 2 } });
+      ctx.eng.sessions.get(sid)!.info.title = "chat";
+      const p = await directPlan(ctx, moveID, sid);
+      await directUploadSession(ctx, moveID, sid, [
+        { id: "msg_r21_ct_new", type: "user", text: "NEW CONTINUE", time: { created: 3 } },
+      ]);
+      ctx.eng.importFailMessages.set(sid, "No space left on device");
+      const imp = await directImport(ctx, moveID);
+      ctx.eng.importFailMessages.delete(sid);
+      const before = readDirectMoves(ctx);
+      const rec0 = before.moves.find((m) => m.moveID === moveID) as Record<string, unknown> | undefined;
+      const block = rec0?.restoreBlock as Record<string, unknown> | undefined;
+      const backupPath = String(block?.backupPath ?? "");
+      const importDir = backupPath ? dirname(backupPath) : "";
+      const keptDir = join(ctx.base, "state", "opencode-webui", "move-backups", "kept", moveID);
+      const backupBytes = backupPath && existsSync(backupPath) ? readFileSync(backupPath) : Buffer.alloc(0);
+      const relBackup = backupPath.slice(importDir.length + 1);
+      const sessionsBefore = [...ctx.eng.sessions.keys()].sort().join(",");
+      const continuePath = `/api/webui/machines/moves/${moveID}/continue-without-it`;
+      const postBody = (obj: unknown): RequestInit => ({
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(obj),
+      });
+      const guardTrusted = await directRaw(ctx.manager, continuePath, postBody({ confirm: true }), { trusted: true });
+      const guardPeer = await directRaw(
+        ctx.manager,
+        continuePath,
+        postBody({ confirm: true }),
+        { peer: { id: "mA", encrypted: true } },
+      );
+      const ask = await directRaw(ctx.manager, continuePath, postBody({}), {});
+      const afterAsk = readDirectMoves(ctx);
+      const askRec = afterAsk.moves.find((m) => m.moveID === moveID) as Record<string, unknown> | undefined;
+      const askInc = afterAsk.incoming[moveID] as { journal?: { imported?: unknown } } | undefined;
+      const askOk =
+        ask.status === 200 &&
+        ask.body.needsConfirm === true &&
+        ask.body.warning ===
+          `The older copy stays as a file at ${backupPath}. It will no longer be restored by itself.` &&
+        String(ask.body.keptPath ?? "") === keptDir &&
+        existsSync(backupPath) &&
+        askInc?.journal?.imported !== undefined &&
+        askRec?.restoreBlock !== undefined;
+      const confirm = await directRaw(ctx.manager, continuePath, postBody({ confirm: true }), {});
+      const after = readDirectMoves(ctx);
+      const rec1 = after.moves.find((m) => m.moveID === moveID) as Record<string, unknown> | undefined;
+      const inc1 = after.incoming[moveID] as { journal?: { imported?: unknown } } | undefined;
+      const keptBackup = join(keptDir, relBackup);
+      const confirmOk =
+        confirm.status === 200 &&
+        confirm.body.ok === true &&
+        existsSync(keptDir) &&
+        !existsSync(importDir) &&
+        existsSync(keptBackup) &&
+        readFileSync(keptBackup).equals(backupBytes) &&
+        (lstatSync(keptDir).mode & 0o777) === 0o700 &&
+        [...ctx.eng.sessions.keys()].sort().join(",") === sessionsBefore &&
+        inc1?.journal?.imported === undefined &&
+        rec1?.restoreBlock === undefined &&
+        String(rec1?.error ?? "").includes(keptDir);
+      const planAgain = await directPlan(ctx, "mov_R21CONTIN2", sid);
+      const oldTime = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+      utimesSync(keptDir, oldTime, oldTime);
+      utimesSync(keptBackup, oldTime, oldTime);
+      const oldDir = join(ctx.base, "state", "opencode-webui", "move-backups", "old-R21-prune");
+      mkdirSync(oldDir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(oldDir, "backup.json"), JSON.stringify({ createdAt: oldTime.getTime() }), { mode: 0o600 });
+      utimesSync(oldDir, oldTime, oldTime);
+      void makeDirectManager(ctx.home, ctx.eng, ctx.port);
+      const pruneOk = existsSync(keptDir) && existsSync(keptBackup) && !existsSync(oldDir);
+      check(
+        "R21 Continue without it: asks once more, moves backup to kept 0700 (never pruned), clears block, frees chat",
+        p.status === 200 &&
+          imp.status === 500 &&
+          guardTrusted.status === 403 &&
+          guardPeer.status === 403 &&
+          askOk &&
+          confirmOk &&
+          planAgain.status === 200 &&
+          pruneOk,
+        `plan=${p.status} imp=${imp.status} guards=${guardTrusted.status},${guardPeer.status} ask=${ask.status}/${String(ask.body.warning ?? "")} askOk=${askOk} conf=${confirm.status}/${String(confirm.body.error ?? "")} confOk=${confirmOk} again=${planAgain.status}/${String(planAgain.body.error ?? "")} prune=${pruneOk}`,
+      );
+    });
+
+    // R21-1c: Continue without it also works for a superseded + pending record.
+    await withDirect("r21-continue-superseded", async (ctx) => {
+      const sid = "ses_r21_cont_sup";
+      const moveID = "mov_R21CONTSUP1";
+      ctx.eng.createSession(sid, "/src");
+      ctx.eng.appendMessage(sid, { id: "msg_r21_cs_old", type: "user", text: "OLD SUP", time: { created: 2 } });
+      ctx.eng.sessions.get(sid)!.info.title = "chat";
+      const p = await directPlan(ctx, moveID, sid);
+      await directUploadSession(ctx, moveID, sid, [
+        { id: "msg_r21_cs_new", type: "user", text: "NEW SUP", time: { created: 3 } },
+      ]);
+      ctx.eng.importFailMessages.set(sid, "No space left on device");
+      const imp = await directImport(ctx, moveID);
+      ctx.eng.importFailMessages.delete(sid);
+      const st = readDirectMoves(ctx);
+      const inc = st.incoming[moveID] as Record<string, unknown> | undefined;
+      if (inc) inc.supersededBy = "mov_R21CONTNEW0";
+      writeFileSync(ctx.movesPath, JSON.stringify(st));
+      const mgr2 = makeDirectManager(ctx.home, ctx.eng, ctx.port);
+      const ctx2 = { ...ctx, manager: mgr2 };
+      const cont = await directRaw(
+        mgr2,
+        `/api/webui/machines/moves/${moveID}/continue-without-it`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ confirm: true }),
+        },
+        {},
+      );
+      const final = readDirectMoves(ctx);
+      const incAfter = final.incoming[moveID] as { supersededBy?: string; journal?: { imported?: unknown } } | undefined;
+      const keptDir = join(ctx.base, "state", "opencode-webui", "move-backups", "kept", moveID);
+      const planAgain = await directPlan(ctx2, "mov_R21CONTNEW1", sid);
+      check(
+        "R21 Continue without it works for superseded + pending: journal cleared, kept folder kept, chat free",
+        p.status === 200 &&
+          imp.status === 500 &&
+          cont.status === 200 &&
+          incAfter?.supersededBy === "mov_R21CONTNEW0" &&
+          incAfter?.journal?.imported === undefined &&
+          existsSync(keptDir) &&
+          planAgain.status === 200,
+        `plan=${p.status} imp=${imp.status} cont=${cont.status}/${String(cont.body.error ?? "")} sup=${String(incAfter?.supersededBy ?? "")} j=${String(incAfter?.journal?.imported !== undefined)} kept=${existsSync(keptDir)} again=${planAgain.status}/${String(planAgain.body.error ?? "")}`,
+      );
+    });
+
+    // R21-2: older-copy cleanup runs outside the expired import context.
+    await withDirect("r21-cleanup-older-undo", async (ctx) => {
+      const sid = "ses_r21_cleanup_older";
+      const moveID = "mov_R21CLNOLD1";
+      ctx.eng.createSession(sid, "/src");
+      ctx.eng.appendMessage(sid, { id: "msg_r21_co_old", type: "user", text: "OLD CLEANUP", time: { created: 2 } });
+      ctx.eng.sessions.get(sid)!.info.title = "chat";
+      const oldMsgs = ctx.eng.cloneMessages(sid);
+      const p = await directPlan(ctx, moveID, sid);
+      await directUploadSession(ctx, moveID, sid, [
+        { id: "msg_r21_co_new", type: "user", text: "NEW CLEANUP", time: { created: 3 } },
+      ]);
+      const prevImport = process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+      const prevUndo = process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+      let imp = { status: 0, body: {} as Record<string, unknown> };
+      try {
+        process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = "150";
+        process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS = "1500";
+        ctx.eng.afterImportWriteHook = async (id) => {
+          const title = String(ctx.eng.sessions.get(id)?.info.title ?? "");
+          if (title.includes("(older copy from this machine)")) ctx.eng.exportHoldIds.add(sid);
+        };
+        imp = await directImport(ctx, moveID);
+      } finally {
+        ctx.eng.afterImportWriteHook = null;
+        ctx.eng.exportHoldIds.delete(sid);
+        ctx.eng.releaseHeldExports(sid);
+        if (prevImport === undefined) delete process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+        else process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = prevImport;
+        if (prevUndo === undefined) delete process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+        else process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS = prevUndo;
+      }
+      const final = readDirectMoves(ctx);
+      const inc = final.incoming[moveID] as { journal?: { imported?: unknown } } | undefined;
+      const olderLeft = [...ctx.eng.sessions.values()].filter((s) => String(s.info.title ?? "").includes("(older copy"));
+      const stillOld = JSON.stringify(ctx.eng.cloneMessages(sid)) === JSON.stringify(oldMsgs);
+      const delOlder = ctx.eng.deletions.filter((id) => id !== sid);
+      const backupDir = join(ctx.base, "state", "opencode-webui", "move-backups", moveID, "import");
+      check(
+        "R21 cleanupOlderCopies runs under undo context after import timeout: orphan older copy removed, nothing pending",
+        p.status === 200 &&
+          imp.status === 409 &&
+          olderLeft.length === 0 &&
+          stillOld &&
+          delOlder.length === 1 &&
+          inc?.journal?.imported === undefined &&
+          !existsSync(backupDir),
+        `plan=${p.status} imp=${imp.status}/${String(imp.body.error ?? "")} olderLeft=${olderLeft.length} stillOld=${stillOld} del=${delOlder.join(",")} imported=${String(inc?.journal?.imported !== undefined)} backup=${existsSync(backupDir)}`,
+      );
+    });
+
+    // R21-3a: fork intent is journaled before /fork and the returned id before verification.
+    await withDirect("r21-fork-journal", async (ctx) => {
+      const sid = "ses_r21_fork_journal";
+      const moveID = "mov_R21FORKJRN1";
+      ctx.eng.createSession(sid, "/src");
+      ctx.eng.appendMessage(sid, { id: "msg_r21_fj_old", type: "user", text: "OLD FORK JOURNAL", time: { created: 2 } });
+      ctx.eng.sessions.get(sid)!.info.title = "chat";
+      const p = await directPlan(ctx, moveID, sid);
+      await directUploadSession(ctx, moveID, sid, [
+        { id: "msg_r21_fj_new", type: "user", text: "NEW FORK JOURNAL", time: { created: 3 } },
+      ]);
+      ctx.eng.forkSucceeds = true;
+      ctx.eng.forkHold = true;
+      ctx.eng.forkReached = false;
+      ctx.eng.exportHoldIds.add("ses_fork_1");
+      const impP = directImport(ctx, moveID);
+      const reachedFork = await pollUntil(() => ctx.eng.forkReached, 4000, 5);
+      const mid = readDirectMoves(ctx);
+      const midAtt = (
+        mid.incoming[moveID] as { journal?: { imported?: { forkAttempt?: Record<string, unknown> } } } | undefined
+      )?.journal?.imported?.forkAttempt;
+      const intentOk =
+        !!midAtt &&
+        midAtt.sourceId === sid &&
+        String(midAtt.expectedTitle ?? "") === "chat (older copy from this machine)" &&
+        midAtt.forkId === undefined;
+      ctx.eng.releaseHeldFork();
+      const reachedVerify = await pollUntil(() => ctx.eng.exportReached.has("ses_fork_1"), 4000, 5);
+      const idSt = readDirectMoves(ctx);
+      const idAtt = (
+        idSt.incoming[moveID] as { journal?: { imported?: { forkAttempt?: Record<string, unknown> } } } | undefined
+      )?.journal?.imported?.forkAttempt;
+      const idOk = idAtt?.forkId === "ses_fork_1";
+      ctx.eng.exportHoldIds.delete("ses_fork_1");
+      ctx.eng.releaseHeldExports("ses_fork_1");
+      const imp = await impP;
+      ctx.eng.forkSucceeds = false;
+      const final = readDirectMoves(ctx);
+      const finalAtt = (
+        final.incoming[moveID] as { journal?: { imported?: { forkAttempt?: unknown; olderCopyIds?: string[] } } } | undefined
+      )?.journal?.imported;
+      const fork = ctx.eng.sessions.get("ses_fork_1");
+      check(
+        "R21 fork journal: intent saved before /fork and returned id saved before verification; move completes",
+        p.status === 200 &&
+          reachedFork &&
+          intentOk &&
+          reachedVerify &&
+          idOk &&
+          imp.status === 200 &&
+          !!fork &&
+          String(fork.info.title ?? "") === "chat (older copy from this machine)" &&
+          finalAtt?.forkAttempt === undefined &&
+          (finalAtt?.olderCopyIds ?? []).includes("ses_fork_1"),
+        `plan=${p.status} forkReached=${reachedFork} intent=${intentOk}/${JSON.stringify(midAtt)} verifyReached=${reachedVerify} id=${idOk}/${JSON.stringify(idAtt)} imp=${imp.status}/${String(imp.body.error ?? "")} fork=${!!fork} att=${JSON.stringify(finalAtt?.forkAttempt)} older=${(finalAtt?.olderCopyIds ?? []).join(",")}`,
+      );
+    });
+
+    // R21-3b: crashed between fork intent and id -> search names it in the note, never deletes it.
+    const r21ForkFoundID = "mov_R21FORKFND1";
+    const r21ForkFoundSid = "ses_r21_fork_found";
+    await withDirect(
+      "r21-fork-found",
+      async (ctx) => {
+        const forkId = "ses_r21_untracked_fork";
+        ctx.eng.sessions.set(forkId, {
+          info: { id: forkId, title: "chat (fork #1)", location: { directory: "/src" } },
+          messages: [{ id: "msg_r21_uf_1", type: "user", text: "OLD FORK FOUND", time: { created: 2 } }],
+        });
+        const cleanup = await directRaw(
+          ctx.manager,
+          "/api/webui/move/dest/cleanup",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ moveID: r21ForkFoundID, error: "interrupted test cleanup" }),
+          },
+          { peer: { id: "mA", encrypted: true } },
+        );
+        const final = readDirectMoves(ctx);
+        const rec = final.moves.find((m) => m.moveID === r21ForkFoundID) as Record<string, unknown> | undefined;
+        const note = String(rec?.error ?? "");
+        const forkStill = ctx.eng.sessions.has(forkId);
+        const restored = ctx.eng.sessions.has(r21ForkFoundSid);
+        check(
+          "R21 fork interrupted before id: cleanup searches same folder/parent/title/content, names it in the note, does not delete",
+          cleanup.status === 200 &&
+            forkStill &&
+            !ctx.eng.deletions.includes(forkId) &&
+            restored &&
+            note.includes(forkId) &&
+            note.includes("left it untouched"),
+          `cleanup=${cleanup.status} fork=${forkStill} deleted=${ctx.eng.deletions.includes(forkId)} restored=${restored} note=${note}`,
+        );
+      },
+      ({ stateRoot, movesPath }) => {
+        const importDir = join(stateRoot, "move-backups", r21ForkFoundID, "import");
+        mkdirSync(importDir, { recursive: true, mode: 0o700 });
+        const backupMsgs = [{ id: "msg_r21_bf_1", type: "user", text: "OLD FORK FOUND", time: { created: 2 } }];
+        writeFileSync(join(importDir, "backup-safe.messages.json"), JSON.stringify(backupMsgs), { mode: 0o600 });
+        const backupPath = join(importDir, "backup-safe.json");
+        writeFileSync(
+          backupPath,
+          JSON.stringify({
+            version: 2,
+            info: { id: r21ForkFoundSid, title: "chat", location: { directory: "/src" } },
+            messagesFile: "backup-safe.messages.json",
+            location: "/src",
+          }),
+          { mode: 0o600 },
+        );
+        const provenancePath = join(importDir, "provenance.json");
+        writeFileSync(provenancePath, JSON.stringify({ version: 1, sessions: {} }), { mode: 0o600 });
+        const now = Date.now();
+        const incoming = {
+          moveID: r21ForkFoundID,
+          sessionID: r21ForkFoundSid,
+          fromId: "mA",
+          fromName: "A",
+          fromHome: "/src",
+          sourceSessionDir: "/src",
+          sourceHome: "/src",
+          sessionRelHome: null,
+          targetSessionDir: "/src",
+          noFiles: true,
+          by: "user",
+          continue: false,
+          createdAt: now,
+          plan: { fileKind: "none", targetSessionDir: "/src" },
+          knownShas: [],
+          ownerPid: process.pid,
+          journal: {
+            stagedFiles: [],
+            createdPaths: [],
+            importing: true,
+            imported: {
+              order: [r21ForkFoundSid],
+              createdIds: [],
+              replacedIds: [r21ForkFoundSid],
+              backups: [
+                {
+                  id: r21ForkFoundSid,
+                  path: backupPath,
+                  location: "/src",
+                  title: "chat",
+                  messagesFile: "backup-safe.messages.json",
+                },
+              ],
+              olderCopyIds: [],
+              provenancePath,
+              forkAttempt: {
+                sourceId: r21ForkFoundSid,
+                sourceTitle: "chat",
+                expectedTitle: "chat (older copy from this machine)",
+                parentID: null,
+                locationDir: "/src",
+                createdAt: now,
+              },
+              markPrev: null,
+              markSet: false,
+              noteAdded: false,
+            },
+          },
+        };
+        const rec = {
+          moveID: r21ForkFoundID,
+          sessionID: r21ForkFoundSid,
+          from: "mA",
+          to: "mB",
+          fromName: "A",
+          toName: "B",
+          by: "user",
+          continue: false,
+          step: "session",
+          progress: 60,
+          role: "destination",
+          startedAt: now,
+          updatedAt: now,
+          ownerPid: process.pid,
+        };
+        writeFileSync(movesPath, JSON.stringify({ version: 1, moves: [rec], incoming: { [r21ForkFoundID]: incoming }, departures: {} }));
+      },
+    );
+
+    // R21-3c: recorded fork id is cleaned up by guarded delete when its content still matches the backup.
+    const r21ForkKnownID = "mov_R21FORKKN1";
+    const r21ForkKnownSid = "ses_r21_fork_known";
+    await withDirect(
+      "r21-fork-known",
+      async (ctx) => {
+        const forkId = "ses_r21_known_fork";
+        ctx.eng.sessions.set(forkId, {
+          info: { id: forkId, title: "chat (fork #1)", location: { directory: "/src" } },
+          messages: [{ id: "msg_r21_kf_1", type: "user", text: "OLD FORK KNOWN", time: { created: 2 } }],
+        });
+        const cleanup = await directRaw(
+          ctx.manager,
+          "/api/webui/move/dest/cleanup",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ moveID: r21ForkKnownID, error: "interrupted test cleanup" }),
+          },
+          { peer: { id: "mA", encrypted: true } },
+        );
+        const final = readDirectMoves(ctx);
+        const rec = final.moves.find((m) => m.moveID === r21ForkKnownID) as Record<string, unknown> | undefined;
+        check(
+          "R21 fork recorded before crash: cleanup checks content, deletes it via guarded delete, restores backup",
+          cleanup.status === 200 &&
+            !ctx.eng.sessions.has(forkId) &&
+            ctx.eng.deletions.includes(forkId) &&
+            ctx.eng.sessions.has(r21ForkKnownSid) &&
+            !String(rec?.error ?? "").includes("fork chat"),
+          `cleanup=${cleanup.status} forkGone=${!ctx.eng.sessions.has(forkId)} del=${ctx.eng.deletions.join(",")} restored=${ctx.eng.sessions.has(r21ForkKnownSid)} note=${String(rec?.error ?? "")}`,
+        );
+      },
+      ({ stateRoot, movesPath }) => {
+        const importDir = join(stateRoot, "move-backups", r21ForkKnownID, "import");
+        mkdirSync(importDir, { recursive: true, mode: 0o700 });
+        const backupMsgs = [{ id: "msg_r21_bk_1", type: "user", text: "OLD FORK KNOWN", time: { created: 2 } }];
+        writeFileSync(join(importDir, "backup-safe.messages.json"), JSON.stringify(backupMsgs), { mode: 0o600 });
+        const backupPath = join(importDir, "backup-safe.json");
+        writeFileSync(
+          backupPath,
+          JSON.stringify({
+            version: 2,
+            info: { id: r21ForkKnownSid, title: "chat", location: { directory: "/src" } },
+            messagesFile: "backup-safe.messages.json",
+            location: "/src",
+          }),
+          { mode: 0o600 },
+        );
+        const provenancePath = join(importDir, "provenance.json");
+        writeFileSync(provenancePath, JSON.stringify({ version: 1, sessions: {} }), { mode: 0o600 });
+        const now = Date.now();
+        const incoming = {
+          moveID: r21ForkKnownID,
+          sessionID: r21ForkKnownSid,
+          fromId: "mA",
+          fromName: "A",
+          fromHome: "/src",
+          sourceSessionDir: "/src",
+          sourceHome: "/src",
+          sessionRelHome: null,
+          targetSessionDir: "/src",
+          noFiles: true,
+          by: "user",
+          continue: false,
+          createdAt: now,
+          plan: { fileKind: "none", targetSessionDir: "/src" },
+          knownShas: [],
+          ownerPid: process.pid,
+          journal: {
+            stagedFiles: [],
+            createdPaths: [],
+            importing: true,
+            imported: {
+              order: [r21ForkKnownSid],
+              createdIds: [],
+              replacedIds: [r21ForkKnownSid],
+              backups: [
+                {
+                  id: r21ForkKnownSid,
+                  path: backupPath,
+                  location: "/src",
+                  title: "chat",
+                  messagesFile: "backup-safe.messages.json",
+                },
+              ],
+              olderCopyIds: [],
+              provenancePath,
+              forkAttempt: {
+                sourceId: r21ForkKnownSid,
+                sourceTitle: "chat",
+                expectedTitle: "chat (older copy from this machine)",
+                parentID: null,
+                locationDir: "/src",
+                createdAt: now,
+                forkId: "ses_r21_known_fork",
+              },
+              markPrev: null,
+              markSet: false,
+              noteAdded: false,
+            },
+          },
+        };
+        const rec = {
+          moveID: r21ForkKnownID,
+          sessionID: r21ForkKnownSid,
+          from: "mA",
+          to: "mB",
+          fromName: "A",
+          toName: "B",
+          by: "user",
+          continue: false,
+          step: "session",
+          progress: 60,
+          role: "destination",
+          startedAt: now,
+          updatedAt: now,
+          ownerPid: process.pid,
+        };
+        writeFileSync(movesPath, JSON.stringify({ version: 1, moves: [rec], incoming: { [r21ForkKnownID]: incoming }, departures: {} }));
+      },
+    );
+
+    // R21-3d: "nothing was changed" is only said when a leftover fork does not remain.
+    await withDirect("r21-fork-leftover-wording", async (ctx) => {
+      const sid = "ses_r21_fork_leftover";
+      const moveID = "mov_R21FORKLEFT1";
+      ctx.eng.createSession(sid, "/src");
+      ctx.eng.appendMessage(sid, { id: "msg_r21_fl_old", type: "user", text: "OLD FORK LEFT", time: { created: 2 } });
+      ctx.eng.sessions.get(sid)!.info.title = "chat";
+      const p = await directPlan(ctx, moveID, sid);
+      await directUploadSession(ctx, moveID, sid, [
+        { id: "msg_r21_fl_new", type: "user", text: "NEW FORK LEFT", time: { created: 3 } },
+      ]);
+      ctx.eng.forkSucceeds = true;
+      ctx.eng.forkPostHook = (forkId) => {
+        ctx.eng.appendMessage(forkId, {
+          id: "msg_r21_fl_extra",
+          type: "user",
+          text: "USER WROTE IN FORK",
+          time: { created: 4 },
+        });
+      };
+      ctx.eng.failImportTitleIncludes = "(older copy from this machine)";
+      let imp = { status: 0, body: {} as Record<string, unknown> };
+      try {
+        imp = await directImport(ctx, moveID);
+      } finally {
+        ctx.eng.forkSucceeds = false;
+        ctx.eng.forkPostHook = null;
+        ctx.eng.failImportTitleIncludes = null;
+      }
+      const fork = ctx.eng.sessions.get("ses_fork_1");
+      const err = String(imp.body.error ?? "");
+      const noteRec = readDirectMoves(ctx).moves.find((m) => m.moveID === moveID) as Record<string, unknown> | undefined;
+      check(
+        "R21 fork leftover: error does not claim nothing was changed; fork stays untouched and is named",
+        p.status === 200 &&
+          imp.status === 409 &&
+          !err.includes("nothing was changed") &&
+          err.includes("ses_fork_1") &&
+          !!fork &&
+          ctx.eng.cloneMessages("ses_fork_1").some((m) => String(m.text ?? "") === "USER WROTE IN FORK") &&
+          String(noteRec?.error ?? "").includes("fork chat ses_fork_1"),
+        `plan=${p.status} imp=${imp.status} err=${err} fork=${!!fork} note=${String(noteRec?.error ?? "")}`,
+      );
+    });
+
+    // R21-3 helper (kept probe file removed via unlinkSyncKeptProbe to keep the backup bytes for prune check).
     // R17 disk estimate: modified-history compressible file exceeds the old check.
     {
       const base = mkdtempSync(join(SCRATCH, "r17-disk-"));
