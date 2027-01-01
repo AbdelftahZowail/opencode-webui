@@ -719,6 +719,7 @@ export type StopResult = {
   pid?: number;
   removedPidFile?: string;
   keptPidFile?: string;
+  unverified?: boolean;
 };
 
 function removePidFileIfPresent(): string | undefined {
@@ -744,9 +745,14 @@ export function stopServer(): StopResult {
     const removed = removePidFileIfPresent();
     return { status: "not-running", ...(removed ? { removedPidFile: removed } : {}) };
   }
-  if (!isAlive(info.pid) || !pidLooksLikeOurs(info.pid)) {
+  if (!isAlive(info.pid)) {
     const removed = removePidFileIfPresent();
     return { status: "not-running", ...(removed ? { removedPidFile: removed } : {}) };
+  }
+  if (!pidLooksLikeOurs(info.pid)) {
+    // Alive but not recognisably our webui (for example a renamed binary or a
+    // reused pid): do not signal it and never drop the pidfile.
+    return { status: "still-running", pid: info.pid, keptPidFile: file, unverified: true };
   }
   try {
     process.kill(info.pid, "SIGTERM");
@@ -911,7 +917,11 @@ export function uninstallSetup(): UninstallResult {
   const problems: string[] = [];
   const stop = stopServer();
   if (stop.status === "still-running") {
-    problems.push(`process ${stop.pid} is still running — kept ${stop.keptPidFile ?? pidFilePath()}`);
+    problems.push(
+      stop.unverified
+        ? `pid ${stop.pid} is alive but not recognised as this webui — kept ${stop.keptPidFile ?? pidFilePath()}`
+        : `process ${stop.pid} is still running — kept ${stop.keptPidFile ?? pidFilePath()}`,
+    );
   } else if (stop.removedPidFile) {
     removed.push(stop.removedPidFile);
   }
@@ -1110,7 +1120,11 @@ async function runUpdate(entryUrl: string): Promise<number> {
   const previous = readPidFile()?.pid ?? null;
   const stop = stopServer();
   if (stop.status === "still-running") {
-    console.error(`${SERVICE_NAME}: update could not stop process ${stop.pid} — pidfile kept`);
+    console.error(
+      stop.unverified
+        ? `${SERVICE_NAME}: update cannot stop pid ${stop.pid} (not recognised as this webui) — pidfile kept`
+        : `${SERVICE_NAME}: update could not stop process ${stop.pid} — pidfile kept`,
+    );
     return 1;
   }
   spawnDetached(launch);
@@ -1252,7 +1266,11 @@ export async function runSetupCli(action: string | undefined, entryUrl: string, 
     case "stop": {
       const stop = stopServer();
       if (stop.status === "still-running") {
-        console.error(`${SERVICE_NAME}: process ${stop.pid} is still running — pidfile kept`);
+        console.error(
+          stop.unverified
+            ? `${SERVICE_NAME}: pid ${stop.pid} is alive but not recognised as this webui — pidfile kept`
+            : `${SERVICE_NAME}: process ${stop.pid} is still running — pidfile kept`,
+        );
         return 1;
       }
       console.log(
@@ -1267,7 +1285,11 @@ export async function runSetupCli(action: string | undefined, entryUrl: string, 
       const previous = readPidFile()?.pid ?? null;
       const stop = stopServer();
       if (stop.status === "still-running") {
-        console.error(`${SERVICE_NAME}: could not restart — process ${stop.pid} is still running (pidfile kept)`);
+        console.error(
+          stop.unverified
+            ? `${SERVICE_NAME}: could not restart — pid ${stop.pid} is alive but not recognised as this webui (pidfile kept)`
+            : `${SERVICE_NAME}: could not restart — process ${stop.pid} is still running (pidfile kept)`,
+        );
         return 1;
       }
       const command: LaunchCommand = launch
