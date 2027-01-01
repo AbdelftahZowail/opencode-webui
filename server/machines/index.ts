@@ -83,6 +83,8 @@ type BunWs = ServerWebSocket<Record<string, unknown>>;
 export interface PeerIdentity {
   id: string;
   encrypted: boolean;
+  /** Separate fact: every hop of this request is an encrypted trusted link (notes only). */
+  everyHopEncrypted?: boolean;
 }
 
 export interface AuthedRouteOpts {
@@ -165,6 +167,8 @@ interface RelayedPeer {
   id: string;
   name: string;
   online: boolean;
+  /** The relay's own link to this machine is encrypted. */
+  encrypted: boolean;
 }
 
 interface BrowserWsBridge {
@@ -389,15 +393,17 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     return changed;
   }
 
-  function relayedMachines(): Map<string, RelayedPeer & { via: string }> {
-    const out = new Map<string, RelayedPeer & { via: string }>();
+  function relayedMachines(): Map<string, RelayedPeer & { via: string; everyHopEncrypted: boolean }> {
+    const out = new Map<string, RelayedPeer & { via: string; everyHopEncrypted: boolean }>();
     for (const [via, map] of relayedVia) {
-      if (!linksByPeer.has(via)) continue;
+      const viaLink = linksByPeer.get(via);
+      if (!viaLink) continue;
       for (const [id, p] of map) {
         if (id === state.self.id || state.peers[id]) continue;
+        const entry = { ...p, via, everyHopEncrypted: viaLink.encrypted === true && p.encrypted === true };
         const prev = out.get(id);
-        if (!prev) out.set(id, { ...p, via });
-        else if (p.online && !prev.online) out.set(id, { ...p, via });
+        if (!prev) out.set(id, entry);
+        else if (p.online && !prev.online) out.set(id, entry);
       }
     }
     return out;
@@ -413,6 +419,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         online,
         via: null,
         encrypted: peer.encrypted,
+        everyHopEncrypted: linksByPeer.get(peer.id)?.encrypted === true,
         version: peer.version,
         platform: peer.platform,
         home: peer.home,
@@ -426,6 +433,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         online: p.online,
         via: p.via,
         encrypted: false,
+        everyHopEncrypted: p.everyHopEncrypted,
         version: null,
         platform: null,
         home: null,
@@ -442,14 +450,21 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     self: () => ({ id: state.self.id, name: state.self.name }),
     machines: () => {
       const list = listPayload();
+      const viaName = (via: unknown): string => {
+        if (typeof via !== "string" || !via) return "";
+        return state.peers[via]?.name ?? via;
+      };
       return [
-        { id: state.self.id, name: state.self.name, online: true, self: true, encrypted: true },
+        { id: state.self.id, name: state.self.name, online: true, self: true, encrypted: true, everyHopEncrypted: true, via: null, viaName: "" },
         ...list.machines.map((m) => ({
           id: String(m.id),
           name: String(m.name ?? m.id),
           online: m.online === true,
           self: false,
           encrypted: m.encrypted === true,
+          everyHopEncrypted: m.everyHopEncrypted === true,
+          via: typeof m.via === "string" ? m.via : null,
+          viaName: viaName(m.via),
         })),
       ];
     },
@@ -476,7 +491,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     for (const link of linksByPeer.values()) {
       const list = Object.values(state.peers)
         .filter((p) => p.id !== link.peerId)
-        .map((p) => ({ id: p.id, name: p.name, online: linksByPeer.has(p.id) }));
+        .map((p) => ({ id: p.id, name: p.name, online: linksByPeer.has(p.id), encrypted: linksByPeer.get(p.id)?.encrypted === true }));
       link.sendControl({ t: "peers", list });
     }
   }
@@ -495,16 +510,23 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function resolveLinkPeer(
     link: Link,
-    incoming: { peerId: string; relayed?: boolean; relayedFrom?: string },
+    incoming: { peerId: string; relayed?: boolean; relayedFrom?: string; everyHopEncrypted?: boolean },
   ): { ok: true; peer: PeerIdentity } | { ok: false; error: string } {
     if (incoming.relayed === true) {
       const from = incoming.relayedFrom;
       if (!from || !MACHINE_ID_RE.test(from) || from === link.peerId || from === state.self.id) {
         return { ok: false, error: "invalid relayed sender" };
       }
-      return { ok: true, peer: { id: from, encrypted: false } };
+      return {
+        ok: true,
+        peer: {
+          id: from,
+          encrypted: false,
+          everyHopEncrypted: link.encrypted === true && incoming.everyHopEncrypted === true,
+        },
+      };
     }
-    return { ok: true, peer: { id: incoming.peerId, encrypted: link.encrypted } };
+    return { ok: true, peer: { id: incoming.peerId, encrypted: link.encrypted, everyHopEncrypted: link.encrypted === true } };
   }
 
   function resolveMachine(
@@ -638,7 +660,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         if (typeof p.name !== "string" || p.name.trim().length === 0) continue;
         if (p.id === state.self.id || p.id === link.peerId || state.peers[p.id]) continue;
         if (next.has(p.id)) continue;
-        next.set(p.id, { id: p.id, name: p.name.slice(0, 100), online: p.online === true });
+        next.set(p.id, { id: p.id, name: p.name.slice(0, 100), online: p.online === true, encrypted: p.encrypted === true });
       }
       const prev = relayedVia.get(link.peerId);
       const nextJson = JSON.stringify([...next.values()].sort((a, b) => a.id.localeCompare(b.id)));
@@ -1345,12 +1367,17 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       }
       void (async () => {
         try {
+          const everyHopEncrypted =
+            link.encrypted === true &&
+            targetLink.encrypted === true &&
+            (incoming.relayed !== true || incoming.everyHopEncrypted === true);
           const res = await targetLink.openHttp({
             method: incoming.method,
             path: incoming.path,
             headers: incoming.headers,
             relayed: true,
             relayedFrom: identity.peer.id,
+            ...(everyHopEncrypted ? { everyHopEncrypted: true } : {}),
             body: incoming.body,
             signal: incoming.signal,
           });
@@ -2420,18 +2447,25 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       linkSlow: linkIsSlow(String(m.id), m.via),
     });
 
-    const appendNoteSummary = (line: string, id: string, encrypted: boolean): string => {
-      if (!encrypted) return `${line}; notes: connect encrypted to see notes`;
+    notes.refreshRelayed();
+    const relayName = (via: unknown): string => (typeof via === "string" && via ? state.peers[via]?.name ?? via : "");
+    const appendNoteSummary = (line: string, id: string, encrypted: boolean, everyHopEncrypted: boolean, via: unknown): string => {
+      if (!encrypted && !everyHopEncrypted) return `${line}; notes: connect encrypted to see notes`;
+      const relayed = !encrypted && everyHopEncrypted;
+      const viaName = relayed ? relayName(via) : "";
+      if (relayed && !notes.hasPeerCopy(id)) return `${line}; notes: not loaded yet${viaName ? ` (via ${viaName})` : ""}`;
       const sum = notes.summaryFor(id);
-      return `${line}; Good for: ${sum.goodFor || "—"}; Do not: ${sum.doNot || "—"}`;
+      const suffix = relayed && viaName ? ` (via ${viaName})` : "";
+      return `${line}; Good for: ${sum.goodFor || "—"}; Do not: ${sum.doNot || "—"}${suffix}`;
     };
     const decorateSummary = (m: Record<string, unknown>): Record<string, unknown> => {
       const id = String(m.id);
       const encrypted = m.self === true || m.encrypted === true;
-      const sum = encrypted ? notes.summaryFor(id) : { goodFor: "", doNot: "" };
+      const everyHopEncrypted = encrypted || m.everyHopEncrypted === true;
+      const sum = encrypted || everyHopEncrypted ? notes.summaryFor(id) : { goodFor: "", doNot: "" };
       return {
         ...m,
-        line: appendNoteSummary(String(m.line ?? ""), id, encrypted),
+        line: appendNoteSummary(String(m.line ?? ""), id, encrypted, everyHopEncrypted, m.via),
         goodFor: sum.goodFor,
         doNot: sum.doNot,
       };
@@ -2498,7 +2532,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     for (const r of ranked.ordered) {
       const count = r.reservationCount ?? 0;
       const countWithNew = reservation && reservation.machine === r.id ? count + 1 : count;
-      lines.push(appendNoteSummary(formatMachineLine({ ...r, reservationCount: countWithNew }), r.id, r.self === true || r.encrypted === true));
+      const row = peerById.get(r.id);
+      const directEncrypted = r.self === true || r.encrypted === true;
+      const everyHopEncrypted = directEncrypted || row?.everyHopEncrypted === true;
+      lines.push(appendNoteSummary(formatMachineLine({ ...r, reservationCount: countWithNew }), r.id, directEncrypted, everyHopEncrypted, row?.via));
     }
     if (reservation && chosen) {
       lines.push(`Reserved ${chosen.name} (${reservation.machine}) for ${purpose} for 3 minutes.`);
@@ -2861,11 +2898,17 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       if (!peer || typeof peer.id !== "string" || peer.id.length === 0) {
         return Response.json({ error: "peer identity is required" }, { status: 403 });
       }
-      if (peer.encrypted !== true) {
+      if (peer.encrypted !== true && peer.everyHopEncrypted !== true) {
         return Response.json({ error: "connect encrypted to see notes", encrypted: false }, { status: 403 });
       }
       if (method === "GET") {
         return Response.json(await notes.ownerPayload());
+      }
+      if (peer.encrypted !== true) {
+        return Response.json(
+          { error: "editing a note over a relay is refused; edit it on the machine itself or connect directly", relayed: true },
+          { status: 403 },
+        );
       }
       if (method === "POST") {
         const rawBody = await readBodyLimited(req, 64 * 1024);
@@ -3109,7 +3152,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       targetId?: string;
       path?: string;
       headers?: Record<string, string>;
-      peer?: { id?: unknown; encrypted?: unknown };
+      peer?: { id?: unknown; encrypted?: unknown; everyHopEncrypted?: unknown };
     };
     if (data.kind !== "machine-ws" || typeof data.targetId !== "string" || typeof data.path !== "string") {
       try {
@@ -3121,7 +3164,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     const peer =
       data.peer && typeof data.peer.id === "string" && typeof data.peer.encrypted === "boolean"
-        ? { id: data.peer.id, encrypted: data.peer.encrypted }
+        ? { id: data.peer.id, encrypted: data.peer.encrypted, everyHopEncrypted: data.peer.everyHopEncrypted === true }
         : undefined;
     const bridge: BrowserWsBridge = {
       ws,

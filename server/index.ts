@@ -29,6 +29,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
   SANDBOX,
+  stateBaseDir,
   guardRequest,
   handleLogin,
   hostnameOf,
@@ -114,7 +115,8 @@ import { sharedSettingsPath } from "./sharedSettings/store";
 import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager } from "./readState";
 import { createSessionFlags, parseFlagsBody, sessionFlagsPath, type SessionFlagsManager } from "./sessionFlags";
 import { readBodyLimited } from "./machines/transport";
-import { xdgStateHome } from "./xdg";
+import { redactResponseForPath, sanitizeCredentialPatchRequest } from "./credentialRedaction";
+import { xdgConfigHome, xdgStateHome } from "./xdg";
 import { packageVersion } from "./version";
 
 // `sandbox` argv — one command, every runtime: `bun run sandbox` (repo, the
@@ -1489,7 +1491,12 @@ async function handleRequest(
 
     if (machines) {
       const machineRes = await machines.handleAuthedRoute(req, url, bunServer, { trusted, peer });
-      if (machineRes !== null) return machineRes;
+      if (machineRes !== null) {
+        if (machineRes && (path === "/api/webui/m" || path.startsWith("/api/webui/m/"))) {
+          return await redactResponseForPath(machineRes, path);
+        }
+        return machineRes;
+      }
     }
     if (sharedSettings) {
       const sharedRes = await sharedSettings.handleRequest(req, url, { trusted, ...(peer ? { peer } : {}) });
@@ -1706,6 +1713,7 @@ async function handleRequest(
         }
         const result = setExtensionDisabled(id, body.disabled);
         if (!result.ok) return Response.json({ error: result.error }, { status: 400 });
+        sharedSettings?.recordExtensionEnabled(id, !body.disabled);
         await checkExtensionManifest(true);
         dbg("extension", id, body.disabled ? "paused" : "enabled");
         return Response.json({ ok: true, version: extManifestVersion, reload: result.reload === true });
@@ -1844,6 +1852,8 @@ async function handleRequest(
         const extRewrite = await runExtRequestMiddleware(req);
         if (extRewrite instanceof Response) return extRewrite;
         if (extRewrite instanceof Request) activeReq = extRewrite;
+        // A PATCH must never write a redacted credential value back over the real key.
+        activeReq = await sanitizeCredentialPatchRequest(activeReq, path);
         // Event stream: serve from the shared recorder subscription instead of
         // opening a per-client engine passthrough (see the fan-out block at the
         // recorder). Still runs through response middleware so the proxy-stratum
@@ -1902,7 +1912,10 @@ async function handleRequest(
           }),
           req,
         );
-        return await maybeCompressJson(req, proxied, { skip: compressionSkipFor(req, bunServer) });
+        // Only the listed secret-carrying routes are buffered and redacted;
+        // streams and large answers of every other route pass through.
+        const safe = await redactResponseForPath(proxied, path);
+        return await maybeCompressJson(req, safe, { skip: compressionSkipFor(req, bunServer) });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         // A client disconnect is not an engine failure — the memo stays valid.
@@ -2032,6 +2045,18 @@ sharedSettings = createSharedSettings({
   getPeerLinkInfo: (peerId) => machines!.getPeerLinkInfo(peerId),
   peerRequest: (peerId, method, path, body) => machines!.peerRequest(peerId, method, path, body),
   emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
+  fileConfig: {
+    configDir:
+      process.env.WEBUI_OPENCODE_CONFIG_DIR ||
+      (SANDBOX()
+        ? join(stateBaseDir(), "opencode-webui", "sandbox-config")
+        : join(xdgConfigHome(), "opencode")),
+    extensionDir: globalUserExtensionsDir(),
+    applyExtensionEnabled: async (extId, enabled) => {
+      const result = setExtensionDisabled(extId, !enabled);
+      if (result.ok) await checkExtensionManifest(true);
+    },
+  },
   extensionManifests: () => discoverUserUIEntries(),
 });
 readState = createReadState({ stateFile: readStatePath(SANDBOX(), PROXY_PORT) });

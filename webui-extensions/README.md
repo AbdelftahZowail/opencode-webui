@@ -318,6 +318,15 @@ machine cannot change it; the proxy reads the manifest too and refuses
 settings for an extension whose manifest it does not know. `ask-user`'s
 `webhookUrl` is marked this way.
 
+When an extension folder is shared between the user's paired machines, its
+`manifest.json` `disabled` flag travels as the separate `ext.enabled.<id>`
+setting, while `config.json`, state files, `.env*` and key files stay on the
+machine. A manifest may also declare `requires.platforms` (or top-level
+`platforms`) and `requires.programs` (or `bins`) so a machine missing the
+platform or program keeps it visible and switched off instead of running it.
+Folders with `package.json` dependencies show "needs: bun install" and install
+only when the user clicks it.
+
 **`requires`** — declare the references you depend on
 (`api` version, `targets`, `slots`, `services`). Core checks them every
 manifest sync; an unmet one becomes a visible warning in your Settings card

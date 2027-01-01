@@ -9,6 +9,8 @@ import {
   formatSharedValue,
   hasPairedSharedPeer,
   isSharedItemId,
+  parseExtEnabledItemId,
+  parseExtFileItemId,
   parseExtSharedItemId,
   restoreSharedBackup,
   reviewSharedSettings,
@@ -25,6 +27,7 @@ import {
   type SharedPendingReviewItem,
   type SharedSettingsSnapshot,
 } from "../../lib/sharedSettings";
+import { SharedFilesSettings } from "./SharedFileItems";
 
 const ITEM_LABELS: Record<string, string> = {
   "pref.showReasoning": "Show thinking",
@@ -44,11 +47,23 @@ const ITEM_LABELS: Record<string, string> = {
   "sidebar.autoSettleDays": "Auto-settle after",
 };
 
+const FILE_KIND_LABELS: Record<string, string> = {
+  extension: "Extension",
+  skill: "Skill",
+  plugin: "Plugin",
+  command: "Command",
+  theme: "Theme",
+};
+
 function itemLabel(id: string): string {
   const label = ITEM_LABELS[id];
   if (label) return label;
   const ext = parseExtSharedItemId(id);
   if (ext) return `${ext.extId} · ${ext.key}`;
+  const file = parseExtFileItemId(id);
+  if (file) return `${FILE_KIND_LABELS[file.kind] ?? file.kind}: ${file.name}`;
+  const enabled = parseExtEnabledItemId(id);
+  if (enabled) return `Extension on/off: ${enabled.extId}`;
   return id;
 }
 
@@ -308,6 +323,7 @@ export function SharedSettingsSection() {
           {snap.notice}
         </div>
       )}
+      {snap.loaded && <SharedFilesSettings />}
       {!snap.loaded ? (
         <p className="text-xs text-[var(--text-weaker)]">Loading shared settings…</p>
       ) : snap.peers.length === 0 ? (
@@ -531,6 +547,11 @@ export function SharedSettingsSection() {
                     <div className="mt-0.5 text-[11px] text-[var(--text-base)]">
                       {item && !item.deleted ? formatSharedValue(id, item.value) : "Not set (local default)"}
                     </div>
+                    {item && item.origin && (
+                      <div data-oc-shared-origin={id} className="mt-0.5 text-[10px] text-[var(--text-weaker)]">
+                        {item.deleted ? "Deleted" : "From"} {nameOf(item.origin)}
+                      </div>
+                    )}
                     {note && (
                       <div
                         data-oc-shared-compat={id}

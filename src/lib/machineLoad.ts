@@ -93,6 +93,8 @@ export interface MachineNoteView {
   owner: boolean;
   online: boolean;
   encrypted: boolean;
+  everyHopEncrypted?: boolean;
+  via?: { id: string; name: string } | null;
   unavailable?: string;
   stale: boolean;
   ageMs: number | null;
