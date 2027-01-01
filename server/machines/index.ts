@@ -296,6 +296,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   const incomingConns = new Map<object, IncomingConn>();
   const dialLoops = new Set<string>();
   const revocationLoops = new Set<string>();
+  const pendingUnpairAcks = new Map<Link, () => void>();
   const remoteSubs = new Map<string, { controller: AbortController; link: Link; target?: string }>();
   const browserWs = new Map<object, BrowserWsBridge>();
   let server: BunServer | null = null;
@@ -505,6 +506,24 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function onAppControl(link: Link, msg: Record<string, unknown>): void {
     const t = msg.t;
+    if (t === "unpair.ack") {
+      if (typeof msg.id !== "string" || msg.id !== link.peerId) return;
+      const ack = pendingUnpairAcks.get(link);
+      if (ack) {
+        pendingUnpairAcks.delete(link);
+        ack();
+      }
+      return;
+    }
+    if (t === "unpair") {
+      if (linksByPeer.get(link.peerId) !== link) return;
+      const peer = state.peers[link.peerId];
+      if (!peer || !link.secretTag || link.secretTag !== peer.secret) return;
+      link.sendControl({ t: "unpair.ack", id: state.self.id });
+      void removePeer(link.peerId, false);
+      return;
+    }
+    if (linksByPeer.get(link.peerId) !== link) return;
     if (t === "peers") {
       if (!Array.isArray(msg.list)) return;
       const next = new Map<string, RelayedPeer>();
@@ -541,14 +560,6 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       }
       return;
     }
-    if (t === "unpair") {
-      if (linksByPeer.get(link.peerId) !== link) return;
-      const peer = state.peers[link.peerId];
-      if (!peer || !link.secretTag || link.secretTag !== peer.secret) return;
-      link.sendControl({ t: "unpair.ack", id: state.self.id });
-      removePeer(link.peerId, false);
-      return;
-    }
   }
 
   function forgetPeerLocal(peerId: string): void {
@@ -573,29 +584,43 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     reconcileRemoteSubs();
   }
 
-  function removePeer(peerId: string, tell: boolean): { removed: boolean; notified: boolean } {
+  function waitForUnpairAck(link: Link, timeoutMs: number): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let onAck: (() => void) | null = null;
+      const finish = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (onAck && pendingUnpairAcks.get(link) === onAck) pendingUnpairAcks.delete(link);
+        resolve(ok);
+      };
+      onAck = () => finish(true);
+      pendingUnpairAcks.set(link, onAck);
+      timer = setTimeout(() => finish(false), timeoutMs);
+      timer.unref?.();
+      void link.whenClosed().then(() => finish(false));
+    });
+  }
+
+  async function removePeer(peerId: string, tell: boolean): Promise<{ removed: boolean; notified: boolean }> {
     const peer = state.peers[peerId];
     if (!peer) return { removed: false, notified: false };
-    const link = linksByPeer.get(peerId);
-    let notified = false;
-    if (link) {
-      linksByPeer.delete(peerId);
-      if (tell) {
-        link.sendControl({ t: "unpair" });
-        notified = true;
-      }
-      link.close(4002, "unpaired");
-    }
+    const link = linksByPeer.get(peerId) ?? null;
+    // Cut local trust and access at once; the link is removed from the
+    // current-link map before anything is awaited.
+    if (link) linksByPeer.delete(peerId);
     delete state.peers[peerId];
-    if (tell && !notified) {
-      // Keep just enough state to deliver the revocation when the peer is
-      // reachable again; it is wiped as soon as delivery succeeds.
-      state.revocations[peerId] = {
+    let revocation: RevocationRecord | null = null;
+    if (tell) {
+      revocation = {
         id: peerId,
         secret: peer.secret,
         dialUrl: peer.dialUrl,
         revokedAt: Date.now(),
       };
+      state.revocations[peerId] = revocation;
     } else {
       delete state.revocations[peerId];
     }
@@ -604,8 +629,25 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
-    if (tell && !notified && peer.dialUrl) startRevocationLoop(peerId);
-    return { removed: true, notified };
+    if (!tell) {
+      if (link) link.close(4002, "unpaired");
+      return { removed: true, notified: false };
+    }
+    if (link) {
+      const ackPromise = waitForUnpairAck(link, 3000);
+      link.sendControl({ t: "unpair" });
+      const acked = await ackPromise;
+      link.close(4002, "unpaired");
+      if (acked) {
+        if (revocation && state.revocations[peerId] === revocation) {
+          delete state.revocations[peerId];
+          save();
+        }
+        return { removed: true, notified: true };
+      }
+    }
+    if (peer.dialUrl && revocation && state.revocations[peerId] === revocation) startRevocationLoop(peerId);
+    return { removed: true, notified: false };
   }
 
   // ---- Handshake + dialing -------------------------------------------------
@@ -1167,6 +1209,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   // ---- Incoming HTTP / WebSocket over a link -------------------------------
 
   function onIncomingHttp(link: Link, incoming: IncomingHttpRequest): void {
+    if (linksByPeer.get(link.peerId) !== link) {
+      incoming.respondJson(403, { error: "link no longer trusted" });
+      return;
+    }
     const identity = resolveLinkPeer(link, incoming);
     if (!identity.ok) {
       incoming.respondJson(400, { error: identity.error });
@@ -1249,6 +1295,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function onIncomingWs(link: Link, req: IncomingWsRequest): void {
     const pathname = req.path.split("?")[0] ?? req.path;
+    if (linksByPeer.get(link.peerId) !== link) {
+      req.reject(403, "link no longer trusted");
+      return;
+    }
     const identity = resolveLinkPeer(link, req);
     if (!identity.ok) {
       req.reject(400, identity.error);
@@ -2088,7 +2138,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         if (method !== "DELETE") return Response.json({ error: "method not allowed" }, { status: 405 });
         if (id === state.self.id) return Response.json({ error: "cannot unpair self" }, { status: 400 });
         if (state.peers[id]) {
-          const result = removePeer(id, true);
+          const result = await removePeer(id, true);
           return Response.json({ ok: true, notified: result.notified });
         }
         if (relayedMachines().has(id)) {

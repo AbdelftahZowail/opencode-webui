@@ -161,6 +161,7 @@ Control messages:
 | `peers { list: [{ id, name, online }] }` | direct peers announced to a link |
 | `self { id, name, appVersion, platform, home }` | self metadata update |
 | `unpair` | tell the other side to forget this pair now |
+| `unpair.ack { id }` | confirmation that the peer forgot the pair (sent before it closes) |
 
 ## Trust model — paired means fully trusted
 
@@ -234,21 +235,27 @@ Other browser-facing routes (cookie auth):
 - `PATCH /api/webui/machines/self { name }` → `{ ok, self }`
 - `DELETE /api/webui/machines/<id>` → unpairs a direct peer
   (`{ ok: true, notified: boolean }`). `notified` says whether the other side
-  already knows. When online, the link is closed before the trust record is
-  removed after sending `unpair` (`notified: true`). When offline, the local
-  record is removed and a pending revocation is remembered (`notified:
-  false`): the dialing side keeps the old peer id, secret and dial URL until
-  it can authenticate to the other side again, deliver `unpair`, and get a
-  confirmation (`unpair.ack` or an `unpaired` answer) before wiping the
-  tombstone; the accepting side rejects its next connect as unpaired and
-  forgets it. Retries use a few quick jittered attempts then jittered
-  exponential backoff. Undelivered revocations expire after 90 days (with or
-  without a dial URL). While a revocation is pending, that peer's link is
-  refused. If the pair is recreated, every older link for that id is closed
-  first and the pending revocation is dropped; an `unpair` control is
-  accepted only from the current link with the current shared secret.
-  Relayed machines cannot be unpaired here (409) — unpair at the machine
-  they are directly paired with.
+  acknowledged the unpair. Local trust and access are cut at once (the peer
+  record and current-link entry are removed, new requests on that link get
+  403, and a revocation entry is kept immediately). When online, the server
+  sends `unpair` on that link and waits at most 3 s for `unpair.ack`; an ack
+  removes the revocation entry and returns `notified: true` (the receiving
+  side sends the ack before closing). Without an ack the entry stays,
+  `notified` is `false`, the link is closed, and the existing retry loop
+  delivers the revocation. When offline the local record is removed and the
+  pending revocation is kept (`notified: false`): the dialing side keeps the
+  old peer id, secret and dial URL until it can authenticate to the other
+  side again, deliver `unpair`, and get a confirmation (`unpair.ack` or an
+  `unpaired` answer) before wiping the tombstone; the accepting side rejects
+  its next connect as unpaired and forgets it. Retries use a few quick
+  jittered attempts then jittered exponential backoff. Undelivered
+  revocations expire after 90 days (with or without a dial URL). While a
+  revocation is pending, that peer's link is refused. If the pair is
+  recreated, every older link for that id is closed first and the pending
+  revocation is dropped; an `unpair` control is accepted only from the
+  current link with the current shared secret. Relayed machines cannot be
+  unpaired here (409) — unpair at the machine they are directly paired
+  with.
 - `ANY /api/webui/m/<machineId>/<path...>` forwards to that machine. The path
   after the id is the target's own absolute path (`/api/…`), with the query
   string preserved. The self id loops back locally. Streaming, SSE, HEAD,
