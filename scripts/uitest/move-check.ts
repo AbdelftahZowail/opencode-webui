@@ -201,7 +201,17 @@ class FakeMoveEngine {
   holdImport = false;
   importReached = false;
   releaseImport: (() => void) | null = null;
+  forkHold = false;
+  forkReached = false;
+  forkHook: ((id: string) => void | Promise<void>) | null = null;
+  private forkRelease: (() => void) | null = null;
   private idCounter = 0;
+
+  releaseHeldFork(): void {
+    const release = this.forkRelease;
+    this.forkRelease = null;
+    if (release) release();
+  }
 
   constructor(name: string) {
     this.name = name;
@@ -382,6 +392,18 @@ class FakeMoveEngine {
         arr.push(text);
         this.synthetics.set(id, arr);
         return Response.json({ data: msg });
+      }
+      if (sub === "fork" && method === "POST") {
+        await req.text().catch(() => undefined);
+        this.forkReached = true;
+        if (this.forkHold) {
+          this.forkHold = false;
+          await new Promise<void>((res) => {
+            this.forkRelease = res;
+          });
+        }
+        if (this.forkHook) await this.forkHook(id);
+        return Response.json({ error: "fork not available in fake" }, { status: 404 });
       }
       if (sub === "prompt" && method === "POST") {
         const s = this.sessions.get(id);
@@ -2785,6 +2807,115 @@ async function run(): Promise<void> {
           done?.step === "done" &&
           olderText === "edited on the destination (same id)",
         `ok=${first.ok} refused=${refused?.step}/${refused?.error ?? ""} retry=${done?.step}/${done?.error ?? ""} older=${older?.sessionID ?? "none"} text=${olderText ?? ""}`,
+      );
+    }
+  }
+
+  // ---- Scenario 6d (R16 B2): retry replacement races and the import gate ---
+  {
+    const promptBody = (text: string): RequestInit => ({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    const startRetry = async (sid: string, tag: string) => {
+      const dirA = join(A.home, "work", `retry-${tag}-a`);
+      const dirB = join(B.home, "work", `retry-${tag}-b`);
+      mkdirSync(dirA, { recursive: true });
+      mkdirSync(dirB, { recursive: true });
+      writeFileSync(join(dirA, "f.txt"), "retry source file\n");
+      engA.createSession(sid, dirA);
+      engB.createSession(sid, dirB);
+      engB.appendMessage(sid, { id: `msg_dest_added_${tag}`, time: { created: 5 }, type: "user", text: "added on dest" });
+      const r = await startMove(A.base, { sessionID: sid, to: idB, continue: false, by: "user" });
+      return { moveID: String(r.body.moveID ?? "") };
+    };
+    const hasOlderCopy = (sid: string): boolean =>
+      [...engB.sessions.values()].some((s) => String(s.info.title ?? "") === `session ${sid} (older copy from this machine)`);
+    // 6d-1: the destination copy starts running during the fork used for the older copy.
+    {
+      const sid = "ses_move_retry_race_active";
+      const { moveID } = await startRetry(sid, "active");
+      engB.forkHook = (id) => {
+        if (id === sid) engB.setActive(sid, true);
+      };
+      const done = await waitStep(A.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+      engB.forkHook = null;
+      const kept = engB.hasSession(sid) && engB.cloneMessages(sid).some((m) => m.id === "msg_dest_added_active");
+      engB.setActive(sid, false);
+      const afterPrompt = await jsonGet<{ data?: unknown }>(`${B.base}/api/session/${sid}/prompt`, promptBody("after race"));
+      check(
+        "Try again race: copy starts running during fork -> not deleted, move stops with clear sentence, gate released",
+        done?.step === "failed" &&
+          done.reason === "refused" &&
+          /started running while the move was importing/.test(done.error ?? "") &&
+          kept &&
+          !hasOlderCopy(sid) &&
+          afterPrompt.status === 200 &&
+          (engB.prompts.get(sid) ?? []).includes("after race"),
+        `step=${done?.step} reason=${done?.reason ?? ""} err=${done?.error ?? ""} kept=${kept} older=${hasOlderCopy(sid)} prompt=${afterPrompt.status}`,
+      );
+    }
+    // 6d-2: the destination copy receives a message during the fork.
+    {
+      const sid = "ses_move_retry_race_message";
+      const { moveID } = await startRetry(sid, "message");
+      engB.forkHook = (id) => {
+        if (id === sid) {
+          engB.appendMessage(sid, {
+            id: "msg_sent_during_retry",
+            time: { created: 6 },
+            type: "user",
+            text: "message sent while retry was copying",
+          });
+        }
+      };
+      const done = await waitStep(A.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+      engB.forkHook = null;
+      const keptMsgs = engB.cloneMessages(sid);
+      const kept = keptMsgs.some((m) => m.id === "msg_dest_added_message") && keptMsgs.some((m) => m.id === "msg_sent_during_retry");
+      check(
+        "Try again race: message arrives during fork -> not deleted, message kept, move stops with clear sentence",
+        done?.step === "failed" &&
+          done.reason === "refused" &&
+          /received a message or was changed while the move was importing/.test(done.error ?? "") &&
+          kept &&
+          !hasOlderCopy(sid),
+        `step=${done?.step} reason=${done?.reason ?? ""} err=${done?.error ?? ""} kept=${kept} older=${hasOlderCopy(sid)} msgs=${keptMsgs.map((m) => m.id).join(",")}`,
+      );
+    }
+    // 6d-3: while the import is replacing a chat, the destination proxy refuses
+    // prompts and changes for it; released after the move finishes.
+    {
+      const sid = "ses_move_retry_gate";
+      engB.forkHold = true;
+      engB.forkReached = false;
+      const { moveID } = await startRetry(sid, "gate");
+      const reached = await pollUntil(() => engB.forkReached, 20_000, 20);
+      const blockedPrompt = await jsonGet<{ error?: string; replacing?: boolean }>(`${B.base}/api/session/${sid}/prompt`, promptBody("blocked during replace"));
+      const blockedPatch = await jsonGet<{ error?: string; replacing?: boolean }>(`${B.base}/api/session/${sid}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title: "renamed during replace" }),
+      });
+      const engineSawBlocked = (engB.prompts.get(sid) ?? []).includes("blocked during replace");
+      const titleDuring = String(engB.sessions.get(sid)?.info.title ?? "");
+      engB.releaseHeldFork();
+      const done = await waitStep(A.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+      const promptAfter = await jsonGet<{ data?: unknown }>(`${B.base}/api/session/${sid}/prompt`, promptBody("allowed after replace"));
+      check(
+        "import gate: prompts and changes to the chat being replaced return 409 with a clear sentence and release after the move",
+        reached &&
+          blockedPrompt.status === 409 &&
+          blockedPatch.status === 409 &&
+          /being replaced by a move from/.test(blockedPrompt.body.error ?? "") &&
+          /being replaced by a move from/.test(blockedPatch.body.error ?? "") &&
+          !engineSawBlocked &&
+          !titleDuring.includes("renamed during replace") &&
+          done?.step === "done" &&
+          promptAfter.status === 200 &&
+          (engB.prompts.get(sid) ?? []).includes("allowed after replace"),
+        `reached=${reached} prompt=${blockedPrompt.status}/${blockedPrompt.body.error ?? ""} patch=${blockedPatch.status} engineSaw=${engineSawBlocked} title=${titleDuring} done=${done?.step}/${done?.error ?? ""} after=${promptAfter.status}`,
       );
     }
   }

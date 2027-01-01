@@ -1634,6 +1634,18 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return init;
   }
 
+  // Destination chats a running import may replace: prompts and changes to
+  // them are refused until the import leaves, and after any restart (memory only).
+  const importGates = new Map<string, { moveID: string; fromName: string }>();
+
+  function releaseImportGates(moveID: string, ids?: string[]): void {
+    if (ids) {
+      for (const id of ids) if (importGates.get(id)?.moveID === moveID) importGates.delete(id);
+      return;
+    }
+    for (const [id, gate] of importGates) if (gate.moveID === moveID) importGates.delete(id);
+  }
+
   /**
    * A chat that is running here is never replaced. Any other copy is kept or
    * replaced at import time, so a same id never ends a move.
@@ -5012,6 +5024,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (!j) continue;
       if (activeMoves.has(moveID)) continue;
       if (!incomingOwnerProvablyDead(moveID, incoming)) continue;
+      releaseImportGates(moveID);
       let changed = false;
       // Remove exactly the temp paths this move recorded before making them.
       if (Array.isArray(j.tempFiles) && j.tempFiles.length > 0) {
@@ -6559,6 +6572,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       return Response.json({ error: "session export does not match the move" }, { status: 400 });
     }
 
+    const runImport = async (): Promise<Response> => {
     // Existence/replacement rule for every exported session, before deleting anything.
     const existing: Array<{
       id: string;
@@ -6749,6 +6763,67 @@ export function createMoves(deps: MoveDeps): MovesManager {
       saveMoves();
     }
 
+    // Directly before deleting anything, check again: each copy must not be
+    // running and must still be exactly what was backed up. Otherwise delete
+    // nothing, undo any older copies just created, and stop with a clear message.
+    const abortBeforeDelete = async (why: string): Promise<Response> => {
+      for (const id of [...(incoming.journal.imported?.olderCopyIds ?? [])].reverse()) {
+        await deleteSessionBestEffort(id);
+      }
+      incoming.journal.imported = undefined;
+      incoming.olderCopies = undefined;
+      saveMoves();
+      return Response.json({ error: why }, { status: 409 });
+    };
+    if (existing.length > 0) {
+      for (const ex of existing) {
+        if (await isSessionActive(ex.id)) {
+          return await abortBeforeDelete(
+            `the copy of this chat on the destination (${ex.id}) started running while the move was importing it; nothing was deleted and the move stopped. Try again when it is idle.`,
+          );
+        }
+        if (!ex.backupMessagesPath) {
+          return await abortBeforeDelete(
+            `the copy of this chat on the destination (${ex.id}) has no backup to compare with; nothing was deleted and the move stopped.`,
+          );
+        }
+        let exp: Response;
+        try {
+          exp = await engineRequest(`/api/experimental/session/${encodeURIComponent(ex.id)}/export`);
+        } catch (err) {
+          return await abortBeforeDelete(
+            `the copy of this chat on the destination (${ex.id}) could not be checked before replacing it (${err instanceof Error ? err.message : String(err)}); nothing was deleted and the move stopped.`,
+          );
+        }
+        if (!exp.ok) {
+          const text = await exp.text().catch(() => "");
+          return await abortBeforeDelete(
+            exp.status === 404
+              ? `the copy of this chat on the destination (${ex.id}) disappeared while the move was importing it; nothing was deleted and the move stopped. Try again.`
+              : `the copy of this chat on the destination (${ex.id}) could not be checked before replacing it (${text.slice(0, 120) || `HTTP ${exp.status}`}); nothing was deleted and the move stopped.`,
+          );
+        }
+        const safeId = ex.id.replace(/[^A-Za-z0-9_-]/g, "_");
+        const checkPath = join(stageDir, `recheck-${safeId}.messages.json`);
+        let same = false;
+        let liveTitle = "";
+        try {
+          const split = await splitSessionExportResponse(exp, checkPath);
+          liveTitle = typeof split.info.title === "string" ? split.info.title : "";
+          same = canonicalJson(JSON.parse(readFileSync(checkPath, "utf8"))) === canonicalJson(JSON.parse(readFileSync(ex.backupMessagesPath, "utf8")));
+        } catch {
+          same = false;
+        } finally {
+          try { rmSync(checkPath, { force: true }); } catch { /* best effort */ }
+        }
+        if (!same || (ex.title && liveTitle && liveTitle !== ex.title)) {
+          return await abortBeforeDelete(
+            `the copy of this chat on the destination (${ex.id}) received a message or was changed while the move was importing it; nothing was deleted, the changed copy was kept, and the move stopped. Try again.`,
+          );
+        }
+      }
+    }
+
     try {
       for (const ex of [...existing].reverse()) {
         const res = await engineRequest(`/api/session/${encodeURIComponent(ex.id)}`, { method: "DELETE" });
@@ -6784,6 +6859,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     if (rec) updateMove(rec, { step: "session", progress: 70, phase: "session imported" });
     return Response.json({ ok: true });
+    };
+    const gateIds = sessions.map((s) => String(s.info.id));
+    for (const id of gateIds) importGates.set(id, { moveID, fromName: incoming.fromName });
+    try {
+      return await runImport();
+    } finally {
+      releaseImportGates(moveID, gateIds);
+    }
   }
 
   async function handleDestMark(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
@@ -6882,6 +6965,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
   async function handleDestFinish(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
     const body = preBody ?? (await readJsonBody(req));
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
+    releaseImportGates(moveID);
     const incoming = incomingMap[moveID];
     const rec = findMoveRecord(moveID);
     if (incoming) {
@@ -7153,6 +7237,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     }
     const moveID = incoming.moveID;
+    releaseImportGates(moveID);
     const impBefore = incoming.journal.imported;
     // Session rollback first (so restored backups don't get removed with files).
     const rb = await rollbackImported(incoming).catch((err) => (err instanceof Error ? err.message : String(err)));
@@ -7487,9 +7572,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
       } catch {
         sid = rawId;
       }
+      const tail = sessionRoute[4] ?? "";
+      const replacing = importGates.get(sid);
+      if (replacing) {
+        const readLike =
+          (kind === "session" && method === "POST" && tail === "/view") ||
+          (kind === "experimental/session" && method === "POST" && tail === "/wait");
+        if (!readLike) {
+          return Response.json(
+            {
+              error: `this chat is being replaced by a move from ${replacing.fromName}; changes are refused until the move finishes — try again in a moment`,
+              replacing: true,
+            },
+            { status: 409 },
+          );
+        }
+      }
       const mark = marksFile.marks[sid];
       if (mark?.movedTo) {
-        const tail = sessionRoute[4] ?? "";
         const allowed =
           (kind === "session" && method === "DELETE" && tail === "") ||
           (kind === "session" && method === "POST" && tail === "/view") ||
