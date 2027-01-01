@@ -2,8 +2,9 @@ import { useEffect, useState } from "react";
 import { Switch } from "../ui/switch";
 import { SectionHeader } from "./shared";
 import { getPrefs, setPref, subscribePrefs } from "../../prefs";
-import { useSharedItem } from "../../lib/sharedSettings";
+import { parseEngineItemId, useSharedItem, useSharedSettings } from "../../lib/sharedSettings";
 import { SharedItemControls } from "./SharedSettingsSection";
+import { EngineItemLine } from "./SharedEngineItems";
 
 /**
  * Settings › Security — how agent permission requests are shown (parity R12).
@@ -32,6 +33,11 @@ export function PermissionSection() {
     [],
   );
   const autoAcceptShared = autoAcceptItem?.localOnly === false;
+  const snap = useSharedSettings();
+  const enginePermIds = Object.keys(snap.engine?.entries ?? {}).filter((id) => {
+    const k = parseEngineItemId(id)?.kind;
+    return k === "permission" || k === "agent-permission";
+  }).sort();
 
   return (
     <div data-oc-permission-settings className="space-y-4">
@@ -50,6 +56,13 @@ export function PermissionSection() {
           onCheckedChange={(checked) => setPref("permissionFullscreen", checked)}
         />
       </div>
+      {enginePermIds.length > 0 && (
+        <div data-oc-engine-permissions className="space-y-1 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-2">
+          <div className="text-[12px] font-medium text-[var(--text-strong)]">OpenCode permission rules</div>
+          <p className="text-[10px] text-[var(--text-weaker)]">Offered only — nothing is written on this machine until you click Add here.</p>
+          {enginePermIds.map((id) => <EngineItemLine key={id} itemId={id} />)}
+        </div>
+      )}
       {autoAccept && (
         <div
           data-oc-auto-accept-on

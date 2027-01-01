@@ -20,9 +20,14 @@ import { subscribeEvents } from "./eventBus";
 import {
   SHARED_ITEM_V,
   defaultLocalOnlyForItem,
+  engineItemSummary,
   isNeverHereMarker,
   parseExtFileItemId,
+  parseEngineItemId,
   validateSharedItemValue,
+  type EngineItemStatus,
+  type EngineItemValue,
+  type EngineSettingsStatus,
   type SharedFileItemStatus,
   type SharedFilesStatus,
 } from "../../server/sharedSettings/contract";
@@ -94,6 +99,7 @@ export interface SharedSettingsSnapshot {
   compat: Record<string, SharedApplyStatus>;
   notice?: string | null;
   files?: SharedFilesStatus;
+  engine?: EngineSettingsStatus;
 }
 
 export interface SharedStoreAdapter {
@@ -110,18 +116,30 @@ export interface SharedStoreAdapter {
 // ---- shared item contract (same module the proxy imports) -----------------
 
 export {
+  engineItemId,
   extEnabledItemId,
   extFileItemId,
   extSharedItemId,
+  isEngineItemId,
   isNeverHereMarker,
   isSharedItemId,
   looksSecretOrPathKey,
+  parseEngineItemId,
   parseExtEnabledItemId,
   parseExtFileItemId,
   parseExtItemId as parseExtSharedItemId,
   registerSharedExtensionSchema,
   validateSharedItemValue,
 } from "../../server/sharedSettings/contract";
+export type { EngineItemStatus, EngineItemValue, EngineSettingsStatus };
+
+function engineItemLabel(p: { kind: string; name?: string }): string {
+  if (p.kind === "model") return "Model";
+  if (p.kind === "small_model") return "Small model";
+  if (p.kind === "permission") return "Permission rules";
+  if (p.kind === "agent-permission") return `Permissions of agent ${p.name ?? ""}`.trim();
+  return `${p.kind === "mcp" ? "MCP server" : p.kind === "plugin" ? "Plugin" : "Agent"} ${p.name ?? ""}`;
+}
 
 export function sharedItemStartsLocalOnly(id: string): boolean {
   return defaultLocalOnlyForItem(id);
@@ -135,6 +153,11 @@ function formatFileBytes(bytes: number): string {
 
 export function formatSharedValue(id: string, value: unknown, deleted = false): string {
   if (deleted || value === undefined) return "Not set";
+  const engine = parseEngineItemId(id);
+  if (engine && value && typeof value === "object" && !Array.isArray(value)) {
+    const v = value as EngineItemValue;
+    return `${engineItemLabel(engine)}: ${engineItemSummary(engine.kind, v.config)}`;
+  }
   const file = parseExtFileItemId(id);
   if (file && value && typeof value === "object" && !Array.isArray(value)) {
     const v = value as Record<string, unknown>;
@@ -263,6 +286,14 @@ export function useSharedFileStatus(id: string): SharedFileItemStatus | undefine
     () => snapshot.files?.entries[id],
     () => snapshot.files?.entries[id],
   );
+}
+
+export function useSharedEngine(): EngineSettingsStatus | undefined {
+  return useSyncExternalStore(subscribeSharedSettings, () => snapshot.engine, () => snapshot.engine);
+}
+export function useSharedEngineStatus(id: string): EngineItemStatus | undefined {
+  const get = () => snapshot.engine?.entries[id];
+  return useSyncExternalStore(subscribeSharedSettings, get, get);
 }
 
 export function hasPairedSharedPeer(snap: SharedSettingsSnapshot = snapshot): boolean {
@@ -552,12 +583,45 @@ function normalizeFilesStatus(raw: unknown): SharedFilesStatus | undefined {
   };
 }
 
+function normalizeEngineStatus(raw: unknown): EngineSettingsStatus | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const entries: Record<string, EngineItemStatus> = {};
+  if (r.entries && typeof r.entries === "object" && !Array.isArray(r.entries)) {
+    for (const [id, e] of Object.entries(r.entries as Record<string, unknown>)) {
+      if (!e || typeof e !== "object" || Array.isArray(e) || typeof (e as EngineItemStatus).kind !== "string") continue;
+      const x = e as EngineItemStatus & { localReasons?: unknown };
+      entries[id] = {
+        ...x, id, kind: x.kind, name: typeof x.name === "string" ? x.name : null,
+        offered: x.offered === true, localOnly: x.localOnly === true, kept: x.kept === true,
+        fromName: typeof x.fromName === "string" ? x.fromName : null,
+        summary: typeof x.summary === "string" ? x.summary : "",
+        differs: x.differs === true, offerPending: x.offerPending === true,
+        ...(x.replacesLocal === true ? { replacesLocal: true } : {}),
+        ...(typeof x.replacesNote === "string" ? { replacesNote: x.replacesNote } : {}),
+        ...(x.cannotAdd === true ? { cannotAdd: true } : {}),
+        ...(typeof x.notAvailableModel === "string" ? { notAvailableModel: x.notAvailableModel } : {}),
+        restartNeeded: x.restartNeeded === true,
+        localReasons: Array.isArray(x.localReasons) ? x.localReasons.filter((v): v is string => typeof v === "string") : [],
+        ...(typeof x.error === "string" ? { error: x.error } : {}),
+      };
+    }
+  }
+  return {
+    file: typeof r.file === "string" ? r.file : null,
+    ...(typeof r.error === "string" ? { error: r.error } : {}),
+    ...(typeof r.machineName === "string" ? { machineName: r.machineName } : {}),
+    entries,
+  };
+}
+
 function ingestSnapshot(raw: unknown): void {
   const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const items = normalizeItemMap(r.items);
   const compat = applyItemsToAdapters(items);
   const peers = normalizePeers(r.peers);
   const files = normalizeFilesStatus(r.files);
+  const engine = normalizeEngineStatus(r.engine);
   setSnapshot({
     started: true,
     loaded: true,
@@ -569,6 +633,7 @@ function ingestSnapshot(raw: unknown): void {
     compat,
     notice: typeof r.notice === "string" && r.notice.length > 0 ? r.notice : null,
     ...(files ? { files } : {}),
+    ...(engine ? { engine } : {}),
   });
 }
 
@@ -960,4 +1025,19 @@ export function applySharedFileItem(id: string): Promise<boolean> {
       setError(errorText(err));
       return false;
     });
+}
+
+// ---- shared OpenCode engine items (step 4) --------------------------------
+
+export function scanSharedEngine(): Promise<EngineSettingsStatus | null> {
+  if (!started) return Promise.resolve(null);
+  return request<{ ok: boolean; engine?: unknown }>("/api/webui/shared-settings/engine/scan", jsonInit("POST"))
+    .then(async (res) => { await refreshSharedSettings(); return normalizeEngineStatus(res.engine) ?? snapshot.engine ?? null; })
+    .catch((err) => { setError(errorText(err)); return null; });
+}
+export function applySharedEngineItem(id: string): Promise<{ ok: boolean; error?: string }> {
+  if (!started) return Promise.resolve({ ok: false, error: "not started" });
+  return request<{ ok: boolean; error?: string }>("/api/webui/shared-settings/engine/apply", jsonInit("POST", { id }))
+    .then(async (res) => { await refreshSharedSettings(); return res; })
+    .catch((err) => { setError(errorText(err)); return { ok: false, error: errorText(err) }; });
 }

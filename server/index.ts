@@ -2037,6 +2037,32 @@ machines = createMachines({
   onPeerClose: (peerId) => sharedSettings?.onPeerClose(peerId),
   onPeerRemoved: (peerId) => sharedSettings?.onPeerRemoved(peerId),
 });
+const opencodeConfigDir = process.env.WEBUI_OPENCODE_CONFIG_DIR ||
+  (SANDBOX() ? join(stateBaseDir(), "opencode-webui", "sandbox-config") : join(xdgConfigHome(), "opencode"));
+let engineModelsCache: { at: number; keys: Set<string> } | null = null;
+async function engineModelAvailable(ref: { providerID: string; modelID: string }): Promise<boolean | "unknown"> {
+  if (!engineModelsCache || Date.now() - engineModelsCache.at > 30_000) {
+    try {
+      const ep = await serviceEndpoint();
+      const res = await fetch(`${ep.url}/api/model`, { headers: Service.headers(ep) });
+      if (!res.ok) return "unknown";
+      const json = (await res.json()) as { data?: unknown };
+      if (!json || typeof json !== "object" || !Array.isArray(json.data)) return "unknown";
+      const keys = new Set<string>();
+      let validCount = 0;
+      for (const raw of json.data) {
+        const m = raw && typeof raw === "object" ? raw as { providerID?: unknown; modelID?: unknown } : null;
+        if (m && typeof m.providerID === "string" && typeof m.modelID === "string") {
+          keys.add(`${m.providerID}/${m.modelID}`);
+          validCount++;
+        }
+      }
+      if (json.data.length > 0 && validCount === 0) return "unknown";
+      engineModelsCache = { at: Date.now(), keys };
+    } catch { return "unknown"; }
+  }
+  return engineModelsCache.keys.has(`${ref.providerID}/${ref.modelID}`);
+}
 sharedSettings = createSharedSettings({
   stateFile: sharedSettingsPath(SANDBOX(), PROXY_PORT),
   selfId: () => machines!.getSelfIdentity().id,
@@ -2045,19 +2071,19 @@ sharedSettings = createSharedSettings({
   getPeerLinkInfo: (peerId) => machines!.getPeerLinkInfo(peerId),
   peerRequest: (peerId, method, path, body) => machines!.peerRequest(peerId, method, path, body),
   emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
+  extensionManifests: () => discoverUserUIEntries(),
   fileConfig: {
-    configDir:
-      process.env.WEBUI_OPENCODE_CONFIG_DIR ||
-      (SANDBOX()
-        ? join(stateBaseDir(), "opencode-webui", "sandbox-config")
-        : join(xdgConfigHome(), "opencode")),
+    configDir: opencodeConfigDir,
     extensionDir: globalUserExtensionsDir(),
     applyExtensionEnabled: async (extId, enabled) => {
       const result = setExtensionDisabled(extId, !enabled);
       if (result.ok) await checkExtensionManifest(true);
     },
   },
-  extensionManifests: () => discoverUserUIEntries(),
+  engineConfig: {
+    configDir: opencodeConfigDir,
+    isModelAvailable: engineModelAvailable,
+  },
 });
 readState = createReadState({ stateFile: readStatePath(SANDBOX(), PROXY_PORT) });
 sessionFlags = createSessionFlags({ stateFile: sessionFlagsPath(SANDBOX(), PROXY_PORT) });

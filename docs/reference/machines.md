@@ -1025,6 +1025,90 @@ as files.
   folder can be present while paused on one machine; the extension manifest
   hash ignores `disabled`.
 
+### Shared OpenCode engine settings (step 4)
+
+One item per engine setting in the same store: `engine.model`,
+`engine.small_model`, `engine.agent.<name>`, `engine.mcp.<name>`,
+`engine.plugin.<npm package>` (scoped package names percent-encoded with `:`,
+e.g. `@scope/pkg` → `:40scope:2Fpkg`), plus permission items
+`engine.permission` and `engine.agent-permission.<name>` (so agent names with
+`.` stay unambiguous). `instructions` is never shared. Discovery reads both the live 2.7 schema names and legacy aliases
+still in user files, writing only valid 2.7 forms: `agents.title.model` wins
+over `small_model`, `plugins` and `plugin` are merged but never copied into
+each other, and permissions are written as arrays of
+`{action, resource, effect}`. Model ids are values, not keys. Settings › Shell
+and Settings › Machines show each item in two groups.
+
+- **Clean automatic group**: only a default model and a small model
+  (`agents.title.model`) apply without a click. Everything else — remote MCP
+  servers, agents, npm plugins, and permission rules — is **Offered** and is
+  never written on another machine without a local click ("Add here"). An
+  offered MCP names its host (decoded and raw punycode, non-443 port shown).
+  The click is remembered by content hash in local engine meta, so changed
+  offered content asks again; the meta never enters the shared store.
+  First-pairing `theirs`/`newest` and wire `origin` decide nothing for offered
+  items, and built-in agent names are never applied.
+- **Same-name entries are never merged**: adding an MCP server leaves any
+  existing direct or `mcp.servers` entry of that name untouched — equal means
+  already here, different is "You already have a server called X here" — and
+  writes one complete new entry. Agents and npm plugins with the same name are
+  replaced only when the local one has no unknown/extra fields; the offered
+  row says "replaces yours" and replaces only known fields, otherwise it is
+  not addable. Agent permissions may be added/replaced alongside known agent
+  fields without dropping the local permissions.
+- **Address and text checks (no DNS)**: MCP addresses must be public `https`
+  with no userinfo/query/fragment, no trailing dot, no localhost/local/
+  internal/home.arpa or wildcard-DNS names (`nip.io`, `sslip.io`, …), and only
+  global IP literals (non-global IPv4/IPv6, mapped IPv4, unspecified and
+  multicast forms are refused). Model strings reject whitespace/control
+  characters. Agent descriptions/prompts with embedded home paths or
+  secret-like patterns are kept locally with the reason shown on the source
+  machine.
+- **Never shared at all**: local MCP commands, instructions, headers,
+  environment, private/local addresses, local paths (`{file:...}`, `~`,
+  `file://`, percent-encoded paths, path plugin packages), and secrets are not
+  shared — not even their names or ids; they appear only as local "kept"
+  reasons from local meta. The secret check runs only on secret-capable fields.
+  The receiver rechecks every incoming item with the same strict allow-list per
+  kind; an unknown field is not applied and shows "not supported", embedded
+  agent permissions/tools are split into their own offered item, and local MCP
+  or path plugins are refused. An item whose target file uses an old form is
+  reported as "This machine uses the old form of <x>; not changed".
+- **User-level file only**: `<configDir>/opencode.jsonc` when present, else
+  `opencode.json`, never a project file. Patching uses `jsonc-parser`
+  (`modify` + `applyEdits`) and then reparses to verify only the intended value
+  changed; otherwise nothing is written and an error is shown. Duplicate keys
+  are left untouched and shown; CRLF, BOM, comments and unrelated existing
+  lines are kept. An unreadable/invalid file is left untouched and reports
+  doing nothing; when both `opencode.jsonc` and `opencode.json` exist it
+  refuses and says `opencode.jsonc` counts here. New plugins append at the end
+  of a non-empty `plugins` array. Applied items write only their own value:
+  adjacent backup (`opencode.jsonc.bak.shared-<time>`, last 5) + temp + rename
+  to the real target (a symlinked config keeps its link), preserving the
+  existing file mode, with mtime and content compared directly before rename. The write goes through the same
+  config-write guard as file items, so compare mode holds. Unpaired encrypted
+  machines do no timer, stat, read, scan, or write. An absent value never
+  deduces a deletion or tombstone, writing happens only when the parsed value
+  really changes, and no engine restart is ever issued.
+- **Unavailable model**: before writing a model/small-model/agent model, the
+  target asks its engine's `/api/model` catalog; an unavailable model keeps
+  the shared value in the store marked "not available here" and leaves the
+  target's engine setting unchanged.
+
+Anchors: `data-oc-shared-engine`, `data-oc-shared-engine-offered`,
+`data-oc-shared-engine-list`, `data-oc-shared-engine-file`,
+`data-oc-shared-engine-file-error`, `data-oc-shared-engine-scan`,
+`data-oc-shared-engine-line`, `data-oc-shared-engine-state`,
+`data-oc-shared-engine-offer-from`, `data-oc-shared-engine-value`,
+`data-oc-shared-engine-summary`, `data-oc-shared-engine-kept`,
+`data-oc-shared-engine-localonly`, `data-oc-shared-engine-origin`,
+`data-oc-shared-engine-differs`, `data-oc-shared-engine-diff`,
+`data-oc-shared-engine-replaces`,
+`data-oc-shared-engine-unavailable`, `data-oc-shared-engine-reasons`,
+`data-oc-shared-engine-restart`, `data-oc-shared-engine-error`,
+`data-oc-shared-engine-takeover`, `data-oc-shared-engine-toggle`,
+`data-oc-engine-permissions`.
+
 UI: Settings › Machines holds the shared-settings table (all known items,
 including unknown local items with Remove), peer status/review, backups and
 the notice. Inline row controls (Only this machine, peer diffs, "Use
