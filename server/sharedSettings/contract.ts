@@ -129,6 +129,28 @@ export function parseExtEnabledItemId(id: string): { extId: string } | null {
   return m ? { extId: m[1]! } : null;
 }
 
+/** A declared extension KV entry shared as an opaque server-held secret. */
+const EXT_KV_ITEM_RE = /^extkv\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_.-]+)$/;
+
+export interface ExtKvItemParts {
+  extId: string;
+  key: string;
+}
+
+export function extKvItemId(extId: string, key: string): string {
+  return `extkv.${extId}.${key}`;
+}
+
+export function parseExtKvItemId(id: string): ExtKvItemParts | null {
+  const m = EXT_KV_ITEM_RE.exec(id);
+  return m ? { extId: m[1]!, key: m[2]! } : null;
+}
+
+/** Opaque items hold a secret only the proxies may see (never the browser). */
+export function isOpaqueSharedItem(id: string): boolean {
+  return parseExtKvItemId(id) !== null;
+}
+
 
 export type EngineItemKind = "model" | "small_model" | "permission" | "agent" | "agent-permission" | "mcp" | "plugin";
 export interface EngineItemParts { kind: EngineItemKind; name?: string }
@@ -594,6 +616,7 @@ export function isSharedItemId(id: string): boolean {
   if (!isSharedIdShape(id)) return false;
   if (FIXED_IDS.has(id)) return true;
   if (FILE_ITEM_RE.test(id) || EXT_ENABLED_RE.test(id) || parseEngineItemId(id) !== null) return true;
+  if (parseExtKvItemId(id) !== null) return true;
   const ext = parseExtItemId(id);
   if (ext) return isSharedExtensionItemKnown(ext.extId, ext.key);
   return parsedPrefixType(id) !== null;
@@ -695,6 +718,7 @@ export function looksSecretOrPathKey(key: string): boolean {
  * never shown readable in compare/review lists, history, notices or events.
  */
 export function isSecretSharedItem(id: string): boolean {
+  if (isOpaqueSharedItem(id)) return true;
   const ext = parseExtItemId(id);
   if (!ext) return false;
   if (looksSecretKey(ext.key)) return true;
@@ -752,6 +776,7 @@ export function validateSharedItemValue(id: string, value: unknown): boolean {
   if (id === "sidebar.layout") return value === "sessions" || value === "workspaces";
   if (id === "sidebar.autoSettleDays") return value === null || value === 7 || value === 14 || value === 30;
   if (parseExtItemId(id)) return isScalarValue(value);
+  if (parseExtKvItemId(id)) return isJsonValue(value);
   const extFile = parseExtFileItemId(id);
   if (extFile) return validateFileItemValue(extFile.kind, extFile.name, value);
   if (parseExtEnabledItemId(id)) return typeof value === "boolean";
@@ -784,7 +809,9 @@ export function defaultLocalOnlyForItem(
   if (hasLocalOnlyHint(id, hints)) return true;
   // Path/address/command names always stay local; secret settings (manifest
   // `secret: true` or secret-looking name) start shared. A name that is both
-  // stays local. pref.autoAcceptPermissions starts shared too.
+  // stays local. pref.autoAcceptPermissions starts shared too. Opaque
+  // extension KV entries are explicitly declared as shared.
+  if (isOpaqueSharedItem(id)) return false;
   const ext = parseExtItemId(id);
   if (ext) return looksLocalKey(ext.key);
   const registered = parsedPrefixType(id);

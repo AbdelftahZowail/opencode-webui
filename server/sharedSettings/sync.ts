@@ -24,9 +24,12 @@ import {
   MAX_SHARED_ITEM_BYTES,
   defaultLocalOnlyForItem,
   extEnabledItemId,
+  extKvItemId,
   isJsonValue,
+  isOpaqueSharedItem,
   isSharedIdShape,
   isSharedItemId,
+  parseExtKvItemId,
   setSharedExtensionSchemas,
   validateSharedItemValue,
   valueBytes,
@@ -65,6 +68,13 @@ export interface SharedDirectPeer {
   encrypted: boolean;
 }
 
+export interface SharedExtKvStore {
+  declarations: () => Array<{ extId: string; keys: string[] }>;
+  get: (extId: string, key: string) => unknown;
+  set: (extId: string, key: string, value: unknown) => void | Promise<void>;
+  del: (extId: string, key: string) => void | Promise<void>;
+}
+
 export interface SharedSettingsDeps {
   stateFile: string;
   selfId: () => string;
@@ -81,6 +91,8 @@ export interface SharedSettingsDeps {
   fileConfig?: FileItemsConfig;
   /** When present, OpenCode config items (step 4) are scanned and patched. */
   engineConfig?: EngineSettingsConfig;
+  /** When present, declared extension KV entries sync as opaque shares. */
+  extKv?: SharedExtKvStore;
   /** Optional feature gate for incoming peer items (e.g. accounts need consent). */
   peerItemAllowed?: (peerId: string, itemId: string) => boolean;
 }
@@ -116,6 +128,9 @@ export interface SharedSettingsManager {
   deleteItem: (id: string, opts?: { localOnly?: boolean }) => SharedItem;
   setLocalOnly: (id: string, localOnly: boolean) => SharedItem;
   restoreBackup: (id: string, backupIndex: number) => SharedItem;
+  useKnownValue: (id: string, peerId: string) => SharedItem;
+  syncExtKvDeclaration: (extId: string) => void;
+  recordExtKvChange: (extId: string, key: string) => void;
   getPeer: (peerId: string) => SharedPeerViewState | undefined;
   getLocal: <T = unknown>(key: string) => T | undefined;
   setLocal: (key: string, value: unknown) => void;
@@ -230,6 +245,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   function emitChanged(keys: string[], peerId?: string, review?: boolean): void {
     if (keys.length > 0 && fileItems) fileItems.onItemsChanged(keys, peerId);
     if (keys.length > 0 && engineItems) engineItems.onItemsChanged(keys, peerId);
+    if (keys.length > 0) applyExtKvItems(keys);
     const data: Record<string, unknown> = { keys };
     if (peerId) data.peerId = peerId;
     if (review !== undefined) data.review = review;
@@ -275,16 +291,51 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     return changed;
   }
 
-  function itemView(item: SharedItem, pendingFrom?: string): Record<string, unknown> {
+  function sameStored(
+    a: { deleted: boolean; value?: unknown } | undefined,
+    b: { deleted: boolean; value?: unknown } | undefined,
+  ): boolean {
+    return !!a && !!b && !a.deleted && !b.deleted && deepEqual(a.value, b.value);
+  }
+
+  function opaqueWireItem(wire: SharedWireItem, local: SharedItem | undefined): Record<string, unknown> {
     const out: Record<string, unknown> = {
-      value: item.deleted ? undefined : item.value,
+      id: wire.id,
+      v: wire.v,
+      rev: { ...wire.rev },
+      origin: wire.origin,
+      updatedAt: wire.updatedAt,
+      deleted: wire.deleted,
+      opaque: true,
+      valueSet: !wire.deleted,
+      valueSame: sameStored(wire, local),
+    };
+    return out;
+  }
+
+  function browserPendingReview(pr: SharedPeerRecord["pendingReview"]): SharedPeerRecord["pendingReview"] {
+    if (!pr) return undefined;
+    return {
+      items: pr.items.map((wire) =>
+        isOpaqueSharedItem(wire.id)
+          ? (opaqueWireItem(wire, hasOwn(state.items, wire.id) ? state.items[wire.id] : undefined) as unknown as SharedWireItem)
+          : wire,
+      ),
+      receivedAt: pr.receivedAt,
+    };
+  }
+
+  function itemView(item: SharedItem, id?: string, pendingFrom?: string): Record<string, unknown> {
+    const opaque = !!id && isOpaqueSharedItem(id);
+    const out: Record<string, unknown> = {
+      ...(opaque ? {} : { value: item.deleted ? undefined : item.value }),
       deleted: item.deleted,
       rev: { ...item.rev },
       origin: item.origin,
       updatedAt: item.updatedAt,
       localOnly: item.localOnly,
       backups: item.backups.map((b) => ({
-        ...(b.deleted ? {} : { value: b.value }),
+        ...(opaque ? { opaque: true, valueSet: !b.deleted, valueSame: sameStored(b, item) } : b.deleted ? {} : { value: b.value }),
         deleted: b.deleted,
         origin: b.origin,
         rev: { ...b.rev },
@@ -294,7 +345,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
         Object.entries(item.known).map(([id, k]) => [
           id,
           {
-            ...(k.deleted ? {} : { value: k.value }),
+            ...(opaque ? { opaque: true, valueSet: !k.deleted, valueSame: sameStored(k, item) } : k.deleted ? {} : { value: k.value }),
             deleted: k.deleted,
             rev: { ...k.rev },
             updatedAt: k.updatedAt,
@@ -303,6 +354,10 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       ),
       v: item.v,
     };
+    if (opaque) {
+      out.opaque = true;
+      out.valueSet = !item.deleted;
+    }
     if (pendingFrom) out.pendingFrom = pendingFrom;
     return out;
   }
@@ -317,7 +372,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     }
     const out: Record<string, Record<string, unknown>> = {};
     for (const [id, item] of Object.entries(state.items)) {
-      out[id] = itemView(item, pendingByItem.get(id));
+      out[id] = itemView(item, id, pendingByItem.get(id));
     }
     return out;
   }
@@ -362,7 +417,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
         status: peerStatus(info, rec),
         lastSyncAt: rec?.lastSyncAt ?? null,
       };
-      if (rec?.pendingReview && !rec.reviewed) out.pendingReview = rec.pendingReview;
+      if (rec?.pendingReview && !rec.reviewed) out.pendingReview = browserPendingReview(rec.pendingReview);
       return out;
     });
     return {
@@ -674,6 +729,19 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       if (result.shared.length > 0) schedulePush(result.shared);
     }
     return { errors };
+  }
+
+  function useKnownValue(id: string, peerId: string): SharedItem {
+    if (!isSharedItemId(id)) throw new SharedItemValidationError("unknown shared setting id", 400);
+    const existing = hasOwn(state.items, id) ? state.items[id] : undefined;
+    if (!existing) throw new SharedItemValidationError("unknown shared setting item", 404);
+    const known = hasOwn(existing.known, peerId) ? existing.known[peerId] : undefined;
+    if (!known) throw new SharedItemValidationError("no known value from that machine", 404);
+    if (known.deleted) return deleteItem(id);
+    if (!Object.prototype.hasOwnProperty.call(known, "value") || known.value === undefined) {
+      throw new SharedItemValidationError("no value from that machine", 404);
+    }
+    return putItem(id, known.value);
   }
 
   function restoreBackup(id: string, backupIndex: number): SharedItem {
@@ -1427,7 +1495,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       reviewed: rec?.reviewed === true,
       peerReviewed: rec?.peerReviewed === true,
       status: peerStatus(direct, rec),
-      ...(rec?.pendingReview ? { pendingReview: structuredClone(rec.pendingReview) } : {}),
+      ...(rec?.pendingReview ? { pendingReview: browserPendingReview(rec.pendingReview) } : {}),
     };
   }
 
@@ -1496,6 +1564,113 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     });
   }
 
+  // ---- opaque extension KV shared entries -----------------------------------
+
+  function extKvValue(extId: string, key: string): unknown {
+    try {
+      return deps.extKv?.get(extId, key);
+    } catch {
+      return undefined;
+    }
+  }
+
+  function writeExtKv(extId: string, key: string, value: unknown, del: boolean): void {
+    if (!deps.extKv) return;
+    try {
+      const result = del ? deps.extKv.del(extId, key) : deps.extKv.set(extId, key, value);
+      if (result && typeof (result as Promise<void>).catch === "function") {
+        (result as Promise<void>).catch((err) => {
+          console.error("[webui] shared KV apply failed:", err instanceof Error ? err.message : err);
+        });
+      }
+    } catch (err) {
+      console.error("[webui] shared KV apply failed:", err instanceof Error ? err.message : err);
+    }
+  }
+
+  function applyExtKvItems(keys: string[]): void {
+    if (!deps.extKv) return;
+    for (const id of keys) {
+      const parsed = parseExtKvItemId(id);
+      if (!parsed) continue;
+      const item = hasOwn(state.items, id) ? state.items[id] : undefined;
+      if (!item) continue;
+      if (item.deleted) {
+        if (extKvValue(parsed.extId, parsed.key) !== undefined) writeExtKv(parsed.extId, parsed.key, undefined, true);
+        continue;
+      }
+      if (!deepEqual(extKvValue(parsed.extId, parsed.key), item.value)) {
+        writeExtKv(parsed.extId, parsed.key, item.value, false);
+      }
+    }
+  }
+
+  function syncExtKvDeclaration(extId: string): void {
+    if (!deps.extKv) return;
+    let keys: string[] = [];
+    try {
+      keys = deps.extKv.declarations().find((d) => d.extId === extId)?.keys ?? [];
+    } catch {
+      keys = [];
+    }
+    for (const key of keys) {
+      const id = extKvItemId(extId, key);
+      if (!isSharedItemId(id)) continue;
+      const existing = hasOwn(state.items, id) ? state.items[id] : undefined;
+      const value = extKvValue(extId, key);
+      if (!existing) {
+        if (value !== undefined && isJsonValue(value)) {
+          try {
+            putItem(id, value);
+          } catch {
+            /* ignore invalid stored extension values */
+          }
+        }
+        continue;
+      }
+      if (existing.deleted) {
+        if (value !== undefined) writeExtKv(extId, key, undefined, true);
+        continue;
+      }
+      if (!deepEqual(value, existing.value)) writeExtKv(extId, key, existing.value, false);
+    }
+  }
+
+  function recordExtKvChange(extId: string, key: string): void {
+    if (!deps.extKv) return;
+    const id = extKvItemId(extId, key);
+    if (!isSharedItemId(id)) return;
+    const value = extKvValue(extId, key);
+    const existing = hasOwn(state.items, id) ? state.items[id] : undefined;
+    if (value === undefined) {
+      if (existing && !existing.deleted) {
+        try {
+          deleteItem(id);
+        } catch {
+          /* ignore invalid state */
+        }
+      }
+      return;
+    }
+    if (!existing || existing.deleted || !deepEqual(existing.value, value)) {
+      try {
+        putItem(id, value);
+      } catch {
+        /* invalid stored extension value, keep local only */
+      }
+    }
+  }
+
+  if (deps.extKv) {
+    let declarations: Array<{ extId: string; keys: string[] }> = [];
+    try {
+      declarations = deps.extKv.declarations();
+    } catch {
+      declarations = [];
+    }
+    for (const decl of declarations) syncExtKvDeclaration(decl.extId);
+  }
+
   // ---- HTTP entrypoint ------------------------------------------------------
 
   const routes = createSharedSettingsRoutes({
@@ -1507,6 +1682,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     deleteItem,
     setLocalOnly,
     restoreBackup,
+    useKnownValue,
     itemView,
     handlePeerSync,
     handlePeerItems,
@@ -1544,6 +1720,9 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     deleteItem,
     setLocalOnly,
     restoreBackup,
+    useKnownValue,
+    syncExtKvDeclaration,
+    recordExtKvChange,
     getPeer,
     getLocal,
     setLocal,

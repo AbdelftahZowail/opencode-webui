@@ -22,6 +22,7 @@ import {
   defaultLocalOnlyForItem,
   engineItemSummary,
   isNeverHereMarker,
+  isOpaqueSharedItem,
   isSecretSharedItem,
   parseExtFileItemId,
   parseEngineItemId,
@@ -40,14 +41,20 @@ export interface SharedRev {
   by: string;
 }
 
-export interface SharedKnownView {
+export interface SharedValueFlags {
+  opaque?: boolean;
+  valueSet?: boolean;
+  valueSame?: boolean;
+}
+
+export interface SharedKnownView extends SharedValueFlags {
   value?: unknown;
   deleted: boolean;
   rev: SharedRev;
   updatedAt: number;
 }
 
-export interface SharedBackupView {
+export interface SharedBackupView extends SharedValueFlags {
   value?: unknown;
   deleted: boolean;
   origin: string;
@@ -55,7 +62,7 @@ export interface SharedBackupView {
   updatedAt: number;
 }
 
-export interface SharedItemView {
+export interface SharedItemView extends SharedValueFlags {
   value?: unknown;
   deleted: boolean;
   rev: SharedRev;
@@ -68,7 +75,7 @@ export interface SharedItemView {
   v?: number;
 }
 
-export interface SharedPendingReviewItem {
+export interface SharedPendingReviewItem extends SharedValueFlags {
   id: string;
   v: number;
   rev: SharedRev;
@@ -123,6 +130,7 @@ export {
   extSharedItemId,
   isEngineItemId,
   isNeverHereMarker,
+  isOpaqueSharedItem,
   isSecretSharedItem,
   isSharedItemId,
   looksLocalKey,
@@ -132,6 +140,7 @@ export {
   parseExtEnabledItemId,
   parseExtFileItemId,
   parseExtItemId as parseExtSharedItemId,
+  parseExtKvItemId,
   registerSharedExtensionSchema,
   validateSharedItemValue,
 } from "../../server/sharedSettings/contract";
@@ -165,9 +174,11 @@ function sameSharedValue(a: unknown, b: unknown): boolean {
 }
 
 /** Masked dots + same/different when compared with another value (secrets only). */
-function formatSecretValue(value: unknown, compare?: { value?: unknown; deleted?: boolean }): string {
+function formatSecretValue(value: unknown, compare?: { value?: unknown; deleted?: boolean; same?: boolean }): string {
   if (!compare) return "••••••";
-  const same = compare.deleted === false && sameSharedValue(value, compare.value);
+  const same = typeof compare.same === "boolean"
+    ? compare.same
+    : compare.deleted === false && sameSharedValue(value, compare.value);
   return `•••••• ${same ? "same" : "different"}`;
 }
 
@@ -175,8 +186,17 @@ export function formatSharedValue(
   id: string,
   value: unknown,
   deleted = false,
-  compare?: { value?: unknown; deleted?: boolean },
+  compare?: { value?: unknown; deleted?: boolean; same?: boolean },
+  flags?: SharedValueFlags,
 ): string {
+  if (isOpaqueSharedItem(id)) {
+    if (deleted || flags?.valueSet === false) return "Not set";
+    let same: boolean | undefined;
+    if (typeof compare?.same === "boolean") same = compare.same;
+    else if (compare?.deleted === true) same = false;
+    else if (typeof flags?.valueSame === "boolean") same = flags.valueSame;
+    return typeof same === "boolean" ? `•••••• ${same ? "same" : "different"}` : "••••••";
+  }
   if (deleted || value === undefined) return "Not set";
   if (isSecretSharedItem(id)) return formatSecretValue(value, compare);
   const engine = parseEngineItemId(id);
@@ -461,6 +481,11 @@ function normalizeItem(raw: unknown): SharedItemView | null {
             updatedAt: typeof br.updatedAt === "number" ? br.updatedAt : 0,
           };
           if (out.deleted === false && Object.prototype.hasOwnProperty.call(br, "value")) out.value = br.value;
+          if (br.opaque === true) {
+            out.opaque = true;
+            if (typeof br.valueSet === "boolean") out.valueSet = br.valueSet;
+            if (typeof br.valueSame === "boolean") out.valueSame = br.valueSame;
+          }
           return out;
         })
         .filter((b): b is SharedBackupView => b !== null)
@@ -480,6 +505,11 @@ function normalizeItem(raw: unknown): SharedItemView | null {
         updatedAt: typeof kr.updatedAt === "number" ? kr.updatedAt : 0,
       };
       if (!k.deleted && Object.prototype.hasOwnProperty.call(kr, "value")) k.value = kr.value;
+      if (kr.opaque === true) {
+        k.opaque = true;
+        if (typeof kr.valueSet === "boolean") k.valueSet = kr.valueSet;
+        if (typeof kr.valueSame === "boolean") k.valueSame = kr.valueSame;
+      }
       known[id] = k;
     }
   }
@@ -494,6 +524,11 @@ function normalizeItem(raw: unknown): SharedItemView | null {
     known,
   };
   if (!deleted && Object.prototype.hasOwnProperty.call(r, "value")) item.value = r.value;
+  if (r.opaque === true) {
+    item.opaque = true;
+    if (typeof r.valueSet === "boolean") item.valueSet = r.valueSet;
+    if (typeof r.valueSame === "boolean") item.valueSame = r.valueSame;
+  }
   if (typeof r.pendingFrom === "string") item.pendingFrom = r.pendingFrom;
   if (typeof r.v === "number") item.v = r.v;
   return item;
@@ -546,6 +581,11 @@ function normalizePeers(raw: unknown): SharedPeerView[] {
             deleted: wr.deleted === true,
           };
           if (!wire.deleted && Object.prototype.hasOwnProperty.call(wr, "value")) wire.value = wr.value;
+          if (wr.opaque === true) {
+            wire.opaque = true;
+            if (typeof wr.valueSet === "boolean") wire.valueSet = wr.valueSet;
+            if (typeof wr.valueSame === "boolean") wire.valueSame = wr.valueSame;
+          }
           items.push(wire);
         }
       }
@@ -851,6 +891,27 @@ export function deleteSharedItem(id: string): Promise<SharedItemView | null> {
     })
     .catch((err) => {
       if (prior) applyOptimisticItem(id, prior, false);
+      setError(errorText(err));
+      return null;
+    });
+}
+
+export function useSharedKnownValue(id: string, peerId: string): Promise<SharedItemView | null> {
+  if (!started) return Promise.resolve(null);
+  return request<{ ok: boolean; item?: SharedItemView }>(
+    `/api/webui/shared-settings/item/${encodeURIComponent(id)}/use-known`,
+    jsonInit("POST", { peerId }),
+  )
+    .then((res) => {
+      const item = normalizeItem(res?.item);
+      if (item) {
+        applyOptimisticItem(id, item);
+        return item;
+      }
+      void refreshSharedSettings();
+      return null;
+    })
+    .catch((err) => {
       setError(errorText(err));
       return null;
     });

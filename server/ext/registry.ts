@@ -34,7 +34,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { globalUserExtensionsDir, projectUserExtensionsDir, shippedExtensionsDir, warnOnce } from "../userExtensions";
 import { engine } from "./engine";
-import { kvFor } from "./kv";
+import { clearSharedKv, declareSharedKv, extKvFor, normalizeSharedKvKeys } from "./sharedKv";
 import type { ExtEngineEvent, ExtServerContext, ServerExtensionModule } from "./types";
 
 const POLL_MS = 2_000;
@@ -56,10 +56,15 @@ function shippedDir(): string | null {
   return existsSync(dir) ? dir : null;
 }
 
-function readManifest(dir: string): { id?: string; disabled?: boolean } {
+function readManifest(dir: string): { id?: string; disabled?: boolean; sharedKv?: string[] } {
   try {
     const raw = readFileSync(join(dir, "manifest.json"), "utf8");
-    return JSON.parse(raw) as { id?: string; disabled?: boolean };
+    const parsed = JSON.parse(raw) as { id?: unknown; disabled?: unknown; sharedKv?: unknown };
+    return {
+      ...(typeof parsed.id === "string" ? { id: parsed.id } : {}),
+      ...(parsed.disabled === true ? { disabled: true } : {}),
+      sharedKv: normalizeSharedKvKeys(parsed.sharedKv),
+    };
   } catch {
     return {};
   }
@@ -75,15 +80,16 @@ function isServerExtensionModule(obj: unknown): obj is ServerExtensionModule {
   const mw = m["middleware"];
   if (mw !== undefined && (typeof mw !== "object" || mw === null)) return false;
   if (m["onEvent"] !== undefined && typeof m["onEvent"] !== "function") return false;
+  if (m["onStart"] !== undefined && typeof m["onStart"] !== "function") return false;
   if (m["dispose"] !== undefined && typeof m["dispose"] !== "function") return false;
   return true;
 }
 
 function ctxFor(id: string): ExtServerContext {
-  return { extID: id, kv: kvFor(id), engine };
+  return { extID: id, kv: extKvFor(id), engine };
 }
 
-async function loadEntry(id: string, dir: string, entry: string): Promise<void> {
+async function loadEntry(id: string, dir: string, entry: string, sharedKv: string[]): Promise<void> {
   const mtimeMs = statSync(entry).mtimeMs;
   // Bare-path + ?v= busts Bun's module cache; file:// URLs do NOT (verified:
   // file://…?v= serves stale in a long-lived process while /path?v= is fresh).
@@ -96,6 +102,7 @@ async function loadEntry(id: string, dir: string, entry: string): Promise<void> 
   }
   // Swap path: stop the old module's pollers BEFORE installing the new one.
   unloadEntry(id);
+  declareSharedKv(id, sharedKv);
   const timers: ReturnType<typeof setInterval>[] = [];
   for (const poller of mod.pollers ?? []) {
     const ctx = ctxFor(id);
@@ -110,6 +117,11 @@ async function loadEntry(id: string, dir: string, entry: string): Promise<void> 
     timers.push(timer);
   }
   loaded.set(id, { id, dir, entry, mtimeMs, module: mod, timers });
+  try {
+    await mod.onStart?.(ctxFor(id));
+  } catch (err) {
+    console.error(`[webui] ext "${id}" onStart failed:`, err);
+  }
   console.log(`[webui] server extension loaded: ${id}`);
 }
 
@@ -123,6 +135,7 @@ function unloadEntry(id: string): void {
     console.error(`[webui] ext "${id}" dispose failed:`, err);
   }
   loaded.delete(id);
+  clearSharedKv(id);
 }
 
 /** One discovery pass: load new/changed, unload removed/disabled. */
@@ -132,7 +145,7 @@ async function discoverOnce(): Promise<void> {
   // server.ts: a higher-precedence folder (for example a manifest-only
   // disabled shadow) claims its id even when it has no server stratum, so the
   // lower shipped copy's server.ts must not load.
-  const claimed = new Map<string, { dir: string; entry: string | null; disabled: boolean }>();
+  const claimed = new Map<string, { dir: string; entry: string | null; disabled: boolean; sharedKv: string[] }>();
   const claimedNames = new Set<string>();
   for (const root of roots) {
     if (!root) continue;
@@ -159,7 +172,12 @@ async function discoverOnce(): Promise<void> {
       }
       claimedNames.add(name);
       claimedNames.add(id);
-      claimed.set(id, { dir, entry: hasEntry ? entry : null, disabled: manifest.disabled === true });
+      claimed.set(id, {
+        dir,
+        entry: hasEntry ? entry : null,
+        disabled: manifest.disabled === true,
+        sharedKv: manifest.sharedKv ?? [],
+      });
     }
   }
 
@@ -181,7 +199,7 @@ async function discoverOnce(): Promise<void> {
     }
     if (!prev || prev.mtimeMs !== mtimeMs || prev.entry !== found.entry) {
       try {
-        await loadEntry(id, found.dir, found.entry);
+        await loadEntry(id, found.dir, found.entry, found.sharedKv);
       } catch (err) {
         console.error(`[webui] server extension "${id}" failed to load:`, err);
       }

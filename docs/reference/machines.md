@@ -1175,7 +1175,9 @@ before memory changes and an over-limit peer write answers 413.
 
 - **One contract** — `server/sharedSettings/contract.ts` is pure and
   browser-safe, imported by the proxy and browser: fixed ids (`pref.*`,
-  `theme.*`, `sidebar.*`), extension ids `ext.<ext>.settings.<key>`, id shape
+  `theme.*`, `sidebar.*`), extension ids `ext.<ext>.settings.<key>`, opaque
+  extension KV ids `extkv.<ext>.<key>` (declared by manifest `sharedKv` and
+  mirrored between `ctx.kv` and the shared store by core), id shape
   and reserved names, limits, per-item value validation and the "Only this
   machine" default. Features with their own ids call
   `registerSharedItemPrefix(prefix, { validate, defaultLocalOnly })` on both
@@ -1198,7 +1200,13 @@ before memory changes and an over-limit peer write answers 413.
   and the per-item switch remains. Secret values travel only over encrypted
   direct links (never relayed) and never appear readable in compare/review
   lists, history/backups, logs, notices or event payloads — they show as dots
-  plus "same"/"different". A local-only
+  plus "same"/"different". Opaque `extkv.` values are stronger still: the
+  browser snapshot, review lists, event payloads and backup entries carry no
+  value at all, only `opaque`, `valueSet` and `valueSame`; "Use peer's value"
+  copies the known value on the proxy (`/item/<id>/use-known`). `groq-voice`
+  shares its Groq and OpenAI keys this way (other-address keys and
+  `GROQ_API_KEY` stay local), adopts a pre-existing stored key on start, and
+  deleting a key propagates as a tombstone with the usual backup restore. A local-only
   item is neither sent nor overwritten by incoming values. An absent
   local-only item is never created shared by a peer; the first-pairing global
   choice does not enable it either — only an explicit per-item pick does.

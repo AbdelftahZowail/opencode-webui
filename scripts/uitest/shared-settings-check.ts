@@ -14,7 +14,7 @@
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSharedSettings } from "../../server/sharedSettings/sync";
+import { createSharedSettings, type SharedExtKvStore } from "../../server/sharedSettings/sync";
 import {
   emptySharedState,
   lastGoodSharedSettingsPath,
@@ -93,6 +93,7 @@ function makeNet() {
       state?: SharedState;
       peerRequest?: (peerId: string, method: string, path: string, body?: string) => Promise<Response>;
       extensionManifests?: () => ReadonlyArray<{ id?: unknown; settings?: unknown }>;
+      extKv?: SharedExtKvStore;
     } = {},
   ): Node {
     const file = opts.file ?? join(SCRATCH, `${id}.json`);
@@ -153,6 +154,7 @@ function makeNet() {
       },
       emitEvent: (e) => node.events.push(e),
       extensionManifests: opts.extensionManifests ?? (() => testExtensionManifests),
+      ...(opts.extKv ? { extKv: opts.extKv } : {}),
     });
     node.manager = manager;
     nodes.set(id, node);
@@ -1322,6 +1324,130 @@ async function main(): Promise<void> {
       "auto-review: an extra local item keeps the first choice open (sets must be equal both ways)",
       peer?.reviewed === false && peer?.status === "needs review",
       `reviewed=${peer?.reviewed} status=${peer?.status}`,
+    );
+  }
+
+  // ---- 12. opaque shared extension KV keys (Voice input) --------------------
+  {
+    const net = makeNet();
+    const makeKv = (initial: Record<string, Record<string, unknown>> = {}) => {
+      const store: Record<string, Record<string, unknown>> = JSON.parse(JSON.stringify(initial));
+      const declarations = [{ extId: "groq-voice", keys: ["key.groq", "key.openai"] }];
+      const config: SharedExtKvStore = {
+        declarations: () => declarations,
+        get: (extId, key) => store[extId]?.[key],
+        set: (extId, key, value) => {
+          store[extId] ??= {};
+          store[extId]![key] = value;
+        },
+        del: (extId, key) => {
+          if (store[extId]) delete store[extId]![key];
+        },
+      };
+      return { store, config };
+    };
+    const kvA = makeKv({ "groq-voice": { "key.groq": "gsk_seed_secret_A", "key.other": "local-only-other" } });
+    const kvB = makeKv();
+    const stA = emptySharedState();
+    stA.peers["mch_KVB"] = { reviewed: true, lastSyncAt: null, status: "ok", dirty: false, encrypted: true };
+    const stB = emptySharedState();
+    stB.peers["mch_KVA"] = { reviewed: true, lastSyncAt: null, status: "ok", dirty: false, encrypted: true };
+    const a = net.add("mch_KVA", { state: stA, peers: [{ id: "mch_KVB", name: "B" }], extKv: kvA.config });
+    const b = net.add("mch_KVB", { state: stB, peers: [{ id: "mch_KVA", name: "A" }], extKv: kvB.config });
+    const keyId = "extkv.groq-voice.key.groq";
+    const snapA = await snapshot(a);
+    const snapAText = JSON.stringify(snapA);
+    check(
+      "opaque KV: existing stored key is taken up on start as an opaque shared item; other stays local; value never in snapshot",
+      snapA.items[keyId]?.opaque === true &&
+        snapA.items[keyId]?.valueSet === true &&
+        snapA.items[keyId]?.value === undefined &&
+        !("extkv.groq-voice.key.other" in snapA.items) &&
+        a.manager.getItem(keyId)?.value === "gsk_seed_secret_A" &&
+        !snapAText.includes("gsk_seed_secret_A") &&
+        !snapAText.includes("local-only-other"),
+      `item=${JSON.stringify(snapA.items[keyId])} hasOther=${"extkv.groq-voice.key.other" in snapA.items}`,
+    );
+
+    // Rotate through the extension KV hook: history/backups + event payloads stay redacted.
+    kvA.store["groq-voice"]!["key.groq"] = "gsk_rotated_secret_B";
+    a.manager.recordExtKvChange("groq-voice", "key.groq");
+    const snapRot = await snapshot(a);
+    const snapRotText = JSON.stringify(snapRot);
+    const backup = snapRot.items[keyId]?.backups?.[0];
+    check(
+      "opaque KV: rotation keeps backups redacted with set/same/different only; events carry no value",
+      snapRot.items[keyId]?.valueSet === true &&
+        backup?.opaque === true &&
+        backup?.valueSet === true &&
+        backup?.valueSame === false &&
+        backup?.value === undefined &&
+        !snapRotText.includes("gsk_seed_secret_A") &&
+        !snapRotText.includes("gsk_rotated_secret_B") &&
+        !JSON.stringify(a.events).includes("gsk_") &&
+        a.manager.getItem(keyId)?.value === "gsk_rotated_secret_B",
+      `backup=${JSON.stringify(backup)} events=${a.events.length}`,
+    );
+
+    // Pair: key syncs to B's KV, never entering B's snapshot.
+    net.link("mch_KVA", "mch_KVB");
+    b.manager.onPeerLink("mch_KVA");
+    await sleep(350);
+    const snapB = await snapshot(b);
+    check(
+      "opaque KV: paired machine receives the key into its KV; browser snapshot has only set/opaque",
+      kvB.store["groq-voice"]?.["key.groq"] === "gsk_rotated_secret_B" &&
+        snapB.items[keyId]?.opaque === true &&
+        snapB.items[keyId]?.valueSet === true &&
+        snapB.items[keyId]?.value === undefined &&
+        !JSON.stringify(snapB).includes("gsk_rotated_secret_B"),
+      `kvB=${JSON.stringify(kvB.store)} item=${JSON.stringify(snapB.items[keyId])}`,
+    );
+
+    // Only this machine on B stays local across further changes.
+    await localJson(b, "PUT", `/api/webui/shared-settings/item/${keyId}/local-only`, { localOnly: true });
+    kvA.store["groq-voice"]!["key.groq"] = "gsk_rotated_secret_C";
+    a.manager.recordExtKvChange("groq-voice", "key.groq");
+    await sleep(350);
+    const snapBLocal = await snapshot(b);
+    check(
+      "opaque KV: Only this machine keeps B's key local while A rotates",
+      snapBLocal.items[keyId]?.localOnly === true &&
+        kvB.store["groq-voice"]?.["key.groq"] === "gsk_rotated_secret_B" &&
+        a.manager.getItem(keyId)?.value === "gsk_rotated_secret_C",
+      `B=${JSON.stringify(kvB.store)} localOnly=${snapBLocal.items[keyId]?.localOnly}`,
+    );
+    await localJson(b, "PUT", `/api/webui/shared-settings/item/${keyId}/local-only`, { localOnly: false });
+    await sleep(350);
+
+    // Delete on A removes on B; restore backup brings it back on both.
+    const beforeDelete = a.manager.getItem(keyId)?.value;
+    delete kvA.store["groq-voice"]!["key.groq"];
+    a.manager.recordExtKvChange("groq-voice", "key.groq");
+    await sleep(350);
+    const afterDeleteA = await snapshot(a);
+    const afterDeleteB = await snapshot(b);
+    check(
+      "opaque KV: removing a key removes it on the sharing machine and keeps a redacted backup",
+      afterDeleteA.items[keyId]?.deleted === true &&
+        afterDeleteB.items[keyId]?.deleted === true &&
+        kvA.store["groq-voice"]?.["key.groq"] === undefined &&
+        kvB.store["groq-voice"]?.["key.groq"] === undefined &&
+        afterDeleteA.items[keyId]?.backups?.[0]?.value === undefined &&
+        afterDeleteA.items[keyId]?.backups?.[0]?.valueSet === true,
+      `A=${JSON.stringify(afterDeleteA.items[keyId])} B=${JSON.stringify(kvB.store)}`,
+    );
+    const restore = await localJson(a, "POST", `/api/webui/shared-settings/item/${keyId}/restore`, { backupIndex: 0 });
+    await sleep(350);
+    const afterRestoreB = await snapshot(b);
+    check(
+      "opaque KV: restoring the backup returns the key on both machines",
+      restore.status === 200 &&
+        typeof beforeDelete === "string" &&
+        kvA.store["groq-voice"]?.["key.groq"] === beforeDelete &&
+        kvB.store["groq-voice"]?.["key.groq"] === beforeDelete &&
+        afterRestoreB.items[keyId]?.deleted === false,
+      `before=${String(beforeDelete)} A=${JSON.stringify(kvA.store)} B=${JSON.stringify(kvB.store)} restore=${restore.status}`,
     );
   }
 }

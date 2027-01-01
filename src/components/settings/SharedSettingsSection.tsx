@@ -17,10 +17,12 @@ import {
   formatSharedValue,
   hasPairedSharedPeer,
   isEngineItemId,
+  isOpaqueSharedItem,
   isSecretSharedItem,
   isSharedItemId,
   parseExtEnabledItemId,
   parseExtFileItemId,
+  parseExtKvItemId,
   parseExtSharedItemId,
   restoreSharedBackup,
   reviewSharedSettings,
@@ -29,6 +31,7 @@ import {
   syncSharedSettingsNow,
   useSharedCompat,
   useSharedItem,
+  useSharedKnownValue,
   useSharedSettings,
   type SharedApplyStatus,
   type SharedItemView,
@@ -75,6 +78,8 @@ function itemLabel(id: string): string {
   if (file) return `${FILE_KIND_LABELS[file.kind] ?? file.kind}: ${file.name}`;
   const enabled = parseExtEnabledItemId(id);
   if (enabled) return `Extension on/off: ${enabled.extId}`;
+  const kv = parseExtKvItemId(id);
+  if (kv) return `${kv.extId} · ${kv.key}`;
   if (isEngineItemId(id)) return engineItemLabel(id);
   return id;
 }
@@ -120,6 +125,7 @@ function knownDiffers(item: SharedItemView | undefined, known: SharedKnownView):
   const localHas = !!item && !item.deleted;
   if (known.deleted) return localHas;
   if (!localHas) return true;
+  if (known.opaque) return known.valueSame === false;
   return !deepEqual(item?.value, known.value);
 }
 
@@ -127,6 +133,7 @@ function pendingDiffers(item: SharedItemView | undefined, remote: SharedPendingR
   const localHas = !!item && !item.deleted;
   if (remote.deleted) return localHas;
   if (!localHas) return true;
+  if (remote.opaque) return remote.valueSame === false;
   return !deepEqual(item?.value, remote.value);
 }
 
@@ -185,8 +192,9 @@ export function SharedItemControls({
   const compatNote = compatText(compat);
   const label = itemLabel(itemId);
 
-  const useKnown = (known: SharedKnownView) => {
+  const useKnown = (known: SharedKnownView, peerId: string) => {
     if (known.deleted) void deleteSharedItem(itemId);
+    else if (isOpaqueSharedItem(itemId)) void useSharedKnownValue(itemId, peerId);
     else void setSharedItem(itemId, known.value);
   };
 
@@ -223,17 +231,20 @@ export function SharedItemControls({
               Differs on {peer.name}
               {!peer.online && known.updatedAt > 0 ? ` (last seen ${timeAgo(known.updatedAt)})` : ""}:{" "}
               <span className="text-[var(--text-base)]">
-                {formatSharedValue(itemId, known.value, known.deleted, {
-                  value: item?.value,
-                  deleted: item?.deleted ?? true,
-                })}
+                {formatSharedValue(
+                  itemId,
+                  known.value,
+                  known.deleted,
+                  { value: item?.value, deleted: item?.deleted ?? true },
+                  known,
+                )}
               </span>
             </span>
             <button
               type="button"
               data-oc-shared-use-remote={itemId}
               data-oc-shared-use-peer={peer.id}
-              onClick={() => useKnown(known)}
+              onClick={() => useKnown(known, peer.id)}
               className="cursor-pointer rounded-sm border border-[var(--border-weak-base)] px-1.5 py-px text-[10px] text-[var(--text-base)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-strong)]"
             >
               Use {peer.name}'s value
@@ -250,10 +261,13 @@ export function SharedItemControls({
           >
             Review pending with {peer.name}:{" "}
             <span className="text-[var(--text-base)]">
-              {formatSharedValue(itemId, remote.value, remote.deleted, {
-                value: item?.value,
-                deleted: item?.deleted ?? true,
-              })}
+              {formatSharedValue(
+                itemId,
+                remote.value,
+                remote.deleted,
+                { value: item?.value, deleted: item?.deleted ?? true },
+                remote,
+              )}
             </span>{" "}
             — review in Settings › Machines
           </div>
@@ -561,11 +575,12 @@ export function SharedSettingsSection({ embedded = false }: { embedded?: boolean
                                 : !secret && remote && typeof remote.value === "string"
                                   ? remote.value
                                   : null;
+                            const sameFlag = typeof remote?.valueSame === "boolean" ? remote.valueSame : undefined;
                             const localCompare = remote
-                              ? { value: remote.value, deleted: remote.deleted }
+                              ? { value: remote.value, deleted: remote.deleted, ...(sameFlag !== undefined ? { same: sameFlag } : {}) }
                               : { deleted: true };
                             const remoteCompare = local && !local.localOnly
-                              ? { value: local.value, deleted: local.deleted }
+                              ? { value: local.value, deleted: local.deleted, ...(sameFlag !== undefined ? { same: sameFlag } : {}) }
                               : { deleted: true };
                             return (
                               <div
@@ -578,7 +593,7 @@ export function SharedSettingsSection({ embedded = false }: { embedded?: boolean
                                   <div className="truncate text-[var(--text-base)]">
                                     {selfName}:{" "}
                                     {local && !local.localOnly
-                                      ? formatSharedValue(id, local.value, local.deleted, localCompare)
+                                      ? formatSharedValue(id, local.value, local.deleted, localCompare, local)
                                       : "Not set here"}
                                   </div>
                                 </div>
@@ -586,7 +601,7 @@ export function SharedSettingsSection({ embedded = false }: { embedded?: boolean
                                   <div className="truncate text-[var(--text-base)]">
                                     {peer.name}:{" "}
                                     {remote
-                                      ? remoteLabel ?? formatSharedValue(id, remote.value, remote.deleted, remoteCompare)
+                                      ? remoteLabel ?? formatSharedValue(id, remote.value, remote.deleted, remoteCompare, remote)
                                       : "Not set"}
                                   </div>
                                 </div>
@@ -618,7 +633,8 @@ export function SharedSettingsSection({ embedded = false }: { embedded?: boolean
                       const label = formatSharedValue(id, backup.value, backup.deleted, {
                         value: item?.value,
                         deleted: item?.deleted ?? true,
-                      });
+                        ...(typeof backup.valueSame === "boolean" ? { same: backup.valueSame } : {}),
+                      }, backup);
                       return (
                         <div key={index} className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-[var(--text-base)]">
                           <span>
@@ -672,7 +688,9 @@ export function SharedSettingsSection({ embedded = false }: { embedded?: boolean
                       )}
                     </div>
                     <div className="mt-0.5 text-[11px] text-[var(--text-base)]">
-                      {item && !item.deleted ? formatSharedValue(id, item.value) : "Not set (local default)"}
+                      {item && !item.deleted
+                        ? formatSharedValue(id, item.value, false, undefined, item)
+                        : "Not set (local default)"}
                     </div>
                     {item && item.origin && (
                       <div data-oc-shared-origin={id} className="mt-0.5 text-[10px] text-[var(--text-weaker)]">
