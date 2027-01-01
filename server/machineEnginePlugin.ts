@@ -135,12 +135,30 @@ function addTools(tools) {
     tools.add({
       name: "machines_list",
       description:
-        "List this machine and its paired webui machines with their ids, online state, encryption flag, relay path and home directory. Use the ids as 'to' for session_move and 'from' for machine_get_files.",
-      input: { type: "object", properties: {}, required: [], additionalProperties: false },
+        "List this machine and its paired webui machines with their ids, online state, encryption flag, relay path, home directory and current load (cores, CPU, free memory, running chats and subagents, battery). Use the ids as 'to' for session_move and 'from' for machine_get_files. Optional 'for' (build, agent, browser or files) sorts machines for that work with a one-sentence reason and leaves a short reservation. Agents mostly wait for the model, so many agents fit on a small machine; builds, tests and browsers are what fills a machine. Account limits (Go, Claude) belong to the account, not the machine: moving work does not save them.",
+      input: {
+        type: "object",
+        properties: {
+          for: {
+            type: "string",
+            enum: ["build", "agent", "browser", "files"],
+            description: "Sort for this kind of work and leave a 3-minute reservation on the pick.",
+          },
+        },
+        required: [],
+        additionalProperties: false,
+      },
       output: OUTPUT_SCHEMA,
       execute: async function (args, context) {
         try {
-          var data = await call("GET", "/api/webui/move/agent/machines", undefined, context && context.signal);
+          var query = "";
+          if (args && args.for) {
+            query += "?for=" + encodeURIComponent(String(args.for));
+          }
+          if (context && context.sessionID) {
+            query += (query ? "&" : "?") + "session=" + encodeURIComponent(String(context.sessionID));
+          }
+          var data = await call("GET", "/api/webui/move/agent/machines" + query, undefined, context && context.signal);
           return { output: outputOf(data) };
         } catch (err) {
           return { output: "Error: " + String(err && err.message ? err.message : err) };

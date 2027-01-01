@@ -11,7 +11,9 @@
 
 import type { Server, ServerWebSocket } from "bun";
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
+import { dirname, join } from "node:path";
 import {
   SANDBOX,
   clearAuthFailures,
@@ -28,10 +30,12 @@ import {
   createLoadSampler,
   formatMachineLine,
   parseLoadPurpose,
+  rankMachines,
   sanitizeLoadSnapshot,
   type LoadEnvelope,
   type LoadPurpose,
   type MachineLoadSnapshot,
+  type RankCandidate,
 } from "./load";
 import { createMoves, type MovesManager } from "./move";
 import {
@@ -58,6 +62,7 @@ import {
   filterLinkHeaders,
   filterResponseHeaders,
   hashInviteCode,
+  isLoopbackHost,
   linkProof,
   proofEquals,
   readBodyLimited,
@@ -2096,6 +2101,114 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     return { self, machines, at: now, for: purpose };
   }
 
+  function linkIsSlow(machineId: string, via: unknown): boolean {
+    if (machineId === state.self.id) return false;
+    if (typeof via === "string" && via.length > 0) return true;
+    const link = linksByPeer.get(machineId);
+    const latency = link?.latencyMs ?? null;
+    return latency !== null && latency > 120;
+  }
+
+  function moveAgentBridgeFile(): string {
+    const sandbox = deps.stateFile.includes("machines.sandbox-");
+    return join(dirname(deps.stateFile), sandbox ? `move-agent.sandbox-${deps.port}.json` : "move-agent.json");
+  }
+
+  function verifyAgentRequest(req: Request, srv: BunServer): Response | null {
+    const addr = srv.requestIP(req)?.address ?? "";
+    if (!addr || !isLoopbackHost(addr)) {
+      return Response.json({ error: "agent endpoints are loopback-only" }, { status: 403 });
+    }
+    const auth = req.headers.get("authorization") ?? "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    let expected = "";
+    try {
+      const parsed = JSON.parse(readFileSync(moveAgentBridgeFile(), "utf8")) as { token?: unknown };
+      if (typeof parsed?.token === "string") expected = parsed.token;
+    } catch {
+      /* bridge not ready */
+    }
+    if (!token || !expected) return Response.json({ error: "invalid agent token" }, { status: 403 });
+    const a = Buffer.from(token, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      return Response.json({ error: "invalid agent token" }, { status: 403 });
+    }
+    return null;
+  }
+
+  async function agentMachinesReport(purpose: LoadPurpose | null): Promise<Record<string, unknown>> {
+    const report = (await loadReport(purpose)) as {
+      self: Record<string, unknown>;
+      machines: Array<Record<string, unknown>>;
+      at: number;
+    };
+    const selfRaw = report.self;
+    const peersRaw = report.machines;
+    const asCandidate = (m: Record<string, unknown>): RankCandidate => ({
+      id: String(m.id),
+      name: String(m.name ?? m.id),
+      online: m.online === true,
+      self: m.self === true,
+      encrypted: m.encrypted === true,
+      load: (m.load ?? null) as MachineLoadSnapshot | null,
+      ageMs: typeof m.ageMs === "number" ? m.ageMs : null,
+      stale: m.stale === true,
+      unknown: m.unknown === true,
+      reservationCount: typeof m.reservationCount === "number" ? m.reservationCount : 0,
+      hasProject: m.self === true,
+      linkSlow: linkIsSlow(String(m.id), m.via),
+    });
+
+    if (!purpose) {
+      const lines = [
+        String(selfRaw.line ?? ""),
+        ...peersRaw.map((m) => String(m.line ?? "")),
+        "",
+        "Agents mostly wait for the model, so many agents fit on a small machine; builds, tests and browsers are what fills a machine. Account limits (Go, Claude) belong to the account, not the machine: moving work does not save them.",
+      ];
+      return {
+        output: lines.join("\n"),
+        self: selfRaw,
+        machines: peersRaw,
+        for: null,
+      };
+    }
+
+    const ranked = rankMachines([asCandidate(selfRaw), ...peersRaw.map(asCandidate)], { for: purpose });
+    const byId = new Map(ranked.ordered.map((r) => [r.id, r]));
+    const enriched = (m: Record<string, unknown>) => {
+      const r = byId.get(String(m.id));
+      if (!r) return m;
+      return {
+        ...m,
+        line: r.line,
+        reason: r.reason,
+        recommended: r.id === ranked.recommended,
+        reservationCount: r.reservationCount ?? 0,
+      };
+    };
+    const self = enriched(selfRaw);
+    const peers = peersRaw.map((m) => enriched(m));
+    const peerById = new Map(peers.map((m) => [String(m.id), m]));
+    const orderedPeers = ranked.ordered.filter((r) => !r.self).map((r) => peerById.get(r.id)).filter(Boolean);
+    const lines: string[] = [];
+    if (ranked.summary) lines.push(ranked.summary);
+    for (const r of ranked.ordered) lines.push(r.line);
+    lines.push(
+      "",
+      "Agents mostly wait for the model, so many agents fit on a small machine; builds, tests and browsers are what fills a machine. Account limits (Go, Claude) belong to the account, not the machine: moving work does not save them.",
+    );
+    return {
+      output: lines.join("\n"),
+      self,
+      machines: orderedPeers,
+      for: purpose,
+      recommended: ranked.recommended,
+      summary: ranked.summary,
+    };
+  }
+
   function machineEncrypted(machineId: string): boolean {
     return linksByPeer.get(machineId)?.encrypted === true;
   }
@@ -2215,6 +2328,18 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   // ---- Public + authed route entrypoints -----------------------------------
 
   async function handlePublicRoute(req: Request, url: URL, srv: BunServer): Promise<Response | undefined | null> {
+    if (url.pathname === "/api/webui/move/agent/machines") {
+      const denied = verifyAgentRequest(req, srv);
+      if (denied) return denied;
+      if (req.method.toUpperCase() !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const rawFor = url.searchParams.get("for");
+      let purpose: LoadPurpose | null = null;
+      if (rawFor !== null && rawFor.length > 0) {
+        purpose = parseLoadPurpose(rawFor);
+        if (!purpose) return Response.json({ error: "for must be build, agent, browser or files" }, { status: 400 });
+      }
+      return Response.json(await agentMachinesReport(purpose));
+    }
     if (moves && url.pathname.startsWith("/api/webui/move/agent/")) {
       const moveRes = await moves.handlePublicRoute(req, url, srv);
       if (moveRes !== null) return moveRes;
