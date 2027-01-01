@@ -41,6 +41,7 @@ import {
   type RankCandidate,
 } from "./load";
 import { createMoves, type MovesManager } from "./move";
+import { createNotesManager, type NotesManager } from "./notes";
 import {
   Link,
   type IncomingHttpRequest,
@@ -414,6 +415,40 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     return { self: selfInfo(), machines };
   }
 
+  const notes: NotesManager = createNotesManager({
+    stateFile: deps.stateFile,
+    port: deps.port,
+    sandbox: deps.stateFile.includes("machines.sandbox-"),
+    home: deps.selfInfo.home,
+    self: () => ({ id: state.self.id, name: state.self.name }),
+    machines: () => {
+      const list = listPayload();
+      return [
+        { id: state.self.id, name: state.self.name, online: true, self: true },
+        ...list.machines.map((m) => ({
+          id: String(m.id),
+          name: String(m.name ?? m.id),
+          online: m.online === true,
+          self: false,
+        })),
+      ];
+    },
+    peerFetch: (machineId, path, init) => peerFetch(machineId, path, init),
+    onLocalChange: () => {
+      const msg = noteControlMessage();
+      for (const link of linksByPeer.values()) link.sendControl(msg);
+    },
+  });
+  notes.prunePeers(Object.keys(state.peers));
+
+  function noteControlMessage(): Record<string, unknown> {
+    return { t: "note", from: state.self.id, ...notes.snapshotForPeer() };
+  }
+
+  function sendNoteToLink(link: Link): void {
+    link.sendControl(noteControlMessage());
+  }
+
   function broadcastPeersToAll(): void {
     for (const link of linksByPeer.values()) {
       const list = Object.values(state.peers)
@@ -511,6 +546,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     reconcileRemoteSubs();
     sendLoadToLink(link);
     sendReservationsToLink(link);
+    sendNoteToLink(link);
     return link;
   }
 
@@ -560,6 +596,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     if (t === "reservations") {
       peerReservations.set(link.peerId, sanitizeReservations(msg.list, Date.now()));
+      return;
+    }
+    if (t === "note") {
+      notes.onPeerControl(link.peerId, msg);
       return;
     }
     if (t === "peers") {
@@ -619,6 +659,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     relayedVia.delete(peerId);
     peerLoads.delete(peerId);
     peerReservations.delete(peerId);
+    notes.prunePeers(Object.keys(state.peers));
     if (dropLocalReservationsForMachine(peerId)) broadcastReservations();
     broadcastPeersToAll();
     notifyChanged();
@@ -669,6 +710,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     relayedVia.delete(peerId);
     peerLoads.delete(peerId);
     peerReservations.delete(peerId);
+    notes.prunePeers(Object.keys(state.peers));
     if (dropLocalReservationsForMachine(peerId)) broadcastReservations();
     broadcastPeersToAll();
     notifyChanged();
@@ -2240,17 +2282,33 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       linkSlow: linkIsSlow(String(m.id), m.via),
     });
 
+    const appendNoteSummary = (line: string, id: string): string => {
+      const sum = notes.summaryFor(id);
+      return `${line}; Good for: ${sum.goodFor || "—"}; Do not: ${sum.doNot || "—"}`;
+    };
+    const decorateSummary = (m: Record<string, unknown>): Record<string, unknown> => {
+      const id = String(m.id);
+      const sum = notes.summaryFor(id);
+      return {
+        ...m,
+        line: appendNoteSummary(String(m.line ?? ""), id),
+        goodFor: sum.goodFor,
+        doNot: sum.doNot,
+      };
+    };
     if (!purpose) {
+      const selfOut = decorateSummary(selfRaw);
+      const peersOut = peersRaw.map(decorateSummary);
       const lines = [
-        String(selfRaw.line ?? ""),
-        ...peersRaw.map((m) => String(m.line ?? "")),
+        String(selfOut.line ?? ""),
+        ...peersOut.map((m) => String(m.line ?? "")),
         "",
         "Agents mostly wait for the model, so many agents fit on a small machine; builds, tests and browsers are what fills a machine. Account limits (Go, Claude) belong to the account, not the machine: moving work does not save them.",
       ];
       return {
         output: lines.join("\n"),
-        self: selfRaw,
-        machines: peersRaw,
+        self: selfOut,
+        machines: peersOut,
         for: null,
       };
     }
@@ -2290,8 +2348,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         reservationCount: countWithNew,
       };
     };
-    const self = enriched(selfRaw);
-    const peers = peersRaw.map((m) => enriched(m));
+    const self = decorateSummary(enriched(selfRaw));
+    const peers = peersRaw.map((m) => decorateSummary(enriched(m)));
     const peerById = new Map(peers.map((m) => [String(m.id), m]));
     const orderedPeers = ranked.ordered.filter((r) => !r.self).map((r) => peerById.get(r.id)).filter(Boolean);
     const lines: string[] = [];
@@ -2300,7 +2358,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     for (const r of ranked.ordered) {
       const count = r.reservationCount ?? 0;
       const countWithNew = reservation && reservation.machine === r.id ? count + 1 : count;
-      lines.push(formatMachineLine({ ...r, reservationCount: countWithNew }));
+      lines.push(appendNoteSummary(formatMachineLine({ ...r, reservationCount: countWithNew }), r.id));
     }
     if (reservation && chosen) {
       lines.push(`Reserved ${chosen.name} (${reservation.machine}) for ${purpose} for 3 minutes.`);
@@ -2471,6 +2529,90 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       const released = releaseLocalReservations(sessionID.slice(0, 160));
       return Response.json({ ok: true, released });
     }
+    if (url.pathname === "/api/webui/move/agent/notes/hint") {
+      const denied = verifyAgentRequest(req, srv);
+      if (denied) return denied;
+      if (req.method.toUpperCase() !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const text = notes.hintText();
+      return Response.json({ output: text, text });
+    }
+    if (url.pathname === "/api/webui/move/agent/notes") {
+      const denied = verifyAgentRequest(req, srv);
+      if (denied) return denied;
+      const method = req.method.toUpperCase();
+      if (method === "GET") {
+        const machine = (url.searchParams.get("machine") ?? "").trim();
+        const out = await notes.agentRead(machine || null);
+        return Response.json({ output: out.output, views: out.views });
+      }
+      if (method === "POST") {
+        const rawBody = await readBodyLimited(req, 64 * 1024);
+        if (!rawBody.ok) {
+          return Response.json({ error: rawBody.tooLarge ? "note body too large" : "invalid body" }, { status: rawBody.tooLarge ? 413 : 400 });
+        }
+        let parsed: Record<string, unknown> = {};
+        try {
+          const raw: unknown = JSON.parse(rawBody.text || "{}");
+          if (raw && typeof raw === "object" && !Array.isArray(raw)) parsed = raw as Record<string, unknown>;
+        } catch {
+          return Response.json({ error: "JSON body required" }, { status: 400 });
+        }
+        const action = typeof parsed.action === "string" ? parsed.action : "";
+        const machine = typeof parsed.machine === "string" ? parsed.machine : "";
+        if (action === "read") {
+          const out = await notes.agentRead(machine || null);
+          return Response.json({ output: out.output, views: out.views });
+        }
+        const sessionID = typeof parsed.sessionID === "string" ? parsed.sessionID : "";
+        const by = /^ses/.test(sessionID) ? sessionID : "agent";
+        const input = {
+          machine,
+          section: typeof parsed.section === "string" ? parsed.section : undefined,
+          text: typeof parsed.text === "string" ? parsed.text : undefined,
+          sections: parsed.sections && typeof parsed.sections === "object" && !Array.isArray(parsed.sections)
+            ? (parsed.sections as Record<string, string>)
+            : undefined,
+          guidanceFiles: parsed.guidanceFiles as string[] | string | undefined,
+          baseVersion: typeof parsed.baseVersion === "number" ? parsed.baseVersion : -1,
+          by,
+        };
+        if (parsed.op === "restore") {
+          const version = typeof parsed.version === "number" ? parsed.version : -1;
+          const res = await notes.restoreMachine(machine || state.self.id, version, input.baseVersion, by);
+          if (res.status === 200) {
+            const note = res.body.note as { version?: number } | undefined;
+            return Response.json({
+              ...res.body,
+              output: `Restored note version ${version} on ${machine || state.self.id} as new version ${note?.version ?? "?"}.`,
+            });
+          }
+          let body = res.body;
+          if (res.status === 409) {
+            const msg = `${String(body.error ?? "version conflict")}\nCurrent note text:\n${String(body.currentMarkdown ?? "")}`;
+            body = { ...body, error: msg };
+          }
+          return Response.json(body, { status: res.status });
+        }
+        const res = await notes.agentWrite(input);
+        if (res.status === 200) {
+          const note = res.body.note as { version?: number } | undefined;
+          const markdown = typeof res.body.markdown === "string" ? res.body.markdown : "";
+          return Response.json({
+            ...res.body,
+            output:
+              `Saved section "${input.section ?? "(sections)"}" on ${machine || state.self.id} as version ${note?.version ?? "?"} (changed by ${by}).\n` +
+              markdown,
+          });
+        }
+        let body = res.body;
+        if (res.status === 409) {
+          const msg = `${String(body.error ?? "version conflict")}\nCurrent note text:\n${String(body.currentMarkdown ?? "")}`;
+          body = { ...body, error: msg };
+        }
+        return Response.json(body, { status: res.status });
+      }
+      return Response.json({ error: "method not allowed" }, { status: 405 });
+    }
     if (moves && url.pathname.startsWith("/api/webui/move/agent/")) {
       const moveRes = await moves.handlePublicRoute(req, url, srv);
       if (moveRes !== null) return moveRes;
@@ -2500,6 +2642,64 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     const peer = opts.peer;
     const path = url.pathname;
     const method = req.method.toUpperCase();
+    if (path === "/api/webui/move/notes/owner") {
+      if (!peer || typeof peer.id !== "string" || peer.id.length === 0) {
+        return Response.json({ error: "peer identity is required" }, { status: 403 });
+      }
+      if (method === "GET") {
+        return Response.json(notes.ownerPayload());
+      }
+      if (method === "POST") {
+        const rawBody = await readBodyLimited(req, 64 * 1024);
+        if (!rawBody.ok) {
+          return Response.json({ error: rawBody.tooLarge ? "note body too large" : "invalid body" }, { status: rawBody.tooLarge ? 413 : 400 });
+        }
+        let parsed: Record<string, unknown> = {};
+        try {
+          const raw: unknown = JSON.parse(rawBody.text || "{}");
+          if (raw && typeof raw === "object" && !Array.isArray(raw)) parsed = raw as Record<string, unknown>;
+        } catch {
+          return Response.json({ error: "JSON body required" }, { status: 400 });
+        }
+        const by = typeof parsed.by === "string" ? parsed.by : "you";
+        if (parsed.op === "restore") {
+          const version = typeof parsed.version === "number" ? parsed.version : -1;
+          const baseVersion = typeof parsed.baseVersion === "number" ? parsed.baseVersion : -1;
+          const res = notes.restoreSelf(version, baseVersion, by);
+          if (res.ok) {
+            return Response.json({ ok: true, note: res.note, markdown: res.markdown, facts: notes.facts() });
+          }
+          return Response.json(
+            {
+              error: res.error,
+              ...(res.conflict ? { conflict: true, current: res.current, currentMarkdown: res.currentMarkdown } : {}),
+            },
+            { status: res.status },
+          );
+        }
+        const res = notes.updateSelf({
+          section: typeof parsed.section === "string" ? parsed.section : undefined,
+          text: typeof parsed.text === "string" ? parsed.text : undefined,
+          sections: parsed.sections && typeof parsed.sections === "object" && !Array.isArray(parsed.sections)
+            ? (parsed.sections as Record<string, string>)
+            : undefined,
+          guidanceFiles: parsed.guidanceFiles as string[] | string | undefined,
+          baseVersion: typeof parsed.baseVersion === "number" ? parsed.baseVersion : -1,
+          by,
+        });
+        if (res.ok) {
+          return Response.json({ ok: true, note: res.note, markdown: res.markdown, facts: notes.facts() });
+        }
+        return Response.json(
+          {
+            error: res.error,
+            ...(res.conflict ? { conflict: true, current: res.current, currentMarkdown: res.currentMarkdown } : {}),
+          },
+          { status: res.status },
+        );
+      }
+      return Response.json({ error: "method not allowed" }, { status: 405 });
+    }
     const movePath =
       path.startsWith("/api/webui/move/") ||
       path === "/api/webui/machines/move" ||
@@ -2529,6 +2729,68 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         }
       }
       return Response.json(await loadReport(purpose));
+    }
+    if (path === "/api/webui/machines/notes") {
+      if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const views = await notes.allViews();
+      return Response.json({ self: views[0] ?? notes.selfView(), machines: views.slice(1), at: Date.now() });
+    }
+    const noteRoute = /^\/api\/webui\/machines\/notes\/([^/]+)(\/restore)?$/.exec(path);
+    if (noteRoute) {
+      let machineId: string;
+      try {
+        machineId = decodeURIComponent(noteRoute[1]!);
+      } catch {
+        return Response.json({ error: "invalid machine id" }, { status: 400 });
+      }
+      const restore = noteRoute[2] === "/restore";
+      if (!restore && method === "GET") {
+        const view = await notes.remoteView(machineId);
+        if (!view) return Response.json({ error: `unknown machine: ${machineId}` }, { status: 404 });
+        return Response.json(view);
+      }
+      if (!restore && (method === "PUT" || method === "POST")) {
+        const rawBody = await readBodyLimited(req, 64 * 1024);
+        if (!rawBody.ok) {
+          return Response.json({ error: rawBody.tooLarge ? "note body too large" : "invalid body" }, { status: rawBody.tooLarge ? 413 : 400 });
+        }
+        let parsed: Record<string, unknown> = {};
+        try {
+          const raw: unknown = JSON.parse(rawBody.text || "{}");
+          if (raw && typeof raw === "object" && !Array.isArray(raw)) parsed = raw as Record<string, unknown>;
+        } catch {
+          return Response.json({ error: "JSON body required" }, { status: 400 });
+        }
+        const res = await notes.updateMachine(machineId, {
+          section: typeof parsed.section === "string" ? parsed.section : undefined,
+          text: typeof parsed.text === "string" ? parsed.text : undefined,
+          sections: parsed.sections && typeof parsed.sections === "object" && !Array.isArray(parsed.sections)
+            ? (parsed.sections as Record<string, string>)
+            : undefined,
+          guidanceFiles: parsed.guidanceFiles as string[] | string | undefined,
+          baseVersion: typeof parsed.baseVersion === "number" ? parsed.baseVersion : -1,
+          by: "you",
+        });
+        return Response.json(res.body, { status: res.status });
+      }
+      if (restore && method === "POST") {
+        const rawBody = await readBodyLimited(req, 16 * 1024);
+        if (!rawBody.ok) {
+          return Response.json({ error: rawBody.tooLarge ? "body too large" : "invalid body" }, { status: rawBody.tooLarge ? 413 : 400 });
+        }
+        let parsed: Record<string, unknown> = {};
+        try {
+          const raw: unknown = JSON.parse(rawBody.text || "{}");
+          if (raw && typeof raw === "object" && !Array.isArray(raw)) parsed = raw as Record<string, unknown>;
+        } catch {
+          return Response.json({ error: "JSON body required" }, { status: 400 });
+        }
+        const version = typeof parsed.version === "number" ? parsed.version : -1;
+        const baseVersion = typeof parsed.baseVersion === "number" ? parsed.baseVersion : -1;
+        const res = await notes.restoreMachine(machineId, version, baseVersion, "you");
+        return Response.json(res.body, { status: res.status });
+      }
+      return Response.json({ error: "method not allowed" }, { status: 405 });
     }
     if (path === "/api/webui/machines/invite") {
       if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
@@ -2713,6 +2975,16 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   pruneExpiredRevocations();
   const revocationPruner = setInterval(() => pruneExpiredRevocations(), 60 * 60 * 1000);
   revocationPruner.unref?.();
+  // Owner compares guidance file mtime+size+inode every 10 minutes and pushes
+  // changed text to connected machines (reads also compare on every read).
+  const guidanceTicker = setInterval(() => {
+    try {
+      notes.tickGuidance();
+    } catch {
+      /* best effort */
+    }
+  }, 10 * 60 * 1000);
+  guidanceTicker.unref?.();
 
   // Initial announcements/state snapshot (no event until a real change).
   lastMachinesJSON = JSON.stringify(listPayload());
