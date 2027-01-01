@@ -45,21 +45,44 @@ function agentInfo() {
 }
 
 // Silent until at least one machine is paired: registering machine tools on a
-// standalone install only adds noise to the model's tool list. The state file
-// is written by the proxy before the engine activates plugins. If the file is
-// not there yet, keep the tools available rather than hiding them on a read
-// error.
+// standalone install only adds noise to the model's tool list. A missing state
+// file means unpaired (no tools, no log); a broken one also means no tools and
+// logs one warning line.
+var warnedBrokenState = false;
+
+function warnBrokenState() {
+  if (warnedBrokenState) return;
+  warnedBrokenState = true;
+  console.warn("[opencode-webui-machines] ignoring broken machine state file");
+}
+
 function hasPairedMachines() {
   var file = path.join(stateBase(), "opencode-webui", "machines.json");
+  var raw;
   try {
-    var parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (!parsed || typeof parsed !== "object") return true;
-    var peers = parsed.peers;
-    if (!peers || typeof peers !== "object") return false;
-    return Object.keys(peers).length > 0;
+    raw = fs.readFileSync(file, "utf8");
   } catch (err) {
-    return true;
+    if (err && err.code === "ENOENT") return false;
+    warnBrokenState();
+    return false;
   }
+  var parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    warnBrokenState();
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    warnBrokenState();
+    return false;
+  }
+  var peers = parsed.peers;
+  if (!peers || typeof peers !== "object" || Array.isArray(peers)) {
+    warnBrokenState();
+    return false;
+  }
+  return Object.keys(peers).length > 0;
 }
 
 async function call(method, route, body, signal) {

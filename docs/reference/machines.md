@@ -367,9 +367,11 @@ the supplied instruction, or `Briefly say what was in flight, then continue.`
 shelf and preview plugins (and embedded in compiled binaries the same way).
 It watches `<state>/opencode-webui/machines.json` and registers its tools once
 at least one machine is paired; when the last pair is removed they vanish again
-without an engine restart (the plugin re-registers its tool transform). A new
-or upgraded plugin file is still picked up by the engine on its next plugin
-load; the webui never restarts the engine for it. While paired it registers:
+without an engine restart (the plugin re-registers its tool transform). A
+missing machines file counts as unpaired (no tools); a broken one also leaves
+no tools and logs one warning line. A new or upgraded plugin file is still
+picked up by the engine on its next plugin load; the webui never restarts the
+engine for it. While paired it registers:
 
 - `machines_list` — this machine plus paired machines (ids, online, encrypted,
   via, home, version).

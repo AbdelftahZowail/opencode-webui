@@ -34,10 +34,12 @@ users don't pay for `bunx` on every start and the webui comes up with OpenCode.
     `machine_get_files` over the move agent bridge. It is always installed and
     watches `<state>/opencode-webui/machines.json`: it registers its three tools
     when at least one machine is paired and unregisters them when the last pair
-    is removed, live without an engine restart. Installing or updating the
-    plugin file itself is discovered by the engine when it loads plugin
-    locations, so an engine already running with the old file needs a restart
-    to pick up the new plugin version (never done automatically).
+    is removed, live without an engine restart. A missing or broken state file
+    counts as unpaired (no tools); a broken file logs one warning line.
+    Installing or updating the plugin file itself is discovered by the engine
+    when it loads plugin locations, so an engine already running with the old
+    file needs a restart to pick up the new plugin version (never done
+    automatically).
   This is the documented exception to "the webui never installs engine plugins"
   (see `engine-payload-convention.md` §2).
 - **Handoff**: each boot writes `launch.json` in the state dir (argv + port +
