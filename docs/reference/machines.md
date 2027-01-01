@@ -628,9 +628,11 @@ destination acquires the repository's own `.git/index.lock` exclusively
 rest of the move, and releases it on finish or rollback; if another git
 process holds the lock the move uses a worktree beside the checkout instead.
 A temporary `GIT_INDEX_FILE` builds the replacement index while our lock is
-held, then replaces the index atomically. A restart removes the lock only
-when its recorded path, device+inode and content still match our journal
-entry. Move protocol version is `2` (independent of the link protocol
+held, then replaces the index atomically. The lock's path and exact content
+(intent) are journaled before the file is created. A restart removes the lock
+only when its content is exactly ours, or when it is an empty file at the
+recorded intent path from the same uid shortly after the intent time; any
+other lock is left untouched and its path is named on the move card. Move protocol version is `2` (independent of the link protocol
 version).
 
 Lists that permit deletion or overwrite — the not-sent list, departure
@@ -744,8 +746,10 @@ When the session directory is inside a git repository:
   If the proxy is killed after the backup, halfway through writing, or before
   committing refs/index, the next start restores the backed-up files/symlinks,
   removes only paths this reuse created, restores the original index and
-  HEAD/branch, removes our index lock only if inode and content still match,
-  cleans staging, and marks the interrupted move failed. A later
+  HEAD/branch, removes our index lock only if its content is exactly ours (or
+  an empty file at our recorded intent path from the same uid within the
+  intent window; otherwise it is left and named on the card), cleans staging,
+  and marks the interrupted move failed. A later
   failure (for example session import) rolls back from the same manifest.
 - Boot recovery also cleans a destination move interrupted after files were
   applied or session import began (for example killed during import): it

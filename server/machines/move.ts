@@ -154,9 +154,13 @@ type TempFileJournalEntry = string | { path: string; dev?: number; ino?: number;
 
 interface IndexLockInfo {
   path: string;
-  dev: number;
-  ino: number;
   content: string;
+  /** When the intent was journaled (before the lock file was created). */
+  createdAt?: number;
+  /** Filesystem owner uid of this proxy process. */
+  uid?: number;
+  dev?: number;
+  ino?: number;
 }
 
 interface Journal {
@@ -1128,52 +1132,127 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  async function acquireIndexLock(repoRoot: string, moveID: string): Promise<IndexLockInfo | null> {
+  const INDEX_LOCK_EMPTY_WINDOW_MS = 60_000;
+
+  type IndexLockOwnership = "ours" | "empty-intent" | "absent" | "foreign";
+
+  /**
+   * Who owns the file at the recorded lock path? "ours" needs the exact
+   * content we journaled; "empty-intent" is an empty file at that path made by
+   * the same uid within the window right after our journaled intent (only
+   * accepted when allowEmpty is set, e.g. at startup).
+   */
+  function indexLockOwnership(lock: IndexLockInfo, allowEmpty: boolean): IndexLockOwnership {
+    let st;
     try {
-      const indexPath = await gitIndexPath(repoRoot);
-      const path = `${indexPath}.lock`;
-      const content = `webui-move ${moveID} ${randomBytes(8).toString("hex")}\n`;
-      const fd = openSync(path, "wx", 0o600);
-      try {
-        const data = new TextEncoder().encode(content);
-        let off = 0;
-        while (off < data.byteLength) {
-          const n = writeSync(fd, data, off, data.byteLength - off);
-          if (n <= 0) throw new Error("short write to index lock");
-          off += n;
-        }
-        fsyncSync(fd);
-      } catch (err) {
-        try { closeSync(fd); } catch { /* ignore */ }
-        try { unlinkSync(path); } catch { /* ignore */ }
-        throw err;
-      }
-      closeSync(fd);
-      const st = lstatSync(path);
-      return { path, dev: st.dev, ino: st.ino, content };
+      st = lstatSync(lock.path);
+    } catch (err) {
+      return (err as NodeJS.ErrnoException | null)?.code === "ENOENT" ? "absent" : "foreign";
+    }
+    if (!st.isFile() || st.isSymbolicLink()) return "foreign";
+    let content = "";
+    try {
+      content = readFileSync(lock.path, "utf8");
     } catch {
+      return "foreign";
+    }
+    if (content === lock.content) return "ours";
+    if (allowEmpty && st.size === 0) {
+      if (typeof lock.uid !== "number" || st.uid !== lock.uid) return "foreign";
+      if (typeof lock.createdAt !== "number" || !Number.isFinite(lock.createdAt)) return "foreign";
+      if (st.mtimeMs < lock.createdAt - 5000 || st.mtimeMs > lock.createdAt + INDEX_LOCK_EMPTY_WINDOW_MS) return "foreign";
+      return "empty-intent";
+    }
+    return "foreign";
+  }
+
+  async function acquireIndexLock(repoRoot: string, moveID: string, j: Journal): Promise<IndexLockInfo | null> {
+    const indexPath = await gitIndexPath(repoRoot).catch(() => "");
+    if (!indexPath) return null;
+    const path = `${indexPath}.lock`;
+    const content = `webui-move ${moveID} ${randomBytes(8).toString("hex")}\n`;
+    const intent: IndexLockInfo = {
+      path,
+      content,
+      createdAt: Date.now(),
+      ...(typeof process.getuid === "function" ? { uid: process.getuid() } : {}),
+    };
+    // Write the intent durably BEFORE creating the lock file.
+    j.indexLock = intent;
+    saveMoves();
+    const clearIntent = (): void => {
+      if (j.indexLock?.path === intent.path && j.indexLock?.content === intent.content) {
+        j.indexLock = undefined;
+        saveMoves();
+      }
+    };
+    let fd: number | null = null;
+    try {
+      fd = openSync(path, "wx", 0o600);
+    } catch {
+      clearIntent();
+      return null;
+    }
+    try {
+      const data = new TextEncoder().encode(content);
+      let off = 0;
+      while (off < data.byteLength) {
+        const n = writeSync(fd, data, off, data.byteLength - off);
+        if (n <= 0) throw new Error("short write to index lock");
+        off += n;
+      }
+      fsyncSync(fd);
+      closeSync(fd);
+      fd = null;
+      const st = lstatSync(path);
+      j.indexLock = { ...intent, dev: st.dev, ino: st.ino };
+      saveMoves();
+      return j.indexLock;
+    } catch {
+      if (fd !== null) {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+      try { unlinkSync(path); } catch { /* ignore */ }
+      clearIntent();
       return null;
     }
   }
 
-  function indexLockHeld(lock: IndexLockInfo): boolean {
-    try {
-      const st = lstatSync(lock.path);
-      if (!st.isFile() || st.dev !== lock.dev || st.ino !== lock.ino) return false;
-      return readFileSync(lock.path, "utf8") === lock.content;
-    } catch {
-      return false;
-    }
+  function lockAllowsRestore(lock: IndexLockInfo): boolean {
+    const state = indexLockOwnership(lock, true);
+    return state === "ours" || state === "empty-intent";
   }
 
-  /** Removes the lock only while it is still the one we made. */
+  /** Removes the lock only while it is still the one we made (live cleanup). */
   function releaseIndexLock(lock: IndexLockInfo | undefined): void {
-    if (!lock || !indexLockHeld(lock)) return;
+    if (!lock) return;
+    if (indexLockOwnership(lock, false) !== "ours") return;
     try {
       unlinkSync(lock.path);
     } catch {
       /* already gone */
     }
+  }
+
+  /**
+   * Startup cleanup: remove the lock when its content is exactly ours, or when
+   * it is an empty file at our recorded intent path from the same uid inside
+   * the intent window. Anything else is left and named.
+   */
+  function releaseIndexLockForBoot(lock: IndexLockInfo | undefined): string | null {
+    if (!lock) return null;
+    const state = indexLockOwnership(lock, true);
+    if (state === "absent") return null;
+    if (state === "ours" || state === "empty-intent") {
+      try {
+        unlinkSync(lock.path);
+        return null;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return null;
+        return `git lock at ${lock.path} could not be removed; leave it untouched or remove it by hand`;
+      }
+    }
+    return `git lock at ${lock.path} left in place (not this move's lock; remove it by hand if no git process is running)`;
   }
 
   function sentRecordMatchesSync(repoRoot: string, rec: SentFileRecord): boolean {
@@ -5068,8 +5147,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
           }
         }
         if (j.indexLock) {
-          releaseIndexLock(j.indexLock);
+          const lockPath = j.indexLock.path;
+          const lockNote = releaseIndexLockForBoot(j.indexLock);
           j.indexLock = undefined;
+          if (lockNote) {
+            const rec = movesFile.moves.find((m) => m.moveID === moveID);
+            if (rec) appendRecordNote(rec, lockNote.includes(lockPath) ? lockNote : `${lockNote} (${lockPath})`);
+          }
           changed = true;
         }
         if (changed) touched = true;
@@ -5082,8 +5166,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const rollbackPending = !!j.reuse;
       for (const p of j.tempFiles ?? []) removeRecordedTemp(moveID, p);
       j.tempFiles = [];
+      let bootLockNote: string | null = null;
       if (!rollbackPending && j.indexLock) {
-        releaseIndexLock(j.indexLock);
+        bootLockNote = releaseIndexLockForBoot(j.indexLock);
         j.indexLock = undefined;
       }
       if (j.tempRef) {
@@ -5091,6 +5176,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         j.tempRef = undefined;
       }
       const leftoverNotes: string[] = leftNote ? [leftNote] : [];
+      if (bootLockNote) leftoverNotes.push(bootLockNote);
       let leaveCheckout = false;
       let leftAtPath: string | undefined = leftNote ? incoming.plan.repoRoot : undefined;
       if (incoming.plan.fileKind === "git") {
@@ -5235,10 +5321,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
   function rollbackReuse(j: Journal): string | null {
     const r = j.reuse;
     if (!r) return null;
-    if (j.indexLock && !indexLockHeld(j.indexLock)) {
+    if (j.indexLock && !lockAllowsRestore(j.indexLock)) {
+      const state = indexLockOwnership(j.indexLock, true);
       j.reuse = undefined;
       saveMoves();
-      return `checkout at ${r.repoRoot} left as it is (its git lock was removed); the earlier files are in ${r.backupDir}`;
+      return state === "absent"
+        ? `checkout at ${r.repoRoot} left as it is (its git lock at ${j.indexLock.path} was removed); the earlier files are in ${r.backupDir}`
+        : `checkout at ${r.repoRoot} left as it is (git lock at ${j.indexLock.path} is not this move's lock); the earlier files are in ${r.backupDir}`;
     }
     try {
       // Keep j.reuse in the journal while restoring: temp-hook saves during
@@ -5578,7 +5667,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const dep = depRaw ? await loadDepartureRecord(depRaw, { signal: gitSignal }) : undefined;
       let reusable = false;
       if (dep && resolve(dep.repoRoot) === resolve(repoRoot)) {
-        const lock = j.indexLock ?? (await acquireIndexLock(repoRoot, incoming.moveID));
+        const lock = j.indexLock ?? (await acquireIndexLock(repoRoot, incoming.moveID, j));
         if (lock) {
           j.indexLock = lock;
           saveMoves();

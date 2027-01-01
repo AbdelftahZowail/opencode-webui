@@ -2524,6 +2524,93 @@ async function run(): Promise<void> {
       );
     }
 
+    // 5c-6c (R16 lock intent): empty lock with recorded intent+owner+time goes;
+    // unknown/partial lock stays and is named on the card.
+    for (const mode of ["empty", "partial"] as const) {
+      const sid = `ses_reuse_lockintent_${mode}`;
+      const repoA = join(A.home, "work", `reuse-lockintent-${mode}`);
+      const repoB = join(B.home, "work", `reuse-lockintent-${mode}`);
+      initRepo(repoA);
+      for (let i = 0; i < 12; i++) writeFileSync(join(repoA, `f-${String(i).padStart(2, "0")}.txt`), `orig ${i}\n`);
+      commitAll(repoA, "base");
+      engA.createSession(sid, repoA);
+      engB.projects.add(repoB);
+      const first = await moveSession(A.base, sid, idB);
+      for (let i = 0; i < 12; i++) writeFileSync(join(repoB, `f-${String(i).padStart(2, "0")}.txt`), `changed ${i}\n`);
+      commitAll(repoB, "changed");
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      const beforeStatus = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+      const hookDir = mkdtempSync(join(SCRATCH, `hook-lockintent-${mode}-`));
+      A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: hookDir });
+      if (!(await waitOnline())) throw new Error(`A/B did not reconnect for lock intent ${mode}`);
+      const start = await startMove(B.base, { sessionID: sid, to: idA, continue: false, by: "user" });
+      const moveID = String(start.body.moveID ?? "");
+      const readyAfter = await waitHook(hookDir, "after-backup");
+      if (readyAfter) releaseHook(hookDir, "after-backup");
+      const readyHalf = await waitHook(hookDir, "half-write");
+      if (readyHalf) await crashProxy(A);
+      const lockPath = join(repoA, ".git", "index.lock");
+      const movesPath = join(A.env.XDG_STATE_HOME!, "opencode-webui", `moves.sandbox-${A.port}.json`);
+      let intentOk = false;
+      let lockedBefore = "";
+      try {
+        const mid = JSON.parse(readFileSync(movesPath, "utf8")) as {
+          incoming?: Record<string, { journal?: { indexLock?: { path?: string; content?: string; createdAt?: number; uid?: number } } }>;
+        };
+        const il = mid.incoming?.[moveID]?.journal?.indexLock;
+        intentOk =
+          !!il &&
+          il.path === lockPath &&
+          typeof il.content === "string" &&
+          il.content.startsWith(`webui-move ${moveID} `) &&
+          typeof il.createdAt === "number" &&
+          typeof il.uid === "number";
+        lockedBefore = existsSync(lockPath) ? readFileSync(lockPath, "utf8") : "";
+      } catch { /* check below fails */ }
+      if (existsSync(lockPath)) {
+        if (mode === "empty") writeFileSync(lockPath, "");
+        else writeFileSync(lockPath, `webui-move ${moveID} partial`);
+      }
+      A = await restartProxy(A, {});
+      if (!(await waitOnline())) throw new Error(`A/B did not reconnect after lock intent ${mode}`);
+      await waitStep(B.base, moveID, (m) => m.step === "done" || m.step === "failed", 15_000);
+      const afterTree = hashTree(repoA, { excludeGit: true });
+      const afterStatus = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+      const lockAfter = existsSync(lockPath) ? readFileSync(lockPath, "utf8") : null;
+      const stateAfter = JSON.parse(readFileSync(movesPath, "utf8")) as {
+        moves?: Array<{ moveID: string; error?: string; leftAt?: string }>;
+      };
+      const rec = stateAfter.moves?.find((m) => m.moveID === moveID);
+      if (mode === "empty") {
+        check(
+          "lock intent: killed apply leaves journaled lock intent; empty lock with same owner/time goes and boot restores exact checkout",
+          first.done?.step === "done" &&
+            readyHalf &&
+            intentOk &&
+            lockedBefore.startsWith(`webui-move ${moveID} `) &&
+            lockAfter === null &&
+            mapsEqual(afterTree, beforeTree) &&
+            afterStatus === beforeStatus,
+          `intent=${intentOk} lockBefore=${JSON.stringify(lockedBefore.slice(0, 30))} lockAfter=${JSON.stringify(lockAfter)} diff=${mapDiff(afterTree, beforeTree)} status=${afterStatus.replace(/\n/g, " | ")}`,
+        );
+      } else {
+        const named = typeof rec?.error === "string" && rec.error.includes(lockPath);
+        const mixed = !mapsEqual(afterTree, beforeTree);
+        check(
+          "lock intent: unknown partial lock is left untouched, checkout is not restored, and the card names the lock path",
+          first.done?.step === "done" &&
+            readyHalf &&
+            intentOk &&
+            lockAfter === `webui-move ${moveID} partial` &&
+            mixed &&
+            rec?.leftAt === repoA &&
+            named,
+          `intent=${intentOk} lockAfter=${JSON.stringify(lockAfter)} mixed=${mixed} leftAt=${rec?.leftAt ?? ""} err=${rec?.error ?? ""}`,
+        );
+        try { rmSync(lockPath, { force: true }); } catch { /* cleanup test lock */ }
+      }
+    }
+
     // 5c-7b (B): boot removes its killed index.lock only if inode+content are still ours.
     {
       const sid = "ses_reuse_boot_foreign_lock";
