@@ -516,6 +516,17 @@ export function SharedSettingsSection({ embedded = false }: { embedded?: boolean
                       </div>
                     ))
                   )}
+                  {accountsSnap.removedAccounts.map((r) => (
+                    <div key={r.uid} data-oc-review-account-removed={r.uid} className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="min-w-0 truncate text-[var(--text-weak)]">
+                        {accountDisplayLabel(r.label, r.suffix)}
+                        <span className="ml-1 text-[10px] text-[var(--text-weaker)]">
+                          removed here on {new Date(r.removedAt).toLocaleDateString()}
+                        </span>
+                      </span>
+                      <Switch size="sm" checked={false} disabled aria-label="Removed account stays off" />
+                    </div>
+                  ))}
                 </div>
 
                 {expanded && (

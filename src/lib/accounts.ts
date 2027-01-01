@@ -17,14 +17,6 @@ export interface AccountRev {
   by: string;
 }
 
-export interface AccountBackupView {
-  label: string;
-  suffix: string;
-  deleted: boolean;
-  origin: string;
-  updatedAt: number;
-}
-
 export interface AccountView {
   uid: string;
   integrationID: string;
@@ -34,19 +26,9 @@ export interface AccountView {
   active: boolean;
   keyMissing?: boolean;
   createdAt?: number;
-  keyRev?: number;
   rev: AccountRev;
   origin: string;
   originName: string | null;
-  updatedAt: number;
-  backups: AccountBackupView[];
-}
-
-export interface SwitchBackupView {
-  targetLabel: string | null;
-  targetSuffix: string | null;
-  deleted: boolean;
-  origin: string;
   updatedAt: number;
 }
 
@@ -63,7 +45,6 @@ export interface SwitchView {
   origin: string;
   originName: string | null;
   updatedAt: number;
-  backups: SwitchBackupView[];
 }
 
 export interface SigninView {
@@ -101,6 +82,14 @@ export interface SwitchNoticeView {
   at: number;
 }
 
+export interface RemovedAccountView {
+  uid: string;
+  integrationID: string;
+  label: string;
+  suffix: string;
+  removedAt: number;
+}
+
 export interface AccountsSnapshot {
   started: boolean;
   loaded: boolean;
@@ -115,7 +104,7 @@ export interface AccountsSnapshot {
   engineReady: boolean;
   warnings: string[];
   switchNotices: SwitchNoticeView[];
-  mergedAccounts: Record<string, string>;
+  removedAccounts: RemovedAccountView[];
 }
 
 const EMPTY: AccountsSnapshot = {
@@ -132,7 +121,7 @@ const EMPTY: AccountsSnapshot = {
   engineReady: false,
   warnings: [],
   switchNotices: [],
-  mergedAccounts: {},
+  removedAccounts: [],
 };
 
 registerAccountSharedPrefix();
@@ -330,10 +319,9 @@ function normalize(raw: unknown): AccountsSnapshot {
   const switchNotices = Array.isArray(r.switchNotices)
     ? (r.switchNotices as SwitchNoticeView[]).filter((n) => n && typeof n.id === "string" && typeof n.message === "string")
     : [];
-  const mergedAccounts =
-    r.mergedAccounts && typeof r.mergedAccounts === "object" && !Array.isArray(r.mergedAccounts)
-      ? (r.mergedAccounts as Record<string, string>)
-      : {};
+  const removedAccounts = Array.isArray(r.removedAccounts)
+    ? (r.removedAccounts as RemovedAccountView[]).filter((x) => x && typeof x.uid === "string" && typeof x.label === "string")
+    : [];
   return {
     started: true,
     loaded: true,
@@ -348,7 +336,7 @@ function normalize(raw: unknown): AccountsSnapshot {
     engineReady: r.engineReady === true,
     warnings,
     switchNotices,
-    mergedAccounts,
+    removedAccounts,
   };
 }
 

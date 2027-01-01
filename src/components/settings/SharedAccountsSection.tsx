@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
 import { ErrorNote, SectionHeader } from "./shared";
+import { notify } from "../../lib/notify";
 import {
   accountDisplayLabel,
   agreeAccounts,
@@ -18,19 +19,30 @@ import {
   type AccountPeerView,
   type AccountView,
   type AccountsSnapshot,
+  type RemovedAccountView,
 } from "../../lib/accounts";
 
 function keySource(
   snap: AccountsSnapshot,
   account: AccountView,
 ): { id: string; name: string } | null {
-  if (account.origin && account.origin !== snap.selfId && account.originName) {
-    return { id: account.origin, name: account.originName };
-  }
-  const peer =
-    snap.peers.find((p) => p.localConsent && p.peerConsent) ??
-    snap.peers[0];
+  const ready = (p: AccountsSnapshot["peers"][number]) => p.localConsent && p.peerConsent && p.online;
+  const origin = account.origin && account.origin !== snap.selfId ? snap.peers.find((p) => p.id === account.origin && ready(p)) : undefined;
+  const peer = origin ?? snap.peers.find(ready);
   return peer ? { id: peer.id, name: peer.name } : null;
+}
+function RemovedAccountRow({ removed }: { removed: RemovedAccountView }) {
+  return (
+    <div data-oc-accounts-consent-removed={removed.uid} className="flex items-center justify-between gap-2">
+      <span className="min-w-0 truncate text-[var(--text-weak)]">
+        {accountDisplayLabel(removed.label, removed.suffix)}
+        <span className="ml-1 text-[10px] text-[var(--text-weaker)]">
+          removed here on {new Date(removed.removedAt).toLocaleDateString()}
+        </span>
+      </span>
+      <Switch size="sm" checked={false} disabled aria-label="Removed account stays off" />
+    </div>
+  );
 }
 
 /** Missing sign-in notices: sign-in/OAuth accounts never leave their machine. */
@@ -95,10 +107,12 @@ export function AccountsSwitchNotices({ className = "" }: { className?: string }
 function AccountsConsentRow({
   peer,
   accounts,
+  removed,
   onNotNow,
 }: {
   peer: AccountPeerView;
   accounts: AccountView[];
+  removed: RemovedAccountView[];
   onNotNow: () => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -149,6 +163,7 @@ function AccountsConsentRow({
             </div>
           ))
         )}
+        {removed.map((r) => <RemovedAccountRow key={r.uid} removed={r} />)}
       </div>
       {error && <ErrorNote message={error} />}
       <div className="flex flex-wrap items-center gap-1.5">
@@ -207,6 +222,7 @@ export function SharedAccountsSection({ embedded = false }: { embedded?: boolean
                   key={peer.id}
                   peer={peer}
                   accounts={snap.accounts}
+                  removed={snap.removedAccounts}
                   onNotNow={() => setDismissed((prev) => ({ ...prev, [peer.id]: true }))}
                 />
               );
@@ -306,7 +322,7 @@ export function SharedAccountsSection({ embedded = false }: { embedded?: boolean
                                   size="xs"
                                   variant="outline"
                                   data-oc-account-get-key={account.uid}
-                                  onClick={() => void requestAccountKey(account.uid, source.id).catch(() => undefined)}
+                                  onClick={() => void requestAccountKey(account.uid, source.id).catch((e: unknown) => notify({ title: "Get key failed", description: e instanceof Error ? e.message : String(e), variant: "destructive" }))}
                                 >
                                   Get it from {source.name}
                                 </Button>

@@ -450,7 +450,7 @@ export function IntegrationsSection() {
                           ? { id: account.origin, name: account.originName }
                           : null;
                       const peer =
-                        accountsSnap.peers.find((p) => p.localConsent && p.peerConsent) ??
+                        accountsSnap.peers.find((p) => p.localConsent && p.peerConsent && p.online) ??
                         accountsSnap.peers[0];
                       const keySource =
                         foreignSource ?? (peer ? { id: peer.id, name: peer.name } : null);
