@@ -32,10 +32,18 @@ import { MACHINE_ENGINE_PLUGIN_SOURCE } from "../../server/machineEnginePlugin";
 import {
   MOVE_PROTOCOL_VERSION,
   createMoves,
+  moveDiskRequirements,
   type MoveAuthedOpts,
   type MovesManager,
 } from "../../server/machines/move";
-import { chooseNewBranchName, parseIncomingRemotes, sanitizeMoveRemoteUrl } from "../../server/machines/moveGit";
+import {
+  buildGitSnapshot,
+  chooseNewBranchName,
+  estimateCommittedHeadBytes,
+  parseIncomingRemotes,
+  sanitizeMoveRemoteUrl,
+} from "../../server/machines/moveGit";
+import { estimateTreeBytes } from "../../server/machines/moveFiles";
 import { describeMove } from "../../src/lib/moveCard";
 
 const ROOT = join(import.meta.dir, "..", "..");
@@ -3508,6 +3516,102 @@ async function run(): Promise<void> {
       );
     });
 
+    // R17 disk estimate: modified-history compressible file exceeds the old check.
+    {
+      const base = mkdtempSync(join(SCRATCH, "r17-disk-"));
+      const repo = join(base, "repo");
+      initRepo(repo);
+      writeFileSync(join(repo, "small.txt"), "small\n");
+      const eightMiB = 8 * 1024 * 1024;
+      writeFileSync(join(repo, "big.bin"), "A".repeat(eightMiB));
+      commitAll(repo, "base");
+      writeFileSync(join(repo, "big.bin"), "B".repeat(eightMiB));
+      const estimate = await estimateTreeBytes(repo);
+      const committed = await estimateCommittedHeadBytes(repo);
+      const needs = moveDiskRequirements(estimate, committed);
+      const tmpDir = join(base, "tmp");
+      mkdirSync(tmpDir);
+      const snap = await buildGitSnapshot(repo, tmpDir, [], { encrypted: true });
+      const outputBytes = statSync(join(repo, "small.txt")).size + statSync(join(repo, "big.bin")).size;
+      const oldDestNeeded = estimate * 2 + 5 * 1024 * 1024;
+      const actual = snap.bundleBytes + outputBytes;
+      check(
+        "R17 disk estimate: modified-history uncompressed bundle fits the source/destination disk check",
+        committed >= eightMiB &&
+          needs.sourceNeeded >= snap.bundleBytes &&
+          needs.destNeeded >= actual &&
+          actual > oldDestNeeded &&
+          needs.destNeeded > oldDestNeeded,
+        `estimate=${estimate} committed=${committed} bundle=${snap.bundleBytes} output=${outputBytes} actual=${actual} sourceNeeded=${needs.sourceNeeded} destNeeded=${needs.destNeeded} oldDest=${oldDestNeeded}`,
+      );
+      try {
+        rmSync(base, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  // ---- Scenario 6g (R17): destination ENOSPC rolls back cleanly -----------
+  {
+    const sid = "ses_move_r17_enospc";
+    const repoA = join(A.home, "work", "r17-enospc");
+    const repoB = join(B.home, "work", "r17-enospc");
+    initRepo(repoA);
+    writeFileSync(join(repoA, "tracked.txt"), "base\n");
+    commitAll(repoA, "base");
+    writeFileSync(join(repoA, "tracked.txt"), "source dirty\n");
+    writeFileSync(join(repoA, "extra.txt"), "source extra\n");
+    engA.createSession(sid, repoA);
+    const beforeTreeA = hashTree(repoA, { excludeGit: true });
+    const beforeStatusA = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    const realGit = new TextDecoder().decode(Bun.spawnSync(["which", "git"], { stdout: "pipe" }).stdout).trim();
+    const shimDir = mkdtempSync(join(SCRATCH, "shim-r17-enospc-"));
+    writeFileSync(
+      join(shimDir, "git"),
+      `#!/bin/sh\ncase "$*" in\n  *" read-tree "*) echo "fatal: No space left on device" >&2; exit 128;;\nesac\nexec ${JSON.stringify(realGit)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    const waitOnline = (): Promise<boolean> =>
+      pollUntil(async () => {
+        const la = await machines(A.base);
+        const lb = await machines(B.base);
+        return (
+          la.machines.some((m) => m.id === idB && m.online === true) &&
+          lb.machines.some((m) => m.id === idA && m.online === true)
+        );
+      }, 20_000, 100);
+    B = await restartProxy(B, { PATH: `${shimDir}:${process.env.PATH ?? ""}` });
+    if (!(await waitOnline())) throw new Error("B did not reconnect before R17 ENOSPC test");
+    const res = await startMove(A.base, { sessionID: sid, to: idB, continue: false, by: "user" });
+    const moveID = String(res.body.moveID ?? "");
+    const done = await waitStep(A.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+    B = await restartProxy(B, { PATH: process.env.PATH });
+    if (!(await waitOnline())) throw new Error("B did not reconnect after R17 ENOSPC test");
+    const stateRootB = join(B.env.XDG_STATE_HOME!, "opencode-webui");
+    const stagingRootB = join(stateRootB, "move-staging");
+    const stagingLeft = existsSync(stagingRootB) ? readdirSync(stagingRootB) : [];
+    const movesB = JSON.parse(readFileSync(join(stateRootB, `moves.sandbox-${B.port}.json`), "utf8")) as {
+      moves: Array<Record<string, unknown>>;
+      incoming: Record<string, unknown>;
+    };
+    const recB = movesB.moves.find((m) => m.moveID === moveID);
+    const workLeft = existsSync(join(B.home, "work")) ? readdirSync(join(B.home, "work")) : [];
+    const afterTreeA = hashTree(repoA, { excludeGit: true });
+    const afterStatusA = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    check(
+      "R17 ENOSPC: destination write failure rolls back cleanly and removes its created repo/staging",
+      done?.step === "failed" &&
+        /No space left on device/.test(String(done.error ?? "")) &&
+        !existsSync(repoB) &&
+        workLeft.filter((n) => n.includes("r17-enospc")).length === 0 &&
+        stagingLeft.length === 0 &&
+        movesB.incoming[moveID] === undefined &&
+        recB?.step === "failed" &&
+        mapsEqual(afterTreeA, beforeTreeA) &&
+        afterStatusA === beforeStatusA,
+      `step=${done?.step} err=${String(done?.error ?? "").slice(0, 240)} repoB=${existsSync(repoB)} work=${workLeft.join(",")} staging=${stagingLeft.join(",")} incoming=${Object.keys(movesB.incoming).join(",")} recB=${String(recB?.step ?? "")}/${String(recB?.error ?? "")} diff=${mapDiff(afterTreeA, beforeTreeA)}`,
+    );
   }
 
   // ---- Scenario 6c: interrupted card shows leftAt visibly ----------------

@@ -945,6 +945,27 @@ export async function isShallowRepository(repoRoot: string): Promise<boolean> {
 }
 
 /**
+ * Simple upper estimate of the committed versions that can travel in the
+ * bundle: the uncompressed sizes of the blobs in HEAD's tree. Reads only tree
+ * metadata (no working-tree content scan).
+ */
+export async function estimateCommittedHeadBytes(repoRoot: string): Promise<number> {
+  const res = await gitRun(["ls-tree", "-r", "-l", "-z", "HEAD"], { cwd: repoRoot, allowFail: true });
+  if (res.code !== 0) return 0;
+  let total = 0;
+  for (const rec of text(res).split("\0")) {
+    if (!rec) continue;
+    const tab = rec.indexOf("\t");
+    if (tab < 0) continue;
+    const meta = rec.slice(0, tab).trim().split(/\s+/);
+    if (meta[1] !== "blob") continue;
+    const size = Number(meta[3]);
+    if (Number.isFinite(size) && size > 0) total += size;
+  }
+  return total;
+}
+
+/**
  * The one place that decides bundle prerequisites. Both `git bundle create
  * --not ...` and the unencrypted history check use exactly this result.
  * sourceHead is a prerequisite like any other when the destination claims it;

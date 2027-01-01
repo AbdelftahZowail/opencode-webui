@@ -90,6 +90,7 @@ import {
   streamGitExtras,
   verifySentFileRecord,
   writeDepartureRecordFile,
+  estimateCommittedHeadBytes,
   initRepoFromBundle,
   applyMoveRemotes,
   collectMoveRemotes,
@@ -125,6 +126,26 @@ import {
 
 
 export const MOVE_PROTOCOL_VERSION = 2;
+export const MOVE_DISK_MARGIN_BYTES = 5 * 1024 * 1024;
+
+/**
+ * Disk needs for a move. The temporary bundle is uncompressed (new working
+ * blobs plus the old committed versions in it), so count both rather than one
+ * compressed working-copy estimate.
+ */
+export function moveDiskRequirements(
+  estimatedBytes: number,
+  committedHeadBytes: number,
+): { bundleBytes: number; sourceNeeded: number; destNeeded: number } {
+  const working = Number.isFinite(estimatedBytes) && estimatedBytes > 0 ? estimatedBytes : 0;
+  const committed = Number.isFinite(committedHeadBytes) && committedHeadBytes > 0 ? committedHeadBytes : 0;
+  const bundleBytes = working + committed;
+  return {
+    bundleBytes,
+    sourceNeeded: bundleBytes + MOVE_DISK_MARGIN_BYTES,
+    destNeeded: bundleBytes + working + MOVE_DISK_MARGIN_BYTES,
+  };
+}
 
 export interface MoveMachine {
   id: string;
@@ -2686,9 +2707,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
         });
         checkCancel(active);
       }
-      const margin = 5 * 1024 * 1024;
-      const sourceNeeded = estimatedBytes + margin;
-      const destNeeded = estimatedBytes * 2 + margin;
+      const committedHeadBytes = gitInfo ? await estimateCommittedHeadBytes(gitInfo.repoRoot) : 0;
+      checkCancel(active);
+      const { bundleBytes: bundleEstimateBytes, sourceNeeded, destNeeded } = moveDiskRequirements(
+        estimatedBytes,
+        committedHeadBytes,
+      );
       rec.bytesTotal = Math.max(0, Math.floor(estimatedBytes));
       rec.bytesDone = 0;
       rec.phase = "preflight";
@@ -2724,6 +2748,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         sessionRelInRepo: gitInfo?.sessionRelInRepo ?? null,
         noFiles,
         estimatedBytes,
+        bundleEstimateBytes,
         git: gitInfo
           ? {
               repoRelHome: gitInfo.repoRelHome,
@@ -3046,6 +3071,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
     const destHome = self.home;
     const estimated = typeof body.estimatedBytes === "number" && Number.isFinite(body.estimatedBytes) ? body.estimatedBytes : 0;
+    const bundleEstimate =
+      typeof body.bundleEstimateBytes === "number" && Number.isFinite(body.bundleEstimateBytes) && body.bundleEstimateBytes >= 0
+        ? body.bundleEstimateBytes
+        : estimated;
     const freeReadings: number[] = [];
     for (const p of [...new Set([destHome, stateDirPath()])]) {
       const free = await freeBytesAt(p);
@@ -3053,7 +3082,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     const freeBytes = freeReadings.length > 0 ? Math.min(...freeReadings) : null;
     if (freeBytes !== null) {
-      const required = estimated * 2 + 5 * 1024 * 1024;
+      const required = bundleEstimate + estimated + MOVE_DISK_MARGIN_BYTES;
       if (freeBytes < required) {
         return Response.json(
           {

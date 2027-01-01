@@ -573,8 +573,10 @@ destination engine reachable, disk space) → `files` → `session` → `mark` �
 `continue` → `done` (or `failed` / `cancelled`). Before transferring files the
 move estimates the tree and checks free space on both machines: source needs
 the staging copy, destination needs the staging copy plus any in-place
-bring-back backup (estimated tree plus a small margin); failure is reported clearly with
-the needed and free bytes. Any failure leaves the source
+bring-back backup. The snapshot bundle is uncompressed, so the staging estimate
+counts the new working blobs plus the old committed HEAD versions that can
+travel in it (both a simple upper estimate, no extra scan, plus a small
+margin); failure is reported clearly with the needed and free bytes. Any failure leaves the source
 fully usable and unmarked and removes only what this move created on the
 destination (new worktrees/new repos/non-git directories, imported sessions
 and restored older copies, marks and notes on temporary destination records,
