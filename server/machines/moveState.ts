@@ -20,6 +20,13 @@ export type MoveStep =
   | "failed"
   | "cancelled";
 
+export interface OriginRepoRecord {
+  path: string;
+  dev: number;
+  ino: number;
+  rootCommit: string;
+}
+
 export interface MoveRecord {
   moveID: string;
   sessionID: string;
@@ -54,6 +61,8 @@ export interface MoveRecord {
   /** Proxy process that owns this move (pid + /proc start time). */
   ownerPid?: number;
   ownerStart?: string;
+  /** Source-side repository identity recorded for bring-back matching. */
+  originRepo?: OriginRepoRecord;
   /** Failure classification: interrupted by restart, deliberate refusal, or error. */
   reason?: "interrupted" | "refused" | "error";
 }
@@ -294,6 +303,16 @@ function validIdentity(raw: unknown): { path: string; dev: number; ino: number }
   return { path: r.path, dev: r.dev, ino: r.ino };
 }
 
+function validOriginRepo(raw: unknown): OriginRepoRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.path !== "string" || r.path.length === 0) return null;
+  if (typeof r.dev !== "number" || !Number.isFinite(r.dev)) return null;
+  if (typeof r.ino !== "number" || !Number.isFinite(r.ino)) return null;
+  if (typeof r.rootCommit !== "string" || r.rootCommit.length === 0) return null;
+  return { path: r.path, dev: r.dev, ino: r.ino, rootCommit: r.rootCommit };
+}
+
 function validMoveRecord(raw: unknown): MoveRecord | null {
   if (!raw || typeof raw !== "object") return null;
   const m = raw as Record<string, unknown>;
@@ -334,6 +353,7 @@ function validMoveRecord(raw: unknown): MoveRecord | null {
     ...(validIdentity(m.stagingDir) ? { stagingDir: validIdentity(m.stagingDir)! } : {}),
     ...(typeof m.ownerPid === "number" && Number.isInteger(m.ownerPid) && m.ownerPid > 0 ? { ownerPid: m.ownerPid } : {}),
     ...(typeof m.ownerStart === "string" && m.ownerStart.length > 0 ? { ownerStart: m.ownerStart } : {}),
+    ...(validOriginRepo(m.originRepo) ? { originRepo: validOriginRepo(m.originRepo)! } : {}),
     ...(m.reason === "interrupted" || m.reason === "refused" || m.reason === "error" ? { reason: m.reason } : {}),
     ...(() => {
       if (!Array.isArray(m.olderCopies)) return {};

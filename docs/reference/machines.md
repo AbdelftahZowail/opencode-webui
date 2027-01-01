@@ -461,12 +461,21 @@ When the session directory is inside a git repository:
 
 - The same repository is matched on the destination by root commit id plus
   remote URL compared both as configured and after `url.*.insteadOf` expansion
-  (equal on either matches; no network lookup; both sides without a remote
-  match because the root commit is still compared, one without a remote does
-  not) among the destination's known project directories
-  (then the same home-relative repository path). If none matches, a new
-  repository is created at the same home-relative path from a git bundle; an
-  existing non-empty directory there is never used (a suffixed name is).
+  (equal on either matches; no network lookup; two repositories without a
+  remote are never matched by similarity) among the destination's known
+  project directories (then the same home-relative repository path). Bring-back
+  can also find its folder from our own record of the earlier move (same
+  session, original path, the folder's device+inode, and the root commit still
+  equal); forward moves without a remote never match an existing folder by
+  themselves. A moved or renamed original folder becomes a new folder and the
+  move report says so. If none matches, a new repository is created at the
+  same home-relative path from a git bundle; an existing non-empty directory
+  there is never used (a suffixed name is). A created copy gets the source's
+  remotes (names plus configured fetch and push URLs, URL values only, no other
+  config keys). A username/password/token inside a remote URL is never carried
+  over any link; the address with credentials removed is listed in the
+  not-sent list. Remote URLs beginning with `-` or using `ext::`/`fd::` helpers
+  are refused.
 - Missing commits are sent as a bundle built from a throwaway bare repo
   (objects written to a temporary object directory with the source repo as an
   alternate), so the source's index, HEAD, branches, stash, and object store

@@ -82,6 +82,7 @@ import {
   gitObjectExists,
   gitReadBlob,
   gitRepoRoot,
+  gitRootCommit,
   gitRun,
   gitStreamBlobToFile,
   gitWriteBlobToHandle,
@@ -91,6 +92,9 @@ import {
   verifySentFileRecord,
   writeDepartureRecordFile,
   initRepoFromBundle,
+  applyMoveRemotes,
+  collectMoveRemotes,
+  parseIncomingRemotes,
   inspectBranchRef,
   inspectDestinationRepo,
   inspectSourceGit,
@@ -99,6 +103,7 @@ import {
   remoteIdentitiesEqual,
   homeRelativePath,
   type GitSourceInfo,
+  type MoveRemote,
   type RepoInspection,
 } from "./moveGit";
 import {
@@ -238,6 +243,7 @@ interface IncomingPlan {
   sessionRelInRepo?: string;
   targetSessionDir: string;
   targetRepoRoot?: string;
+  note?: string;
 }
 
 interface IncomingRecord {
@@ -2066,6 +2072,80 @@ export function createMoves(deps: MoveDeps): MovesManager {
     };
   }
 
+  function recordOriginRepo(rec: MoveRecord, repoRoot: string, rootCommit: string): void {
+    try {
+      const st = lstatSync(repoRoot);
+      if (!st.isDirectory() || st.isSymbolicLink()) return;
+      rec.originRepo = { path: resolve(repoRoot), dev: st.dev, ino: st.ino, rootCommit };
+      saveMoves();
+    } catch {
+      /* not statable; leave unrecorded */
+    }
+  }
+
+  /** Verify our own earlier source move record still identifies this folder and repository. */
+  async function verifyRecordedOrigin(
+    sessionID: string,
+    repoRoot: string,
+    sourceRootCommit: string,
+  ): Promise<boolean> {
+    if (!sourceRootCommit) return false;
+    const abs = resolve(repoRoot);
+    const candidates = movesFile.moves
+      .filter(
+        (m) =>
+          m.sessionID === sessionID &&
+          m.role === "source" &&
+          !!m.originRepo &&
+          resolve(m.originRepo.path) === abs &&
+          m.originRepo.rootCommit === sourceRootCommit,
+      )
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    for (const m of candidates) {
+      const origin = m.originRepo!;
+      try {
+        const st = lstatSync(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        if (st.dev !== origin.dev || st.ino !== origin.ino) continue;
+        if ((await gitRepoRoot(abs)) !== abs) continue;
+        if ((await gitRootCommit(abs)) !== sourceRootCommit) continue;
+        return true;
+      } catch {
+        continue;
+      }
+    }
+    return false;
+  }
+
+  /** Explain why an earlier original folder was not reused (moved/renamed/changed). */
+  async function recordedOriginNote(sessionID: string, sourceRootCommit: string): Promise<string | undefined> {
+    const recs = movesFile.moves
+      .filter((m) => m.sessionID === sessionID && m.role === "source" && !!m.originRepo)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const rec = recs[0];
+    if (!rec?.originRepo) return undefined;
+    const origin = rec.originRepo;
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = lstatSync(origin.path);
+    } catch {
+      return `original folder ${origin.path} was moved or renamed since the earlier move; created a new folder`;
+    }
+    if (!st.isDirectory() || st.isSymbolicLink() || st.dev !== origin.dev || st.ino !== origin.ino) {
+      return `original folder ${origin.path} is not the same folder that was moved; created a new folder`;
+    }
+    let root: string | null = null;
+    try {
+      root = (await gitRepoRoot(origin.path)) === resolve(origin.path) ? await gitRootCommit(origin.path) : null;
+    } catch {
+      root = null;
+    }
+    if (root !== sourceRootCommit) {
+      return `original folder ${origin.path} no longer has the same root commit; created a new folder`;
+    }
+    return undefined;
+  }
+
   async function listTrackedKeyLikePaths(repoRoot: string): Promise<string[]> {
     const r = await gitRun(["ls-files", "-z"], { cwd: repoRoot, allowFail: true });
     if (r.code !== 0) return [];
@@ -2090,6 +2170,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     encrypted: boolean,
     plan: IncomingPlan,
     knownShas: string[],
+    sourceRemotes: MoveRemote[],
+    remoteNotSent: string[],
   ): Promise<void> {
     const rec = active.record;
     const tempDir = mkdtempSync(join(tmpdir(), "webui-move-"));
@@ -2117,6 +2199,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         setPhase(active, "scanning");
         const snapshot = await buildGitSnapshot(gitInfo.repoRoot, tempDir, knownShas, { encrypted });
         checkCancel(active);
+        for (const line of remoteNotSent) await reportWriter.writeLine(line);
         const ignoredPresentPath = join(tempDir, "ignored-present.jsonl");
         const ipWriter = await LineWriter.create(ignoredPresentPath);
         await ipWriter.writeLine(JSON.stringify({ kind: "meta", version: 2, complete: true }));
@@ -2214,7 +2297,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (depRes.fileCount > 0) await uploadStage(active, rec.to, rec.moveID, "modes.jsonl", depPath);
         if (hasIgnored) await uploadStage(active, rec.to, rec.moveID, "ignored.tar", ignoredTarPath);
         await uploadStage(active, rec.to, rec.moveID, "ignored-present.jsonl", ignoredPresentPath);
-        if (skipAcc.count > 0) await uploadStage(active, rec.to, rec.moveID, "not-transferred.txt", reportPath);
+        const notSentTotal = skipAcc.count + remoteNotSent.length + (plan.note ? 1 : 0);
+        if (notSentTotal > 0) await uploadStage(active, rec.to, rec.moveID, "not-transferred.txt", reportPath);
         checkCancel(active);
         setPhase(active, "applying files on destination");
         const applyRes = await peerJson(active, rec.to, "/api/webui/move/dest/apply-files", {
@@ -2228,7 +2312,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
             hasIgnored,
             modesFile: "modes.jsonl",
             hasIgnoredPresent: true,
-            hasReport: skipAcc.count > 0,
+            hasReport: skipAcc.count + remoteNotSent.length + (plan.note ? 1 : 0) > 0,
+            ...(sourceRemotes.length > 0 ? { remotes: sourceRemotes } : {}),
           },
         });
         if (!applyRes.ok) {
@@ -2258,18 +2343,22 @@ export function createMoves(deps: MoveDeps): MovesManager {
             `tracked key-like files sent unencrypted: ${trackedKeyLikeSent.join(", ")}`,
           );
         }
-        const summary = skipAcc.summaryLines();
+        const summary = [
+          ...skipAcc.summaryLines(),
+          ...remoteNotSent,
+          ...(plan.note ? [plan.note] : []),
+        ];
         active.report = {
           transferred,
           notTransferred: summary,
-          notTransferredCount: skipAcc.count,
-          ...(skipAcc.count > 0 ? { notTransferredPath: reportPath } : {}),
+          notTransferredCount: skipAcc.count + remoteNotSent.length + (plan.note ? 1 : 0),
+          ...(notSentTotal > 0 ? { notTransferredPath: reportPath } : {}),
         };
         const patch: Partial<MoveRecord> = {
           phase: "files complete",
           transferredSummary: transferred,
           notTransferredSummary: summary,
-          ...(skipAcc.count > 0 ? { notTransferredPath: reportPath } : {}),
+          ...(notSentTotal > 0 ? { notTransferredPath: reportPath } : {}),
         };
         updateMove(rec, patch, false);
         return;
@@ -2371,6 +2460,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
               "cannot move a shallow repository: unshallow or deepen the clone before moving (for example git fetch --unshallow)",
             );
           }
+          recordOriginRepo(rec, gitInfo.repoRoot, gitInfo.rootCommit);
         } else {
           sessionRelHome = homeRelativePath(sourceSessionDir, sourceHome);
           if (sessionRelHome === null) throw new Error("session directory is outside the home directory");
@@ -2379,6 +2469,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
         sessionRelHome = resolve(sourceSessionDir) === resolve(sourceHome) ? "" : null;
       }
 
+      let sourceRemotes: MoveRemote[] = [];
+      let remoteNotSent: string[] = [];
+      if (gitInfo) {
+        try {
+          const collected = await collectMoveRemotes(gitInfo.repoRoot);
+          sourceRemotes = collected.remotes;
+          remoteNotSent = collected.notSent;
+        } catch (err) {
+          throw new MoveRefusalError(err instanceof Error ? err.message : String(err));
+        }
+      }
       let estimatedBytes = 0;
       if (!noFiles) {
         setPhase(active, "scanning");
@@ -2461,7 +2562,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       let knownShas: string[] = [];
       if (gitInfo) {
         const rawCandidates = Array.isArray(pre.body.candidates) ? (pre.body.candidates as unknown[]) : [];
-        const candidates = rawCandidates.filter((c): c is RepoInspection & { branchRef?: { exists: boolean; head: string | null; checkedOut: boolean } } => {
+        const candidates = rawCandidates.filter((c): c is RepoInspection & { branchRef?: { exists: boolean; head: string | null; checkedOut: boolean }; recordedOrigin?: boolean } => {
           if (!c || typeof c !== "object") return false;
           const r = c as Record<string, unknown>;
           return typeof r.repoRoot === "string" && typeof r.rootCommit === "string";
@@ -2469,10 +2570,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const matches = candidates.filter(
           (c) =>
             c.rootCommit === gitInfo.rootCommit &&
-            remoteIdentitiesEqual(
-              { configured: gitInfo.remote, expanded: gitInfo.remoteExpanded },
-              { configured: c.remote ?? null, expanded: c.remoteExpanded ?? null },
-            ),
+            (c.recordedOrigin === true ||
+              remoteIdentitiesEqual(
+                { configured: gitInfo.remote, expanded: gitInfo.remoteExpanded },
+                { configured: c.remote ?? null, expanded: c.remoteExpanded ?? null },
+              )),
         );
         const exactPath = destHome && gitInfo.repoRelHome !== null ? resolve(destHome, gitInfo.repoRelHome) : null;
         const chosen = matches.find((c) => exactPath !== null && resolve(c.repoRoot) === exactPath) ?? matches[0];
@@ -2558,12 +2660,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
         sessionRelInRepo: gitInfo?.sessionRelInRepo,
         sourceBranch: gitInfo?.branch ?? null,
         sourceHead: gitInfo?.head ?? null,
+        ...(planRes.body.repo &&
+        typeof planRes.body.repo === "object" &&
+        typeof (planRes.body.repo as Record<string, unknown>).note === "string"
+          ? { note: (planRes.body.repo as Record<string, unknown>).note as string }
+          : {}),
       };
       active.plan = plan;
 
       setStep(active, "files", 20);
       const encrypted = deps.machineEncrypted(rec.to);
-      await runFilesStep(active, gitInfo, sourceSessionDir, sessionRelHome, encrypted, plan, knownShas);
+      await runFilesStep(active, gitInfo, sourceSessionDir, sessionRelHome, encrypted, plan, knownShas, sourceRemotes, remoteNotSent);
       targetSessionDir = plan.targetSessionDir;
       checkCancel(active);
 
@@ -2797,6 +2904,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const norm = safeRelativePath(repoRelHome, { allowEmpty: true });
         if (norm !== null) dirs.push(join(destHome, norm));
       }
+      const sourceRootCommit = typeof gitBody.rootCommit === "string" ? gitBody.rootCommit : "";
+      for (const m of movesFile.moves) {
+        if (m.sessionID !== sessionID || m.role !== "source" || !m.originRepo) continue;
+        if (existsSync(m.originRepo.path)) dirs.push(m.originRepo.path);
+      }
       const seenRoots = new Set<string>();
       for (const dir of dirs) {
         if (typeof dir !== "string" || dir.length === 0) continue;
@@ -2808,7 +2920,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (!inspection) continue;
         const branch = typeof gitBody.branch === "string" ? gitBody.branch : null;
         const branchRef = await inspectBranchRef(root, branch);
-        candidates.push({ ...inspection, branchRef });
+        const recordedOrigin = await verifyRecordedOrigin(sessionID, root, sourceRootCommit);
+        candidates.push({ ...inspection, branchRef, ...(recordedOrigin ? { recordedOrigin: true } : {}) });
       }
     }
 
@@ -2881,6 +2994,48 @@ export function createMoves(deps: MoveDeps): MovesManager {
     let knownShas: string[] = [];
     const incomingPlan: IncomingPlan = { fileKind: "none", targetSessionDir: "" };
 
+    const planCreateRepo = async (
+      repoRelHomeRaw: unknown,
+      sessionRelInRepo: string,
+      sourceRootCommit: string,
+    ): Promise<{ ok: true; repoRoot: string; targetSessionDir: string; note?: string } | { ok: false; error: string }> => {
+      const relRaw = typeof repoRelHomeRaw === "string" ? repoRelHomeRaw : (typeof gitBody?.repoRelHome === "string" ? gitBody.repoRelHome : null);
+      const repoRelHome = relRaw !== null ? safeRelativePath(relRaw, { allowEmpty: true }) : null;
+      if (repoRelHome === null) return { ok: false, error: "invalid repository home-relative path" };
+      const base = resolve(destHome, repoRelHome);
+      if (!isInside(destHome, base)) return { ok: false, error: "repository path escapes destination home" };
+      let targetRepoRoot = base;
+      if (pathExists(targetRepoRoot)) {
+        const st = lstatSync(targetRepoRoot);
+        const isEmptyDir = st.isDirectory() && readdirSync(targetRepoRoot).length === 0;
+        if (!isEmptyDir) {
+          let i = 2;
+          while (true) {
+            const cand = `${base}-${i}`;
+            if (!pathExists(cand)) {
+              targetRepoRoot = cand;
+              break;
+            }
+            try {
+              if (lstatSync(cand).isDirectory() && readdirSync(cand).length === 0) {
+                targetRepoRoot = cand;
+                break;
+              }
+            } catch {
+              /* retry */
+            }
+            i++;
+          }
+        }
+      }
+      const targetSessionDirCreate = join(targetRepoRoot, sessionRelInRepo);
+      if (!isInside(targetRepoRoot, targetSessionDirCreate)) {
+        return { ok: false, error: "invalid session path in repository" };
+      }
+      const note = await recordedOriginNote(sessionID, sourceRootCommit);
+      return { ok: true, repoRoot: targetRepoRoot, targetSessionDir: targetSessionDirCreate, ...(note ? { note } : {}) };
+    };
+
     if (noFiles) {
       targetSessionDir =
         sessionDir && sourceHome && resolve(sessionDir) === resolve(sourceHome)
@@ -2906,6 +3061,50 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const lockedResponse = await withRepoLock(repoRoot, req.signal, async (): Promise<Response | null> => {
         const inspection = await inspectDestinationRepo(repoRoot);
         if (!inspection) return Response.json({ error: "destination repository is unreadable" }, { status: 409 });
+        const sourceRoot = typeof gitBody.rootCommit === "string" ? gitBody.rootCommit : "";
+        const sourceRemote = {
+          configured: typeof gitBody.remote === "string" ? gitBody.remote : null,
+          expanded: typeof gitBody.remoteExpanded === "string" ? gitBody.remoteExpanded : null,
+        };
+        const remoteProof =
+          inspection.rootCommit === sourceRoot &&
+          remoteIdentitiesEqual(sourceRemote, {
+            configured: inspection.remote,
+            expanded: inspection.remoteExpanded ?? null,
+          });
+        const originProof = sourceRoot.length > 0 && (await verifyRecordedOrigin(sessionID, repoRoot, sourceRoot));
+        const ownDeparture = departures[sessionID];
+        const departureProof =
+          !!ownDeparture &&
+          resolve(ownDeparture.repoRoot) === resolve(repoRoot) &&
+          !(await hasUnsupportedReuseCheckout(repoRoot)) &&
+          (await checkoutMatchesDeparture(repoRoot, ownDeparture));
+        if (!remoteProof && !originProof && !departureProof) {
+          // No proof this is the same repository: never touch it, create a new folder instead.
+          const fallback = await planCreateRepo(
+            repoChoice.repoRelHome ?? null,
+            sessionRelInRepo,
+            sourceRoot,
+          );
+          if (!fallback.ok) return Response.json({ error: fallback.error }, { status: 400 });
+          targetSessionDir = fallback.targetSessionDir;
+          knownShas = [];
+          Object.assign(incomingPlan, {
+            fileKind: "git",
+            gitMode: "create",
+            repoRoot: fallback.repoRoot,
+            worktreePath: null,
+            branchName: sourceBranch,
+            branchAction: "create-repo",
+            sourceBranch,
+            sourceHead,
+            sessionRelInRepo,
+            targetSessionDir,
+            targetRepoRoot: fallback.repoRoot,
+            ...(fallback.note ? { note: fallback.note } : {}),
+          });
+          return null;
+        }
         const expectedHead = typeof repoChoice.expectedHead === "string" ? repoChoice.expectedHead : null;
         const strategy = repoChoice.strategy === "ff" ? "ff" : "worktree";
         const branchRef = await inspectBranchRef(repoRoot, sourceBranch);
@@ -2996,45 +3195,18 @@ export function createMoves(deps: MoveDeps): MovesManager {
         });
         if (lockedResponse) return lockedResponse;
       } else if (kind === "create") {
-        const repoRelHomeRaw = typeof repoChoice.repoRelHome === "string" ? repoChoice.repoRelHome : (typeof gitBody.repoRelHome === "string" ? gitBody.repoRelHome : null);
-        const repoRelHome = repoRelHomeRaw !== null ? safeRelativePath(repoRelHomeRaw, { allowEmpty: true }) : null;
-        if (repoRelHome === null) return Response.json({ error: "invalid repository home-relative path" }, { status: 400 });
-        const base = resolve(destHome, repoRelHome);
-        if (!isInside(destHome, base)) return Response.json({ error: "repository path escapes destination home" }, { status: 400 });
-        let targetRepoRoot = base;
-        if (pathExists(targetRepoRoot)) {
-          const st = lstatSync(targetRepoRoot);
-          const isEmptyDir = st.isDirectory() && readdirSync(targetRepoRoot).length === 0;
-          if (!isEmptyDir) {
-            let i = 2;
-            while (true) {
-              const cand = `${base}-${i}`;
-              if (!pathExists(cand)) {
-                targetRepoRoot = cand;
-                break;
-              }
-              try {
-                if (lstatSync(cand).isDirectory() && readdirSync(cand).length === 0) {
-                  targetRepoRoot = cand;
-                  break;
-                }
-              } catch {
-                /* retry */
-              }
-              i++;
-            }
-          }
-        }
-        const targetSessionDirCreate = join(targetRepoRoot, sessionRelInRepo);
-        if (!isInside(targetRepoRoot, targetSessionDirCreate)) {
-          return Response.json({ error: "invalid session path in repository" }, { status: 400 });
-        }
-        targetSessionDir = targetSessionDirCreate;
+        const fallback = await planCreateRepo(
+          repoChoice.repoRelHome ?? null,
+          sessionRelInRepo,
+          typeof gitBody.rootCommit === "string" ? gitBody.rootCommit : "",
+        );
+        if (!fallback.ok) return Response.json({ error: fallback.error }, { status: 400 });
+        targetSessionDir = fallback.targetSessionDir;
         knownShas = [];
         Object.assign(incomingPlan, {
           fileKind: "git",
           gitMode: "create",
-          repoRoot: targetRepoRoot,
+          repoRoot: fallback.repoRoot,
           worktreePath: null,
           branchName: sourceBranch,
           branchAction: "create-repo",
@@ -3042,7 +3214,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
           sourceHead,
           sessionRelInRepo,
           targetSessionDir,
-          targetRepoRoot,
+          targetRepoRoot: fallback.repoRoot,
+          ...(fallback.note ? { note: fallback.note } : {}),
         });
       } else {
         return Response.json({ error: "unknown repoChoice kind" }, { status: 400 });
@@ -3123,6 +3296,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         worktreePath: incomingPlan.worktreePath ?? null,
         branchName: incomingPlan.branchName ?? null,
         branchAction: incomingPlan.branchAction ?? null,
+        ...(incomingPlan.note ? { note: incomingPlan.note } : {}),
       },
       knownShas,
     });
@@ -5631,9 +5805,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const existed = pathExists(target);
       const preexistedEmpty = existed && lstatSync(target).isDirectory() && readdirSync(target).length === 0;
       if (existed && !preexistedEmpty) throw new Error(`target repository path is not empty: ${target}`);
+      const incomingRemotes = parseIncomingRemotes(git.remotes);
       j.createdRepo = { path: target, preexistedEmpty, sourceHead, workCommit, stagedTree };
       saveMoves();
       await initRepoFromBundle(target, bundlePath, sourceHead, plan.sourceBranch ?? null);
+      await applyMoveRemotes(target, incomingRemotes);
       if (!preexistedEmpty) {
         try {
           const st = lstatSync(target);

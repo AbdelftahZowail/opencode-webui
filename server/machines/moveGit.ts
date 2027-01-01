@@ -288,14 +288,145 @@ export function remoteIdentitiesEqual(
   });
   const left = norm(a);
   const right = norm(b);
-  const hasLeft = left.configured !== null || left.expanded !== null;
-  const hasRight = right.configured !== null || right.expanded !== null;
-  // Both sides without a remote are the same repository (rootCommit is
-  // compared separately); only one side without a remote is different.
-  if (!hasLeft && !hasRight) return true;
-  if (!hasLeft || !hasRight) return false;
+  // Two repositories without a remote are never the same repository by
+  // identity (a shared first commit is not proof); bring-back uses our own
+  // earlier move record instead.
+  if (left.configured === null && left.expanded === null) return false;
+  if (right.configured === null && right.expanded === null) return false;
   const equal = (x: string | null, y: string | null): boolean => x !== null && y !== null && x === y;
   return equal(left.configured, right.configured) || equal(left.expanded, right.expanded);
+}
+
+export interface MoveRemote {
+  name: string;
+  urls: string[];
+  pushUrls?: string[];
+}
+
+export interface SanitizedRemoteUrl {
+  ok: true;
+  url: string;
+  credentialsRemoved: boolean;
+}
+
+/** Validate a remote URL and strip any username/password/token in it. */
+export function sanitizeMoveRemoteUrl(raw: string): SanitizedRemoteUrl | { ok: false; error: string } {
+  if (typeof raw !== "string" || raw.length === 0 || /[\x00-\x1f\x7f]/.test(raw)) {
+    return { ok: false, error: "remote URL is empty or contains control characters" };
+  }
+  const trimmed = raw.trim();
+  if (trimmed !== raw) return { ok: false, error: "remote URL has surrounding whitespace" };
+  if (raw.startsWith("-")) return { ok: false, error: "remote URL beginning with '-' is refused" };
+  const lower = raw.toLowerCase();
+  if (lower.startsWith("ext::") || lower.startsWith("fd::")) {
+    return { ok: false, error: "remote URL with ext:: or fd:: helper is refused" };
+  }
+  let url = raw;
+  let credentialsRemoved = false;
+  const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(url);
+  if (scheme) {
+    const rest = url.slice(scheme[0].length);
+    const cut = rest.search(/[/?#]/);
+    const authority = cut < 0 ? rest : rest.slice(0, cut);
+    const at = authority.lastIndexOf("@");
+    if (at >= 0) {
+      url = scheme[0] + rest.slice(at + 1);
+      credentialsRemoved = true;
+    }
+  } else {
+    const scp = /^([^@/\s:]+)@([^:/\s]+:.+)$/.exec(url);
+    if (scp) {
+      url = url.slice(url.indexOf("@") + 1);
+      credentialsRemoved = true;
+    }
+  }
+  if (url.startsWith("-")) return { ok: false, error: "remote URL beginning with '-' is refused" };
+  const lower2 = url.toLowerCase();
+  if (lower2.startsWith("ext::") || lower2.startsWith("fd::")) {
+    return { ok: false, error: "remote URL with ext:: or fd:: helper is refused" };
+  }
+  if (url.length === 0) return { ok: false, error: "remote URL is empty" };
+  return { ok: true, url, credentialsRemoved };
+}
+
+export function isSafeMoveRemoteName(name: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name);
+}
+
+/** Collect source remotes (URL values only) with credentials stripped. */
+export async function collectMoveRemotes(
+  repoRoot: string,
+): Promise<{ remotes: MoveRemote[]; notSent: string[] }> {
+  const namesRes = await gitRun(["remote"], { cwd: repoRoot, allowFail: true });
+  if (namesRes.code !== 0) return { remotes: [], notSent: [] };
+  const names = text(namesRes)
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const remotes: MoveRemote[] = [];
+  const notSent: string[] = [];
+  for (const name of names) {
+    if (!isSafeMoveRemoteName(name)) {
+      throw new Error(`refusing remote with unsafe name: ${name.slice(0, 80)}`);
+    }
+    const urlsRes = await gitRun(["config", "-z", "--get-all", `remote.${name}.url`], { cwd: repoRoot, allowFail: true });
+    const urlsRaw = urlsRes.code === 0 ? text(urlsRes).split("\0").filter((v) => v.length > 0) : [];
+    const pushRes = await gitRun(["config", "-z", "--get-all", `remote.${name}.pushurl`], { cwd: repoRoot, allowFail: true });
+    const pushRaw = pushRes.code === 0 ? text(pushRes).split("\0").filter((v) => v.length > 0) : [];
+    const clean = (raw: string): string => {
+      const res = sanitizeMoveRemoteUrl(raw);
+      if (!res.ok) throw new Error(`refusing remote ${name}: ${res.error}`);
+      if (res.credentialsRemoved) {
+        notSent.push(`${name} remote address ${res.url} (username/password in the URL not sent)`);
+      }
+      return res.url;
+    };
+    const urls = urlsRaw.map(clean);
+    const pushUrls = pushRaw.map(clean);
+    if (urls.length === 0 && pushUrls.length === 0) continue;
+    remotes.push({ name, urls, ...(pushUrls.length > 0 ? { pushUrls } : {}) });
+  }
+  return { remotes, notSent };
+}
+
+/** Parse remotes received from a peer; URL values only, never credentials or helpers. */
+export function parseIncomingRemotes(raw: unknown): MoveRemote[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new Error("refusing invalid remote metadata");
+  const out: MoveRemote[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("refusing invalid remote entry");
+    const rec = item as Record<string, unknown>;
+    const name = typeof rec.name === "string" ? rec.name : "";
+    if (!isSafeMoveRemoteName(name) || seen.has(name)) throw new Error("refusing invalid remote name");
+    seen.add(name);
+    const cleanUrl = (v: unknown): string => {
+      if (typeof v !== "string") throw new Error("refusing invalid remote URL");
+      const res = sanitizeMoveRemoteUrl(v);
+      if (!res.ok) throw new Error(`refusing remote ${name}: ${res.error}`);
+      if (res.credentialsRemoved) throw new Error(`refusing remote ${name}: credentials in a URL are never carried`);
+      return res.url;
+    };
+    const urls = Array.isArray(rec.urls) ? rec.urls.map(cleanUrl) : [];
+    const pushUrls = Array.isArray(rec.pushUrls) ? rec.pushUrls.map(cleanUrl) : [];
+    if (urls.length === 0 && pushUrls.length === 0) throw new Error("refusing remote without a URL");
+    out.push({ name, urls, ...(pushUrls.length > 0 ? { pushUrls } : {}) });
+  }
+  return out;
+}
+
+/** Write collected remotes into a newly created repository (URL values only). */
+export async function applyMoveRemotes(repoRoot: string, remotes: MoveRemote[]): Promise<void> {
+  const safeRemotes = parseIncomingRemotes(remotes);
+  for (const remote of safeRemotes) {
+    for (const url of remote.urls) {
+      await gitRun(["config", "--local", "--add", `remote.${remote.name}.url`, url], { cwd: repoRoot });
+    }
+    for (const url of remote.pushUrls ?? []) {
+      await gitRun(["config", "--local", "--add", `remote.${remote.name}.pushurl`, url], { cwd: repoRoot });
+    }
+  }
 }
 
 export async function gitHasSubmodules(repo: string): Promise<boolean> {

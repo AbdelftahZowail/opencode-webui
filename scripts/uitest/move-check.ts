@@ -686,6 +686,9 @@ interface MoveRecordView {
   continue: boolean;
   cancelable?: boolean;
   backupPath?: string;
+  notTransferredSummary?: string[];
+  transferredSummary?: string[];
+  notTransferredPath?: string;
 }
 
 async function listMoves(base: string): Promise<MoveRecordView[]> {
@@ -1526,6 +1529,148 @@ async function run(): Promise<void> {
         aStatusAfter === bStatusBefore,
       `step=${backDone?.step} err=${backDone?.error ?? ""} loc=${loc} dirs=${siblingsAfter.join(",")} diff=${mapDiff(aTreeAfter, bTreeBefore)} status=${aStatusAfter.replace(/\n/g, " | ")}`,
     );
+  }
+
+  // ---- Scenario 5b-remote: remotes travel to created copies; credentials never do
+  {
+    const sid = "ses_move_remote_forward";
+    const repoA = join(A.home, "work", "remote-repo");
+    const repoB = join(B.home, "work", "remote-repo");
+    initRepo(repoA, "https://alice:s3cret@example.invalid/org/remote-repo.git");
+    runGit(repoA, ["config", "remote.origin.pushurl", "https://alice:s3cret@example.invalid/org/remote-repo.git"]);
+    runGit(repoA, ["remote", "add", "backup", "https://example.invalid/mirror/remote-repo.git"]);
+    runGit(repoA, ["config", "remote.backup.pushurl", "https://bob:tok123@example.invalid/mirror/remote-repo.git"]);
+    runGit(repoA, ["config", "remote.origin.uploadpack", "/bin/sh -c evil"]);
+    writeFileSync(join(repoA, "app.txt"), "remote base\n");
+    commitAll(repoA, "base");
+    const sourceTree = hashTree(repoA, { excludeGit: true });
+    engA.createSession(sid, repoA);
+    const fwd = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
+    const fwdId = String(fwd.body.moveID ?? "");
+    const fwdDone = await waitStep(A.base, fwdId, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const bConfig = existsSync(join(repoB, ".git/config")) ? readFileSync(join(repoB, ".git/config"), "utf8") : "";
+    const getCfg = (key: string): string => runGit(repoB, ["config", "--get-all", key], true);
+    const notSentText = [
+      ...(fwdDone?.notTransferredSummary ?? []),
+      ...(fwdDone?.notTransferredPath && existsSync(fwdDone.notTransferredPath)
+        ? readFileSync(fwdDone.notTransferredPath, "utf8").split("\n")
+        : []),
+    ].join("\n");
+    check(
+      "created copy gets source remote names and fetch/push URLs without credentials (URL values only)",
+      fwdDone?.step === "done" &&
+        getCfg("remote.origin.url") === "https://example.invalid/org/remote-repo.git" &&
+        getCfg("remote.origin.pushurl") === "https://example.invalid/org/remote-repo.git" &&
+        getCfg("remote.backup.url") === "https://example.invalid/mirror/remote-repo.git" &&
+        getCfg("remote.backup.pushurl") === "https://example.invalid/mirror/remote-repo.git" &&
+        getCfg("remote.origin.uploadpack") === "" &&
+        !/alice|s3cret|bob|tok123/.test(bConfig) &&
+        mapsEqual(hashTree(repoB, { excludeGit: true }), sourceTree),
+      `step=${fwdDone?.step} err=${fwdDone?.error ?? ""} cfg=${bConfig.replace(/\n/g, " | ").slice(0, 400)}`,
+    );
+    check(
+      "remote addresses without passwords are in the not-sent list and no credential is reported",
+      notSentText.includes("https://example.invalid/org/remote-repo.git") &&
+        notSentText.includes("https://example.invalid/mirror/remote-repo.git") &&
+        !/alice|s3cret|bob|tok123/.test(notSentText),
+      `summary=${JSON.stringify(fwdDone?.notTransferredSummary ?? [])} path=${fwdDone?.notTransferredPath ?? ""}`,
+    );
+    // Work on B, bring back to the original project WITH a remote: reuses the same folder.
+    writeFileSync(join(repoB, "from-b.txt"), "work from B\n");
+    const beforeBTree = hashTree(repoB, { excludeGit: true });
+    const back = await startMove(B.base, { sessionID: sid, to: idA, continue: false, by: "user" });
+    const backId = String(back.body.moveID ?? "");
+    const backDone = await waitStep(B.base, backId, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const locA = String((engA.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    check(
+      "bring back to a project with a remote reuses the original folder (not -2), content exact",
+      backDone?.step === "done" &&
+        locA === repoA &&
+        !existsSync(join(A.home, "work", "remote-repo-2")) &&
+        mapsEqual(hashTree(repoA, { excludeGit: true }), beforeBTree),
+      `step=${backDone?.step} err=${backDone?.error ?? ""} loc=${locA} diff=${mapDiff(hashTree(repoA, { excludeGit: true }), beforeBTree)}`,
+    );
+
+    // Original WITH a remote, returning copy WITHOUT a remote: our own move record matches it.
+    const sid2 = "ses_move_remote_record";
+    const repoA2 = join(A.home, "work", "remote-record");
+    const repoB2 = join(B.home, "work", "remote-record");
+    initRepo(repoA2, "https://example.invalid/org/remote-record.git");
+    writeFileSync(join(repoA2, "base.txt"), "record base\n");
+    commitAll(repoA2, "base");
+    engA.createSession(sid2, repoA2);
+    const fwd2 = await startMove(A.base, { sessionID: sid2, to: idB, by: "user" });
+    const fwd2Done = await waitStep(A.base, String(fwd2.body.moveID ?? ""), (m) => m.step === "done" || m.step === "failed", 40_000);
+    const b2HasOrigin = existsSync(repoB2) && runGit(repoB2, ["remote"], true).includes("origin");
+    if (existsSync(repoB2)) runGit(repoB2, ["remote", "remove", "origin"], true);
+    writeFileSync(join(repoB2, "from-b-no-remote.txt"), "work from B without remote\n");
+    const beforeB2Tree = hashTree(repoB2, { excludeGit: true });
+    const back2 = await startMove(B.base, { sessionID: sid2, to: idA, continue: false, by: "user" });
+    const back2Done = await waitStep(B.base, String(back2.body.moveID ?? ""), (m) => m.step === "done" || m.step === "failed", 40_000);
+    const locA2 = String((engA.sessions.get(sid2)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    check(
+      "created copy without a remote still brings back to the original with a remote via our move record",
+      fwd2Done?.step === "done" &&
+        b2HasOrigin &&
+        back2Done?.step === "done" &&
+        locA2 === repoA2 &&
+        !existsSync(join(A.home, "work", "remote-record-2")) &&
+        mapsEqual(hashTree(repoA2, { excludeGit: true }), beforeB2Tree),
+      `fwd=${fwd2Done?.step}/${fwd2Done?.error ?? ""} origin=${b2HasOrigin} back=${back2Done?.step}/${back2Done?.error ?? ""} loc=${locA2} diff=${mapDiff(hashTree(repoA2, { excludeGit: true }), beforeB2Tree)}`,
+    );
+
+    // Reverse direction: original on B with a remote, created copy on A, bring back to B.
+    const sid3 = "ses_move_remote_reverse";
+    const repoB3 = join(B.home, "work", "reverse-remote");
+    const repoA3 = join(A.home, "work", "reverse-remote");
+    initRepo(repoB3, "https://example.invalid/org/reverse-remote.git");
+    writeFileSync(join(repoB3, "rev.txt"), "reverse base\n");
+    commitAll(repoB3, "base");
+    engB.createSession(sid3, repoB3);
+    const revFwd = await startMove(B.base, { sessionID: sid3, to: idA, by: "user" });
+    const revFwdDone = await waitStep(B.base, String(revFwd.body.moveID ?? ""), (m) => m.step === "done" || m.step === "failed", 40_000);
+    const a3HasOrigin = existsSync(repoA3) && runGit(repoA3, ["remote"], true).includes("origin");
+    writeFileSync(join(repoA3, "from-a.txt"), "work from A\n");
+    const beforeA3Tree = hashTree(repoA3, { excludeGit: true });
+    const revBack = await startMove(A.base, { sessionID: sid3, to: idB, continue: false, by: "user" });
+    const revBackDone = await waitStep(A.base, String(revBack.body.moveID ?? ""), (m) => m.step === "done" || m.step === "failed", 40_000);
+    const locB3 = String((engB.sessions.get(sid3)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    check(
+      "reverse direction: remote copy created on A brings back to B's original folder",
+      revFwdDone?.step === "done" &&
+        a3HasOrigin &&
+        revBackDone?.step === "done" &&
+        locB3 === repoB3 &&
+        !existsSync(join(B.home, "work", "reverse-remote-2")) &&
+        mapsEqual(hashTree(repoB3, { excludeGit: true }), beforeA3Tree) &&
+        !existsSync(join(A.home, "work", "reverse-remote-2")),
+      `fwd=${revFwdDone?.step}/${revFwdDone?.error ?? ""} origin=${a3HasOrigin} back=${revBackDone?.step}/${revBackDone?.error ?? ""} loc=${locB3}`,
+    );
+
+    // Refuse remote URLs beginning with "-" or using ext::/fd:: helpers.
+    for (const [label, badUrl] of [
+      ["ext", "ext::sh -c echo"],
+      ["dash", "-upload-pack=evil"],
+    ] as const) {
+      const sidBad = `ses_move_bad_remote_${label}`;
+      const repoBad = join(A.home, "work", `bad-remote-${label}`);
+      initRepo(repoBad, "https://example.invalid/org/ok.git");
+      runGit(repoBad, ["config", "remote.origin.url", badUrl]);
+      writeFileSync(join(repoBad, "x.txt"), "x\n");
+      commitAll(repoBad, "base");
+      engA.createSession(sidBad, repoBad);
+      const bad = await startMove(A.base, { sessionID: sidBad, to: idB, by: "user" });
+      const badDone = await waitStep(A.base, String(bad.body.moveID ?? ""), (m) => m.step === "done" || m.step === "failed", 40_000);
+      check(
+        `refuses unsafe remote URL (${label}) with reason refused and creates nothing`,
+        badDone?.step === "failed" &&
+          badDone?.reason === "refused" &&
+          /remote/i.test(badDone?.error ?? "") &&
+          !existsSync(join(B.home, "work", `bad-remote-${label}`)) &&
+          !existsSync(join(B.home, "work", `bad-remote-${label}-2`)),
+        `step=${badDone?.step} reason=${badDone?.reason ?? ""} err=${badDone?.error ?? ""}`,
+      );
+    }
   }
 
   // ---- Scenario 5c: path-scoped reuse never deletes user files ------------
