@@ -737,14 +737,17 @@ before memory changes and an over-limit peer write answers 413.
   machine" default. Features with their own ids call
   `registerSharedItemPrefix(prefix, { validate, defaultLocalOnly })` on both
   sides (a feature such as accounts registers its own prefix, e.g. `account.`).
-  Unknown ids are never stored; the peer
-  answer lists them in `unknown` with `message: "unknown here"`, and the
-  sender keeps its item to send again after an app update.
+  Unknown ids, and extension settings whose manifest this app does not know
+  (the proxy reads the installed extension manifests server-side), are never
+  stored; the peer answer lists them in `unknown` with `message: "unknown
+  here"`, and the sender keeps its item to send again after an app update.
 - **Only this machine by default** — `pref.autoAcceptPermissions` and any
   extension setting whose key looks secret/path/address/command (`secret`,
   `token`, `password`, `path`, `dir`, `url`, `uri`, `host`, `endpoint`,
   `webhook`, `command`, `exec`, `script`, `binary`, `shell`, `args`, …), or
-  whose manifest field has `"secret": true`, starts local-only. A local-only
+  whose manifest field has `"secret": true` (known from the server-side
+  manifest too, not only after a browser opens the extension), starts
+  local-only. A local-only
   item is neither sent nor overwritten by incoming values. An absent
   local-only item is never created shared by a peer; the first-pairing global
   choice does not enable it either — only an explicit per-item pick does.
@@ -761,11 +764,14 @@ before memory changes and an over-limit peer write answers 413.
   wrong on <name>`), otherwise says `the clocks differ`. When the local clock
   is corrected backwards, own future revisions are rebased and accepted
   again.
-- **Recovery and seed** — every successful save also writes
-  `shared-settings.json.bak`; an unreadable state file is kept as
-  `<file>.corrupt-<time>`, the last good copy is loaded and restored, and
-  Settings shows a notice. A browser mirror only seeds after paired peers
-  were asked, and a pending peer value blocks the stale mirror.
+- **Recovery and seed** — every successful save writes the main file first
+  and then `shared-settings.json.bak`; a missing or unreadable state file
+  takes `.bak`, an unreadable main and/or damaged `.bak` are kept as
+  `<file>.corrupt-<time>`, main is written before `.bak` is touched, and
+  Settings shows a notice. A browser seed is not a user change: it gets the
+  lowest revision `n = 0`, so any real change from any machine wins whenever
+  it arrives, two seeds never overwrite each other, and the pairing choice or
+  the next real change decides.
 - **Unpair / encryption** — unencrypted links are refused and never synced;
   the last-known encrypted flag is kept for display while a peer is offline.
   Unpairing removes the peer record and its known values, and an in-flight

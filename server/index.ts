@@ -2032,6 +2032,7 @@ sharedSettings = createSharedSettings({
   getPeerLinkInfo: (peerId) => machines!.getPeerLinkInfo(peerId),
   peerRequest: (peerId, method, path, body) => machines!.peerRequest(peerId, method, path, body),
   emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
+  extensionManifests: () => discoverUserUIEntries(),
 });
 readState = createReadState({ stateFile: readStatePath(SANDBOX(), PROXY_PORT) });
 sessionFlags = createSessionFlags({ stateFile: sessionFlagsPath(SANDBOX(), PROXY_PORT) });

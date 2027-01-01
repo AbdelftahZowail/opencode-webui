@@ -106,7 +106,7 @@ export function emptySharedState(): SharedState {
 function validRev(raw: unknown): raw is SharedRev {
   if (!raw || typeof raw !== "object") return false;
   const r = raw as Record<string, unknown>;
-  return typeof r.n === "number" && Number.isFinite(r.n) && r.n > 0 && typeof r.by === "string";
+  return typeof r.n === "number" && Number.isFinite(r.n) && r.n >= 0 && typeof r.by === "string";
 }
 
 function normalizeKnown(raw: unknown): SharedKnown | null {
@@ -261,41 +261,89 @@ function parseStateText(text: string): SharedState | null {
   }
 }
 
-function recoverCorruptState(path: string): SharedState {
+function corruptPathFor(path: string): string {
   const time = Date.now();
   let corruptPath = `${path}.corrupt-${time}`;
   for (let i = 2; existsSync(corruptPath); i++) corruptPath = `${path}.corrupt-${time}-${i}`;
-  let kept = false;
+  return corruptPath;
+}
+
+function moveAside(path: string): string | null {
   try {
+    const corruptPath = corruptPathFor(path);
     renameSync(path, corruptPath);
-    kept = true;
+    return corruptPath;
   } catch {
-    /* leave the unreadable file untouched rather than overwrite it */
+    return null;
   }
-  const backupPath = lastGoodSharedSettingsPath(path);
-  let state: SharedState | null = null;
-  let restored = false;
+}
+
+function readParsedFile(path: string): { exists: boolean; state: SharedState | null; text: string | null } {
+  if (!existsSync(path)) return { exists: false, state: null, text: null };
   try {
-    if (existsSync(backupPath)) {
-      state = parseStateText(readFileSync(backupPath, "utf8"));
-      restored = state !== null;
-    }
+    const text = readFileSync(path, "utf8");
+    return { exists: true, state: parseStateText(text), text };
   } catch {
-    state = null;
+    return { exists: true, state: null, text: null };
   }
-  if (!state) state = emptySharedState();
-  state.notice = kept
-    ? restored
-      ? `The shared settings file was unreadable. It was kept as ${basename(corruptPath)} and the last good copy was restored.`
-      : `The shared settings file was unreadable. It was kept as ${basename(corruptPath)}; no good copy was available, so settings start empty.`
-    : restored
-      ? "The shared settings file was unreadable and could not be moved aside; the last good copy was loaded."
-      : "The shared settings file was unreadable and could not be moved aside.";
-  if (kept) {
+}
+
+function writeBackupQuietly(path: string, text: string): void {
+  try {
+    writeAtomic0600(lastGoodSharedSettingsPath(path), text);
+  } catch (err) {
+    console.error("[webui] could not write shared settings last-good copy:", err instanceof Error ? err.message : err);
+  }
+}
+
+function checkedSerialized(state: SharedState): string {
+  const text = serializeSharedState(state);
+  if (new TextEncoder().encode(text).length > MAX_SHARED_FILE_BYTES) throw new SharedStoreTooLargeError();
+  return text;
+}
+
+function recoverCorruptState(path: string): SharedState {
+  const keptMain = moveAside(path);
+  const backupPath = lastGoodSharedSettingsPath(path);
+  const backupRead = readParsedFile(backupPath);
+  let backupState = backupRead.state;
+  let damagedBackupKept: string | null = null;
+  let damagedBackupMoved = true;
+  if (backupRead.exists && !backupState) {
+    damagedBackupKept = moveAside(backupPath);
+    damagedBackupMoved = damagedBackupKept !== null;
+    backupState = null;
+  }
+  const state = backupState ?? emptySharedState();
+  const mainName = keptMain ? basename(keptMain) : "";
+  const backupName = damagedBackupKept ? basename(damagedBackupKept) : "";
+  if (keptMain) {
+    if (backupState) {
+      state.notice = `The shared settings file was unreadable. It was kept as ${mainName} and the last good copy was restored.`;
+    } else if (backupRead.exists) {
+      state.notice = damagedBackupMoved
+        ? `The shared settings file was unreadable. It was kept as ${mainName}; the last good copy was also unreadable and kept as ${backupName}, so settings start empty.`
+        : `The shared settings file was unreadable. It was kept as ${mainName}; the last good copy was also unreadable and could not be moved aside, so settings start empty.`;
+    } else {
+      state.notice = `The shared settings file was unreadable. It was kept as ${mainName}; no good copy was available, so settings start empty.`;
+    }
+  } else if (backupState) {
+    state.notice = "The shared settings file was unreadable and could not be moved aside; the last good copy was loaded.";
+  } else if (backupRead.exists) {
+    state.notice = damagedBackupMoved
+      ? `The shared settings file was unreadable and could not be moved aside; the last good copy was also unreadable and kept as ${backupName}.`
+      : "The shared settings file was unreadable and could not be moved aside; the last good copy was also unreadable.";
+  } else {
+    state.notice = "The shared settings file was unreadable and could not be moved aside.";
+  }
+  if (keptMain) {
     try {
-      saveSharedState(path, state);
+      const text = checkedSerialized(state);
+      // Write main only: a good .bak is left untouched (and a damaged one was
+      // kept aside) so a failed save or restart still finds the good copy.
+      writeAtomic0600(path, text);
     } catch {
-      /* recovery notice still returned in memory */
+      /* recovery notice still returned in memory; .bak (if good) is intact for next start */
     }
   }
   return state;
@@ -303,9 +351,36 @@ function recoverCorruptState(path: string): SharedState {
 
 export function loadSharedState(path: string): SharedState {
   if (!existsSync(path)) {
+    const backupPath = lastGoodSharedSettingsPath(path);
+    const backupRead = readParsedFile(backupPath);
+    if (backupRead.state) {
+      const state = backupRead.state;
+      state.notice = "The shared settings file was missing. The last good copy was restored.";
+      try {
+        const text = checkedSerialized(state);
+        writeAtomic0600(path, text);
+      } catch {
+        /* keep memory state; good .bak stays for the next start */
+      }
+      return state;
+    }
     const state = emptySharedState();
+    if (backupRead.exists) {
+      const damagedBackupKept = moveAside(backupPath);
+      state.notice = damagedBackupKept
+        ? `The shared settings file was missing; the last good copy was unreadable and kept as ${basename(damagedBackupKept)}, so settings start empty.`
+        : "The shared settings file was missing; the last good copy was unreadable and could not be moved aside, so settings start empty.";
+      try {
+        const text = checkedSerialized(state);
+        writeAtomic0600(path, text);
+      } catch {
+        /* best effort */
+      }
+      return state;
+    }
     try {
-      saveSharedState(path, state);
+      const text = checkedSerialized(state);
+      writeAtomic0600(path, text);
     } catch {
       /* best effort */
     }
@@ -363,12 +438,8 @@ function writeAtomic0600(path: string, text: string): void {
 }
 
 export function saveSharedState(path: string, state: SharedState): void {
-  const text = serializeSharedState(state);
-  if (new TextEncoder().encode(text).length > MAX_SHARED_FILE_BYTES) throw new SharedStoreTooLargeError();
+  const text = checkedSerialized(state);
+  // Main first; touch .bak only after main was written well.
   writeAtomic0600(path, text);
-  try {
-    writeAtomic0600(lastGoodSharedSettingsPath(path), text);
-  } catch (err) {
-    console.error("[webui] could not write shared settings last-good copy:", err instanceof Error ? err.message : err);
-  }
+  writeBackupQuietly(path, text);
 }

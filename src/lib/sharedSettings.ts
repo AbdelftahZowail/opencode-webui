@@ -106,8 +106,10 @@ export interface SharedStoreAdapter {
 
 export {
   extSharedItemId,
+  isSharedItemId,
   looksSecretOrPathKey,
   parseExtItemId as parseExtSharedItemId,
+  registerSharedExtensionSchema,
   validateSharedItemValue,
 } from "../../server/sharedSettings/contract";
 
