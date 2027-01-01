@@ -23,6 +23,7 @@ import {
 import { AGENT_MEMORY_COST_BYTES } from "../../server/machines/load";
 import { CONFIRM_TTL_MS, createConfirmations } from "../../server/machines/remoteAgentConfirm";
 import {
+  ANSWERED_TOGETHER_TEXT,
   createRemoteAgentPeer,
   PROMPT_GONE_CONFIRM_GAP_MS,
   PROMPT_GONE_MIN_AGE_MS,
@@ -808,6 +809,78 @@ try {
       f1.state === "completed" && f1.finalText === "FIRST_FOLLOWUP_ANSWER" &&
         f2.state === "completed" && f2.finalText === "SECOND_FOLLOWUP_ANSWER",
       `f1=${String(f1.finalText)} f2=${String(f2.finalText)}`);
+  }
+
+  // L1 unit: two prompts answered together ([prompt1, prompt2, assistant]) finalize prompt1 with the newer state marker.
+  {
+    const longAnswer = "LONG_TOGETHER_ANSWER";
+    const mkPeer = (sessionID: string, requestId: string, messages: Array<Record<string, unknown>>, turns: Record<string, Record<string, unknown>>) => {
+      const now = Date.now();
+      const rec = {
+        requestId, callerId: "mch_C", sessionID, agent: "general", description: "d", model: "m",
+        folder: "/tmp", parentRemoteLevel: 0, remoteLevel: 1,
+        turns: Object.fromEntries(Object.entries(turns).map(([id, t]) => [id, { posted: true, createdAt: now, ...t }])),
+        createdAt: now, updatedAt: now,
+      };
+      const state = { version: 1 as const, outbound: {}, inbound: { [`mch_C:${requestId}`]: rec } };
+      return {
+        peer: createRemoteAgentPeer({
+          deps: { self: () => ({ id: "mch_X", name: "X", home: "/tmp" }) } as never,
+          engine: {
+            sessionInfo: async (sid: string) => ({ id: sid }),
+            inbox: async () => ({ ok: true, items: [] }),
+            activeIds: async () => new Set<string>(),
+            messagePage: async () => ({ ok: true, messages: messages.slice().reverse(), next: null }),
+          } as never,
+          state: state as never, save: () => {}, inboundBySession: new Map(), markOf: () => null,
+        }),
+        rec,
+      };
+    };
+    const pair = mkPeer(
+      "ses_together2", "req_together2",
+      [
+        { id: "msg_p1", type: "user" },
+        { id: "msg_p2", type: "user" },
+        { id: "msg_a", type: "assistant", content: [{ type: "text", text: longAnswer }] },
+      ],
+      { f1: { promptMessageId: "msg_p1" }, f2: { promptMessageId: "msg_p2" } },
+    );
+    const pairRes = await pair.peer.status("mch_C", { callerId: "mch_C", requestId: "req_together2", helperSessionID: "ses_together2", turns: ["f1", "f2"] });
+    const pairTurns = pairRes.body.turns as Json;
+    const p1 = pairTurns.f1 as Json, p2 = pairTurns.f2 as Json;
+    check("L1: [prompt1, prompt2, assistant] gives prompt2 the answer and prompt1 the newer-state marker",
+      p1.state === "completed" && p1.finalText === ANSWERED_TOGETHER_TEXT &&
+        p2.state === "completed" && p2.finalText === longAnswer &&
+        !String(p1.finalText).includes(longAnswer),
+      `p1=${String(p1.state)}/${String(p1.finalText)} p2=${String(p2.state)}/${String(p2.finalText)}`);
+    const triple = mkPeer(
+      "ses_together3", "req_together3",
+      [
+        { id: "msg_p1", type: "user" },
+        { id: "msg_p2", type: "user" },
+        { id: "msg_p3", type: "user" },
+        { id: "msg_a", type: "assistant", content: [{ type: "text", text: longAnswer }] },
+      ],
+      { f1: { promptMessageId: "msg_p1" }, f2: { promptMessageId: "msg_p2" }, f3: { promptMessageId: "msg_p3" } },
+    );
+    const tripleRes = await triple.peer.status("mch_C", { callerId: "mch_C", requestId: "req_together3", helperSessionID: "ses_together3", turns: ["f1", "f2", "f3"] });
+    const tripleTurns = tripleRes.body.turns as Json;
+    const t1 = tripleTurns.f1 as Json, t2 = tripleTurns.f2 as Json, t3 = tripleTurns.f3 as Json;
+    check("L1: [prompt1, prompt2, prompt3, assistant] gives prompt3 the answer and both older prompts the marker",
+      t1.state === "completed" && t1.finalText === ANSWERED_TOGETHER_TEXT &&
+        t2.state === "completed" && t2.finalText === ANSWERED_TOGETHER_TEXT &&
+        t3.state === "completed" && t3.finalText === longAnswer &&
+        !String(t1.finalText).includes(longAnswer) && !String(t2.finalText).includes(longAnswer),
+      `t1=${String(t1.state)}/${String(t1.finalText)} t2=${String(t2.state)}/${String(t2.finalText)} t3=${String(t3.state)}/${String(t3.finalText)}`);
+    const lone = mkPeer(
+      "ses_lone", "req_lone",
+      [{ id: "msg_p1", type: "user" }],
+      { f1: { promptMessageId: "msg_p1" } },
+    );
+    const loneRes = await lone.peer.status("mch_C", { callerId: "mch_C", requestId: "req_lone", helperSessionID: "ses_lone", turns: ["f1"] });
+    check("L1: a prompt found with an empty region and no newer final prompt keeps waiting",
+      String((loneRes.body.turns as Json).f1 && ((loneRes.body.turns as Json).f1 as Json).state) === "running");
   }
 
   // Bounded records unit.

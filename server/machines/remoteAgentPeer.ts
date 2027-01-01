@@ -52,6 +52,7 @@ export const STATUS_LOOK_TIME_MS = 750;
 export const PROMPT_GONE_NOTE = "could not match the start of this task";
 export const PROMPT_GONE_MIN_AGE_MS = 60_000;
 export const PROMPT_GONE_CONFIRM_GAP_MS = 10_000;
+export const ANSWERED_TOGETHER_TEXT = "answered together with the next message";
 
 function movedToOf(data: unknown): string {
   if (!data || typeof data !== "object" || Array.isArray(data)) return "";
@@ -99,6 +100,7 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
     delete rec.scanCursor;
     delete rec.messageCount;
     delete rec.scanCapturedLastText;
+    delete rec.scanNewerFinalId;
     clearRegion(rec);
   }
 
@@ -726,8 +728,8 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
     const active = activeIds.has(rec.sessionID);
     const outcome = typeof info.outcome === "string" ? info.outcome : undefined;
     const openTurns = Object.entries(rec.turns).filter(([, turn]) => !turn.finalState);
-    const promptTurns = new Map<string, InboundTurn>();
-    for (const turn of Object.values(rec.turns)) promptTurns.set(turn.promptMessageId, turn);
+    const promptTurns = new Map<string, { id: string; turn: InboundTurn }>();
+    for (const [turnId, turn] of Object.entries(rec.turns)) promptTurns.set(turn.promptMessageId, { id: turnId, turn });
     const sessionID = rec.sessionID;
     let changed = false;
     let scanChanged = false;
@@ -765,6 +767,11 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
       let exhausted = false;
       let resetNeeded = false;
       let pagesScanned = 0;
+      let newerFinalTurn: InboundTurn | null = null;
+      if (rec.scanNewerFinalId) {
+        const priorNewer = rec.turns[rec.scanNewerFinalId];
+        if (priorNewer?.finalState) newerFinalTurn = priorNewer;
+      }
       for (;;) {
         if (openTurns.every(([, turn]) => !!turn.finalState)) break;
         if (pagesScanned > 0 && Date.now() - lookStart >= STATUS_LOOK_TIME_MS) break;
@@ -793,22 +800,39 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
           const messageId = typeof m.id === "string" ? m.id : "";
           const hit = messageId ? promptTurns.get(messageId) : undefined;
           if (hit) {
-            if (!hit.finalState) {
+            const hitTurn = hit.turn;
+            if (!hitTurn.finalState) {
               if (outcome === "interrupted") {
-                finalizeTurn(hit, "interrupted", rec.scanRegionText ?? "", "remote helper was stopped");
+                finalizeTurn(hitTurn, "interrupted", rec.scanRegionText ?? "", "remote helper was stopped");
                 changed = true;
               } else if (outcome === "failed" || rec.scanRegionError) {
-                finalizeTurn(hit, "error", rec.scanRegionText ?? "", rec.scanRegionError || "remote helper failed");
+                finalizeTurn(hitTurn, "error", rec.scanRegionText ?? "", rec.scanRegionError || "remote helper failed");
                 changed = true;
               } else if (rec.scanRegionHasAssistant === true) {
-                finalizeTurn(hit, "completed", rec.scanRegionText ?? "");
+                finalizeTurn(hitTurn, "completed", rec.scanRegionText ?? "");
+                changed = true;
+              } else if (newerFinalTurn && newerFinalTurn.finalState) {
+                const nextState = newerFinalTurn.finalState;
+                finalizeTurn(
+                  hitTurn,
+                  nextState,
+                  ANSWERED_TOGETHER_TEXT,
+                  nextState === "completed" ? undefined : newerFinalTurn.finalError,
+                );
                 changed = true;
               } else {
                 resetNeeded = true;
               }
-              delete hit.scanExhaustedAt;
+              delete hitTurn.scanExhaustedAt;
             }
             if (resetNeeded) break;
+            if (hitTurn.finalState) {
+              newerFinalTurn = hitTurn;
+              if (rec.scanNewerFinalId !== hit.id) {
+                rec.scanNewerFinalId = hit.id;
+                scanChanged = true;
+              }
+            }
             clearRegion(rec);
             continue;
           }
@@ -897,6 +921,7 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
         rec.scanRegionHasAssistant !== undefined ||
         rec.scanRegionText !== undefined ||
         rec.scanRegionError !== undefined ||
+        rec.scanNewerFinalId !== undefined ||
         openTurns.some(([, turn]) => turn.scanExhaustedAt !== undefined))
     ) {
       resetScan(rec);

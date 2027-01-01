@@ -160,6 +160,8 @@ export interface InboundRecord {
   scanRegionText?: string;
   scanRegionError?: string;
   scanCapturedLastText?: boolean;
+  /** Turn id of the nearest newer finalized prompt seen during this scan. */
+  scanNewerFinalId?: string;
   /** Visible, retried page-read failure (never terminal). */
   readError?: string;
   /** Created on a machine the helper chat was moved to. */
@@ -385,6 +387,9 @@ function validInbound(raw: unknown): InboundRecord | null {
     ...(typeof r.scanRegionText === "string" ? { scanRegionText: r.scanRegionText.slice(0, MAX_RESULT_CHARS + 200) } : {}),
     ...(typeof r.scanRegionError === "string" ? { scanRegionError: r.scanRegionError.slice(0, 2000) } : {}),
     ...(r.scanCapturedLastText === true ? { scanCapturedLastText: true } : {}),
+    ...(typeof r.scanNewerFinalId === "string" && r.scanNewerFinalId
+      ? { scanNewerFinalId: r.scanNewerFinalId.slice(0, 200) }
+      : {}),
     ...(typeof r.readError === "string" && r.readError ? { readError: r.readError.slice(0, 500) } : {}),
     ...(r.adopted === true ? { adopted: true } : {}),
     createdAt: typeof r.createdAt === "number" ? r.createdAt : Date.now(),

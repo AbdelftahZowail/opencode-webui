@@ -1390,7 +1390,10 @@ even on a slow engine; it saves the cursor and scan progress (including the
 current newest-to-prompt region) so the next look continues where it stopped
 without re-fetching pages. Each open turn receives only its own region —
 between its prompt and the next newer prompt — so open follow-ups that ran one
-after another never get each other's answer. A page read failure is visible
+after another never get each other's answer. When several prompts are steered in
+together and answered in one reply, the older prompts finalize with the newer
+turn's state and the text `answered together with the next message` instead of
+repeating the long answer. A page read failure is visible
 as `cannot read the chat on <machine>` in status/helper output and is retried
 on the next look, never terminal. It finalizes a turn when it finds its
 prompt id and has the complete newest-to-prompt window; if the whole history
