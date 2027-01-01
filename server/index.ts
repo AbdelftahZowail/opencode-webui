@@ -59,6 +59,7 @@ import {
 import { createEngineResolver } from "./engineResolver";
 import { discoverEngine } from "./engineDiscovery";
 import { handleShelfRequest } from "./shelf";
+import { handleUploadRequest } from "./uploads";
 import { compressionSkipFor, maybeCompressJson, serveStaticRequest } from "./staticFiles";
 import {
   appVersionString,
@@ -1796,6 +1797,13 @@ async function handleRequest(
       return new Response(js, {
         headers: { "content-type": "text/javascript", "cache-control": "no-cache" },
       });
+    }
+
+    // Composer uploads (`/api/webui/uploads`). Same cookie auth gate as the
+    // shelf below; handled before the generic /api passthrough.
+    {
+      const uploadRes = await handleUploadRequest(req, url);
+      if (uploadRes) return uploadRes;
     }
 
     // Core file shelf (`/api/shelf/...`). Security-critical placement: AFTER

@@ -216,6 +216,12 @@ own the fragility").
 | `data-oc-message` + `data-oc-message-id` + `data-oc-message-type` | MessageItem root per type branch |
 | `data-oc-composer` + `data-oc-composer-input` + `data-oc-composer-send` + `data-oc-composer-usage` | Composer card, textarea, send button, session usage bar |
 | `data-oc-composer-attach` + `data-oc-composer-attach-input` + `data-oc-composer-attachments` | Composer paperclip button + hidden file input, staged attachment strip |
+| `data-oc-composer-pastes` + `data-oc-composer-paste` + `data-oc-composer-paste-preview` | Collapsed paste chips strip, one chip per paste block, its preview snippet |
+| `data-oc-composer-picked` + `data-oc-composer-picked-item` | Staged picked-file mention chips and one item each |
+| `data-oc-composer-uploads` + `data-oc-composer-upload` + `data-oc-upload-name` + `data-oc-upload-retry` + `data-oc-upload-remove` + `data-oc-upload-progress` + `data-oc-upload-percent` + `data-oc-upload-error` + `data-oc-upload-path` | Staged upload chips container, one per upload (`data-status="uploading\|done\|error"`), its name, retry/remove controls, progress bar/percent, error text, landed path |
+| `data-oc-composer-skills` + `data-oc-composer-skill` + `data-oc-slash-text` | Slash skill menu, one per skill (`data-oc-composer-skill` = skill id), the `[text]` argument marker on slash rows |
+| `data-oc-btw-card` + `data-oc-btw-copy` + `data-oc-btw-close` + `data-oc-btw-input` + `data-oc-btw-ask` + `data-oc-btw-error` + `data-oc-btw-answer` | `/btw` side-question card, copy/dismiss buttons, inline ask form/input/submit, error text, markdown answer |
+| `data-oc-collapsible-message` (+ `data-expanded`) + `data-oc-message-full-text` + `data-oc-message-preview` + `data-oc-message-collapse-toggle` | Collapsed long user message root (expanded state), the single full-text node (also carries the preview marker while CSS-clamped — never a duplicate copy), Show more/less toggle |
 | `data-oc-tool-card` + `data-oc-tool-name` | ToolCard root + tool call name |
 | `data-oc-session-header` | Conversation header bar |
 | `data-oc-sidebar` | Sidebar root |

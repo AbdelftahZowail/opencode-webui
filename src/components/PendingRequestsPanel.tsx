@@ -467,26 +467,48 @@ function QuestionBody({ req }: { req: QueuedQuestion }) {
           )}
           <span className="min-w-0 break-words text-sm text-[color:var(--text-strong)]">{q.question}</span>
         </div>
-        {q.options.length > 0 && (
-          <div className="flex flex-wrap gap-1 pt-1">
-            {q.options.map((opt) => {
-              const v = valueOf(opt);
-              const active = selected[step]!.includes(v);
-              return (
-                <Button
-                  key={v}
-                  type="button"
-                  variant={active ? "default" : "secondary"}
-                  size="xs"
-                  title={opt.description}
-                  onClick={() => onOption(step, q, v)}
-                >
-                  {opt.label}
-                </Button>
-              );
-            })}
-          </div>
-        )}
+        {q.options.length > 0 && (() => {
+          const hasDescriptions = q.options.some((o) => !!o.description?.trim());
+          return (
+            <div className={hasDescriptions ? "flex flex-col gap-1 pt-1" : "flex flex-wrap gap-1 pt-1"}>
+              {q.options.map((opt) => {
+                const v = valueOf(opt);
+                const active = selected[step]!.includes(v);
+                const description = opt.description?.trim();
+                return (
+                  <Button
+                    key={v}
+                    type="button"
+                    variant={active ? "default" : "secondary"}
+                    size="xs"
+                    data-oc-question-option
+                    title={hasDescriptions ? undefined : opt.description}
+                    className={
+                      hasDescriptions
+                        ? "h-auto w-full flex-col items-start justify-start gap-0.5 whitespace-normal px-2.5 py-1.5 text-left"
+                        : undefined
+                    }
+                    onClick={() => onOption(step, q, v)}
+                  >
+                    <span data-oc-question-option-label className="font-medium">
+                      {opt.label}
+                    </span>
+                    {hasDescriptions && description && (
+                      <span
+                        data-oc-question-option-description
+                        className={`w-full text-[11px] font-normal leading-snug ${
+                          active ? "opacity-80" : "text-[color:var(--text-weak)]"
+                        }`}
+                      >
+                        {description}
+                      </span>
+                    )}
+                  </Button>
+                );
+              })}
+            </div>
+          );
+        })()}
         {q.custom && (
           <Textarea
             value={custom[step]}

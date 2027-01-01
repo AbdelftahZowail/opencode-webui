@@ -22,10 +22,31 @@ import {
 } from "./api/client";
 import { connectEvents, reconnectEventsNow, sseByteAgeMs, sseStale, type V2Event } from "./api/events";
 import { fireHooks } from "./extensions/hooks";
-import { promptFilesToHistory } from "./lib/attachments";
+import {
+  engineImageMimeFromName,
+  isEngineImageMime,
+  normalizeImageMime,
+  promptFilesToHistory,
+} from "./lib/attachments";
 import { BoundedMap } from "./lib/boundedMap";
-import { clearDraft, loadDraft, saveDraft } from "./lib/drafts";
+import {
+  confirmSentDraft,
+  findPreparedSentDraft,
+  forgetDraftSession,
+  forgetSentDraft,
+  getDraft,
+  moveDraftSession,
+  releaseDraftMemory,
+  releasePreparedSentDraft,
+  setDraftPickedFilesFor,
+  setDraftText,
+  setDraftTextFor,
+  setDraftUploadsFor,
+  type PickedDraftFile,
+  type SentDraftRecord,
+} from "./lib/draftStore";
 import { log } from "./lib/log";
+import { savePasteBlocks } from "./lib/paste";
 import { VCS_DIFF_CONTEXT_LINES, type DiffSource } from "./lib/sessionDiff";
 import { getDismissedUpdateVersion } from "./lib/updateNotice";
 import { listStash, pushStash, removeStash, type StashEntry } from "./lib/stash";
@@ -58,11 +79,13 @@ import {
   type TabSlice,
 } from "./lib/sessionTabs";
 import { publishEvent } from "./lib/eventBus";
+import { promptWithSkills, type PromptSkillAttachment } from "./lib/promptSkills";
 import type { SessionStatsInfo } from "./lib/stats";
 import { registerPoller, startScheduler } from "./lib/scheduler";
 import { getPrefs } from "./prefs";
 import type {
   AssistantMessage,
+  FileAttachment,
   InboxInfo,
   MessageInfo,
   ModelRef,
@@ -475,6 +498,8 @@ export interface State {
   uiSignals: UiSignals;
   /** Text restored by /undo — the composer consumes it once and clears it. */
   revertPrompt: string | null;
+  /** Files of the restored /undo (or edit) message — consumed with revertPrompt. */
+  revertFiles: FileAttachment[];
   runsPanelOpen: boolean;
   /**
    * Mobile navigation drawer: open while the sidebar drawer is visible on
@@ -536,7 +561,12 @@ export interface State {
   /** Incremented on each highlight navigation so re-clicks on the same message re-fire. */
   highlightTick: number;
   /** Pending edit — staged on click, committed only when the user sends. */
-  pendingEdit: { sessionID: string; messageID: string; originalText: string } | null;
+  pendingEdit: {
+    sessionID: string;
+    messageID: string;
+    originalText: string;
+    files: FileAttachment[];
+  } | null;
   /**
    * Revert (undo/edit) view cut per session: messageID = transcript is cut
    * AT that message (exclusive); null = known-cleared; absent = unknown —
@@ -703,6 +733,7 @@ const initialState: State = {
   shellPanelTick: 0,
   uiSignals: { models: 0, agents: 0, themes: 0, explorer: 0, runsDialog: 0, help: 0, variants: 0, mcp: 0, debug: 0, pair: 0, sessionList: 0, openPicker: 0 },
   revertPrompt: null,
+  revertFiles: [],
   runsPanelOpen: false,
   mobileSidebarOpen: false,
   runsSelection: null,
@@ -1656,16 +1687,23 @@ interface SnapshotFocus {
 
 interface LiveSnapshotState {
   inFlight: boolean;
+  controller: AbortController | null;
   timer: ReturnType<typeof setTimeout> | null;
   delayMs: number;
   noImprove: number;
   nextDueAt: number;
+  stopped: boolean;
 }
 
 const liveSnapshotStates = new Map<string, LiveSnapshotState>();
 const LIVE_SNAPSHOT_GAP_MS = 500;
 const LIVE_SNAPSHOT_SAFE_MS = 1000;
 const LIVE_SNAPSHOT_MAX_MS = 5000;
+const LIVE_SNAPSHOT_TIMEOUT_MS = 10_000;
+
+function sessionSnapshotRunning(sessionID: string): boolean {
+  return !!state.running[sessionID] || !!state.queued[sessionID] || state.activeIDs.includes(sessionID);
+}
 
 function laneTextFor(assistant: LiveAssistant, key: string): string {
   if (key.startsWith("tool:")) return assistant.tools.get(key.slice("tool:".length))?.inputText ?? "";
@@ -1729,17 +1767,26 @@ function clearLiveSnapshotState(sessionID: string, expected?: LiveSnapshotState)
   if (!st || (expected && st !== expected)) return;
   if (st.timer) clearTimeout(st.timer);
   st.timer = null;
+  if (st.controller) {
+    try {
+      st.controller.abort();
+    } catch {
+      /* ignore */
+    }
+    st.controller = null;
+  }
   liveSnapshotStates.delete(sessionID);
 }
 
-async function fetchNewestStoredSnapshot(sessionID: string): Promise<void> {
+async function fetchNewestStoredSnapshot(sessionID: string, signal?: AbortSignal): Promise<void> {
   try {
     // Newest page only: the live assistant message is the newest row.
-    const res = await api.messages(sessionID, 200);
+    const res = await api.messages(sessionID, 200, undefined, signal);
     const page = [...(res.data as MessageInfo[])].reverse();
     applyFetchedMessages(sessionID, page);
   } catch (err) {
-    console.warn("live snapshot refresh failed:", err);
+    const name = err && typeof err === "object" && "name" in err ? String((err as { name?: unknown }).name) : "";
+    if (name !== "AbortError") console.warn("live snapshot refresh failed:", err);
   }
 }
 
@@ -1751,8 +1798,20 @@ function pumpLiveSnapshot(sessionID: string): void {
   }
   let st = liveSnapshotStates.get(sessionID);
   if (!st) {
-    st = { inFlight: false, timer: null, delayMs: 0, noImprove: 0, nextDueAt: 0 };
+    st = {
+      inFlight: false,
+      controller: null,
+      timer: null,
+      delayMs: 0,
+      noImprove: 0,
+      nextDueAt: 0,
+      stopped: false,
+    };
     liveSnapshotStates.set(sessionID, st);
+  }
+  if (st.stopped) {
+    if (!sessionSnapshotRunning(sessionID)) return;
+    st.stopped = false;
   }
   const baseMs = needs.gap ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS;
   if (st.delayMs <= 0) st.delayMs = baseMs;
@@ -1770,27 +1829,56 @@ function pumpLiveSnapshot(sessionID: string): void {
   }
   const state = st;
   state.inFlight = true;
+  const controller = new AbortController();
+  state.controller = controller;
   const focus = snapshotFocus(sessionID);
-  void fetchNewestStoredSnapshot(sessionID).finally(() => {
-    state.inFlight = false;
-    const after = sessionSnapshotNeeds(sessionID);
-    const remaining = after.gap || after.safe;
-    const baseAfter = after.gap ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS;
-    const improved = remaining ? snapshotImproved(focus) : false;
-    if (improved) {
-      state.noImprove = 0;
-      state.delayMs = baseAfter;
-    } else if (remaining) {
-      state.noImprove += 1;
-      state.delayMs =
-        state.noImprove <= 1
-          ? baseAfter
-          : Math.min(baseAfter * 2 ** Math.min(state.noImprove - 1, 6), LIVE_SNAPSHOT_MAX_MS);
-    }
-    state.nextDueAt = Date.now() + state.delayMs;
-    if (remaining) pumpLiveSnapshot(sessionID);
-    else clearLiveSnapshotState(sessionID, state);
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(() => {
+      controller.abort();
+      reject(new Error("live snapshot timeout"));
+    }, LIVE_SNAPSHOT_TIMEOUT_MS);
   });
+  void Promise.race([fetchNewestStoredSnapshot(sessionID, controller.signal), timeout])
+    .catch(() => undefined)
+    .finally(() => {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (state.controller === controller) state.controller = null;
+      state.inFlight = false;
+      // Session was cleared/aborted (ended, deleted, retired) while in flight.
+      if (liveSnapshotStates.get(sessionID) !== state) return;
+      const after = sessionSnapshotNeeds(sessionID);
+      const remaining = after.gap || after.safe;
+      const baseAfter = after.gap ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS;
+      const improved = remaining ? snapshotImproved(focus) : false;
+      if (improved) {
+        state.noImprove = 0;
+        state.delayMs = baseAfter;
+      } else if (remaining) {
+        state.noImprove += 1;
+        state.delayMs =
+          state.noImprove <= 1
+            ? baseAfter
+            : Math.min(baseAfter * 2 ** Math.min(state.noImprove - 1, 6), LIVE_SNAPSHOT_MAX_MS);
+      }
+      // Safe mode without .ended: once the run is over and two snapshots
+      // brought nothing new, stop refreshing this stalled lane.
+      const stalledSafe =
+        remaining &&
+        !after.gap &&
+        after.safe &&
+        !sessionSnapshotRunning(sessionID) &&
+        state.noImprove >= 2;
+      if (stalledSafe) {
+        state.stopped = true;
+        state.nextDueAt = 0;
+        state.timer = null;
+        return;
+      }
+      state.nextDueAt = Date.now() + state.delayMs;
+      if (remaining) pumpLiveSnapshot(sessionID);
+      else clearLiveSnapshotState(sessionID, state);
+    });
 }
 
 /** Ask for a stored-snapshot refresh (single flight, throttled, backoff). */
@@ -1807,10 +1895,12 @@ function requestLiveSnapshot(sessionID: string, need: LiveSnapshotNeed = "gap"):
   }
   liveSnapshotStates.set(sessionID, {
     inFlight: false,
+    controller: null,
     timer: null,
     delayMs: need === "gap" ? LIVE_SNAPSHOT_GAP_MS : LIVE_SNAPSHOT_SAFE_MS,
     noImprove: 0,
     nextDueAt: 0,
+    stopped: false,
   });
   pumpLiveSnapshot(sessionID);
 }
@@ -2825,6 +2915,7 @@ function endLiveContentPart(
     content,
     streams: { ...(assistant.streams ?? {}), [key]: lane },
   });
+  pumpLiveSnapshot(assistant.sessionID);
 }
 
 function ensureLiveTool(
@@ -3430,6 +3521,7 @@ export function handleEvent(event: V2Event) {
         } else {
           setRevertMarker(eventSessionID, null);
         }
+        undoRestores.delete(eventSessionID);
       }
       debouncedRefreshSessions();
       if (eventSessionID) {
@@ -4528,6 +4620,9 @@ function retireVanishedSession(sessionID: string, reason: string) {
   });
   clearPersistedLive(sessionID);
   pollFailures.delete(sessionID);
+  clearLiveSnapshotState(sessionID);
+  forgetDraftSession(sessionID);
+  undoRestores.delete(sessionID);
 }
 
 // ---- actions ------------------------------------------------------------
@@ -4752,6 +4847,8 @@ export function clearSessionSearch() {
 export async function deleteSession(sessionID: string) {
   try {
     await api.deleteSession(sessionID);
+    clearLiveSnapshotState(sessionID);
+    forgetDraftSession(sessionID);
     removeSessionTab(sessionID);
     if (state.currentSessionID === sessionID) void selectSession(null);
     await refreshSessions();
@@ -5192,7 +5289,9 @@ export function revealSubagentComposer() {
 /** Composer takes ownership of /undo's restored text. */
 export function consumeRevertPrompt(): string | null {
   const value = state.revertPrompt;
-  if (state.revertPrompt !== null) setState({ revertPrompt: null });
+  if (state.revertPrompt !== null || state.revertFiles.length > 0) {
+    setState({ revertPrompt: null, revertFiles: [] });
+  }
   return value;
 }
 
@@ -5396,6 +5495,7 @@ export function closeSessionTab(sessionID: string) {
   if (idx === -1) return;
   const wasCurrent = state.currentSessionID === sessionID;
   const next = closeTab(state.tabs, sessionID);
+  if (next !== state.tabs) releaseDraftMemory(sessionID);
   setTabs(next);
   // Closing the focused tab moves focus to its neighbour: the tab that shifted
   // into the closed slot (its right neighbour), else the one before it.
@@ -5403,13 +5503,21 @@ export function closeSessionTab(sessionID: string) {
 }
 
 export function closeOtherSessionTabs(sessionID: string) {
+  const before = state.tabs.open;
   const next = closeOtherTabs(state.tabs, sessionID);
-  if (next !== state.tabs) setTabs(next);
+  if (next !== state.tabs) {
+    for (const id of before) if (!next.open.includes(id)) releaseDraftMemory(id);
+    setTabs(next);
+  }
 }
 
 export function closeAllSessionTabs() {
+  const before = state.tabs.open;
   const next = closeAllTabs(state.tabs);
-  if (next !== state.tabs) setTabs(next);
+  if (next !== state.tabs) {
+    for (const id of before) if (!next.open.includes(id)) releaseDraftMemory(id);
+    setTabs(next);
+  }
 }
 
 export function reopenClosedTab() {
@@ -5427,6 +5535,8 @@ export function moveSessionTab(from: number, to: number) {
 /** Drop a session's tab WITHOUT neighbour selection — used when deleting. */
 export function removeSessionTab(sessionID: string) {
   const next = closeTab(state.tabs, sessionID);
+  forgetDraftSession(sessionID);
+  undoRestores.delete(sessionID);
   if (next !== state.tabs) setTabs(next);
 }
 
@@ -5772,6 +5882,10 @@ export interface SendPromptOptions {
    * URIs). Rides both the idle send and the busy steer/queue admission.
    */
   files?: PromptFile[];
+  /** Skill attachments delivered with the prompt (`/skill args`). */
+  skills?: PromptSkillAttachment[];
+  /** Draft-store send record, so the later delivery check can clean its items. */
+  stagedSend?: SentDraftRecord;
 }
 
 /**
@@ -5800,6 +5914,7 @@ export async function sendPromptTo(
     text,
     ...(opts?.delivery ? { delivery: opts.delivery } : {}),
     ...(opts?.files?.length ? { files: opts.files } : {}),
+    ...(opts?.skills?.length ? { skills: opts.skills } : {}),
   };
   await fireHooks("session.prompt", promptCtx);
   text = typeof promptCtx.text === "string" ? promptCtx.text : text;
@@ -5808,10 +5923,13 @@ export async function sendPromptTo(
       ? promptCtx.delivery
       : opts?.delivery;
   const files = Array.isArray(promptCtx.files) ? (promptCtx.files as PromptFile[]) : opts?.files;
+  const skills = Array.isArray(promptCtx.skills)
+    ? (promptCtx.skills as PromptSkillAttachment[])
+    : opts?.skills;
   await ensureSessionModel(sessionID);
   if (!isDraftSession(sessionID) && sessionBusy(sessionID)) {
     commitRevertOptimistically(sessionID);
-    await admitWhileBusy(sessionID, text, delivery, files);
+    await admitWhileBusy(sessionID, text, delivery, files, skills, opts?.stagedSend);
     return;
   }
   commitRevertOptimistically(sessionID);
@@ -5820,7 +5938,9 @@ export async function sendPromptTo(
   const optimisticID = appendOptimisticUserMessage(sessionID, text, files);
   markPending(sessionID);
   try {
-    if (files && files.length > 0) await api.promptWithFiles(sessionID, text, files, delivery);
+    if (skills && skills.length > 0) {
+      await promptWithSkills(sessionID, text, { files, skills, delivery });
+    } else if (files && files.length > 0) await api.promptWithFiles(sessionID, text, files, delivery);
     else await api.prompt(sessionID, text, delivery);
     // Arm the engine-native idle wait even though events normally drive the
     // run lifecycle: if the SSE channel is dead at send time, wait-204 is
@@ -5835,10 +5955,7 @@ export async function sendPromptTo(
       !preparedDrafts.has(sessionID) &&
       (sessionID === DRAFT_SESSION_ID || materializedDraftSessions.has(sessionID))
     ) {
-      try {
-        const { clearDraft } = await import("./lib/drafts");
-        clearDraft(DRAFT_SESSION_ID);
-      } catch {}
+      setDraftText(DRAFT_SESSION_ID, "");
     }
     materializedDraftSessions.delete(sessionID);
   } catch (err) {
@@ -5848,6 +5965,7 @@ export async function sendPromptTo(
       beforeIDs,
       beforeInboxIDs: sendInboxBaseline,
       kind: "prompt",
+      stagedSend: opts?.stagedSend,
     });
     throw err;
   }
@@ -5914,6 +6032,8 @@ async function admitWhileBusy(
   text: string,
   delivery?: PromptDelivery,
   files?: PromptFile[],
+  skills?: PromptSkillAttachment[],
+  stagedSend?: SentDraftRecord,
 ) {
   const key = `pend_${Date.now().toString(36)}_${++pendingSendSeq}`;
   const beforeIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
@@ -5932,9 +6052,11 @@ async function admitWhileBusy(
     // `.data`. (Reading `info.id` off the envelope left every row "sending"
     // forever: no id to drop it by once the engine delivered the item.)
     const res =
-      files && files.length > 0
-        ? await api.promptWithFiles(sessionID, text, files, delivery)
-        : await api.prompt(sessionID, text, delivery);
+      skills && skills.length > 0
+        ? await promptWithSkills(sessionID, text, { files, skills, delivery })
+        : files && files.length > 0
+          ? await api.promptWithFiles(sessionID, text, files, delivery)
+          : await api.prompt(sessionID, text, delivery);
     // The engine loop is running (or about to be): the wait loop may not be
     // armed if this busy state arose outside this tab — arm it; idempotent.
     // Shown sessions only (see shouldTrackLive): an unshown target is settled
@@ -5957,6 +6079,7 @@ async function admitWhileBusy(
       beforeIDs,
       beforeInboxIDs: sendInboxBaseline,
       kind: "prompt",
+      stagedSend,
     });
     throw err;
   }
@@ -6414,6 +6537,8 @@ interface UnconfirmedSend {
   failedAt: number;
   baseType: string;
   baseMessage: string;
+  /** Draft-store record of exactly what this prompt consumed, if any. */
+  stagedSend?: SentDraftRecord;
 }
 
 const SEND_RECHECK_MS = 10_000;
@@ -6543,10 +6668,12 @@ function finishUnconfirmed(check: UnconfirmedSend, outcome: "delivered" | "not-s
     cancelDraftCleanup(check.sessionID);
     clearUnconfirmedError(check);
     if (prepared) commitPreparedDraft(check.sessionID, { late: true });
+    if (check.stagedSend && !check.stagedSend.confirmed) confirmSentDraft(check.stagedSend);
     void loadMessages(check.sessionID, { after: nowTick() });
     void refreshSessions();
     return;
   }
+  forgetSentDraft(check.stagedSend);
   if (outcome === "not-sent") {
     setSendErrorForCheck(check, {
       type: check.baseType,
@@ -6792,6 +6919,7 @@ function recordSendFailure(
     shellCommand?: string;
     commandName?: string;
     commandArgs?: string;
+    stagedSend?: SentDraftRecord;
   } = {},
 ) {
   const base = structuredSendError(err);
@@ -6805,6 +6933,7 @@ function recordSendFailure(
     (typeof status === "number" && status >= 400 && status < 500);
   const uiSessionID = preparedDrafts.has(sessionID) ? DRAFT_SESSION_ID : sessionID;
   if (definite) {
+    forgetSentDraft(ctx.stagedSend);
     const error: StructuredError = { type: base.type, message: `Not sent — ${base.message}` };
     console.warn("send failed:", error.type, error.message);
     setState({ sendErrors: { ...state.sendErrors, [uiSessionID]: error } });
@@ -6835,6 +6964,7 @@ function recordSendFailure(
     failedAt,
     baseType: base.type,
     baseMessage: base.message,
+    stagedSend: ctx.stagedSend,
   });
   void verifyUnconfirmedSends();
 }
@@ -7202,21 +7332,11 @@ const preparedDrafts = new Map<string, PreparedDraft>();
 let latestPreparedSid: string | null = null;
 
 function draftTextMatches(d: PreparedDraft): boolean {
-  if (typeof localStorage === "undefined") return true;
-  try {
-    return loadDraft(DRAFT_SESSION_ID) === d.draftText;
-  } catch {
-    return false;
-  }
+  return getDraft(DRAFT_SESSION_ID).text === d.draftText;
 }
 
 function clearDraftIfUnchanged(d: PreparedDraft): void {
-  if (typeof localStorage === "undefined") return;
-  try {
-    if (loadDraft(DRAFT_SESSION_ID) === d.draftText) clearDraft(DRAFT_SESSION_ID);
-  } catch {
-    /* storage unavailable */
-  }
+  if (getDraft(DRAFT_SESSION_ID).text === d.draftText) setDraftText(DRAFT_SESSION_ID, "");
 }
 
 /**
@@ -7299,6 +7419,7 @@ function abandonPreparedDraft(sid: string, opts: { notBefore?: number } = {}): v
 export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}): boolean {
   const d = preparedDrafts.get(sid);
   if (!d) return false;
+  const stagedSend = findPreparedSentDraft(sid);
   const stillOnDraft =
     state.currentSessionID === DRAFT_SESSION_ID &&
     state.draftWorkspace === d.workspace &&
@@ -7315,6 +7436,10 @@ export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}):
       latestPreparedSid !== sid;
     preparedDrafts.delete(sid);
     if (latestPreparedSid === sid) latestPreparedSid = null;
+    // Confirmation still consumes exactly the sent items from the draft key,
+    // while preserving anything edited or staged meanwhile.
+    confirmSentDraft(stagedSend);
+    releasePreparedSentDraft(sid, stagedSend);
     if (!otherDraftActive) clearDraftIfUnchanged(d);
     if (!opts.late) void loadSessionDetail(sid);
     void refreshSessions();
@@ -7323,13 +7448,10 @@ export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}):
   // If the user edited the draft while this send was in flight, carry that
   // buffer onto the target session so the composer's session-change restore
   // keeps it (never cleared, never stranded under the draft key).
-  let draftNow: string | null = null;
-  try {
-    draftNow = typeof localStorage !== "undefined" ? loadDraft(DRAFT_SESSION_ID) : null;
-  } catch {
-    draftNow = null;
-  }
-  const draftChanged = draftNow !== null && draftNow !== d.draftText;
+  const draftNow = getDraft(DRAFT_SESSION_ID).text;
+  const draftChanged = draftNow !== d.draftText;
+  // Confirm the sent items before moving what is left to the real session.
+  confirmSentDraft(stagedSend);
   preparedDrafts.delete(sid);
   if (latestPreparedSid === sid) latestPreparedSid = null;
   seenEventIDs.clear();
@@ -7352,13 +7474,11 @@ export function commitPreparedDraft(sid: string, opts: { late?: boolean } = {}):
   });
   rememberLastSession(sid);
   if (typeof window !== "undefined") updateSessionHistory(sid, "replace");
-  if (draftChanged) {
-    try {
-      if (draftNow) saveDraft(sid, draftNow);
-      clearDraft(DRAFT_SESSION_ID);
-    } catch {
-      /* storage unavailable — composer state still holds the buffer */
-    }
+  if (stagedSend) {
+    moveDraftSession(DRAFT_SESSION_ID, sid);
+    releasePreparedSentDraft(sid, stagedSend);
+  } else if (draftChanged) {
+    moveDraftSession(DRAFT_SESSION_ID, sid);
   } else {
     clearDraftIfUnchanged(d);
   }
@@ -7419,6 +7539,162 @@ export async function compactSession(sessionID: string, delivery: CompactDeliver
   await refreshSessions();
 }
 
+interface UndoRestoreRecord {
+  restoredText: string;
+  baselineText: string;
+  baselinePicked: PickedDraftFile[];
+  baselineAttachments: ReturnType<typeof getDraft>["attachments"];
+  baselinePasteBlocks: ReturnType<typeof getDraft>["pasteBlocks"];
+  baselineUploads: ReturnType<typeof getDraft>["uploads"];
+  expectedText: string;
+  expectedPickedPaths: string[];
+  expectedAttachmentKeys: string[];
+  expectedPasteBlockIDs: string[];
+  expectedUploadIDs: string[];
+}
+
+/** Per-session record of what /undo staged, so /redo can clear an untouched restore. */
+const undoRestores = new Map<string, UndoRestoreRecord>();
+
+function attachmentKey(a: { name?: string; uri: string }): string {
+  return `${a.name ?? ""}|${a.uri}`;
+}
+
+function undoFileShape(files: FileAttachment[]): {
+  pickedPaths: string[];
+  attachmentKeys: string[];
+} {
+  const pickedPaths: string[] = [];
+  const attachmentKeys: string[] = [];
+  for (const file of files) {
+    const mime =
+      engineImageMimeFromName(file.name) ??
+      (isEngineImageMime(file.mime) ? normalizeImageMime(file.mime) : undefined);
+    if (mime) {
+      let uri = "";
+      if (file.data) uri = `data:${mime};base64,${file.data}`;
+      else if (file.source?.type === "uri") uri = file.source.uri;
+      if (!uri) continue;
+      attachmentKeys.push(attachmentKey({ name: file.name || "image", uri }));
+      continue;
+    }
+    let path = file.name ?? "";
+    if (!path && file.source?.type === "uri") {
+      const uri = file.source.uri;
+      if (uri.startsWith("file://")) {
+        try {
+          path = decodeURIComponent(new URL(uri).pathname);
+        } catch {
+          /* no display name either */
+        }
+      } else if (uri.startsWith("/")) {
+        path = uri;
+      }
+    }
+    if (path) pickedPaths.push(path);
+  }
+  return { pickedPaths, attachmentKeys };
+}
+
+function matchesUndoExpectation(
+  record: UndoRestoreRecord,
+  draft: ReturnType<typeof getDraft>,
+  allowEmptyText: boolean,
+): boolean {
+  // The /redo slash action clears the typed command from the box before
+  // calling redoSession; an empty box there is not an edited restore.
+  const sameText = draft.text === record.expectedText || (allowEmptyText && draft.text === "");
+  if (!sameText) return false;
+  if (draft.pickedFiles.length !== record.expectedPickedPaths.length) return false;
+  if (!draft.pickedFiles.every((f, i) => f.path === record.expectedPickedPaths[i])) return false;
+  if (draft.attachments.length !== record.expectedAttachmentKeys.length) return false;
+  if (!draft.attachments.every((a, i) => attachmentKey(a) === record.expectedAttachmentKeys[i])) return false;
+  if (draft.pasteBlocks.length !== record.expectedPasteBlockIDs.length) return false;
+  if (!draft.pasteBlocks.every((b, i) => b.id === record.expectedPasteBlockIDs[i])) return false;
+  if (draft.uploads.length !== record.expectedUploadIDs.length) return false;
+  if (!draft.uploads.every((u, i) => u.id === record.expectedUploadIDs[i])) return false;
+  return true;
+}
+
+function rememberUndoRestore(sessionID: string, text: string, files: FileAttachment[]): void {
+  const draft = getDraft(sessionID);
+  const prev = undoRestores.get(sessionID);
+  // Consecutive undos belong to the same chain: keep the draft that existed
+  // before the first undo as the baseline to restore on redo.
+  const base = prev && matchesUndoExpectation(prev, draft, false) ? prev : undefined;
+  const restored = undoFileShape(files);
+  const currentPickedPaths = draft.pickedFiles.map((f) => f.path);
+  const expectedPickedPaths = [
+    ...currentPickedPaths,
+    ...restored.pickedPaths.filter((p) => !currentPickedPaths.includes(p)),
+  ];
+  const currentAttachmentKeys = draft.attachments.map(attachmentKey);
+  const expectedAttachmentKeys = [
+    ...currentAttachmentKeys,
+    ...restored.attachmentKeys.filter((k) => !currentAttachmentKeys.includes(k)),
+  ];
+  undoRestores.set(sessionID, {
+    restoredText: text,
+    baselineText: base ? base.baselineText : draft.text,
+    baselinePicked: base
+      ? base.baselinePicked.map((f) => ({ ...f }))
+      : draft.pickedFiles.map((f) => ({ ...f })),
+    baselineAttachments: base
+      ? base.baselineAttachments.map((a) => ({ ...a }))
+      : draft.attachments.map((a) => ({ ...a })),
+    baselinePasteBlocks: base ? [...base.baselinePasteBlocks] : [...draft.pasteBlocks],
+    baselineUploads: base ? [...base.baselineUploads] : [...draft.uploads],
+    expectedText: text,
+    expectedPickedPaths,
+    expectedAttachmentKeys,
+    expectedPasteBlockIDs: draft.pasteBlocks.map((b) => b.id),
+    expectedUploadIDs: draft.uploads.map((u) => u.id),
+  });
+}
+
+/** /redo clears the composer content its /undo restored, unless the user changed it. */
+function clearUndoRestore(sessionID: string): void {
+  const record = undoRestores.get(sessionID);
+  if (!record) return;
+  undoRestores.delete(sessionID);
+  // Redo before the composer consumed the one-shot restore: drop it so it
+  // cannot land in the box after the redone message.
+  if (state.revertPrompt === record.restoredText) {
+    setState({ revertPrompt: null, revertFiles: [] });
+  }
+  const draft = getDraft(sessionID);
+  if (!matchesUndoExpectation(record, draft, true)) return;
+  const baselineAttachmentKeys = new Set(record.baselineAttachments.map(attachmentKey));
+  const restoredAnAttachment = record.expectedAttachmentKeys.some(
+    (k) => !baselineAttachmentKeys.has(k),
+  );
+  if (!restoredAnAttachment) {
+    // Only text (and plain picked files) were restored: clear those, keep the rest.
+    setDraftTextFor(sessionID, record.baselineText);
+    setDraftPickedFilesFor(sessionID, record.baselinePicked);
+    return;
+  }
+  // Restored images live in the draft store and only the full-reset path can
+  // remove them; replay the pre-undo draft afterwards.
+  forgetDraftSession(sessionID);
+  if (record.baselinePasteBlocks.length > 0) savePasteBlocks(sessionID, record.baselinePasteBlocks);
+  setDraftTextFor(sessionID, record.baselineText);
+  setDraftPickedFilesFor(sessionID, record.baselinePicked);
+  setDraftUploadsFor(sessionID, record.baselineUploads);
+  if (record.baselineAttachments.length > 0) {
+    // Re-stage pre-existing images through the composer's restore channel.
+    setState({
+      revertPrompt: record.baselineText,
+      revertFiles: record.baselineAttachments.map((a) => ({
+        data: "",
+        mime: a.mime,
+        source: { type: "uri" as const, uri: a.uri },
+        name: a.name,
+      })),
+    });
+  }
+}
+
 /**
  * TUI session.undo: abort a running engine run, stage a revert at the last
  * user message, and hand its text back to the composer (via `revertPrompt`).
@@ -7442,7 +7718,10 @@ export async function undoSession(sessionID: string) {
     void loadMessages(sessionID, { after: nowTick() });
     debouncedRefreshSessions();
   }
-  setState({ revertPrompt: lastUser.text ?? null });
+  const files =
+    lastUser.type === "user" ? (lastUser as { files?: FileAttachment[] }).files ?? [] : [];
+  rememberUndoRestore(sessionID, lastUser.text ?? "", files);
+  setState({ revertPrompt: lastUser.text ?? null, revertFiles: files });
 }
 
 /** TUI session.redo: revert forward to the next user message, or clear. */
@@ -7463,6 +7742,7 @@ export async function redoSession(sessionID: string) {
       await api.revertStage(sessionID, nextUser.id);
       setRevertMarker(sessionID, nextUser.id);
     }
+    clearUndoRestore(sessionID);
   } finally {
     void loadSessionDetail(sessionID, { after: nowTick() });
     void loadMessages(sessionID, { after: nowTick() });
@@ -7472,7 +7752,14 @@ export async function redoSession(sessionID: string) {
 
 export function startEditAtMessage(sessionID: string, messageID: string, text: string) {
   // Staged — not committed until the user actually sends. Accident-free: no history is truncated on click.
-  setState({ pendingEdit: { sessionID, messageID, originalText: text ?? "" }, revertPrompt: text ?? null });
+  const message = (state.messages[sessionID] ?? []).find((m) => m.id === messageID);
+  const files =
+    message && message.type === "user" ? (message as { files?: FileAttachment[] }).files ?? [] : [];
+  setState({
+    pendingEdit: { sessionID, messageID, originalText: text ?? "", files },
+    revertPrompt: text ?? null,
+    revertFiles: files,
+  });
 }
 
 export function clearPendingEdit() {

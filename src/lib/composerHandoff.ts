@@ -1,4 +1,5 @@
 import { closeRunsPanel, closeStashPanel, focusedPaneKey, getState, pendingRequests, revealSubagentComposer } from "../store";
+import { applyComposerPaste, readClipboardPayload } from "./composerPaste";
 
 /**
  * "Type anywhere" handoff: a printable keystroke pressed while keyboard
@@ -75,57 +76,19 @@ export function setupPasteHandoff(): () => void {
     }
     const ta = findComposer();
     if (!ta) return;
-    const dt = e.clipboardData;
-    if (!dt) return;
-    const hasFiles = dt.files && dt.files.length > 0;
-    let text = "";
-    try {
-      text = dt.getData("text/plain") || "";
-    } catch {
-      text = "";
-    }
-    if (!hasFiles && !text) return;
+    const payload = readClipboardPayload(e.clipboardData);
+    if (payload.files.length === 0 && !payload.text) return;
 
-    e.preventDefault();
+    // Dismiss anything that replaces the composer (runs panel, stash).
+    closeRunsPanel();
+    closeStashPanel();
+    ta.focus({ preventScroll: true });
+    const end = ta.value.length;
+    ta.setSelectionRange(end, end);
     redirecting = true;
     try {
-      // Dismiss anything that replaces the composer (runs panel, stash).
-      closeRunsPanel();
-      closeStashPanel();
-      ta.focus({ preventScroll: true });
-
-      if (hasFiles) {
-        try {
-          const clone = new ClipboardEvent("paste", {
-            bubbles: true,
-            cancelable: true,
-            clipboardData: dt,
-          });
-          ta.dispatchEvent(clone);
-        } catch {
-          /* engine cannot clone — images won't stage */
-        }
-      }
-
-      if (text) {
-        const end = ta.value.length;
-        ta.setSelectionRange(end, end);
-        let inserted = false;
-        try {
-          inserted = document.execCommand("insertText", false, text);
-        } catch {
-          inserted = false;
-        }
-        if (!inserted) {
-          const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-          if (set) {
-            set.call(ta, ta.value + text);
-            ta.dispatchEvent(new Event("input", { bubbles: true }));
-            const n = ta.value.length;
-            ta.setSelectionRange(n, n);
-          }
-        }
-      }
+      if (!applyComposerPaste(ta, payload)) return;
+      e.preventDefault();
     } finally {
       setTimeout(() => {
         redirecting = false;
