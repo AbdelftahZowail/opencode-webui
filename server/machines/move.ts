@@ -67,6 +67,7 @@ import {
   checkoutMatchesDeparture,
   deleteTempRef,
   fetchBundleToTempRef,
+  findSensitiveBundlePaths,
   gitBlobSha256,
   gitCommonDir,
   gitHeadExists,
@@ -1948,6 +1949,21 @@ export function createMoves(deps: MoveDeps): MovesManager {
             sourceBranch: gitInfo.branch,
           };
           knownShas = [];
+        }
+      }
+      if (gitInfo && !deps.machineEncrypted(rec.to)) {
+        const sensitivePaths = await findSensitiveBundlePaths(
+          gitInfo.repoRoot,
+          gitInfo.head,
+          knownShas,
+          { signal: active.abort.signal },
+        );
+        if (sensitivePaths.length > 0) {
+          throw new Error(
+            `unencrypted link cannot carry repository history containing sensitive paths: ` +
+              `${sensitivePaths.join(", ")}. Pair over https or Tailscale to move them encrypted, ` +
+              `or remove the committed secrets from the repository history before moving.`,
+          );
         }
       }
       checkCancel(active);

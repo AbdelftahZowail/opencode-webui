@@ -22,8 +22,25 @@ export interface ArchiveEntry {
   name: string;
 }
 
-export function isEnvName(name: string): boolean {
-  return name.startsWith(".env");
+const SENSITIVE_ENV_TEMPLATES = new Set([
+  ".env.example",
+  ".env.sample",
+  ".env.template",
+  ".env.dist",
+  ".env.defaults",
+]);
+
+/**
+ * Any path component starting with `.env` is sensitive, except the ordinary
+ * template names above. Used everywhere: git trees, untracked files, the
+ * non-git walker, machine_get_files and bundle-history checks.
+ */
+export function isSensitivePath(path: string): boolean {
+  for (const part of path.replace(/\\/g, "/").split("/")) {
+    if (!part || part === "." || part === "..") continue;
+    if (part.startsWith(".env") && !SENSITIVE_ENV_TEMPLATES.has(part)) return true;
+  }
+  return false;
 }
 
 /** Yield to the event loop so large walks/hashes never starve the proxy. */
@@ -221,7 +238,7 @@ export async function* streamDirectoryForArchive(opts: WalkOptions): AsyncGenera
         await reportSkip(childRel, "not a regular file");
         continue;
       }
-      if (!includeEnv && isEnvName(ent.name)) {
+      if (!includeEnv && isSensitivePath(childRel)) {
         await reportSkip(childRel, "needs an encrypted link");
         continue;
       }
@@ -291,7 +308,7 @@ export function walkDirectoryForArchive(opts: WalkOptions): WalkResult {
         reportSkip(childRel, "not a regular file");
         continue;
       }
-      if (!includeEnv && isEnvName(ent.name)) {
+      if (!includeEnv && isSensitivePath(childRel)) {
         reportSkip(childRel, "needs an encrypted link");
         continue;
       }

@@ -448,10 +448,18 @@ When the session directory is inside a git repository:
 - There are no file-size, total-size, file-count or skipped-directory limits.
   Ignored directories and files (`node_modules`, `dist`, `.venv`, caches,
   `.env*`, everything) are sent in full over a link marked encrypted. Untracked
-  `.env*` files (tracked or untracked) are excluded from the staged and working
-  trees over an unencrypted link before the bundle is built, so no `.env*` blob
-  or index entry is sent; ignored entries and nested/submodule contents are
-  reported instead.
+  Sensitive paths — any path component starting with `.env` except the ordinary
+  templates `.env.example`, `.env.sample`, `.env.template`, `.env.dist` and
+  `.env.defaults` — are handled by one shared predicate in git trees, untracked
+  files, non-git walks, `machine_get_files` and history checks. Over an
+  unencrypted link, sensitive paths are excluded from the staged and working
+  trees before the bundle is built, so no such blob or index entry is sent. If
+  repository history reachable from the source HEAD (minus what the destination
+  already has) contains a sensitive path, the move is refused in preflight
+  before any transfer, listing up to five paths and telling you to pair over
+  https or Tailscale (or remove the committed secret first); it is never
+  reported as not sent when it would have been sent. Ignored entries and
+  nested/submodule contents are reported instead.
 - Ignored directories keep their empty directories, exact modes and safe
   symlinks (for example `node_modules/.bin/...`). Directory symlinks whose
   target resolves inside the moved repository arrive as symlinks; escaping

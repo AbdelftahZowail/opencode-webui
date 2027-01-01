@@ -12,7 +12,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import {
   hashFile,
   isSafeSymlinkTarget,
-  isEnvName,
+  isSensitivePath,
   isInside,
   pathExists,
   safeRelativePath,
@@ -424,7 +424,7 @@ export async function buildGitSnapshot(
       const listed = await gitRun(["ls-files", "-z"], { cwd: repoRoot, env: envCfg, allowFail: true });
       const sensitive = text(listed)
         .split("\0")
-        .filter((p) => p !== "" && basename(p).startsWith(".env"));
+        .filter((p) => p !== "" && isSensitivePath(p));
       for (const rel of sensitive) {
         // Never put working-tree .env* content in either synthetic snapshot,
         // and list the path as not sent so the destination never resets it.
@@ -541,6 +541,117 @@ export async function buildGitSnapshot(
     bundleBytes,
     ...(excludedEnvPaths.length > 0 ? { excludedEnvPaths } : {}),
   };
+}
+
+/** Split a rev-list object line into its path ("" for commits). */
+function objectLinePath(line: string): string {
+  const sp = line.indexOf(" ");
+  return sp < 0 ? "" : line.slice(sp + 1);
+}
+
+/**
+ * Stream `git rev-list --objects <sourceHead> --not <destination hashes>`
+ * and return up to five sensitive paths that would travel in the bundle.
+ * Yields between chunks and every few hundred lines for large repositories.
+ */
+export async function findSensitiveBundlePaths(
+  repoRoot: string,
+  sourceHead: string,
+  destinationKnownShas: string[],
+  opts: { signal?: AbortSignal } = {},
+): Promise<string[]> {
+  if (!/^[0-9a-f]{40,64}$/i.test(sourceHead)) return [];
+  const known: string[] = [];
+  for (const sha of destinationKnownShas) {
+    if (!/^[0-9a-f]{40,64}$/i.test(sha)) continue;
+    if (await gitObjectExists(repoRoot, sha)) known.push(sha);
+  }
+  const args = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "rev-list",
+    "--objects",
+    sourceHead,
+    ...(known.length > 0 ? ["--not", ...known] : []),
+  ];
+  const proc = Bun.spawn(["git", ...args], {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_OPTIONAL_LOCKS: "0",
+      LC_ALL: "C",
+      GIT_CONFIG_NOSYSTEM: "0",
+    },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const found: string[] = [];
+  const seen = new Set<string>();
+  let buffer = "";
+  let lineCount = 0;
+  let stopped = false;
+  try {
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    for (;;) {
+      if (opts.signal?.aborted) {
+        try { proc.kill(); } catch { /* ignore */ }
+        throw new Error("aborted");
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        buffer += decoder.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          if (++lineCount % 512 === 0) await yieldEventLoop();
+          const path = objectLinePath(line);
+          if (path && isSensitivePath(path) && !seen.has(path)) {
+            seen.add(path);
+            found.push(path);
+            if (found.length >= 5) {
+              stopped = true;
+              try { proc.kill(); } catch { /* ignore */ }
+              await reader.cancel().catch(() => undefined);
+              break;
+            }
+          }
+        }
+        if (stopped) break;
+      }
+      await yieldEventLoop();
+    }
+    if (!stopped) {
+      buffer += decoder.decode();
+      if (buffer) {
+        const path = objectLinePath(buffer);
+        if (path && isSensitivePath(path) && !seen.has(path) && found.length < 5) found.push(path);
+      }
+    }
+  } finally {
+    try { await readerCancelSafe(proc); } catch { /* ignore */ }
+  }
+  if (stopped) return found;
+  const [errText, code] = await Promise.all([
+    new Response(proc.stderr).text().catch(() => ""),
+    proc.exited,
+  ]);
+  if (code !== 0) {
+    throw new Error(`could not inspect repository history for the unencrypted move: ${errText.trim().slice(0, 200) || `git exit ${code}`}`);
+  }
+  return found;
+}
+
+async function readerCancelSafe(proc: ReturnType<typeof Bun.spawn>): Promise<void> {
+  try {
+    await proc.exited;
+  } catch {
+    /* ignore */
+  }
 }
 
 export interface IgnoredCollection {
@@ -678,7 +789,7 @@ async function* walkExtraRoot(
       await opts.onSkipped?.({ path: rel, reason: "not a regular file" });
       return;
     }
-    if (!encrypted && isEnvName(basename(rel))) {
+    if (!encrypted && isSensitivePath(rel)) {
       await opts.onSkipped?.({ path: rel, reason: "needs an encrypted link" });
       return;
     }

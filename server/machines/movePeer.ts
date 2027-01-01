@@ -14,7 +14,7 @@ import {
   copyFileStreaming,
   expandHomePath,
   extractTarSafely,
-  isEnvName,
+  isSensitivePath,
   isInside,
   isSafeSymlinkTarget,
   pathExists,
@@ -93,7 +93,7 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
     const repoCache = new Map<string, string | null>();
 
     const isIgnoredFile = async (abs: string): Promise<boolean> => {
-      if (isEnvName(basename(abs))) return true;
+      if (isSensitivePath(abs)) return true;
       let dir = dirname(abs);
       let root: string | null = null;
       if (repoCache.has(dir)) root = repoCache.get(dir)!;
