@@ -84,11 +84,13 @@ import type { SessionStatsInfo } from "./lib/stats";
 import { registerPoller, startScheduler } from "./lib/scheduler";
 import { getPrefs } from "./prefs";
 import {
+  confirmSessionMachine,
   ensureMachines,
   getFocusedMachine,
   getMachinesSnapshot,
   getMovedMarks,
   handleMachineEvent,
+  hasAuthoritativeSessionOwner,
   machineOfSession,
   newSessionMachine as rememberedNewSessionMachine,
   noteSessionMachine,
@@ -3599,8 +3601,12 @@ async function runLoadSessionDetail(sessionID: string) {
   try {
     const res = await api.getSession(sessionID);
     if (detailRequests.get(sessionID) !== request) return;
-    // A successful local detail read proves this machine owns the session.
-    if (ownerBefore === null || ownerBefore === undefined) noteSessionMachine(sessionID, null);
+    // A successful local read of a copy not marked moved away is direct
+    // evidence for local — it may replace a stale learned remote owner.
+    const localMovedAway = !!getMovedMarks()[sessionID]?.movedTo;
+    if ((ownerBefore === null || ownerBefore === undefined) && !localMovedAway) {
+      confirmSessionMachine(sessionID, null);
+    }
     const detailMachine = machineOfSession(sessionID);
     const detail = detailMachine ? { ...res.data, machine: detailMachine } : res.data;
     // First-sight adoption only: if a revert event or local action already
@@ -5975,10 +5981,28 @@ function commitRevertOptimistically(sessionID: string) {
   setState({ messages: { ...state.messages, [sessionID]: truncated } });
 }
 
-/** Find which online paired machine owns an unknown session id (deep link). */
-async function probeSessionOwner(sessionID: string): Promise<string | null> {
-  if (!getMachinesSnapshot().paired) return null;
-  for (const m of getMachinesSnapshot().machines) {
+/**
+ * Find which machine owns a session id (deep link). Ask this machine first —
+ * its copy wins unless marked moved away; only then ask online paired
+ * machines (the moved-away destination first). Returns undefined for none.
+ */
+async function probeSessionOwner(sessionID: string): Promise<string | null | undefined> {
+  const snap = getMachinesSnapshot();
+  if (!snap.paired) return undefined;
+  const mark = getMovedMarks()[sessionID];
+  const localMovedAway = !!mark?.movedTo;
+  if (!localMovedAway) {
+    try {
+      const res = await withTimeout(api.getSession(sessionID, null), 4_000);
+      if (res?.data?.id === sessionID) return null;
+    } catch {
+      /* no local copy */
+    }
+  }
+  const remotes = [...snap.machines].sort(
+    (a, b) => Number(b.id === mark?.movedTo) - Number(a.id === mark?.movedTo),
+  );
+  for (const m of remotes) {
     if (!m.online) continue;
     try {
       const res = await withTimeout(api.getSession(sessionID, m.id), 4_000);
@@ -5987,7 +6011,7 @@ async function probeSessionOwner(sessionID: string): Promise<string | null> {
       /* not on this machine or unreachable */
     }
   }
-  return null;
+  return undefined;
 }
 
 export async function selectSession(
@@ -6054,12 +6078,12 @@ export async function selectSession(
     const knownLocally =
       state.sessions.some((s) => s.id === sessionID) || !!state.sessionDetails[sessionID];
     if (!knownLocally) {
-      // Unknown owner (paired, not in any list) and known local both probe
-      // online machines before falling back to the local detail fetch.
-      const owner = machineOfSession(sessionID);
-      if (owner === null || owner === undefined) {
+      // No authoritative list entry: ask local first (then remotes) so a local
+      // copy replaces a stale learned remote owner. Authoritative rows trust
+      // the list winner.
+      if (getMachinesSnapshot().paired && !hasAuthoritativeSessionOwner(sessionID)) {
         const found = await probeSessionOwner(sessionID);
-        if (found) noteSessionMachine(sessionID, found);
+        if (found !== undefined) confirmSessionMachine(sessionID, found);
       }
       void loadSessionDetail(sessionID);
     }

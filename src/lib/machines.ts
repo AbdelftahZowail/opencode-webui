@@ -371,6 +371,19 @@ export function noteSessionMachine(sessionID: string, machine: string | null | u
   learnedSessionMachines.set(sessionID, null);
 }
 
+/** Direct evidence (a successful local/remote read, a completed move) may
+ * replace any learned owner; authoritative list entries still win. */
+export function confirmSessionMachine(sessionID: string, machine: string | null | undefined): void {
+  if (!sessionID || machine === undefined) return;
+  if (sessionMachines.has(sessionID)) return;
+  learnedSessionMachines.set(sessionID, remoteMachineId(machine));
+}
+
+/** True when the session list (not a learned fallback) fixed this owner. */
+export function hasAuthoritativeSessionOwner(sessionID: string | null | undefined): boolean {
+  return !!sessionID && sessionMachines.has(sessionID);
+}
+
 export function clearSessionMachines(): void {
   sessionMachines.clear();
   learnedSessionMachines.clear();
@@ -900,6 +913,8 @@ export async function cancelMove(moveID: string): Promise<void> {
 export async function reclaimSession(sessionID: string): Promise<void> {
   await localPost(`/api/webui/machines/moved/${encodeURIComponent(sessionID)}/reclaim`);
   await Promise.all([refreshMoved(), refreshMoves()]);
+  // The reclaim moved the session back here: direct evidence for local.
+  confirmSessionMachine(sessionID, null);
 }
 
 // ---- event hook -----------------------------------------------------------
@@ -949,6 +964,19 @@ export function handleMachineEvent(event: {
       data.step === "cancelled"
     ) {
       void refreshMoved();
+    }
+    if (
+      data.step === "done" &&
+      typeof data.sessionID === "string" &&
+      typeof data.to === "string"
+    ) {
+      // Done means the destination copy owns the session. On the source that
+      // is the remote `to`; on the destination `to` is this machine (local).
+      if (snapshot.self && data.to === snapshot.self.id) {
+        confirmSessionMachine(data.sessionID, null);
+      } else if (snapshot.machines.some((m) => m.id === data.to)) {
+        confirmSessionMachine(data.sessionID, data.to);
+      }
     }
   }
 }
