@@ -153,6 +153,13 @@ export interface MoveDeps {
 
 type TempFileJournalEntry = string | { path: string; dev?: number; ino?: number; link?: string };
 
+interface IndexLockInfo {
+  path: string;
+  dev: number;
+  ino: number;
+  content: string;
+}
+
 interface Journal {
   stageDir?: string;
   stagedFiles: string[];
@@ -177,6 +184,8 @@ interface Journal {
   /** True once destination session import was entered (used by boot cleanup). */
   importing?: boolean;
   tempRef?: { repoRoot: string; ref: string };
+  /** Our held .git/index.lock (recorded so a restart removes it only if still ours). */
+  indexLock?: IndexLockInfo;
   reuse?: {
     repoRoot: string;
     backupDir: string;
@@ -1115,6 +1124,74 @@ export function createMoves(deps: MoveDeps): MovesManager {
     try {
       rmSync(rec.path, { recursive: true });
       return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function acquireIndexLock(repoRoot: string, moveID: string): Promise<IndexLockInfo | null> {
+    try {
+      const indexPath = await gitIndexPath(repoRoot);
+      const path = `${indexPath}.lock`;
+      const content = `webui-move ${moveID} ${randomBytes(8).toString("hex")}\n`;
+      const fd = openSync(path, "wx", 0o600);
+      try {
+        const data = new TextEncoder().encode(content);
+        let off = 0;
+        while (off < data.byteLength) {
+          const n = writeSync(fd, data, off, data.byteLength - off);
+          if (n <= 0) throw new Error("short write to index lock");
+          off += n;
+        }
+        fsyncSync(fd);
+      } catch (err) {
+        try { closeSync(fd); } catch { /* ignore */ }
+        try { unlinkSync(path); } catch { /* ignore */ }
+        throw err;
+      }
+      closeSync(fd);
+      const st = lstatSync(path);
+      return { path, dev: st.dev, ino: st.ino, content };
+    } catch {
+      return null;
+    }
+  }
+
+  function releaseIndexLock(lock: IndexLockInfo | undefined): boolean {
+    if (!lock) return false;
+    try {
+      const st = lstatSync(lock.path);
+      if (!st.isFile() || st.isSymbolicLink()) return false;
+      if (st.dev !== lock.dev || st.ino !== lock.ino) return false;
+      if (readFileSync(lock.path, "utf8") !== lock.content) return false;
+      unlinkSync(lock.path);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function sentRecordMatchesSync(repoRoot: string, rec: SentFileRecord): boolean {
+    const abs = resolve(repoRoot, rec.path);
+    if (!isInside(repoRoot, abs) || abs === repoRoot) return false;
+    let st;
+    try {
+      st = lstatSync(abs);
+    } catch {
+      return false;
+    }
+    if ((st.mode & 0o7777) !== rec.mode) return false;
+    if (rec.kind === "file") {
+      if (!st.isFile() || typeof rec.size !== "number" || st.size !== rec.size || typeof rec.sha256 !== "string") return false;
+      try {
+        return sha256FileSync(abs) === rec.sha256;
+      } catch {
+        return false;
+      }
+    }
+    if (!st.isSymbolicLink()) return false;
+    try {
+      return readlinkSync(abs) === rec.link;
     } catch {
       return false;
     }
@@ -5242,6 +5319,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
             }
           }
         }
+        if (j.indexLock) {
+          releaseIndexLock(j.indexLock);
+          j.indexLock = undefined;
+          changed = true;
+        }
         if (changed) touched = true;
         continue;
       }
@@ -5261,6 +5343,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
             err instanceof Error ? err.message : String(err),
           );
         }
+      }
+      if (j.indexLock) {
+        releaseIndexLock(j.indexLock);
+        j.indexLock = undefined;
       }
       if (j.tempRef) {
         gitSync(["update-ref", "-d", j.tempRef.ref], j.tempRef.repoRoot);
@@ -5442,9 +5528,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
     repoRoot: string,
     paths: string[],
     saved: string[],
+    env?: Record<string, string>,
   ): Promise<void> {
     if (paths.length === 0) return;
-    const r = await gitRun(["ls-files", "-z"], { cwd: repoRoot, allowFail: true });
+    const opts = { cwd: repoRoot, env, allowFail: true };
+    const r = await gitRun(["ls-files", "-z"], opts);
     if (r.code === 0) {
       const remove: string[] = [];
       for (const path of new TextDecoder().decode(r.stdout).split("\0")) {
@@ -5452,20 +5540,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       if (remove.length > 0) {
         const input = new TextEncoder().encode(remove.join("\0") + "\0");
-        await gitRun(["update-index", "--force-remove", "-z", "--stdin"], {
-          cwd: repoRoot,
-          input,
-          allowFail: true,
-        });
+        await gitRun(["update-index", "--force-remove", "-z", "--stdin"], { ...opts, input });
       }
     }
     if (saved.length > 0) {
       const input = new TextEncoder().encode(saved.join("\0") + "\0");
-      await gitRun(["update-index", "-z", "--index-info"], {
-        cwd: repoRoot,
-        input,
-        allowFail: true,
-      });
+      await gitRun(["update-index", "-z", "--index-info"], { ...opts, input });
     }
   }
 
@@ -5552,6 +5632,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       private readonly signal?: AbortSignal,
       private readonly chunkSize = 128,
       private readonly touchedDirs?: Set<string>,
+      private readonly beforeRename?: (abs: string) => void,
     ) {}
 
     async addGit(repo: string, sha: string, abs: string, mode: number): Promise<void> {
@@ -5646,6 +5727,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           if (pathExists(e.item.abs) && lstatSync(e.item.abs).isDirectory()) {
             throw new Error(`checkout target is a directory: ${e.item.abs}`);
           }
+          this.beforeRename?.(e.item.abs);
           renameSync(e.item.temp, e.item.abs);
           this.touchedDirs?.add(dirname(e.item.abs));
           e.created = false;
@@ -5746,18 +5828,27 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (mode === "reuse") {
       const depRaw = departures[incoming.sessionID];
       const dep = depRaw ? await loadDepartureRecord(depRaw, { signal: gitSignal }) : undefined;
-      if (
-        dep &&
-        resolve(dep.repoRoot) === resolve(repoRoot) &&
-        !(await hasUnsupportedReuseCheckout(repoRoot)) &&
-        (await checkoutMatchesDeparture(repoRoot, dep, { signal: gitSignal }))
-      ) {
-        reuseDep = dep;
-      }
-      let reusable = !!reuseDep;
-      if (reusable && plan.sourceBranch && reuseDep && plan.sourceBranch !== reuseDep.branch) {
-        const ref = await inspectBranchRef(repoRoot, plan.sourceBranch);
-        if (ref.checkedOut) reusable = false;
+      let reusable = false;
+      if (dep && resolve(dep.repoRoot) === resolve(repoRoot)) {
+        const lock = j.indexLock ?? (await acquireIndexLock(repoRoot, incoming.moveID));
+        if (lock) {
+          j.indexLock = lock;
+          saveMoves();
+          reusable =
+            !(await hasUnsupportedReuseCheckout(repoRoot)) &&
+            (await checkoutMatchesDeparture(repoRoot, dep, { signal: gitSignal }));
+          if (reusable && plan.sourceBranch && plan.sourceBranch !== dep.branch) {
+            const ref = await inspectBranchRef(repoRoot, plan.sourceBranch);
+            if (ref.checkedOut) reusable = false;
+          }
+          if (!reusable) {
+            releaseIndexLock(lock);
+            j.indexLock = undefined;
+            saveMoves();
+          } else {
+            reuseDep = dep;
+          }
+        }
       }
       if (!reusable) {
         reuseDep = undefined;
@@ -5924,23 +6015,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
           }
         }
 
-        const entriesByPath = new Map(manifest.entries.map((e) => [e.path, e]));
-        const assertBackupFor = async (rel: string): Promise<void> => {
-          const entry = entriesByPath.get(rel);
-          if (!entry) throw new Error(`refusing to replace or delete ${rel}: not present in reuse backup`);
-          const backupAbs = join(backupDir!, entry.backupFile);
-          if (!existsSync(backupAbs) || !lstatSync(backupAbs).isFile()) {
-            throw new Error(`reuse backup file missing for ${rel}`);
+        const depByAbs = new Map(dep.sentFiles.map((r) => [resolve(repoRoot, r.path), r]));
+        const checkReuseTarget = (rel: string): void => {
+          const abs = resolve(repoRoot, rel);
+          if (!isInside(repoRoot, abs) || abs === repoRoot) throw new ReuseConflictError(`unsafe reuse path ${rel}`);
+          checkReuseParentChain(repoRoot, rel);
+          const rec = depByAbs.get(abs);
+          if (rec) {
+            if (!sentRecordMatchesSync(repoRoot, rec)) {
+              throw new ReuseConflictError(`departure file ${rel} changed before reuse`);
+            }
+            return;
           }
-          if ((await hashFile(backupAbs)) !== entry.sha256) {
-            throw new Error(`reuse backup hash mismatch for ${rel}`);
+          try {
+            lstatSync(abs);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return;
           }
-          if (entry.kind === "symlink" && readFileSync(backupAbs, "utf8") !== (entry.link ?? "")) {
-            throw new Error(`reuse symlink backup mismatch for ${rel}`);
-          }
-          if (!(await targetMatchesBackupEntry(repoRoot, entry))) {
-            throw new Error(`refusing to replace or delete ${rel}: content differs from backup`);
-          }
+          throw new ReuseConflictError(`path ${rel} appeared before reuse`);
         };
         const ensureParent = (rel: string): void => {
           checkReuseParentChain(repoRoot, rel);
@@ -5950,7 +6042,16 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const halfAt = Math.max(1, Math.ceil(totalOps / 2));
         let opsDone = 0;
         let halfDone = false;
-        const fileBatch = new IncomingFileBatch(incoming, gitSignal, 128, touchedDirs);
+        const fileBatch = new IncomingFileBatch(
+          incoming,
+          gitSignal,
+          128,
+          touchedDirs,
+          (abs) => {
+            if (!abs.startsWith(repoRoot + "/")) throw new ReuseConflictError(`unsafe reuse rename ${abs}`);
+            checkReuseTarget(abs.slice(repoRoot.length + 1));
+          },
+        );
         const afterOp = async (): Promise<void> => {
           opsDone++;
           if (!halfDone && opsDone >= halfAt) {
@@ -5965,17 +6066,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           const abs = resolve(repoRoot, item.path);
           if (!isInside(repoRoot, abs) || abs === repoRoot) throw new Error(`unsafe reuse path ${item.path}`);
           ensureParent(item.path);
-          let existing = null;
-          try {
-            existing = lstatSync(abs);
-          } catch {
-            existing = null;
-          }
           if (item.kind === "file") {
-            if (existing) {
-              if (existing.isDirectory()) throw new Error(`reuse target became a directory: ${item.path}`);
-              await assertBackupFor(item.path);
-            }
             const mode =
               typeof reusePlan.workModes[item.path] === "number"
                 ? reusePlan.workModes[item.path]!
@@ -5986,10 +6077,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           } else {
             const content = await gitReadBlob(repoRoot, item.sha);
             const link = new TextDecoder().decode(content);
-            if (existing) {
-              if (existing.isDirectory()) throw new Error(`reuse target became a directory: ${item.path}`);
-              await assertBackupFor(item.path);
-            }
+            checkReuseTarget(item.path);
             writeSymlinkAtomic(incoming, abs, link);
             touchedDirs.add(dirname(abs));
           }
@@ -5999,19 +6087,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
           const abs = resolve(repoRoot, item.path);
           if (!isInside(repoRoot, abs) || abs === repoRoot) throw new Error(`unsafe reuse ignored path ${item.path}`);
           ensureParent(item.path);
-          let existing = null;
-          try {
-            existing = lstatSync(abs);
-          } catch {
-            existing = null;
-          }
-          if (existing) {
-            if (existing.isDirectory()) throw new Error(`reuse ignored target became a directory: ${item.path}`);
-            await assertBackupFor(item.path);
-          }
           if (item.kind === "file") {
             await fileBatch.addCopy(item.srcAbs, abs, item.mode & 0o777);
           } else {
+            checkReuseTarget(item.path);
             writeSymlinkAtomic(incoming, abs, item.link ?? "");
             touchedDirs.add(dirname(abs));
           }
@@ -6031,7 +6110,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           }
           if (existingDir) {
             if (!existingDir.isDirectory() || existingDir.isSymbolicLink()) {
-              throw new Error(`reuse directory target is not a directory: ${dir.path}`);
+              throw new ReuseConflictError(`reuse directory target is not a directory: ${dir.path}`);
             }
             if ((existingDir.mode & 0o700) !== 0o700) chmodSync(abs, (existingDir.mode & 0o7777) | 0o700);
             touchedDirs.add(abs);
@@ -6047,21 +6126,40 @@ export function createMoves(deps: MoveDeps): MovesManager {
         for (const del of reusePlan.deletions) {
           const abs = resolve(repoRoot, del.path);
           if (!isInside(repoRoot, abs) || abs === repoRoot) throw new Error(`unsafe deletion path ${del.path}`);
-          let st;
-          try {
-            st = lstatSync(abs);
-          } catch {
-            throw new Error(`sent file disappeared before deletion: ${del.path}`);
-          }
-          if (st.isDirectory()) throw new Error(`refusing to delete directory for sent file ${del.path}`);
-          await assertBackupFor(del.path);
+          checkReuseTarget(del.path);
           unlinkSync(abs);
           touchedDirs.add(dirname(abs));
           await afterOp();
         }
         await reuseHook("before-commit");
-        await gitRun(["read-tree", stagedTree], { cwd: repoRoot });
-        await restoreIndexEntriesForPaths(repoRoot, protectedIndexPaths, savedProtectedIndex);
+        const tempIndex = moveTempPathFor(manifest.indexPath, incoming.moveID);
+        let tempIndexDev = 0;
+        let tempIndexIno = 0;
+        incomingTempHooks(incoming).beforeTemp(tempIndex);
+        try {
+          const indexEnv = { GIT_INDEX_FILE: tempIndex };
+          await gitRun(["read-tree", stagedTree], { cwd: repoRoot, env: indexEnv });
+          await restoreIndexEntriesForPaths(repoRoot, protectedIndexPaths, savedProtectedIndex, indexEnv);
+          const idxStat = lstatSync(tempIndex);
+          tempIndexDev = idxStat.dev;
+          tempIndexIno = idxStat.ino;
+          incomingTempHooks(incoming).createdTemp?.(tempIndex, tempIndexDev, tempIndexIno);
+          chmodSync(tempIndex, manifest.indexMode ?? 0o644);
+          const idxFd = openSync(tempIndex, "r+");
+          try {
+            fsyncSync(idxFd);
+          } finally {
+            closeSync(idxFd);
+          }
+          renameSync(tempIndex, manifest.indexPath);
+          incomingTempHooks(incoming).afterTemp?.(tempIndex);
+          saveMoves();
+        } catch (err) {
+          try { unlinkSync(`${tempIndex}.lock`); } catch { /* absent */ }
+          if (tempIndexDev && tempIndexIno) removeOwnedTempSync(tempIndex, tempIndexDev, tempIndexIno);
+          incomingTempHooks(incoming).discardTemp?.(tempIndex);
+          throw err;
+        }
         if (sourceBranch) {
           // Ref update last, only if the branch still has the value we planned against.
           const expectedOld = branchChange
@@ -6133,25 +6231,33 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }));
         return;
       } catch (err) {
-        if (err instanceof ReuseConflictError && !mutated) {
-          if (tempExtractDir) {
-            try {
-              makeTreeDirsWritable(tempExtractDir);
-              rmSync(tempExtractDir, { recursive: true, force: true });
-            } catch {
-              /* best effort */
+        if (err instanceof ReuseConflictError) {
+          if (mutated && j.reuse) {
+            await rollbackReuse(j);
+          } else {
+            if (tempExtractDir) {
+              try {
+                makeTreeDirsWritable(tempExtractDir);
+                rmSync(tempExtractDir, { recursive: true, force: true });
+              } catch {
+                /* best effort */
+              }
             }
-          }
-          if (backupDir) {
-            try {
-              rmSync(backupDir, { recursive: true, force: true });
-            } catch {
-              /* best effort */
+            if (backupDir) {
+              try {
+                rmSync(backupDir, { recursive: true, force: true });
+              } catch {
+                /* best effort */
+              }
             }
           }
           if (j.tempRef) {
             await deleteTempRef(j.tempRef.repoRoot, j.tempRef.ref).catch(() => undefined);
             j.tempRef = undefined;
+          }
+          if (j.indexLock) {
+            releaseIndexLock(j.indexLock);
+            j.indexLock = undefined;
           }
           j.reuse = undefined;
           saveMoves();
@@ -7084,6 +7190,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
         delete departures[incoming.sessionID];
         saveMoves();
       }
+      if (incoming.journal.indexLock) {
+        releaseIndexLock(incoming.journal.indexLock);
+        incoming.journal.indexLock = undefined;
+      }
       delete incomingMap[moveID];
       saveMoves();
     }
@@ -7468,6 +7578,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (Array.isArray(j.tempFiles)) {
       for (const p of j.tempFiles) removeRecordedTemp(moveID, p);
       j.tempFiles = [];
+    }
+    if (j.indexLock) {
+      releaseIndexLock(j.indexLock);
+      j.indexLock = undefined;
     }
     delete incomingMap[moveID];
     saveMoves();

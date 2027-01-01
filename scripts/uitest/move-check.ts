@@ -2267,7 +2267,12 @@ async function run(): Promise<void> {
       const moveID = String(start.body.moveID ?? "");
       const ready = await waitHook(hookDir, phase);
       let killed = false;
+      let lockBeforeBoot = false;
+      let lockContentBeforeBoot = "";
       if (ready) {
+        const lockPath = join(repoA, ".git", "index.lock");
+        lockBeforeBoot = existsSync(lockPath);
+        if (lockBeforeBoot) lockContentBeforeBoot = readFileSync(lockPath, "utf8");
         await crashProxy(A);
         killed = true;
         A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: undefined });
@@ -2283,18 +2288,151 @@ async function run(): Promise<void> {
       const afterBranch = runGit(repoA, ["symbolic-ref", "--short", "HEAD"]);
       const afterStaged = runGit(repoA, ["show", ":staged.txt"]);
       const backupFile = join(A.env.XDG_STATE_HOME!, "opencode-webui", "move-backups", moveID, "backup.json");
+      const lockAfterBoot = existsSync(join(repoA, ".git", "index.lock"));
       check(
-        `reuse kill at ${phase}: next start restores full checkout tree, refs, index and keeps backup`,
+        `reuse kill at ${phase}: next start restores full checkout tree, refs, index, removes our index lock and keeps backup`,
         first.done?.step === "done" &&
           ready &&
           killed &&
+          lockBeforeBoot &&
+          lockContentBeforeBoot.startsWith(`webui-move ${moveID} `) &&
+          !lockAfterBoot &&
           mapsEqual(afterTree, beforeTree) &&
           afterStatus === beforeStatus &&
           afterHead === beforeHead &&
           afterBranch === beforeBranch &&
           afterStaged === beforeStaged &&
           existsSync(backupFile),
-        `ready=${ready} killed=${killed} first=${first.done?.step}/${first.done?.error ?? ""} hookFiles=${existsSync(hookDir) ? readdirSync(hookDir).join(",") : "none"} diff=${mapDiff(afterTree, beforeTree)} status=${afterStatus.replace(/\n/g, " | ")} head=${afterHead === beforeHead} branch=${afterBranch === beforeBranch} staged=${afterStaged === beforeStaged} backup=${existsSync(backupFile)}`,
+        `ready=${ready} killed=${killed} lockBefore=${lockBeforeBoot} lockAfter=${lockAfterBoot} first=${first.done?.step}/${first.done?.error ?? ""} hookFiles=${existsSync(hookDir) ? readdirSync(hookDir).join(",") : "none"} diff=${mapDiff(afterTree, beforeTree)} status=${afterStatus.replace(/\n/g, " | ")} head=${afterHead === beforeHead} branch=${afterBranch === beforeBranch} staged=${afterStaged === beforeStaged} backup=${existsSync(backupFile)}`,
+      );
+    }
+
+    // 5c-7b (B): boot removes its killed index.lock only if inode+content are still ours.
+    {
+      const sid = "ses_reuse_boot_foreign_lock";
+      const repoA = join(A.home, "work", "reuse-bootlock");
+      const repoB = join(B.home, "work", "reuse-bootlock");
+      initRepo(repoA);
+      writeFileSync(join(repoA, "tracked.txt"), "base\n");
+      commitAll(repoA, "base");
+      writeFileSync(join(repoA, "tracked.txt"), "dirty bootlock A\n");
+      engA.createSession(sid, repoA);
+      const first = await moveSession(A.base, sid, idB);
+      writeFileSync(join(repoB, "tracked.txt"), "B bootlock work\n");
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      const hookDir = mkdtempSync(join(SCRATCH, "hook-bootlock-"));
+      A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: hookDir });
+      if (!(await waitOnline())) throw new Error("A/B did not reconnect for boot foreign lock test");
+      const start = await startMove(B.base, { sessionID: sid, to: idA, continue: false, by: "user" });
+      const moveID = String(start.body.moveID ?? "");
+      const ready = await waitHook(hookDir, "after-backup");
+      if (ready) await crashProxy(A);
+      const lockPath = join(repoA, ".git", "index.lock");
+      try { rmSync(lockPath, { force: true }); } catch { /* absent */ }
+      writeFileSync(lockPath, "foreign boot lock\n");
+      A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: undefined });
+      if (!(await waitOnline())) throw new Error("A/B did not reconnect after boot foreign lock test");
+      await waitStep(B.base, moveID, (m) => m.step === "done" || m.step === "failed", 15_000);
+      const lockKept = existsSync(lockPath) && readFileSync(lockPath, "utf8") === "foreign boot lock\n";
+      check(
+        "killed apply, lock replaced before start: boot restores checkout but leaves the foreign lock untouched",
+        first.done?.step === "done" &&
+          ready &&
+          lockKept &&
+          mapsEqual(hashTree(repoA, { excludeGit: true }), beforeTree),
+        `ready=${ready} lockKept=${lockKept} diff=${mapDiff(hashTree(repoA, { excludeGit: true }), beforeTree)}`,
+      );
+      try { rmSync(lockPath, { force: true }); } catch { /* cleanup test lock */ }
+    }
+
+    // 5c-8 (R13-5/B): foreign index.lock before bring-back -> worktree beside it, untouched.
+    {
+      const sid = "ses_reuse_foreign_lock";
+      const repoA = join(A.home, "work", "reuse-foreignlock");
+      const repoB = join(B.home, "work", "reuse-foreignlock");
+      initRepo(repoA);
+      writeFileSync(join(repoA, "tracked.txt"), "base\n");
+      commitAll(repoA, "base");
+      writeFileSync(join(repoA, "tracked.txt"), "dirty lock A\n");
+      engA.createSession(sid, repoA);
+      const first = await moveSession(A.base, sid, idB);
+      writeFileSync(join(repoB, "tracked.txt"), "B lock work\n");
+      writeFileSync(join(repoB, "from-b-lock.txt"), "new from B\n");
+      const lockPath = join(repoA, ".git", "index.lock");
+      writeFileSync(lockPath, "foreign lock\n");
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      const beforeStatus = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+      const back = await moveSession(B.base, sid, idA);
+      const loc = String((engA.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+      const lockIntact = existsSync(lockPath) && readFileSync(lockPath, "utf8") === "foreign lock\n";
+      check(
+        "foreign .git/index.lock: bring-back fails to take it, uses a worktree beside it and leaves the lock and checkout untouched",
+        first.done?.step === "done" &&
+          back.done?.step === "done" &&
+          loc !== repoA &&
+          loc.startsWith(join(A.home, "work", "reuse-foreignlock-main-")) &&
+          lockIntact &&
+          mapsEqual(hashTree(repoA, { excludeGit: true }), beforeTree) &&
+          runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]) === beforeStatus &&
+          readFileSync(join(loc, "tracked.txt"), "utf8") === "B lock work\n" &&
+          readFileSync(join(loc, "from-b-lock.txt"), "utf8") === "new from B\n",
+        `step=${back.done?.step} err=${back.done?.error ?? ""} loc=${loc} lock=${lockIntact}`,
+      );
+      try { rmSync(lockPath, { force: true }); } catch { /* cleanup test lock */ }
+    }
+
+    // 5c-9 (B): edit to a not-yet-written file during apply -> rollback original, use worktree beside it.
+    {
+      const sid = "ses_reuse_edit_midapply";
+      const repoA = join(A.home, "work", "reuse-editmid");
+      const repoB = join(B.home, "work", "reuse-editmid");
+      initRepo(repoA);
+      for (let i = 1; i <= 6; i++) writeFileSync(join(repoA, `f${i}.txt`), `base ${i}\n`);
+      commitAll(repoA, "base");
+      writeFileSync(join(repoA, "dirty.txt"), "dirty A\n");
+      engA.createSession(sid, repoA);
+      const first = await moveSession(A.base, sid, idB);
+      for (let i = 1; i <= 6; i++) writeFileSync(join(repoB, `f${i}.txt`), `B ${i}\n`);
+      const hookDir = mkdtempSync(join(SCRATCH, "hook-editmid-"));
+      A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: hookDir });
+      if (!(await waitOnline())) throw new Error("A/B did not reconnect for editmid test");
+      const start = await startMove(B.base, { sessionID: sid, to: idA, continue: false, by: "user" });
+      const moveID = String(start.body.moveID ?? "");
+      const ready1 = await waitHook(hookDir, "after-backup");
+      if (ready1) releaseHook(hookDir, "after-backup");
+      const ready2 = await waitHook(hookDir, "half-write");
+      const lockHeldAtHalf = existsSync(join(repoA, ".git", "index.lock"));
+      let userAddBlocked = false;
+      if (ready2) {
+        writeFileSync(join(repoA, "f6.txt"), "USER EDIT MIDAPPLY\n");
+        writeFileSync(join(repoA, "user-new-mid.txt"), "user new mid\n");
+        const addRes = Bun.spawnSync(["git", "add", "f6.txt"], { cwd: repoA, stdout: "pipe", stderr: "pipe" });
+        userAddBlocked = addRes.exitCode !== 0;
+        releaseHook(hookDir, "half-write");
+      }
+      const done = await waitStep(B.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+      A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: undefined });
+      if (!(await waitOnline())) throw new Error("A/B did not reconnect after editmid test");
+      const loc = String((engA.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+      const originalAllBase = [1, 2, 3, 4, 5].every((i) => readFileSync(join(repoA, `f${i}.txt`), "utf8") === `base ${i}\n`);
+      const worktreeAllB = [1, 2, 3, 4, 5, 6].every((i) => readFileSync(join(loc, `f${i}.txt`), "utf8") === `B ${i}\n`);
+      check(
+        "edit during apply: lock blocks git add meanwhile, conflict rolls original back and finishes in worktree beside it keeping the edit",
+        first.done?.step === "done" &&
+          ready1 &&
+          ready2 &&
+          lockHeldAtHalf &&
+          userAddBlocked &&
+          done?.step === "done" &&
+          loc !== repoA &&
+          loc.startsWith(join(A.home, "work", "reuse-editmid-main-")) &&
+          !existsSync(join(repoA, ".git", "index.lock")) &&
+          originalAllBase &&
+          readFileSync(join(repoA, "f6.txt"), "utf8") === "USER EDIT MIDAPPLY\n" &&
+          readFileSync(join(repoA, "user-new-mid.txt"), "utf8") === "user new mid\n" &&
+          worktreeAllB &&
+          !existsSync(join(loc, "user-new-mid.txt")),
+        `step=${done?.step} err=${done?.error ?? ""} loc=${loc} lockHalf=${lockHeldAtHalf} addBlocked=${userAddBlocked} originalBase=${originalAllBase} worktreeB=${worktreeAllB} f6=${readFileSync(join(repoA, "f6.txt"), "utf8").trim()}`,
       );
     }
   }

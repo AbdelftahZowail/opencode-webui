@@ -442,8 +442,15 @@ lock and a failure thrown inside the lock both release it. Rollback removes only
 matches; a path the user changed meanwhile is never overwritten or deleted, and
 in-place updates use the same content/mode-checked rollback. There is one
 way of writing into an existing checkout: return-to-original, through the
-path-scoped reuse manifest, backup and rollback. Move
-protocol version is `2` (independent of the link protocol
+path-scoped reuse manifest, backup and rollback. Before that check the
+destination acquires the repository's own `.git/index.lock` exclusively
+(`O_EXCL`, with unique content), holds it through the check, apply and the
+rest of the move, and releases it on finish or rollback; if another git
+process holds the lock the move uses a worktree beside the checkout instead.
+A temporary `GIT_INDEX_FILE` builds the replacement index while our lock is
+held, then replaces the index atomically. A restart removes the lock only
+when its recorded path, device+inode and content still match our journal
+entry. Move protocol version is `2` (independent of the link protocol
 version).
 
 Lists that permit deletion or overwrite — the not-sent list, departure
@@ -541,14 +548,19 @@ When the session directory is inside a git repository:
   `backup.json`, hash-verified copies of every file/symlink about to be
   replaced or deleted, and the original index). It then re-verifies the
   checkout directly and verifies every backup hash again before the first
-  mutation. Each replacement or deletion is checked against its backup entry;
-  if a file appeared or changed in the meantime, reuse falls back to a separate
-  worktree without overwriting it. The backup is kept for 7 days and its path
+  mutation. Only paths in the departure record made when the session left may
+  be replaced or deleted, and immediately before each rename/deletion the path
+  is checked synchronously against its recorded departure hash/mode/target (a
+  path created by the return must still be absent). If anything else appears
+  or differs, the move stops, rolls the original checkout back from the
+  manifest (keeping the user's changed path) and finishes in a separate
+  worktree beside it without overwriting it. The backup is kept for 7 days and its path
   is returned on the move record (`backupPath`), rather than deleted on success.
   If the proxy is killed after the backup, halfway through writing, or before
   committing refs/index, the next start restores the backed-up files/symlinks,
   removes only paths this reuse created, restores the original index and
-  HEAD/branch, cleans staging, and marks the interrupted move failed. A later
+  HEAD/branch, removes our index lock only if inode and content still match,
+  cleans staging, and marks the interrupted move failed. A later
   failure (for example session import) rolls back from the same manifest.
 - Boot recovery also cleans a destination move interrupted after files were
   applied or session import began (for example killed during import): it
