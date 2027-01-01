@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, ChevronDown, ChevronRight, ChevronUp, RefreshCw, X } from "lucide-react";
 import { autoRegister } from "../../extensions/registry";
 import { cancelMove, startMove, useMachines, useMoves, type Move } from "../../lib/machines";
@@ -36,6 +36,8 @@ export function MoveNotices() {
   );
   const [canceling, setCanceling] = useState<string | null>(null);
   const [retrying, setRetrying] = useState<string | null>(null);
+  const [announcement, setAnnouncement] = useState("");
+  const lastSpoken = useRef("");
   const [, setTick] = useState(0);
   const sessions = useStore((s) => s.sessions);
   const sessionDetails = useStore((s) => s.sessionDetails);
@@ -123,6 +125,23 @@ export function MoveNotices() {
     .slice()
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.moveID.localeCompare(b.moveID));
 
+  const firstActive = active[0];
+  const firstActiveInfo = firstActive ? infoFor(firstActive) : null;
+  const firstActivePct = firstActive ? Math.max(0, Math.min(100, firstActive.progress ?? 0)) : 0;
+  const firstActiveBucket = Math.floor(firstActivePct / 25);
+  const firstActiveTitle = firstActiveInfo?.title ?? "";
+  const firstActivePhase = firstActiveInfo?.phase ?? "";
+
+  // Screen-reader progress announcement: only when the move, phase or 25 %
+  // bucket changes — never on every byte/progress event.
+  useEffect(() => {
+    if (!firstActive) return;
+    const key = `${firstActive.moveID}:${firstActivePhase}:${firstActiveBucket}`;
+    if (lastSpoken.current === key) return;
+    lastSpoken.current = key;
+    setAnnouncement(`${firstActiveTitle}, ${firstActivePhase}, ${Math.round(firstActivePct)}%`);
+  }, [firstActive, firstActiveTitle, firstActivePhase, firstActivePct, firstActiveBucket]);
+
   const visibleSessionIDs = useMemo(() => {
     const ids = new Set<string>();
     for (const m of [...active, ...finished]) ids.add(m.sessionID);
@@ -139,7 +158,13 @@ export function MoveNotices() {
     if (active.length + finished.length === 0 && sheetOpen) setSheetOpen(false);
   }, [active.length, finished.length, expanded, sheetOpen]);
 
-  if (active.length === 0 && finished.length === 0) return null;
+  const liveRegion = (
+    <span className="sr-only" aria-live="polite" aria-atomic="true" data-oc-move-live>
+      {announcement}
+    </span>
+  );
+
+  if (active.length === 0 && finished.length === 0) return liveRegion;
 
   const cancel = async (moveID: string) => {
     setCanceling(moveID);
@@ -197,7 +222,7 @@ export function MoveNotices() {
           {m.cancelable && (
             <Button
               data-oc-move-cancel={m.moveID}
-              size="xs"
+              size="sm"
               variant="ghost"
               disabled={canceling === m.moveID}
               onClick={() => void cancel(m.moveID)}
@@ -219,7 +244,7 @@ export function MoveNotices() {
             style={{ width: `${pct}%` }}
           />
         </div>
-        <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--text-weak)]">
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm text-[var(--text-base)]">
           <span data-oc-move-phase>{info.phase}</span>
           <span>{Math.round(pct)}%</span>
           {bytes && <span>{bytes}</span>}
@@ -233,6 +258,7 @@ export function MoveNotices() {
       key={m.moveID}
       data-oc-move-outcome={m.moveID}
       data-oc-move-outcome-step={m.step}
+      {...(m.by === "agent" ? { "data-oc-move-agent-notice": m.moveID } : {})}
       className="rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-float-base)] p-3 text-sm text-[var(--text-base)]"
     >
       <div className="flex items-start gap-2">
@@ -250,11 +276,11 @@ export function MoveNotices() {
           <p className="text-sm font-medium text-[var(--text-strong)]" data-oc-move-outcome-title>
             {info.title}
           </p>
-          {info.detail && <p className="mt-1 text-sm text-[var(--text-weak)]">{info.detail}</p>}
+          {info.detail && <p className="mt-1 text-sm text-[var(--text-base)]">{info.detail}</p>}
           {info.rawError && (
-            <details className="mt-1.5 text-xs text-[var(--text-weak)]" data-oc-move-details>
-              <summary className="cursor-pointer text-xs text-[var(--text-base)]">Details</summary>
-              <p className="mt-1 break-words" data-oc-move-outcome-error>
+            <details className="mt-1.5 text-sm text-[var(--text-base)]" data-oc-move-details>
+              <summary className="cursor-pointer text-sm text-[var(--text-base)] hover:underline">Details</summary>
+              <p className="mt-1 break-words text-sm" data-oc-move-outcome-error>
                 {info.rawError}
               </p>
             </details>
@@ -272,7 +298,7 @@ export function MoveNotices() {
             </Button>
           )}
           {info.stayed.length > 0 && (
-            <div className="mt-2 text-xs text-[var(--surface-warning-strong)]" data-oc-move-outcome-stayed>
+            <div className="mt-2 text-sm text-[var(--surface-warning-strong)]" data-oc-move-outcome-stayed>
               <p>{info.stayedLabel}</p>
               <ul className="mt-1 list-disc pl-5">
                 {info.stayed.map((line, i) => (
@@ -282,7 +308,7 @@ export function MoveNotices() {
             </div>
           )}
           {info.olderCopies.length > 0 && (
-            <div className="mt-2 text-xs text-[var(--text-weak)]" data-oc-move-outcome-older-copy>
+            <div className="mt-2 text-sm text-[var(--text-base)]" data-oc-move-outcome-older-copy>
               <p>{info.olderCopiesLabel}</p>
               <ul className="mt-1 list-disc pl-5">
                 {info.olderCopies.map((copy) => (
@@ -314,7 +340,7 @@ export function MoveNotices() {
           aria-label={`Close move result for ${titleFor(m)}`}
           title="Close"
           onClick={() => closeMoves([m.moveID])}
-          className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+          className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]"
         >
           <X className="size-4" />
         </button>
@@ -324,13 +350,12 @@ export function MoveNotices() {
 
   const showList = expanded;
   const summaryLabel = finishedMovesLabel(finished.length);
-  const firstActive = active[0];
 
   const finishedList = (
     <div className="space-y-2">
       {active.map(renderRunning)}
       {finished.length > 0 && active.length > 0 && (
-        <div className="px-1 pt-1 text-xs font-medium text-[var(--text-weak)]">{summaryLabel}</div>
+        <div className="px-1 pt-1 text-sm font-medium text-[var(--text-base)]">{summaryLabel}</div>
       )}
       {finished.map((m) => renderOutcome(m))}
       {finished.length > 0 && (
@@ -340,7 +365,7 @@ export function MoveNotices() {
             data-oc-move-dismiss-all
             aria-label="Close finished move results"
             onClick={() => closeMoves(finished.map((m) => m.moveID))}
-            className="cursor-pointer rounded-md px-2 py-1 text-xs text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+            className="cursor-pointer rounded-md px-2 py-1 text-sm text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]"
           >
             Close finished
           </button>
@@ -354,13 +379,16 @@ export function MoveNotices() {
       ? `${infoFor(firstActive).title} · ${Math.round(Math.max(0, Math.min(100, firstActive.progress ?? 0)))} %`
       : summaryLabel;
     return (
-      <div data-oc-move-notices className="shrink-0 px-3 pb-1.5 pt-1">
+      <div data-oc-move-notices role="region" aria-label="Moves" className="shrink-0 px-3 pb-1.5 pt-1">
+        {liveRegion}
         <button
           type="button"
           data-oc-move-phone-line
+          aria-haspopup="dialog"
+          aria-expanded={sheetOpen}
           onClick={() => setSheetOpen(true)}
           aria-label={`${lineText}. Show move details`}
-          className="flex w-full cursor-pointer items-center gap-2 rounded-lg border border-[var(--border-base)] bg-[var(--surface-float-base)] px-3 py-2 text-left text-sm text-[var(--text-strong)] shadow-sm"
+          className="flex w-full cursor-pointer items-center gap-2 rounded-lg border border-[var(--border-base)] bg-[var(--surface-float-base)] px-3 py-2 text-left text-sm text-[var(--text-strong)] shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]"
         >
           {firstActive ? (
             <RefreshCw className="size-4 shrink-0 animate-spin text-[var(--text-interactive-base)]" aria-hidden />
@@ -377,7 +405,7 @@ export function MoveNotices() {
             />
           )}
           <span className="min-w-0 flex-1 truncate">{lineText}</span>
-          <ChevronRight className="size-4 shrink-0 text-[var(--text-weak)]" aria-hidden />
+          <ChevronRight className="size-4 shrink-0 text-[var(--text-base)]" aria-hidden />
         </button>
         <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
           <SheetContent
@@ -387,7 +415,7 @@ export function MoveNotices() {
           >
             <SheetHeader className="p-0 pr-8">
               <SheetTitle className="text-sm">Moves</SheetTitle>
-              <SheetDescription className="text-xs text-[var(--text-weak)]">
+              <SheetDescription className="text-sm text-[var(--text-base)]">
                 Move progress and finished moves
               </SheetDescription>
             </SheetHeader>
@@ -399,7 +427,8 @@ export function MoveNotices() {
   }
 
   return (
-    <div data-oc-move-notices className="shrink-0 px-3 pb-1.5 pt-1">
+    <div data-oc-move-notices role="region" aria-label="Moves" className="shrink-0 px-3 pb-1.5 pt-1">
+      {liveRegion}
       <div className="mx-auto flex w-full max-w-3xl justify-end">
         <div
           data-oc-move-card
@@ -414,7 +443,7 @@ export function MoveNotices() {
                   data-oc-move-show-list
                   aria-expanded={expanded}
                   onClick={() => setExpanded(true)}
-                  className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-sm text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+                  className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-sm text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]"
                 >
                   <span>{active.length - 1} more moving</span>
                   <ChevronDown className="size-4" aria-hidden />
@@ -427,7 +456,7 @@ export function MoveNotices() {
                     data-oc-move-summary
                     aria-expanded={expanded}
                     onClick={() => setExpanded(true)}
-                    className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+                    className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]"
                   >
                     <span className="flex min-w-0 items-center gap-2">
                       <span
@@ -450,7 +479,7 @@ export function MoveNotices() {
                     aria-label="Close finished move results"
                     title="Close finished moves"
                     onClick={() => closeMoves(finished.map((m) => m.moveID))}
-                    className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+                    className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]"
                   >
                     <X className="size-4" />
                   </button>
@@ -469,7 +498,7 @@ export function MoveNotices() {
                       aria-label="Close finished move results"
                       title="Close finished moves"
                       onClick={() => closeMoves(finished.map((m) => m.moveID))}
-                      className="flex size-7 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+                      className="flex size-8 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]"
                     >
                       <X className="size-4" />
                     </button>
@@ -482,7 +511,7 @@ export function MoveNotices() {
                       aria-label="Collapse move list"
                       title="Collapse"
                       onClick={() => setExpanded(false)}
-                      className="flex size-7 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+                      className="flex size-8 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]"
                     >
                       <ChevronUp className="size-4" />
                     </button>

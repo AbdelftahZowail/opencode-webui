@@ -708,13 +708,26 @@ to a later change.
   "Bring back" (newer work comes home via a normal move); "Use the old copy
   here" stays as the second action with one sentence on what is left behind.
   Offline offers only the old copy and says why.
-- `move.notices` — no props. Active move progress cards (phase, percent,
-  bytes, cancel; incoming moves read "Bringing session from <machine>"), a
-  dismissible outcome card for a refused or failed move in plain words
-  (including a repository refused over an unencrypted link because its history
-  contains committed secrets), files that stayed on the source machine, and an
-  older copy kept as its own chat (its title, session id and location), and a
-  dismissible notice for agent-made moves.
+- `move.notices` — no props. Rendered in normal flow above the focused pane's
+  composer (never over the composer, Send/Stop or header; works with split view
+  and the runs panel open). One card only: running moves first, finished
+  results grouped behind a count ("3 finished moves") whose toggle opens the
+  list. Successful results hide themselves after 8 seconds unless files stayed
+  behind; failures stay until closed. Closing a result is remembered in this
+  browser (localStorage), so it survives reloads; the server has no per-device
+  dismiss state. Phone width shows one slim line above the message box
+  (`Moving '<title>' to <machine> · 42 %`) and tapping it opens a bottom sheet
+  with the same list. All card wording comes from one helper: the chat title is
+  always named, machines use names (never ids), restarts/link drops read
+  `was interrupted: the chat and files are still on <machine>` with `Try
+  again`, `was refused` is used only for real refusals (for example committed
+  secrets over an unencrypted link or an occupied destination), phases are
+  plain words (packing, sending, unpacking, finishing), and the raw server
+  error sits behind `Details`. Files that stayed on the source machine and
+  older copies kept as their own chat (title and location, no ids shown) are
+  listed; agent-made moves appear in the same list with Open session. Progress
+  is announced to screen readers only when the move, plain phase or 25 %
+  bucket changes.
 - `message.markdown` also takes `machine: string | null` so shelf links in
   remote transcripts resolve through `/api/webui/m/<id>/api/shelf/file/...`.
 
@@ -747,15 +760,19 @@ to a later change.
 - Move UI: `data-oc-move-menu`, `data-oc-move-to` (`= target machine id`),
   `data-oc-move-dialog`, `data-oc-move-target`, `data-oc-move-continue`,
   `data-oc-move-instruction`, `data-oc-move-start`, `data-oc-move-error`,
-  `data-oc-move-notices`, `data-oc-move-progress` (`= moveID`),
-  `data-oc-move-step`, `data-oc-move-phase`, `data-oc-move-cancel`,
+  `data-oc-move-notices`, `data-oc-move-card`, `data-oc-move-progress`
+  (`= moveID`), `data-oc-move-step`, `data-oc-move-phase`,
+  `data-oc-move-cancel` (`= moveID`), `data-oc-move-summary`,
+  `data-oc-move-show-list`, `data-oc-move-collapse`, `data-oc-move-dismiss-all`,
   `data-oc-move-outcome` (`= moveID`), `data-oc-move-outcome-step`,
   `data-oc-move-outcome-title`, `data-oc-move-outcome-error`,
+  `data-oc-move-details`, `data-oc-move-try-again` (`= moveID`),
   `data-oc-move-outcome-stayed`, `data-oc-move-outcome-older-copy`,
   `data-oc-move-older-copy` (`= older copy session id`),
-  `data-oc-move-agent-notice`,
-  `data-oc-move-notice-dismiss`, `data-oc-move-notice-open`,
-  `data-oc-moved-banner`,
+  `data-oc-move-agent-notice` (`= moveID`),
+  `data-oc-move-notice-dismiss` (`= moveID`), `data-oc-move-notice-open`
+  (`= moveID`), `data-oc-move-phone-line`, `data-oc-move-sheet`,
+  `data-oc-move-live`, `data-oc-moved-banner`,
   `data-oc-moved-from-banner`, `data-oc-moved-warning`,
   `data-oc-move-open-there`, `data-oc-move-bring-back`,
   `data-oc-move-use-old`, `data-oc-move-take-back`.
