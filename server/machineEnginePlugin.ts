@@ -56,33 +56,53 @@ function warnBrokenState() {
   console.warn("[opencode-webui-machines] ignoring broken machine state file");
 }
 
+function stateFiles() {
+  var dir = path.join(stateBase(), "opencode-webui");
+  var out = [path.join(dir, "machines.json")];
+  try {
+    var names = fs.readdirSync(dir);
+    for (var i = 0; i < names.length; i++) {
+      var name = names[i];
+      if (name.indexOf("machines.sandbox-") === 0 && name.slice(-5) === ".json") {
+        out.push(path.join(dir, name));
+      }
+    }
+  } catch (err) {}
+  return out;
+}
+
 function hasPairedMachines() {
-  var file = path.join(stateBase(), "opencode-webui", "machines.json");
-  var raw;
-  try {
-    raw = fs.readFileSync(file, "utf8");
-  } catch (err) {
-    if (err && err.code === "ENOENT") return false;
-    warnBrokenState();
-    return false;
+  var files = stateFiles();
+  var sawBroken = false;
+  for (var i = 0; i < files.length; i++) {
+    var raw;
+    try {
+      raw = fs.readFileSync(files[i], "utf8");
+    } catch (err) {
+      if (err && err.code === "ENOENT") continue;
+      sawBroken = true;
+      continue;
+    }
+    var parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      sawBroken = true;
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      sawBroken = true;
+      continue;
+    }
+    var peers = parsed.peers;
+    if (!peers || typeof peers !== "object" || Array.isArray(peers)) {
+      sawBroken = true;
+      continue;
+    }
+    if (Object.keys(peers).length > 0) return true;
   }
-  var parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (err) {
-    warnBrokenState();
-    return false;
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    warnBrokenState();
-    return false;
-  }
-  var peers = parsed.peers;
-  if (!peers || typeof peers !== "object" || Array.isArray(peers)) {
-    warnBrokenState();
-    return false;
-  }
-  return Object.keys(peers).length > 0;
+  if (sawBroken) warnBrokenState();
+  return false;
 }
 
 async function call(method, route, body, signal) {
