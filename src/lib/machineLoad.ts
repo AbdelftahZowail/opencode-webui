@@ -52,3 +52,112 @@ export async function fetchMachineLoads(): Promise<MachineLoadReport | null> {
     return null;
   }
 }
+
+// ---- Machine notes (Settings › Machines) --------------------------------
+
+export interface MachineFactsView {
+  at: number;
+  os: string;
+  platform: string;
+  arch: string;
+  cores: number | null;
+  memTotalBytes: number | null;
+  memFreeBytes: number | null;
+  diskFreeBytes: number | null;
+  diskTotalBytes: number | null;
+  tools: string[];
+}
+
+export interface GuidanceFileView {
+  path: string;
+  readFirst: string;
+  exists: boolean;
+  content?: string;
+  size?: number;
+  mtime?: number;
+  truncated?: boolean;
+  fixed?: boolean;
+}
+
+export interface NoteHistoryView {
+  version: number;
+  sections: Record<string, string>;
+  guidanceFiles: string[];
+  changedAt: number;
+  changedBy: string;
+  restoredFrom?: number;
+}
+
+export interface MachineNoteView {
+  machine: string;
+  name: string;
+  owner: boolean;
+  online: boolean;
+  stale: boolean;
+  ageMs: number | null;
+  receivedAt: number | null;
+  exists: boolean;
+  version: number;
+  sections: Record<string, string>;
+  guidanceFiles: string[];
+  markdown: string;
+  updatedAt: number | null;
+  updatedBy: string | null;
+  restoredFrom?: number;
+  history: NoteHistoryView[];
+  facts: MachineFactsView | null;
+  factsAt: number | null;
+  factsAgeMs: number | null;
+  factsStale: boolean;
+  factsRefreshMinutes: number;
+  guidance: GuidanceFileView[];
+  guidanceFresh: boolean;
+  guidanceAgeMs?: number | null;
+  guidanceSavedAt?: number | null;
+  guidanceError?: string;
+  agentsMdBlock?: string | null;
+}
+
+export async function fetchMachineNote(machineId: string): Promise<MachineNoteView> {
+  const res = await fetch(`/api/webui/machines/notes/${encodeURIComponent(machineId)}`, {
+    headers: { accept: "application/json" },
+  });
+  const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) throw new Error(typeof body.error === "string" ? body.error : `HTTP ${res.status}`);
+  return body as unknown as MachineNoteView;
+}
+
+export interface NoteSavePayload {
+  sections?: Record<string, string>;
+  guidanceFiles?: string[];
+  baseVersion: number;
+}
+
+export interface NoteMutationResponse {
+  status: number;
+  body: Record<string, unknown>;
+}
+
+export async function saveMachineNote(machineId: string, payload: NoteSavePayload): Promise<NoteMutationResponse> {
+  const res = await fetch(`/api/webui/machines/notes/${encodeURIComponent(machineId)}`, {
+    method: "PUT",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const body = (await res.json().catch(() => ({ error: `HTTP ${res.status}` }))) as Record<string, unknown>;
+  return { status: res.status, body };
+}
+
+export async function restoreMachineNote(
+  machineId: string,
+  version: number,
+  baseVersion: number,
+): Promise<NoteMutationResponse> {
+  const res = await fetch(`/api/webui/machines/notes/${encodeURIComponent(machineId)}/restore`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ version, baseVersion }),
+  });
+  const body = (await res.json().catch(() => ({ error: `HTTP ${res.status}` }))) as Record<string, unknown>;
+  return { status: res.status, body };
+}
