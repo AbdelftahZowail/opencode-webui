@@ -545,9 +545,11 @@ the supplied instruction, or `Briefly say what was in flight, then continue.`
 - `machine_get_files { from, paths, destination }` — fetches files or
   directories from a paired machine into a NEW path under the calling
   session's directory. Paths on the source are absolute or home-relative;
-  existing destination paths and escapes are refused. `.env` and other ignored
-  files travel only over an encrypted link and are otherwise skipped and
-  reported.
+  existing destination paths and escapes are refused. Sensitive, ignored and
+  untracked key-like files travel only over an encrypted link and are otherwise
+  skipped and reported. The skipped list is returned in the files-info JSON
+  body, never in an HTTP response header (the link layer bounds control
+  frames). Destination cleanup is idempotent even for an unknown move.
 
 The plugin reads a loopback URL and random bearer token from the `0600` state
 file `move-agent.json` (`<state>/opencode-webui/move-agent.json`, rotated each
