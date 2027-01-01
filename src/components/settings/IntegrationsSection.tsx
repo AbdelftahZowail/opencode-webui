@@ -11,13 +11,17 @@ import { CopyButton, Empty, ErrorNote, SectionHeader, inputCls, useAsync } from 
 import { registerPoller } from "../../lib/scheduler";
 import { notify } from "../../lib/notify";
 import {
+  accountDisplayLabel,
   activateAccount,
   connectAccountKey,
+  providerDisplayName,
   relabelAccount,
+  rememberIntegrationNames,
   removeAccount,
   setAccountLocalOnly,
   setSwitchLocalOnly,
   useAccounts,
+  useProviderNamesRevision,
   type AccountView,
 } from "../../lib/accounts";
 import { AccountsSigninWarnings, AccountsSwitchNotices } from "./SharedAccountsSection";
@@ -257,6 +261,7 @@ export function IntegrationsSection() {
     api.integrationList().then((r) => r.data),
   );
   const accountsSnap = useAccounts();
+  useProviderNamesRevision();
   const refreshAll = () => {
     refresh();
   };
@@ -266,6 +271,10 @@ export function IntegrationsSection() {
   // not an integration-list failure, so it degrades to "no counts shown".
   const models = useAsync(() => api.models());
   const providers = useAsync(() => api.providerList().then((r) => r.data));
+  useEffect(() => {
+    if (data) rememberIntegrationNames(data);
+    if (providers.data) rememberIntegrationNames(providers.data);
+  }, [data, providers.data]);
   const [keyDialog, setKeyDialog] = useState<{
     integration: IntegrationInfo;
     method: Extract<IntegrationMethod, { type: "key" }>;
@@ -564,7 +573,7 @@ function SharedAccountRow({
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState(account.label);
   const [confirmRemove, setConfirmRemove] = useState(false);
-  const label = account.suffix ? `${account.label} ••••${account.suffix}` : account.label;
+  const label = accountDisplayLabel(account.label, account.suffix);
 
   const run = (action: () => Promise<void>, failure: string) => {
     setBusy(true);
@@ -620,7 +629,7 @@ function SharedAccountRow({
       <span data-oc-account-label className="font-mono text-[var(--text-base)]">
         {label}
       </span>
-      <span className="font-mono text-[10px] text-[var(--text-weaker)]">{account.integrationID}</span>
+      <span className="text-[10px] text-[var(--text-weaker)]">{providerDisplayName(account.integrationID)}</span>
       {(account.origin !== selfId || duplicate) && (
         <span data-oc-account-origin={account.uid} className="text-[10px] text-[var(--text-weaker)]">
           {account.origin !== selfId ? `added on ${account.originName ?? "another machine"}` : "this machine"}

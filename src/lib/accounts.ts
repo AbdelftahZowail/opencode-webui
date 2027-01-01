@@ -6,8 +6,10 @@
  * key or fingerprint ever reaches the browser) and calls those routes.
  */
 
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { subscribeEvents } from "./eventBus";
+import { api } from "../api/client";
+import { dismissToast, notify } from "./notify";
 import { registerAccountSharedPrefix } from "../../server/accountsContract";
 
 export interface AccountRev {
@@ -133,6 +135,134 @@ const EMPTY: AccountsSnapshot = {
 
 registerAccountSharedPrefix();
 
+// ---- provider display names (page-only cache; falls back to a readable id) --
+
+const providerNames = new Map<string, string>();
+const providerNameListeners = new Set<() => void>();
+let providerNamesRevision = 0;
+let integrationNamesLoaded = false;
+let integrationNamesInFlight: Promise<void> | null = null;
+let lastIntegrationNamesAttempt = 0;
+
+const PROVIDER_WORDS: Record<string, string> = {
+  opencode: "OpenCode",
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  openrouter: "OpenRouter",
+  deepseek: "DeepSeek",
+  github: "GitHub",
+  gitlab: "GitLab",
+  google: "Google",
+  azure: "Azure",
+  aws: "AWS",
+  gcp: "GCP",
+  xai: "xAI",
+  ai: "AI",
+  api: "API",
+  llm: "LLM",
+  mcp: "MCP",
+  go: "Go",
+};
+
+export function rememberIntegrationNames(raw: unknown): void {
+  if (!Array.isArray(raw)) return;
+  let changed = false;
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const e = entry as Record<string, unknown>;
+    const name = typeof e.name === "string" ? e.name.trim() : "";
+    if (!name) continue;
+    for (const value of [e.id, e.integrationID]) {
+      if (typeof value !== "string" || !value.trim()) continue;
+      const id = value.trim();
+      if (providerNames.get(id) === name) continue;
+      providerNames.set(id, name);
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  providerNamesRevision++;
+  for (const fn of providerNameListeners) fn();
+}
+
+function subscribeProviderNames(listener: () => void): () => void {
+  providerNameListeners.add(listener);
+  return () => providerNameListeners.delete(listener);
+}
+
+function providerNamesVersion(): number {
+  return providerNamesRevision;
+}
+
+export function useProviderNamesRevision(): number {
+  return useSyncExternalStore(subscribeProviderNames, providerNamesVersion, providerNamesVersion);
+}
+
+/** Fetch the engine's integration names once (throttled), page-side only. */
+export function ensureIntegrationNames(force = false): Promise<void> {
+  if (!force && integrationNamesLoaded) return Promise.resolve();
+  if (integrationNamesInFlight) return integrationNamesInFlight;
+  if (!force && Date.now() - lastIntegrationNamesAttempt < 30_000) return Promise.resolve();
+  lastIntegrationNamesAttempt = Date.now();
+  integrationNamesInFlight = api
+    .integrationList()
+    .then((res) => {
+      rememberIntegrationNames(res.data);
+      integrationNamesLoaded = true;
+    })
+    .catch(() => {
+      /* keep the readable-id fallback; Settings or a later call can retry */
+    })
+    .finally(() => {
+      integrationNamesInFlight = null;
+    });
+  return integrationNamesInFlight;
+}
+
+export function useAccountProviderNames(): number {
+  useEffect(() => {
+    void ensureIntegrationNames();
+  }, []);
+  return useProviderNamesRevision();
+}
+
+function humanizeIntegrationID(integrationID: string): string {
+  const id = integrationID.trim();
+  if (!id) return integrationID;
+  const words = id.split(/[-_\s]+/).filter(Boolean);
+  if (words.length === 0) return integrationID;
+  return words
+    .map((word) => {
+      const mapped = PROVIDER_WORDS[word.toLowerCase()];
+      if (mapped) return mapped;
+      if (/^[A-Z0-9]+$/.test(word)) return word;
+      return word[0]!.toUpperCase() + word.slice(1).toLowerCase();
+    })
+    .join(" ");
+}
+
+export function providerDisplayName(integrationID: string): string {
+  return providerNames.get(integrationID) ?? humanizeIntegrationID(integrationID);
+}
+
+/** Account label with the always-four-dot suffix. */
+export function accountDisplayLabel(label: string | null | undefined, suffix?: string | null): string {
+  const text = (label ?? "").trim();
+  const tail = (suffix ?? "").trim();
+  if (!text) return tail ? `••••${tail}` : "";
+  return tail ? `${text} ••••${tail}` : text;
+}
+
+/** The quiet Settings/toast sentence for a foreign switch notice. */
+export function switchNoticeText(
+  notice: Pick<SwitchNoticeView, "integrationID" | "targetLabel" | "targetSuffix" | "originName">,
+): string {
+  const provider = providerDisplayName(notice.integrationID);
+  const account = notice.targetLabel ? accountDisplayLabel(notice.targetLabel, notice.targetSuffix) : "an account";
+  const on = notice.originName || "another machine";
+  return `${provider} now uses ${account} (switched on ${on})`;
+}
+
 let snapshot: AccountsSnapshot = EMPTY;
 const listeners = new Set<() => void>();
 let started = false;
@@ -196,6 +326,7 @@ function normalize(raw: unknown): AccountsSnapshot {
       ? (r.switches as Record<string, SwitchView>)
       : {};
   const signins = Array.isArray(r.signins) ? (r.signins as SigninView[]) : [];
+  rememberIntegrationNames(signins);
   const warnings = Array.isArray(r.warnings) ? r.warnings.filter((w): w is string => typeof w === "string") : [];
   const switchNotices = Array.isArray(r.switchNotices)
     ? (r.switchNotices as SwitchNoticeView[]).filter((n) => n && typeof n.id === "string" && typeof n.message === "string")
@@ -251,11 +382,124 @@ export function refreshAccounts(): Promise<void> {
   return loadingPromise;
 }
 
+// ---- foreign-switch toast (uses the existing notify()/Toasts surface) -----
+
+const SWITCH_TOAST_MS = 10_000;
+const SWITCH_TOAST_SEEN_KEY = "webui.accounts.switchToastSeen";
+const SWITCH_TOAST_LOCK = "webui.accounts.switchToast";
+const SWITCH_SEEN_LIMIT = 64;
+
+const handledNoticeIds = new Set<string>();
+let switchToastId: string | null = null;
+let switchToastNoticeId: string | null = null;
+let switchToastTimer: ReturnType<typeof setTimeout> | null = null;
+
+function readSeenNoticeIds(): string[] {
+  try {
+    if (typeof localStorage === "undefined") return [];
+    const raw = JSON.parse(localStorage.getItem(SWITCH_TOAST_SEEN_KEY) ?? "[]") as unknown;
+    return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeSeenNoticeIds(ids: string[]): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(SWITCH_TOAST_SEEN_KEY, JSON.stringify(ids.slice(-SWITCH_SEEN_LIMIT)));
+  } catch {
+    /* private mode / quota — localStorage coordination is best-effort */
+  }
+}
+
+async function withSwitchToastLock(fn: () => void): Promise<void> {
+  const locks = typeof navigator !== "undefined"
+    ? (navigator as Navigator & { locks?: { request: (name: string, cb: () => void) => Promise<void> } }).locks
+    : undefined;
+  if (locks && typeof locks.request === "function") {
+    try {
+      await locks.request(SWITCH_TOAST_LOCK, fn);
+      return;
+    } catch {
+      /* fall through to the localStorage-only claim */
+    }
+  }
+  fn();
+}
+
+function dismissSwitchToast(): void {
+  if (switchToastTimer) {
+    clearTimeout(switchToastTimer);
+    switchToastTimer = null;
+  }
+  if (switchToastId) {
+    dismissToast(switchToastId);
+    switchToastId = null;
+  }
+  switchToastNoticeId = null;
+}
+
+function showSwitchToast(notice: SwitchNoticeView): void {
+  // Several switches in a row replace each other: drop the previous toast.
+  if (switchToastTimer) {
+    clearTimeout(switchToastTimer);
+    switchToastTimer = null;
+  }
+  if (switchToastId) {
+    dismissToast(switchToastId);
+    switchToastId = null;
+  }
+  const id = notify({
+    title: switchNoticeText(notice),
+    action: {
+      label: "Undo",
+      onClick: () => {
+        void undoSwitch(notice.id).catch(() => undefined);
+      },
+    },
+  });
+  switchToastId = id;
+  switchToastNoticeId = notice.id;
+  switchToastTimer = setTimeout(() => {
+    switchToastTimer = null;
+    if (switchToastId !== id) return;
+    dismissToast(id);
+    switchToastId = null;
+    switchToastNoticeId = null;
+  }, SWITCH_TOAST_MS);
+}
+
+function maybeShowSwitchToast(): void {
+  if (!snapshot.loaded) return;
+  const notices = snapshot.switchNotices;
+  if (switchToastNoticeId && !notices.some((n) => n.id === switchToastNoticeId)) {
+    dismissSwitchToast();
+  }
+  const pending = notices.filter((n) => !handledNoticeIds.has(n.id));
+  if (pending.length === 0) return;
+  for (const n of pending) handledNoticeIds.add(n.id);
+  const eligible = pending.filter((n) => !!n.originPeerId && n.originPeerId !== snapshot.selfId);
+  const latest = eligible.length > 0 ? eligible[eligible.length - 1]! : null;
+  if (!latest) return;
+  void withSwitchToastLock(() => {
+    const seen = new Set(readSeenNoticeIds());
+    if (seen.has(latest.id)) return;
+    for (const n of pending) seen.add(n.id);
+    writeSeenNoticeIds([...seen]);
+    showSwitchToast(latest);
+  });
+}
+
 /** Boot: subscribe to local account events and read the first snapshot. */
 export function startAccounts(): void {
   if (started || typeof window === "undefined") return;
   started = true;
   setSnapshot({ ...snapshot, started: true, loading: true });
+  subscribeAccounts(() => {
+    if (snapshot.loaded && snapshot.peers.length > 0) void ensureIntegrationNames();
+    maybeShowSwitchToast();
+  });
   subscribeEvents("webui.accounts.changed", (event) => {
     if (event.machine) return;
     void refreshAccounts();

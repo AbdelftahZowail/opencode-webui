@@ -4,7 +4,14 @@ import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
 import { timeAgo } from "../ui";
 import { ErrorNote, SectionHeader } from "./shared";
-import { agreeAccounts, setAccountLocalOnly, useAccounts } from "../../lib/accounts";
+import {
+  accountDisplayLabel,
+  agreeAccounts,
+  providerDisplayName,
+  setAccountLocalOnly,
+  useAccountProviderNames,
+  useAccounts,
+} from "../../lib/accounts";
 import {
   deleteSharedItem,
   formatSharedValue,
@@ -262,6 +269,7 @@ type GlobalChoice = "local" | "remote" | "local-only" | "newest";
 export function SharedSettingsSection({ embedded = false }: { embedded?: boolean } = {}) {
   const snap = useSharedSettings();
   const accountsSnap = useAccounts();
+  useAccountProviderNames();
   const [syncBusy, setSyncBusy] = useState<string | null>(null);
   const [reviewBusy, setReviewBusy] = useState<string | null>(null);
   const [reviewChoice, setReviewChoice] = useState<Record<string, GlobalChoice>>({});
@@ -487,10 +495,9 @@ export function SharedSettingsSection({ embedded = false }: { embedded?: boolean
                         className="flex items-center justify-between gap-2 text-[11px]"
                       >
                         <span className="min-w-0 truncate text-[var(--text-strong)]">
-                          {account.label}
-                          {account.suffix ? ` ••••${account.suffix}` : ""}
-                          <span className="ml-1 font-mono text-[10px] text-[var(--text-weaker)]">
-                            {account.integrationID}
+                          {accountDisplayLabel(account.label, account.suffix)}
+                          <span className="ml-1 text-[10px] text-[var(--text-weaker)]">
+                            {providerDisplayName(account.integrationID)}
                           </span>
                         </span>
                         <label className="flex shrink-0 items-center gap-1.5 text-[10px] text-[var(--text-weak)]">

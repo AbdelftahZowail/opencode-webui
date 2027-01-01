@@ -1129,9 +1129,16 @@ small):
   is never adopted as a new account, while a key added again by hand is a new
   account.
 - **Visibility** — an account added elsewhere says `added on <machine>`; two
-  accounts with the same label always show the suffix and origin. Paired
-  machines are trusted to switch by themselves after consent, but foreign
-  switches remain visible through the notice above.
+  accounts with the same label always show the four-dot suffix and origin, and
+  provider names are shown instead of integration ids (`OpenCode Go`, not
+  `opencode-go`). Paired machines are trusted to switch by themselves after
+  consent, but foreign switches remain visible: Settings keeps the quiet line
+  `<provider> now uses <label> ••••suffix (switched on <machine>)` with Undo,
+  and the app's existing `notify()` toast shows the same line with Undo where
+  the user works for ~10 seconds (auto-dismissing, replacing a previous switch
+  toast, skipped for local switches, remembered across reloads, and shown in
+  one tab only when several are open). The Account switching line reads
+  `<provider> uses <label> ••••suffix on all your machines`.
 - **Snapshot and no peers** — the snapshot answers with what is known and
   `checking: true` instead of waiting behind a slow engine; a failed start is
   retried. With no paired machines the accounts layer makes no engine requests

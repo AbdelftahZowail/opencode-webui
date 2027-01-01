@@ -3,18 +3,19 @@ import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
 import { ErrorNote, SectionHeader } from "./shared";
 import {
+  accountDisplayLabel,
   agreeAccounts,
+  providerDisplayName,
   setAccountLocalOnly,
   setSwitchLocalOnly,
+  switchNoticeText,
   undoSwitch,
+  useAccountProviderNames,
   useAccounts,
+  useProviderNamesRevision,
   type AccountPeerView,
   type AccountView,
 } from "../../lib/accounts";
-
-function accountName(label: string, suffix: string): string {
-  return suffix ? `${label} ••••${suffix}` : label;
-}
 
 /** Missing sign-in notices: sign-in/OAuth accounts never leave their machine. */
 export function AccountsSigninWarnings({ className = "" }: { className?: string }) {
@@ -47,6 +48,7 @@ export function AccountsSigninWarnings({ className = "" }: { className?: string 
 
 export function AccountsSwitchNotices({ className = "" }: { className?: string }) {
   const snap = useAccounts();
+  useProviderNamesRevision();
   if (snap.switchNotices.length === 0) return null;
   return (
     <div data-oc-switch-notices className={`space-y-1 ${className}`}>
@@ -57,7 +59,7 @@ export function AccountsSwitchNotices({ className = "" }: { className?: string }
           role="status"
           className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-1.5 text-[11px] text-[var(--text-base)]"
         >
-          <span className="min-w-0">{notice.message}</span>
+          <span className="min-w-0">{switchNoticeText(notice)}</span>
           {notice.previousUid && (
             <button
               type="button"
@@ -114,8 +116,10 @@ function AccountsConsentRow({
               className="flex items-center justify-between gap-2"
             >
               <span className="min-w-0 truncate text-[var(--text-strong)]">
-                {accountName(account.label, account.suffix)}
-                <span className="ml-1 font-mono text-[10px] text-[var(--text-weaker)]">{account.integrationID}</span>
+                {accountDisplayLabel(account.label, account.suffix)}
+                <span className="ml-1 text-[10px] text-[var(--text-weaker)]">
+                  {providerDisplayName(account.integrationID)}
+                </span>
               </span>
               <label className="flex shrink-0 items-center gap-1.5 text-[10px] text-[var(--text-weak)]">
                 <span>Only this machine</span>
@@ -150,6 +154,7 @@ function AccountsConsentRow({
  */
 export function SharedAccountsSection({ embedded = false }: { embedded?: boolean } = {}) {
   const snap = useAccounts();
+  useAccountProviderNames();
   const [dismissed, setDismissed] = useState<Record<string, boolean>>({});
   const missingSwitches = Object.values(snap.switches).filter((sw) => sw.missing && !sw.deleted);
   const labelCounts = new Map<string, number>();
@@ -216,8 +221,8 @@ export function SharedAccountsSection({ embedded = false }: { embedded?: boolean
                 data-oc-accounts-missing-switch={sw.integrationID}
                 className="rounded-md border border-[var(--surface-warning-base)] bg-[var(--surface-warning-weak)] px-2.5 py-1.5 text-[11px] text-[var(--surface-warning-strong)]"
               >
-                {originName} switched {sw.integrationID} to{" "}
-                {sw.targetLabel ? accountName(sw.targetLabel, sw.targetSuffix ?? "") : "an account"} — not on this
+                {originName} switched {providerDisplayName(sw.integrationID)} to{" "}
+                {sw.targetLabel ? accountDisplayLabel(sw.targetLabel, sw.targetSuffix) : "an account"} — not on this
                 machine; keeping this machine's own active account.
               </p>
             );
@@ -243,10 +248,10 @@ export function SharedAccountsSection({ embedded = false }: { embedded?: boolean
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="truncate text-[12px] text-[var(--text-strong)]">
-                          {accountName(account.label, account.suffix)}
+                          {accountDisplayLabel(account.label, account.suffix)}
                         </span>
-                        <span className="font-mono text-[10px] text-[var(--text-weaker)]">
-                          {account.integrationID}
+                        <span className="text-[10px] text-[var(--text-weaker)]">
+                          {providerDisplayName(account.integrationID)}
                         </span>
                         {account.active && (
                           <span className="rounded-sm bg-[var(--surface-success-weak)] px-1 py-px text-[10px] text-[var(--surface-success-strong)]">
@@ -289,20 +294,19 @@ export function SharedAccountsSection({ embedded = false }: { embedded?: boolean
           {Object.keys(snap.switches).length > 0 && (
             <section data-oc-accounts-switches className="space-y-1.5">
               <h4 className="text-[12px] font-medium text-[var(--text-strong)]">Account switching</h4>
-              {Object.values(snap.switches).map((sw) => (
+              {Object.values(snap.switches).map((sw) => {
+                const account = sw.targetLabel
+                  ? accountDisplayLabel(sw.targetLabel, sw.targetSuffix)
+                  : "no active account";
+                const scope = sw.localOnly ? "only on this machine" : "on all your machines";
+                return (
                 <div
                   key={sw.integrationID}
                   data-oc-accounts-switch={sw.integrationID}
                   className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-2 text-[11px]"
                 >
-                  <span className="min-w-0">
-                    <span className="font-mono text-[10px] text-[var(--text-weaker)]">{sw.integrationID}</span>{" "}
-                    <span className="text-[var(--text-base)]">
-                      {sw.targetLabel ? accountName(sw.targetLabel, sw.targetSuffix ?? "") : "no active account"}
-                    </span>
-                    <span className="ml-1 text-[var(--text-weaker)]">
-                      (switches apply on all paired machines by default)
-                    </span>
+                  <span className="min-w-0 text-[var(--text-base)]">
+                    {providerDisplayName(sw.integrationID)} uses {account} {scope}
                   </span>
                   <label className="flex shrink-0 items-center gap-1.5 text-[10px] text-[var(--text-weaker)]">
                     <span>Only this machine</span>
@@ -314,7 +318,8 @@ export function SharedAccountsSection({ embedded = false }: { embedded?: boolean
                     />
                   </label>
                 </div>
-              ))}
+                );
+              })}
             </section>
           )}
         </>
