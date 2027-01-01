@@ -20,9 +20,11 @@ $XDG_STATE_HOME/opencode-webui/machines.json     # default: ~/.local/state/...
 $XDG_STATE_HOME/opencode-webui/machines.sandbox-<port>.json   # sandbox mode
 ```
 
-Writes are atomic (temp file + rename). Setting a separate `XDG_STATE_HOME`
-makes a test instance completely independent; sandboxes always use their own
-per-port file.
+Writes are atomic (temp file + rename). Pending unpair revocations (old
+peer id, secret and dial URL, kept only until delivery) live in the same file
+and are wiped once the other side is told. Setting a separate
+`XDG_STATE_HOME` makes a test instance completely independent; sandboxes
+always use their own per-port file.
 
 ## Pairing
 
@@ -190,11 +192,18 @@ Other browser-facing routes (cookie auth):
 - `POST /api/webui/machines/invite` → `{ invite, expiresAt }`
 - `POST /api/webui/machines/join { invite }` → `{ ok, machine: { id, name } }`
 - `PATCH /api/webui/machines/self { name }` → `{ ok, self }`
-- `DELETE /api/webui/machines/<id>` → unpairs a direct peer (`{ ok: true }`);
-  the other side is told immediately when online, and when offline it is
-  rejected on its next connect and forgets the pair. Relayed machines cannot
-  be unpaired here (409) — unpair at the machine they are directly paired
-  with.
+- `DELETE /api/webui/machines/<id>` → unpairs a direct peer
+  (`{ ok: true, notified: boolean }`). `notified` says whether the other side
+  already knows. When online, the link is closed before the trust record is
+  removed after sending `unpair` (`notified: true`). When offline, the local
+  record is removed and a pending revocation is remembered (`notified:
+  false`): the dialing side keeps the old peer id, secret and dial URL until
+  it can authenticate to the other side again, deliver `unpair`, and wipe the
+  tombstone; the accepting side rejects its next connect as unpaired and
+  forgets it. While a revocation is pending, that peer's link is refused. If
+  the pair is recreated, the pending revocation is dropped. Relayed machines
+  cannot be unpaired here (409) — unpair at the machine they are directly
+  paired with.
 - `ANY /api/webui/m/<machineId>/<path...>` forwards to that machine. The path
   after the id is the target's own absolute path (`/api/…`), with the query
   string preserved. The self id loops back locally. Streaming, SSE, HEAD,

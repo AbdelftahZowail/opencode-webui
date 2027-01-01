@@ -38,6 +38,7 @@ import {
   saveMachineState,
   type MachineState,
   type PeerRecord,
+  type RevocationRecord,
 } from "./state";
 import {
   checkPeerUrl,
@@ -126,6 +127,7 @@ interface IncomingConn {
   expectedProof: string | null;
   helloInfo: PeerInfo | null;
   encrypted: boolean;
+  revoking: boolean;
   link: Link | null;
   timer: ReturnType<typeof setTimeout> | null;
 }
@@ -286,6 +288,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   const relayedVia = new Map<string, Map<string, RelayedPeer>>();
   const incomingConns = new Map<object, IncomingConn>();
   const dialLoops = new Set<string>();
+  const revocationLoops = new Set<string>();
   const remoteSubs = new Map<string, { controller: AbortController; link: Link; target?: string }>();
   const browserWs = new Map<object, BrowserWsBridge>();
   let server: BunServer | null = null;
@@ -504,43 +507,60 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   }
 
   function forgetPeerLocal(peerId: string): void {
-    const peer = state.peers[peerId];
-    if (peer) {
-      delete state.peers[peerId];
-      save();
-    }
-    relayedVia.delete(peerId);
     const link = linksByPeer.get(peerId);
     if (link) {
       linksByPeer.delete(peerId);
       link.close(4002, "unpaired");
     }
+    let changed = false;
+    if (state.peers[peerId]) {
+      delete state.peers[peerId];
+      changed = true;
+    }
+    if (state.revocations[peerId]) {
+      delete state.revocations[peerId];
+      changed = true;
+    }
+    if (changed) save();
+    relayedVia.delete(peerId);
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
   }
 
-  function removePeer(peerId: string, tell: boolean): boolean {
+  function removePeer(peerId: string, tell: boolean): { removed: boolean; notified: boolean } {
     const peer = state.peers[peerId];
-    if (!peer) return false;
+    if (!peer) return { removed: false, notified: false };
     const link = linksByPeer.get(peerId);
+    let notified = false;
     if (link) {
       linksByPeer.delete(peerId);
       if (tell) {
         link.sendControl({ t: "unpair" });
-        const timer = setTimeout(() => link.close(4002, "unpaired"), 150);
-        timer.unref?.();
-      } else {
-        link.close(4002, "unpaired");
+        notified = true;
       }
+      link.close(4002, "unpaired");
     }
     delete state.peers[peerId];
+    if (tell && !notified) {
+      // Keep just enough state to deliver the revocation when the peer is
+      // reachable again; it is wiped as soon as delivery succeeds.
+      state.revocations[peerId] = {
+        id: peerId,
+        secret: peer.secret,
+        dialUrl: peer.dialUrl,
+        revokedAt: Date.now(),
+      };
+    } else {
+      delete state.revocations[peerId];
+    }
     save();
     relayedVia.delete(peerId);
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
-    return true;
+    if (tell && !notified && peer.dialUrl) startRevocationLoop(peerId);
+    return { removed: true, notified };
   }
 
   // ---- Handshake + dialing -------------------------------------------------
@@ -575,14 +595,16 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         return;
       }
       const peer = state.peers[clientId];
-      if (!peer) {
+      const revocation = peer ? undefined : state.revocations[clientId];
+      const secretText = peer?.secret ?? revocation?.secret;
+      if (!secretText) {
         conn.socket.send(JSON.stringify({ t: "unpaired", id: state.self.id }));
         conn.socket.close(4004, "unpaired");
         return;
       }
       let secret: Buffer;
       try {
-        secret = Buffer.from(peer.secret, "base64url");
+        secret = Buffer.from(secretText, "base64url");
       } catch {
         conn.socket.close(1008, "bad peer");
         return;
@@ -593,7 +615,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       }
       const nonceS = randomBytes(32).toString("base64url");
       conn.peerId = clientId;
-      conn.secret = peer.secret;
+      conn.secret = secretText;
+      conn.revoking = !!revocation;
       conn.nonceC = nonceC;
       conn.expectedProof = linkProof(secret, "client", nonceC, nonceS, clientId, state.self.id);
       conn.helloInfo = parsePeerInfo(msg);
@@ -617,6 +640,22 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       conn.socket.close(1008, "auth failed");
       return;
     }
+    if (conn.revoking) {
+      const revocation = conn.peerId ? state.revocations[conn.peerId] : undefined;
+      if (!conn.peerId || !revocation || revocation.secret !== conn.secret) {
+        conn.socket.close(4002, "unpaired");
+        return;
+      }
+      if (conn.timer) {
+        clearTimeout(conn.timer);
+        conn.timer = null;
+      }
+      conn.socket.send(JSON.stringify({ t: "unpaired", id: state.self.id }));
+      conn.socket.close(4002, "unpaired");
+      delete state.revocations[conn.peerId];
+      save();
+      return;
+    }
     const peer = conn.peerId ? state.peers[conn.peerId] : undefined;
     if (!conn.peerId || !peer || peer.secret !== conn.secret) {
       conn.socket.close(4002, "unpaired");
@@ -634,6 +673,156 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       conn.helloInfo ?? { name: null, version: null, platform: null, home: null },
       conn.encrypted,
     );
+  }
+
+  function deliverRevocation(rev: RevocationRecord): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      const dialUrl = rev.dialUrl;
+      if (!dialUrl) {
+        resolve(false);
+        return;
+      }
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(toWsUrl(dialUrl) + "/api/webui/machines/link");
+        ws.binaryType = "arraybuffer";
+      } catch {
+        resolve(false);
+        return;
+      }
+      const socket = wrapClientWs(ws);
+      let settled = false;
+      let nonceC = "";
+      const stillRevoked = (): boolean => state.revocations[rev.id] === rev && !state.peers[rev.id];
+      const finish = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          ws.close(4002, "unpaired");
+        } catch {
+          /* already closed */
+        }
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), 12_000);
+      timer.unref?.();
+      ws.addEventListener("open", () => {
+        if (!stillRevoked()) {
+          finish(false);
+          return;
+        }
+        nonceC = randomBytes(32).toString("base64url");
+        socket.send(
+          JSON.stringify({
+            t: "hello",
+            v: PROTOCOL_VERSION,
+            id: state.self.id,
+            target: rev.id,
+            nonce: nonceC,
+            appVersion: deps.selfInfo.version,
+            name: state.self.name,
+            platform: deps.selfInfo.platform,
+            home: deps.selfInfo.home,
+          }),
+        );
+      });
+      ws.addEventListener("message", (ev: MessageEvent) => {
+        const data = normalizeWsData(ev.data);
+        if (typeof data !== "string" || !stillRevoked()) {
+          finish(false);
+          return;
+        }
+        let msg: Record<string, unknown>;
+        try {
+          const parsed: unknown = JSON.parse(data);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("shape");
+          msg = parsed as Record<string, unknown>;
+        } catch {
+          finish(false);
+          return;
+        }
+        if (msg.t === "unpaired") {
+          // The peer already forgot this pair; the revocation is delivered.
+          finish(msg.id === rev.id);
+          return;
+        }
+        if (msg.t === "challenge") {
+          if (msg.v !== PROTOCOL_VERSION || msg.id !== rev.id || !validNonce(msg.nonce)) {
+            finish(false);
+            return;
+          }
+          let secret: Buffer;
+          try {
+            secret = Buffer.from(rev.secret, "base64url");
+          } catch {
+            finish(false);
+            return;
+          }
+          const nonceS = msg.nonce;
+          const expected = linkProof(secret, "server", nonceC, nonceS, state.self.id, rev.id);
+          if (!proofEquals(msg.proof, expected)) {
+            finish(false);
+            return;
+          }
+          const proofC = linkProof(secret, "client", nonceC, nonceS, state.self.id, rev.id);
+          socket.send(JSON.stringify({ t: "auth", proof: proofC }));
+          return;
+        }
+        if (msg.t === "ready") {
+          if (msg.v !== PROTOCOL_VERSION) {
+            finish(false);
+            return;
+          }
+          socket.send(JSON.stringify({ t: "unpair" }));
+          finish(true);
+          return;
+        }
+        finish(false);
+      });
+      ws.addEventListener("close", () => finish(false));
+      ws.addEventListener("error", () => finish(false));
+    });
+  }
+
+  function startRevocationLoop(peerId: string): void {
+    if (revocationLoops.has(peerId)) return;
+    const initial = state.revocations[peerId];
+    if (!initial?.dialUrl) return;
+    revocationLoops.add(peerId);
+    void (async () => {
+      let failures = 0;
+      while (!disposed) {
+        const rev = state.revocations[peerId];
+        if (!rev) break;
+        if (state.peers[peerId]) {
+          delete state.revocations[peerId];
+          save();
+          break;
+        }
+        if (!rev.dialUrl) break;
+        const ok = await deliverRevocation(rev);
+        if (ok) {
+          if (state.revocations[peerId] === rev) {
+            delete state.revocations[peerId];
+            save();
+          }
+          break;
+        }
+        if (disposed) break;
+        const after = state.revocations[peerId];
+        if (!after || after.dialUrl !== rev.dialUrl) break;
+        failures++;
+        // Quick retries for the first second so a short restart gets its
+        // revocation at once; back off after that.
+        const delay =
+          failures <= 100
+            ? 10
+            : Math.max(250, Math.min(30_000, 250 * 2 ** Math.min(failures - 100, 7) * (0.75 + Math.random() * 0.5)));
+        await sleep(delay);
+      }
+      revocationLoops.delete(peerId);
+    })();
   }
 
   function dialOnce(peerId: string, peer: PeerRecord): Promise<Link | null> {
@@ -1303,6 +1492,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       home: null,
     };
     state.peers[id] = peer;
+    delete state.revocations[id];
     save();
     clearAuthFailures(ip);
     broadcastPeersToAll();
@@ -1456,6 +1646,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           home: existing?.home ?? null,
         };
         state.peers[peer.id] = peer;
+        delete state.revocations[peer.id];
         save();
         if (oldLink) {
           linksByPeer.delete(peer.id);
@@ -1798,8 +1989,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         if (method !== "DELETE") return Response.json({ error: "method not allowed" }, { status: 405 });
         if (id === state.self.id) return Response.json({ error: "cannot unpair self" }, { status: 400 });
         if (state.peers[id]) {
-          removePeer(id, true);
-          return Response.json({ ok: true });
+          const result = removePeer(id, true);
+          return Response.json({ ok: true, notified: result.notified });
         }
         if (relayedMachines().has(id)) {
           return Response.json(
@@ -1836,6 +2027,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       expectedProof: null,
       helloInfo: null,
       encrypted: data?.encrypted === true,
+      revoking: false,
       link: null,
       timer: null,
     };
@@ -1952,6 +2144,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   lastMachinesJSON = JSON.stringify(listPayload());
   for (const peer of Object.values(state.peers)) {
     if (peer.dialUrl) startDial(peer.id);
+  }
+  for (const rev of Object.values(state.revocations)) {
+    if (rev.dialUrl) startRevocationLoop(rev.id);
   }
 
   return {

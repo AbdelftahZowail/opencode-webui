@@ -31,9 +31,19 @@ export interface PeerRecord {
   home: string | null;
 }
 
+/** A deleted peer whose revocation has not been delivered yet. */
+export interface RevocationRecord {
+  id: string;
+  /** Old shared secret, kept only until the peer acknowledges/forgets. */
+  secret: string;
+  dialUrl: string | null;
+  revokedAt: number;
+}
+
 export interface MachineState {
   self: SelfRecord;
   peers: Record<string, PeerRecord>;
+  revocations: Record<string, RevocationRecord>;
 }
 
 export const MACHINE_ID_RE = /^mch_[A-Z2-7]{16,}$/;
@@ -85,6 +95,19 @@ function validPeer(raw: unknown): PeerRecord | null {
   };
 }
 
+function validRevocation(raw: unknown): RevocationRecord | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.id !== "string" || !MACHINE_ID_RE.test(r.id)) return null;
+  if (typeof r.secret !== "string" || r.secret.length < 16) return null;
+  return {
+    id: r.id,
+    secret: r.secret,
+    dialUrl: typeof r.dialUrl === "string" && r.dialUrl.length > 0 ? r.dialUrl : null,
+    revokedAt: typeof r.revokedAt === "number" ? r.revokedAt : Date.now(),
+  };
+}
+
 export function loadMachineState(path: string): MachineState {
   let parsed: unknown = null;
   try {
@@ -104,7 +127,14 @@ export function loadMachineState(path: string): MachineState {
       if (p) peers[p.id] = p;
     }
   }
-  const state: MachineState = { self: { id: selfId, name: selfName }, peers };
+  const revocations: Record<string, RevocationRecord> = {};
+  if (input.revocations && typeof input.revocations === "object") {
+    for (const raw of Object.values(input.revocations as Record<string, unknown>)) {
+      const r = validRevocation(raw);
+      if (r && !peers[r.id]) revocations[r.id] = r;
+    }
+  }
+  const state: MachineState = { self: { id: selfId, name: selfName }, peers, revocations };
   if (!existsSync(path) || !parsed) {
     try {
       saveMachineState(path, state);
