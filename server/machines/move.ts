@@ -931,6 +931,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
   // stale by the clock.
   const liveTransfers = new Map<string, number>();
   const liveImports = new Set<string>();
+  function beginLiveTransfer(moveID: string): void {
+    liveTransfers.set(moveID, (liveTransfers.get(moveID) ?? 0) + 1);
+  }
+  function endLiveTransfer(moveID: string): void {
+    const next = (liveTransfers.get(moveID) ?? 1) - 1;
+    if (next > 0) liveTransfers.set(moveID, next);
+    else liveTransfers.delete(moveID);
+  }
   // A session is reserved synchronously before the first await in startMove so
   // concurrent moves/bring-backs cannot both pass the active check.
   const moveReservations = new Map<string, string>();
@@ -3497,6 +3505,20 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
+    beginLiveTransfer(moveID);
+    try {
+      return await handleDestStageStream(req, incoming, moveID, name);
+    } finally {
+      endLiveTransfer(moveID);
+    }
+  }
+
+  async function handleDestStageStream(
+    req: Request,
+    incoming: IncomingRecord,
+    moveID: string,
+    name: string,
+  ): Promise<Response> {
     const dir = await ensureStageDir(incoming);
     const destPath = join(dir, name);
     if (!isInside(dir, destPath) || destPath === dir) {

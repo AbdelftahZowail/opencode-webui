@@ -3438,6 +3438,75 @@ async function run(): Promise<void> {
       );
     });
 
+    // R17 clockJump: live upload marker, not the clock, protects an upload.
+    await withDirect("clock-jump", async (ctx) => {
+      const sid = "ses_r17_clock_jump";
+      const moveID = "mov_R17CLOCKJUMP1";
+      const p1 = await directPlan(ctx, moveID, sid);
+      const stateRoot = join(ctx.base, "state", "opencode-webui");
+      const stageDir = join(stateRoot, "move-staging", moveID);
+      let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          ctrl = c;
+          ctrl.enqueue(new TextEncoder().encode("first chunk bytes\n"));
+        },
+      });
+      const url = new URL(`http://127.0.0.1/api/webui/move/dest/stage?moveID=${moveID}&name=non-git.tar`);
+      const uploadInit: RequestInit & { duplex?: string } = {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: stream,
+        duplex: "half",
+      };
+      const uploadP = ctx.manager
+        .handleAuthedRoute(new Request(url, uploadInit), url, null, { peer: { id: "mA", encrypted: true } })
+        .then(async (res) => ({
+          status: res?.status ?? 0,
+          body: res ? ((await res.json().catch(() => ({}))) as Record<string, unknown>) : {},
+        }));
+      const partSeen = await pollUntil(() => {
+        try {
+          return existsSync(stageDir) && readdirSync(stageDir).some((n) => n.includes(".part-"));
+        } catch {
+          return false;
+        }
+      }, 5000, 5);
+      const realNow = Date.now;
+      let getStatus = 0;
+      Date.now = () => realNow() + 3 * 24 * 60 * 60 * 1000;
+      try {
+        const getRes = await directRaw(
+          ctx.manager,
+          "/api/webui/machines/moves",
+          { method: "GET" },
+          { trusted: true },
+        );
+        getStatus = getRes.status;
+      } finally {
+        Date.now = realNow;
+      }
+      const mid = readDirectMoves(ctx);
+      const midRec = mid.moves.find((m) => m.moveID === moveID);
+      const stageStill = existsSync(stageDir);
+      ctrl.enqueue(new TextEncoder().encode("second chunk bytes\n"));
+      ctrl.close();
+      const upload = await uploadP;
+      const finalFile = join(stageDir, "non-git.tar");
+      check(
+        "R17 clockJump: a forward clock jump and GET /moves never retire a live upload",
+        p1.status === 200 &&
+          partSeen &&
+          getStatus === 200 &&
+          mid.incoming[moveID] !== undefined &&
+          midRec?.step !== "failed" &&
+          stageStill &&
+          upload.status === 200 &&
+          existsSync(finalFile) &&
+          statSync(finalFile).size > 0,
+        `p1=${p1.status} part=${partSeen} get=${getStatus} incoming=${mid.incoming[moveID] !== undefined} rec=${String(midRec?.step ?? "")}/${String(midRec?.error ?? "")} stage=${stageStill} upload=${upload.status}/${String(upload.body.error ?? "")}`,
+      );
+    });
 
   }
 
