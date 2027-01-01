@@ -102,7 +102,12 @@ import {
   startExtModules,
 } from "./ext/registry";
 import { resolveEngineOverride } from "./ext/engine";
-import { createMachines, isDeniedOverLink, type MachinesManager } from "./machines/index";
+import {
+  createMachines,
+  isDeniedOverLink,
+  type MachinesManager,
+  type PeerIdentity,
+} from "./machines/index";
 import { machineStatePath } from "./machines/state";
 import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager } from "./readState";
 import { createSessionFlags, parseFlagsBody, sessionFlagsPath, type SessionFlagsManager } from "./sessionFlags";
@@ -1434,7 +1439,7 @@ if (engineEndpoint) ENGINE_LINE = `[webui] engine: opencode service at ${engineE
 async function handleRequest(
   req: Request,
   bunServer: Server<Record<string, unknown>>,
-  opts: { trusted?: boolean } = {},
+  opts: { trusted?: boolean; peer?: PeerIdentity } = {},
 ): Promise<Response | undefined> {
     // A malformed Host that passes the loopback guard can still make
     // `new URL(req.url)` throw (e.g. `localhost:99999`); an unhandled throw
@@ -1448,6 +1453,7 @@ async function handleRequest(
     const method = req.method;
     const path = url.pathname;
     const trusted = opts.trusted === true;
+    const peer = opts.peer;
 
     // DNS-rebinding + cross-origin guard — before ANY route, login included.
     // Link requests arrive already authenticated by the mutual HMAC handshake;
@@ -1487,7 +1493,7 @@ async function handleRequest(
     }
 
     if (machines) {
-      const machineRes = await machines.handleAuthedRoute(req, url, bunServer, trusted);
+      const machineRes = await machines.handleAuthedRoute(req, url, bunServer, { trusted, peer });
       if (machineRes !== null) return machineRes;
     }
 

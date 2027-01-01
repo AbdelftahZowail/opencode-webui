@@ -26,6 +26,7 @@
 
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -605,11 +606,45 @@ export async function handleLogin(
   return Response.json({ ok: true, next: target }, { headers: { "set-cookie": cookie } });
 }
 
-/** Peer IP of a request (the honest TCP peer — never a spoofable header). */
+function normalizeAddress(raw: string): string | null {
+  let value = raw.trim();
+  if (!value) return null;
+  if (value.startsWith("[")) {
+    const end = value.indexOf("]");
+    if (end !== -1) value = value.slice(1, end);
+  }
+  if (isIP(value)) return value;
+  const v4WithPort = /^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/.exec(value);
+  if (v4WithPort && isIP(v4WithPort[1]!)) return v4WithPort[1]!;
+  return null;
+}
+
+/** Rightmost X-Forwarded-For address (added by the trusted proxy), if valid. */
+function forwardedPeerIP(req: Request): string | null {
+  const header = req.headers.get("x-forwarded-for");
+  if (!header) return null;
+  const parts = header.split(",").map((p) => p.trim()).filter((p) => p.length > 0);
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const normalized = normalizeAddress(parts[i]!);
+    if (normalized) return normalized;
+  }
+  return null;
+}
+
+/**
+ * Client address for rate-limit keys: with a trusted proxy, the rightmost
+ * X-Forwarded-For address; otherwise the TCP peer. Direct clients cannot
+ * spoof the key because forwarded headers are ignored unless trustProxy.
+ */
 export function peerIP(
   req: Request,
   // Structural: avoids depending on Bun's generic Server type here.
   server: { requestIP(req: Request): { address: string } | null },
+  trust = trustProxy(),
 ): string {
+  if (trust) {
+    const forwarded = forwardedPeerIP(req);
+    if (forwarded) return forwarded;
+  }
   return server.requestIP(req)?.address ?? "unknown";
 }

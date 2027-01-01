@@ -70,6 +70,16 @@ Plain HTTP to a private LAN address is allowed but reported as
 laptop dialing a server) works because the joining side always makes the
 outbound connection; the accepting side never needs to reach back.
 
+The `encrypted` flag reflects the real connection, never the Host or
+`X-Forwarded-Host` header: verified TLS reported by a trusted reverse proxy
+(`trustProxy` + `X-Forwarded-Proto: https`), or an actual loopback/Tailscale
+peer address. The joining side refreshes it from its dial URL on every link
+connect; the accepting side refreshes it from the WebSocket upgrade
+connection on every link connect. Stored old `encrypted: true` values that
+cannot be verified are cleared at startup (accepting-side peers stay false
+until their next authenticated connect), so a stale flag can never unlock
+ignored-file transfers over a plaintext link.
+
 ## Link authentication and protocol
 
 The joining side is the WebSocket client (stream ids odd), the accepting side
@@ -140,6 +150,16 @@ Link requests are stripped of hop-by-hop headers, `cookie`, `authorization`,
 They run through the same route handler without a login cookie (`trusted`
 mode). Remote events are forwarded only to browser event streams and never
 enter the recorder/replay buffer, the extension event tap, or local state.
+
+The link layer passes an internal request identity in
+`handleRequest`/`handleAuthedRoute` opts as
+`peer?: { id: string; encrypted: boolean }`; it is filled only by the link
+layer from the connection the request arrived on, never from a body, query
+field, or header. For a direct link, `id` is the machine authenticated by the
+link and `encrypted` is that link's repaired transport classification. For a
+relayed request, `id` is the original sender as stated by the relay and
+`encrypted` is always false (the end-to-end path is not verified). Local
+browser requests have no `peer`.
 
 ## Relay and machine list
 

@@ -39,12 +39,18 @@ export interface IncomingWsRequest {
   path: string;
   headers: Record<string, string>;
   target?: string;
+  /** Machine id authenticated by this link for the incoming stream. */
+  peerId: string;
+  /** Original sender stated by a relay, if this stream was relayed. */
+  relayedFrom?: string;
   accept: (handlers: WsHandlers) => WsConn;
   reject: (status: number, error: string) => void;
 }
 
 export interface OpenHttpOptions {
   target?: string;
+  /** Original sender id to state when relaying this request to a direct peer. */
+  relayedFrom?: string;
   method: string;
   path: string;
   headers: Record<string, string>;
@@ -65,6 +71,10 @@ export interface IncomingHttpRequest {
   path: string;
   headers: Record<string, string>;
   target?: string;
+  /** Machine id authenticated by this link for the incoming request. */
+  peerId: string;
+  /** Original sender stated by a relay, if this request was relayed. */
+  relayedFrom?: string;
   body: ReadableStream<Uint8Array>;
   signal: AbortSignal;
   respond: (status: number, statusText: string, headers: Array<[string, string]>, body?: ReadableStream<Uint8Array> | null) => void;
@@ -601,6 +611,8 @@ export class Link {
     if (this.streams.has(sid)) return;
     const headers = sanitizeHeaderRecord(msg.headers);
     const target = typeof msg.target === "string" && msg.target.length > 0 ? msg.target : undefined;
+    const relayedFrom =
+      typeof msg.from === "string" && msg.from.length > 0 && msg.from.length <= 64 ? msg.from : undefined;
     const alloc = this.allocSidForIncoming(sid);
     if (!alloc) {
       this.sendImmediateError(sid, 503, "stream limit reached");
@@ -613,6 +625,8 @@ export class Link {
       path,
       headers,
       target,
+      peerId: this.peerId,
+      ...(relayedFrom ? { relayedFrom } : {}),
       body: stream.recv.stream,
       signal: stream.abort.signal,
       respond: (status, statusText, responseHeaders, body) => {
@@ -727,6 +741,7 @@ export class Link {
         path: opts.path,
         headers: opts.headers,
         ...(opts.target ? { target: opts.target } : {}),
+        ...(opts.relayedFrom ? { from: opts.relayedFrom } : {}),
       });
       if (opts.signal) {
         const onAbort = () => this.cancelHttpStream(stream, true, "aborted");
@@ -841,6 +856,7 @@ export class Link {
       path,
       headers,
       target,
+      peerId: this.peerId,
       accept: (handlers) => {
         stream.handlers = handlers;
         stream.accepted = true;

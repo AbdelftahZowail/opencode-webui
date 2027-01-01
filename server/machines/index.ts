@@ -56,6 +56,17 @@ import {
 type BunServer = Server<Record<string, unknown>>;
 type BunWs = ServerWebSocket<Record<string, unknown>>;
 
+/** Who is asking: filled only by the link layer, never by a request field. */
+export interface PeerIdentity {
+  id: string;
+  encrypted: boolean;
+}
+
+export interface AuthedRouteOpts {
+  trusted: boolean;
+  peer?: PeerIdentity;
+}
+
 export interface MachinesDeps {
   stateFile: string;
   selfInfo: { version: string; platform: string; home: string };
@@ -67,7 +78,7 @@ export interface MachinesDeps {
   handleRequest: (
     req: Request,
     server: BunServer,
-    opts: { trusted: boolean },
+    opts: { trusted: boolean; peer?: PeerIdentity },
   ) => Promise<Response | undefined> | Response | undefined;
   openEngineWebSocket: (path: string, headers: Record<string, string>) => Promise<WebSocket>;
   emitEvent: (event: { type: string; data?: unknown }) => void;
@@ -81,7 +92,7 @@ export interface MachinesManager {
     req: Request,
     url: URL,
     server: BunServer,
-    trusted: boolean,
+    opts: AuthedRouteOpts,
   ) => Promise<Response | undefined | null> | Response | undefined | null;
   onLinkOpen: (ws: BunWs) => void;
   onLinkMessage: (ws: BunWs, data: unknown) => void;
@@ -114,6 +125,7 @@ interface IncomingConn {
   nonceC: string | null;
   expectedProof: string | null;
   helloInfo: PeerInfo | null;
+  encrypted: boolean;
   link: Link | null;
   timer: ReturnType<typeof setTimeout> | null;
 }
@@ -255,6 +267,20 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   const state: MachineState = loadMachineState(deps.stateFile);
   const inviteTtlMs = deps.inviteTtlMs && deps.inviteTtlMs > 0 ? deps.inviteTtlMs : INVITE_TTL_MS;
 
+  // Never keep a stored "encrypted: true" that this connection cannot prove:
+  // dial-side peers are rechecked against their URL, accepting-side peers are
+  // cleared until the next authenticated link connect refreshes the flag.
+  let encryptionNormalized = false;
+  for (const peer of Object.values(state.peers)) {
+    const verified = peer.dialUrl ? checkPeerUrl(peer.dialUrl) : null;
+    const encrypted = verified?.ok === true && verified.encrypted === true;
+    if (peer.encrypted !== encrypted) {
+      peer.encrypted = encrypted;
+      encryptionNormalized = true;
+    }
+  }
+  if (encryptionNormalized) saveMachineState(deps.stateFile, state);
+
   const invites = new Map<string, InviteEntry>();
   const linksByPeer = new Map<string, Link>();
   const relayedVia = new Map<string, Map<string, RelayedPeer>>();
@@ -356,6 +382,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     for (const link of linksByPeer.values()) link.sendControl(msg);
   }
 
+  function linkPeerIdentity(incoming: { peerId: string; relayedFrom?: string }): PeerIdentity {
+    if (incoming.relayedFrom && MACHINE_ID_RE.test(incoming.relayedFrom)) {
+      return { id: incoming.relayedFrom, encrypted: false };
+    }
+    return { id: incoming.peerId, encrypted: state.peers[incoming.peerId]?.encrypted === true };
+  }
+
   function resolveMachine(
     id: string,
   ):
@@ -387,7 +420,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     onControl: (link, msg) => onAppControl(link, msg),
   };
 
-  function activateLink(peerId: string, role: "client" | "server", socket: LinkSocket, info: PeerInfo): Link {
+  function activateLink(
+    peerId: string,
+    role: "client" | "server",
+    socket: LinkSocket,
+    info: PeerInfo,
+    encrypted?: boolean,
+  ): Link {
     const old = linksByPeer.get(peerId);
     const link = new Link({ role, peerId, socket, handlers: linkHandlers });
     linksByPeer.set(peerId, link);
@@ -396,6 +435,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     const peer = state.peers[peerId];
     if (peer) {
       applyPeerInfo(peer, info);
+      if (typeof encrypted === "boolean") peer.encrypted = encrypted;
       peer.lastSeen = Date.now();
       save();
     }
@@ -587,7 +627,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       conn.timer = null;
     }
     conn.socket.send(JSON.stringify({ t: "ready", v: PROTOCOL_VERSION }));
-    conn.link = activateLink(conn.peerId, "server", conn.socket, conn.helloInfo ?? { name: null, version: null, platform: null, home: null });
+    conn.link = activateLink(
+      conn.peerId,
+      "server",
+      conn.socket,
+      conn.helloInfo ?? { name: null, version: null, platform: null, home: null },
+      conn.encrypted,
+    );
   }
 
   function dialOnce(peerId: string, peer: PeerRecord): Promise<Link | null> {
@@ -713,7 +759,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           }
           clearTimeout(timer);
           settled = true;
-          link = activateLink(peerId, "client", socket, serverInfo);
+          const urlCheck = checkPeerUrl(dialUrl);
+          link = activateLink(peerId, "client", socket, serverInfo, urlCheck.ok && urlCheck.encrypted === true);
           resolve(link);
           return;
         }
@@ -873,10 +920,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       }
       void (async () => {
         try {
+          const originalSender =
+            incoming.relayedFrom && MACHINE_ID_RE.test(incoming.relayedFrom) ? incoming.relayedFrom : incoming.peerId;
           const res = await targetLink.openHttp({
             method: incoming.method,
             path: incoming.path,
             headers: incoming.headers,
+            relayedFrom: originalSender,
             body: incoming.body,
             signal: incoming.signal,
           });
@@ -913,7 +963,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         (init as RequestInit & { duplex?: string }).duplex = "half";
       }
       const req = new Request(url, init);
-      const res = await deps.handleRequest(req, server, { trusted: true });
+      const res = await deps.handleRequest(req, server, { trusted: true, peer: linkPeerIdentity(incoming) });
       if (!res) {
         incoming.respondJson(500, { error: "no response" });
         return;
@@ -1198,7 +1248,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   }
 
   async function handlePair(req: Request, srv: BunServer): Promise<Response> {
-    const ip = peerIP(req, srv);
+    const ip = peerIP(req, srv, deps.trustProxy);
     const limit = rateLimitStatus(ip);
     if (limit.limited) {
       return Response.json(
@@ -1239,14 +1289,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     if (!match) return fail();
     invites.delete(match.key);
 
-    const url = new URL(req.url);
     const secret = randomBytes(32).toString("base64url");
     const peer: PeerRecord = {
       id,
       name: name.trim().slice(0, 100),
       secret,
       dialUrl: null,
-      encrypted: requestTransportEncrypted(req, url, deps.trustProxy),
+      encrypted: requestTransportEncrypted(req, ip, deps.trustProxy),
       addedAt: Date.now(),
       lastSeen: null,
       version: null,
@@ -1569,7 +1618,15 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     return out;
   }
 
-  async function routeMachineHttp(req: Request, url: URL, srv: BunServer, machineId: string, restPath: string, trusted: boolean): Promise<Response> {
+  async function routeMachineHttp(
+    req: Request,
+    url: URL,
+    srv: BunServer,
+    machineId: string,
+    restPath: string,
+    trusted: boolean,
+    peer?: PeerIdentity,
+  ): Promise<Response> {
     const target = resolveMachine(machineId);
     if (target.kind === "unknown") return Response.json({ error: `unknown machine: ${machineId}` }, { status: 404 });
     if (target.kind === "offline") return Response.json({ error: `machine ${machineId} is offline`, offline: true }, { status: 503 });
@@ -1589,7 +1646,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         (init as RequestInit & { duplex?: string }).duplex = "half";
       }
       const selfReq = new Request(rewritten, init);
-      return (await deps.handleRequest(selfReq, srv, { trusted })) ?? Response.json({ error: "no response" }, { status: 500 });
+      return (
+        (await deps.handleRequest(selfReq, srv, { trusted, peer })) ??
+        Response.json({ error: "no response" }, { status: 500 })
+      );
     }
     const headers = filterLinkHeaders(req.headers);
     const method = req.method.toUpperCase();
@@ -1598,6 +1658,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     try {
       res = await target.link.openHttp({
         ...(target.kind === "relay" ? { target: machineId } : {}),
+        ...(peer ? { relayedFrom: peer.id } : {}),
         method,
         path: pathWithQuery,
         headers,
@@ -1669,7 +1730,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       if (req.method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
       const upgrade = (req.headers.get("upgrade") ?? "").toLowerCase();
       if (upgrade !== "websocket") return Response.json({ error: "websocket required" }, { status: 426 });
-      const ok = srv.upgrade(req, { data: { kind: "machine-link" } });
+      const peerAddress = peerIP(req, srv, deps.trustProxy);
+      const encrypted = requestTransportEncrypted(req, peerAddress, deps.trustProxy);
+      const ok = srv.upgrade(req, { data: { kind: "machine-link", encrypted } });
       if (!ok) return Response.json({ error: "websocket upgrade failed" }, { status: 400 });
       return undefined;
     }
@@ -1680,8 +1743,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     req: Request,
     url: URL,
     srv: BunServer,
-    trusted: boolean,
+    opts: AuthedRouteOpts,
   ): Promise<Response | undefined | null> {
+    const trusted = opts.trusted === true;
+    const peer = opts.peer;
     const path = url.pathname;
     const method = req.method.toUpperCase();
     const movePath =
@@ -1694,7 +1759,15 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         method !== "GET" &&
         method !== "HEAD");
     if (moves && movePath) {
-      const moveRes = await moves.handleAuthedRoute(req, url, srv, trusted);
+      const moveOpts = { trusted, ...(peer ? { peer } : {}) };
+      const moveHandler = moves.handleAuthedRoute as unknown as (
+        req: Request,
+        url: URL,
+        srv: unknown,
+        arg: unknown,
+        maybeOpts?: unknown,
+      ) => Promise<Response | null>;
+      const moveRes = await moveHandler(req, url, srv, moveOpts, moveOpts);
       if (moveRes !== null) return moveRes;
     }
     if (path === "/api/webui/machines") {
@@ -1744,7 +1817,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       if (upgrade === "websocket") {
         return routeMachineWs(req, srv, route.id, route.rest);
       }
-      return routeMachineHttp(req, url, srv, route.id, route.rest, trusted);
+      return routeMachineHttp(req, url, srv, route.id, route.rest, trusted, peer);
     }
     return null;
   }
@@ -1753,6 +1826,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function onLinkOpen(ws: BunWs): void {
     const socket = wrapServerWs(ws);
+    const data = ws.data as unknown as { encrypted?: unknown } | undefined;
     const conn: IncomingConn = {
       ws,
       socket,
@@ -1761,6 +1835,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       nonceC: null,
       expectedProof: null,
       helloInfo: null,
+      encrypted: data?.encrypted === true,
       link: null,
       timer: null,
     };
