@@ -112,6 +112,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
   let lastRefreshStartedAt = 0;
   const MAX_OPEN_ACTIVATIONS = 64;
   const openActivations: Array<{ integrationID: string; credentialID: string }> = [];
+  let hadPeers = false;
   const lastActiveCred = new Map<string, string>();
   const openKeyRequests = new Map<string, Set<string>>();
   const missingRequests = new Map<string, { inFlight: boolean; asked: Set<string>; dirty: boolean }>();
@@ -266,13 +267,21 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     try { const r = await engineJson(`/api/credential/${encodeURIComponent(credId)}`, { method: "DELETE" }); return { ok: r.ok || r.status === 404, status: r.status }; } finally { applyingRemote--; }
   }
   async function deleteEngineCred(credId: string): Promise<boolean> { return (await deleteCredRaw(credId)).ok; }
-  function recordActivation(integrationID: string, credentialID: string): { integrationID: string; credentialID: string } {
+  function syncPeerPresence(): void {
+    const peers = hasPeers();
+    if (peers && !hadPeers) openActivations.length = 0;
+    hadPeers = peers;
+  }
+  function recordActivation(integrationID: string, credentialID: string): { integrationID: string; credentialID: string } | null {
+    syncPeerPresence();
+    if (!hadPeers) return null;
     const entry = { integrationID, credentialID };
     openActivations.push(entry);
     if (openActivations.length > MAX_OPEN_ACTIVATIONS) openActivations.splice(0, openActivations.length - MAX_OPEN_ACTIVATIONS);
     return entry;
   }
-  function dropActivation(entry: { integrationID: string; credentialID: string }): void {
+  function dropActivation(entry: { integrationID: string; credentialID: string } | null): void {
+    if (!entry) return;
     const idx = openActivations.indexOf(entry);
     if (idx >= 0) openActivations.splice(idx, 1);
   }
@@ -753,7 +762,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     if (!meta || !meta.integrationID) return { ok: false, status: 404, error: "unknown account" };
     const target = info.credentials.find((c) => c.active) ?? info.credentials[0];
     if (!target) return { ok: false, status: 409, error: "key missing on this machine" };
-    if (!(await activateEngineCred(target.id))) {
+    if (!target.active && !(await activateEngineCred(target.id))) {
       await listCredentials();
       if (!uidInfo.has(uid)) return { ok: false, status: 409, error: "key missing on this machine" };
       return { ok: false, status: 502, error: "activate failed" };
@@ -1094,6 +1103,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     if (accountKey || detail.review || detail.peerId) scheduleKeyExchange(detail.peerId);
   }
   function onPeerLink(peerId: string): void {
+    syncPeerPresence();
     missingRequests.delete(peerId);
     if (localAgreed(peerId)) void announceAgree(peerId).catch(() => undefined);
     if (bothAgreed(peerId)) scheduleKeyExchange(peerId);
@@ -1111,6 +1121,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
       if (hasOwn(map, peerId)) { delete map[peerId]; changed = true; }
     }
     if (changed) { writeLocal(); emitChanged(); }
+    syncPeerPresence();
   }
   function requestRefresh(mode: "init" | "engine" | "shared" | "snapshot" | "peer" | "route"): Promise<void> {
     if (refreshInFlight) return refreshInFlight;

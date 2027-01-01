@@ -1408,8 +1408,11 @@ removal). Routes and snapshot: `server/accountsRoutes.ts`.
   lists. Otherwise both accounts stay.
 - **Switch** — shared by default, with no time windows. Our own activations
   record one `{integration, credential}` entry before the call and drop it if
-  the call fails; entries are bounded and cleared when the engine event stream
-  reconnects. A `credential.switched` event naming a credential with an open
+  the call fails, only while paired machines exist (the first peer clears any
+  earlier entries); calling activate for a credential the engine already
+  reports active is skipped and records nothing. Entries are bounded and
+  cleared when the engine event stream reconnects. A `credential.switched`
+  event naming a credential with an open
   entry is ours and consumes that entry. Every other one is the person's:
   shared active becomes that account and the engine is set to it even if
   `applySwitches` has meanwhile put the old credential back (the existing

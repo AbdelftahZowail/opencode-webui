@@ -1645,6 +1645,58 @@ async function quiet(label: string, involved: Node[], waitMs = 30_000): Promise<
         (await sharedOf(B)).items["accountactive.opencode-go"]?.value?.account === uOne;
       check("switch: two machines switching alternately converge to the last click, no ping-pong", all && finalOk, `A=${String(activeKey(A)).slice(-4)} B=${String(activeKey(B)).slice(-4)}`);
     }
+    {
+      // Web UI activations without any peer must not leave open entries that later swallow a TUI switch.
+      const A = addNode("mch_5SWNP_A"); const B = addNode("mch_5SWNP_B"); case5.push(A, B);
+      await addKey(A, KEY_ONE, "NPOne"); await addKey(A, KEY_TWO, "NPTwo");
+      const uOne = uidOf("opencode-go", KEY_ONE); const uTwo = uidOf("opencode-go", KEY_TWO);
+      await activateAcct(A, uTwo); await activateAcct(A, uOne);
+      await pairReady(A, B);
+      await waitFor("SWNP paired One", async () =>
+        B.creds.some((c) => c.value.key === KEY_ONE) && B.creds.some((c) => c.value.key === KEY_TWO) &&
+        activeKey(A) === KEY_ONE && activeKey(B) === KEY_ONE &&
+        (await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account === uOne &&
+        (await sharedOf(B)).items["accountactive.opencode-go"]?.value?.account === uOne, 8000);
+      const credTwo = tui(A, KEY_TWO);
+      A.accounts.onEngineEvent({ type: "credential.switched", data: { integrationID: "opencode-go", credentialID: credTwo.id } });
+      const ok = await waitFor("SWNP TUI switch Two after pairing", async () =>
+        activeKey(A) === KEY_TWO && activeKey(B) === KEY_TWO &&
+        (await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account === uTwo &&
+        (await sharedOf(B)).items["accountactive.opencode-go"]?.value?.account === uTwo, 6000);
+      check("switch: pre-peer web UI activations leave no open entries; later TUI switch after pairing is accepted",
+        ok, `A=${String(activeKey(A)).slice(-4)} B=${String(activeKey(B)).slice(-4)}`);
+    }
+    {
+      // Activating a credential that is already active calls no activate and records no entry.
+      const A = addNode("mch_5SWSAME_A"); const B = addNode("mch_5SWSAME_B"); case5.push(A, B);
+      await pairReady(A, B);
+      await addKey(A, KEY_ONE, "SameOne"); await addKey(A, KEY_TWO, "SameTwo");
+      await waitFor("SWSAME B got both", () => A.creds.length === 2 && B.creds.length === 2, 8000);
+      const uOne = uidOf("opencode-go", KEY_ONE); const uTwo = uidOf("opencode-go", KEY_TWO);
+      await activateAcct(A, uOne);
+      await waitFor("SWSAME both One", async () =>
+        activeKey(A) === KEY_ONE && activeKey(B) === KEY_ONE &&
+        (await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account === uOne &&
+        (await sharedOf(B)).items["accountactive.opencode-go"]?.value?.account === uOne, 6000);
+      A.accounts.onEngineReconnect(); B.accounts.onEngineReconnect();
+      const callsBefore = A.engineCalls.length;
+      await activateAcct(A, uOne);
+      const skippedActivate = !A.engineCalls.slice(callsBefore).some((c) => /\/activate$/.test(c));
+      const credTwo = tui(A, KEY_TWO);
+      A.accounts.onEngineEvent({ type: "credential.switched", data: { integrationID: "opencode-go", credentialID: credTwo.id } });
+      const toTwo = await waitFor("SWSAME TUI switch Two", async () =>
+        activeKey(A) === KEY_TWO && activeKey(B) === KEY_TWO &&
+        (await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account === uTwo &&
+        (await sharedOf(B)).items["accountactive.opencode-go"]?.value?.account === uTwo, 6000);
+      const credOne = tui(A, KEY_ONE);
+      A.accounts.onEngineEvent({ type: "credential.switched", data: { integrationID: "opencode-go", credentialID: credOne.id } });
+      const back = await waitFor("SWSAME TUI switch back One", async () =>
+        activeKey(A) === KEY_ONE && activeKey(B) === KEY_ONE &&
+        (await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account === uOne &&
+        (await sharedOf(B)).items["accountactive.opencode-go"]?.value?.account === uOne, 6000);
+      check("switch: already-active activation neither calls engine activate nor records an entry, so TUI switch to it is not swallowed",
+        skippedActivate && toTwo && back, `skipped=${skippedActivate} toTwo=${toTwo} back=${back}`);
+    }
   }
   // Pending ends on 204 even for the last key; a restored same credential id shows a leftover row.
   {
