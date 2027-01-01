@@ -1,5 +1,6 @@
 import { api } from "../api/client";
 import type { MessageInfo, SessionInfo } from "../api/types";
+import { machineOfSession } from "./machines";
 
 /**
  * Sidebar content-search index (layer C of session search).
@@ -46,7 +47,7 @@ type IndexedEntry = {
 };
 
 function searchKey(session: SessionInfo): string {
-  return `${session.machine ?? ""}\u0000${session.id}`;
+  return `${machineOfSession(session.id) ?? ""}\u0000${session.id}`;
 }
 
 const index = new Map<string, IndexedEntry>();
@@ -108,7 +109,7 @@ function buildSnippet(text: string, qLower: string, qLen: number): { snippet: st
 async function indexSession(session: SessionInfo, opts: { full?: boolean } = {}): Promise<void> {
   const id = session.id;
   const key = searchKey(session);
-  const machine = session.machine ?? null;
+  const machine = machineOfSession(session.id);
   const fullRequested = opts.full === true;
   const maxPages = fullRequested ? Number.POSITIVE_INFINITY : MAX_MESSAGE_PAGES;
   const all: MessageInfo[] = [];
@@ -137,7 +138,7 @@ async function indexSession(session: SessionInfo, opts: { full?: boolean } = {})
     if (all.length === 0) {
       index.set(key, {
         sessionID: session.id,
-        machine: session.machine ?? "",
+        machine: machine ?? "",
         messages: [],
         combinedLower: "",
         updated: session.time.updated,
@@ -156,7 +157,7 @@ async function indexSession(session: SessionInfo, opts: { full?: boolean } = {})
   const combinedLower = msgs.map((m) => m.lower).join("\n");
   index.set(key, {
     sessionID: session.id,
-    machine: session.machine ?? "",
+    machine: machine ?? "",
     messages: msgs,
     combinedLower,
     updated: session.time.updated,

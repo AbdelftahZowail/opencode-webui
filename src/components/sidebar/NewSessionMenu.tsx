@@ -46,8 +46,7 @@ export function NewSessionMenu({
     setNewSessionMachine(next);
   };
 
-  const machineOf = (s: SessionInfo) =>
-    (s as SessionInfo & { machine?: string }).machine ?? machineOfSession(s.id) ?? self?.id;
+  const machineOf = (s: SessionInfo) => machineOfSession(s.id) ?? self?.id;
 
   const targetID = machine ?? self?.id ?? "self";
   const targetMachine = machine ? (machines.find((m) => m.id === machine) ?? null) : self;

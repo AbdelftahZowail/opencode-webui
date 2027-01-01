@@ -371,6 +371,19 @@ export function noteSessionMachine(sessionID: string, machine: string | null | u
   learnedSessionMachines.set(sessionID, null);
 }
 
+/** Direct evidence (a successful local/remote read, a completed move) may
+ * replace any learned owner; authoritative list entries still win. */
+export function confirmSessionMachine(sessionID: string, machine: string | null | undefined): void {
+  if (!sessionID || machine === undefined) return;
+  if (sessionMachines.has(sessionID)) return;
+  learnedSessionMachines.set(sessionID, remoteMachineId(machine));
+}
+
+/** True when the session list (not a learned fallback) fixed this owner. */
+export function hasAuthoritativeSessionOwner(sessionID: string | null | undefined): boolean {
+  return !!sessionID && sessionMachines.has(sessionID);
+}
+
 export function clearSessionMachines(): void {
   sessionMachines.clear();
   learnedSessionMachines.clear();
@@ -448,9 +461,18 @@ export function isLocalWebuiPath(path: string): boolean {
   );
 }
 
+/** Validate an explicit machine id: null/undefined = local, self id = local,
+ * a currently paired id = remote; anything else is refused, never routed. */
+export function requireKnownMachine(machineId: string | null | undefined): string | null {
+  if (machineId === null || machineId === undefined) return null;
+  if (snapshot.self && snapshot.self.id === machineId) return null;
+  if (snapshot.machines.some((m) => m.id === machineId)) return machineId;
+  throw new Error(`Machine is not paired: ${machineId}`);
+}
+
 /** Prefix `/api/webui/m/<id>` when `machineId` is a remote machine. */
 export function machineUrl(path: string, machineId?: string | null): string {
-  const remote = remoteMachineId(machineId);
+  const remote = requireKnownMachine(machineId);
   if (!remote) return path;
   if (path.startsWith("/api/webui/m/")) return path;
   const normalized = path.startsWith("/") ? path : `/${path}`;
@@ -525,7 +547,7 @@ export function resolveRequestMachine(
   explicit?: string | null,
 ): string | null {
   if (isLocalWebuiPath(path)) return null;
-  if (explicit !== undefined) return remoteMachineId(explicit);
+  if (explicit !== undefined) return requireKnownMachine(explicit);
   const sid = sessionIDFromPath(path) ?? sessionIDFromBody(init?.body);
   const machine = sid ? machineOfSession(sid) : getFocusedMachine();
   if (machine === undefined) {
@@ -912,6 +934,8 @@ export async function reclaimSession(sessionID: string): Promise<ReclaimResult> 
     `/api/webui/machines/moved/${encodeURIComponent(sessionID)}/reclaim`,
   );
   await Promise.all([refreshMoved(), refreshMoves()]);
+  // The reclaim moved the session back here: direct evidence for local.
+  confirmSessionMachine(sessionID, null);
   return res ?? {};
 }
 
@@ -974,6 +998,19 @@ export function handleMachineEvent(event: {
       data.step === "cancelled"
     ) {
       void refreshMoved();
+    }
+    if (
+      data.step === "done" &&
+      typeof data.sessionID === "string" &&
+      typeof data.to === "string"
+    ) {
+      // Done means the destination copy owns the session. On the source that
+      // is the remote `to`; on the destination `to` is this machine (local).
+      if (snapshot.self && data.to === snapshot.self.id) {
+        confirmSessionMachine(data.sessionID, null);
+      } else if (snapshot.machines.some((m) => m.id === data.to)) {
+        confirmSessionMachine(data.sessionID, data.to);
+      }
     }
   }
 }

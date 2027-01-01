@@ -29,7 +29,7 @@ export function SidebarSections() {
     [self?.id, machines],
   );
   const activeMachineFilter = paired ? effectiveMachineFilter(machineFilter, machineIDs) : "all";
-  const machineOf = (s: SessionInfo) => (s as SessionInfo & { machine?: string }).machine ?? machineOfSession(s.id) ?? self?.id;
+  const machineOf = (s: SessionInfo) => machineOfSession(s.id) ?? self?.id;
   const visibleSessions = useMemo(() => {
     if (!paired || activeMachineFilter === "all") return sessions;
     return sessions.filter((s) => machineOf(s) === activeMachineFilter);
