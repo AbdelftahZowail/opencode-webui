@@ -1,12 +1,23 @@
 /** JSONC read/edit verification via jsonc-parser, with backups and checked atomic rename. */
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { applyEdits, modify, parse, parseTree, type JSONPath, type Node, type ParseError } from "jsonc-parser";
 import { deepEqual, isObj, type EngineChange } from "./engineItems";
 
+const BOM = "\uFEFF";
+export function configConflict(dir: string): string | null {
+  const jsonc = join(dir, "opencode.jsonc"), json = join(dir, "opencode.json");
+  if (existsSync(jsonc) && existsSync(json)) {
+    return "both opencode.json and opencode.jsonc exist — opencode.jsonc counts here; remove one";
+  }
+  return null;
+}
 export function configFile(dir: string): string {
   const jsonc = join(dir, "opencode.jsonc"), json = join(dir, "opencode.json");
   return existsSync(jsonc) ? jsonc : existsSync(json) ? json : jsonc;
+}
+function bodyText(text: string): string {
+  return text.startsWith(BOM) ? text.slice(1) : text;
 }
 function duplicateKey(root: Node | undefined): string | null {
   if (!root) return null;
@@ -33,10 +44,11 @@ function duplicateKey(root: Node | undefined): string | null {
   return null;
 }
 export function parseConfig(text: string): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
+  const body = bodyText(text);
   const errors: ParseError[] = [];
-  const value = parse(text, errors, { allowTrailingComma: true });
+  const value = parse(body, errors, { allowTrailingComma: true });
   if (errors.length > 0 || !isObj(value)) return { ok: false, error: "opencode config is unreadable or invalid JSONC — doing nothing" };
-  const dup = duplicateKey(parseTree(text, [], { allowTrailingComma: true }));
+  const dup = duplicateKey(parseTree(body, [], { allowTrailingComma: true }));
   if (dup) return { ok: false, error: `opencode config has a duplicate key "${dup}" — not changed` };
   return { ok: true, value };
 }
@@ -66,11 +78,13 @@ function relatedPath(a: JSONPath, b: JSONPath): boolean {
   for (let i = 0; i < min; i++) if (a[i] !== b[i]) return false;
   return true;
 }
-/** modify + applyEdits, then re-parse and verify ONLY the intended paths changed (CRLF kept). */
+/** modify + applyEdits, then re-parse and verify ONLY the intended paths changed (BOM/CRLF kept). */
 export function modifyConfig(text: string, before: Record<string, unknown>, changes: EngineChange[]):
   { ok: true; next: string } | { ok: false; error: string } {
-  const eol = text.includes("\r\n") ? "\r\n" : "\n";
-  let next = text;
+  const bom = text.startsWith(BOM) ? BOM : "";
+  const body = bodyText(text);
+  const eol = body.includes("\r\n") ? "\r\n" : "\n";
+  let next = body;
   try {
     for (const change of changes) {
       const edits = modify(next, change.path, change.value, {
@@ -83,7 +97,7 @@ export function modifyConfig(text: string, before: Record<string, unknown>, chan
   } catch {
     return { ok: false, error: "could not change opencode config safely — doing nothing" };
   }
-  if (next === text) return { ok: true, next };
+  if (next === body) return { ok: true, next: text };
   const parsed = parseConfig(next);
   if (!parsed.ok) return { ok: false, error: `refusing write: ${parsed.error}` };
   for (const d of diffPaths(before, parsed.value)) {
@@ -97,7 +111,7 @@ export function modifyConfig(text: string, before: Record<string, unknown>, chan
     }
   }
   if (eol === "\r\n" && /(?<!\r)\n/.test(next)) return { ok: false, error: "refusing write: line endings would change — doing nothing" };
-  return { ok: true, next };
+  return { ok: true, next: bom + next };
 }
 function backupConfig(file: string, text: string): void {
   try {
@@ -107,11 +121,20 @@ function backupConfig(file: string, text: string): void {
     while (ours.length > 5) { const drop = ours.shift(); if (drop) unlinkSync(join(dirname(file), drop)); }
   } catch { /* best effort */ }
 }
-/** Backup, temp, compare mtime+content directly before rename, then rename. */
+/** Backup, temp, compare mtime+content directly before rename, then rename (symlink target and mode kept). */
 export function writeAtomicChecked(file: string, prevText: string | null, beforeMtime: number | null, next: string): void {
-  mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
-  writeFileSync(tmp, next, { mode: 0o600 });
+  let target = file;
+  try {
+    if (lstatSync(file).isSymbolicLink()) target = realpathSync(file);
+  } catch { /* missing file: write at the configured path */ }
+  let mode: number | null = null;
+  try { mode = statSync(target).mode & 0o777; } catch { /* new file */ }
+  mkdirSync(dirname(target), { recursive: true });
+  const tmp = `${target}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
+  writeFileSync(tmp, next, { mode: mode ?? 0o600 });
+  if (mode !== null) {
+    try { chmodSync(tmp, mode); } catch { /* best effort */ }
+  }
   const unchanged = (): void => {
     const exists = existsSync(file);
     if ((prevText === null) !== !exists) throw new Error("changed on disk");
@@ -119,13 +142,16 @@ export function writeAtomicChecked(file: string, prevText: string | null, before
       const st = statSync(file);
       if (beforeMtime === null || st.mtimeMs !== beforeMtime) throw new Error("changed on disk");
       if (readFileSync(file, "utf8") !== prevText) throw new Error("changed on disk");
+      if (target !== file) {
+        if (!lstatSync(file).isSymbolicLink() || realpathSync(file) !== target) throw new Error("changed on disk");
+      }
     }
   };
   try {
     unchanged();
     if (prevText !== null) backupConfig(file, prevText);
     unchanged();
-    renameSync(tmp, file);
+    renameSync(tmp, target);
   } catch (err) {
     try { unlinkSync(tmp); } catch { /* ignore */ }
     throw err;

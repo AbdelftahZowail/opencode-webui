@@ -137,7 +137,7 @@ function engineItemLabel(p: { kind: string; name?: string }): string {
   if (p.kind === "model") return "Model";
   if (p.kind === "small_model") return "Small model";
   if (p.kind === "permission") return "Permission rules";
-  if (p.kind === "agent-permission") return `Agent permissions ${p.name ?? ""}`;
+  if (p.kind === "agent-permission") return `Permissions of agent ${p.name ?? ""}`.trim();
   return `${p.kind === "mcp" ? "MCP server" : p.kind === "plugin" ? "Plugin" : "Agent"} ${p.name ?? ""}`;
 }
 
@@ -597,6 +597,7 @@ function normalizeEngineStatus(raw: unknown): EngineSettingsStatus | undefined {
         fromName: typeof x.fromName === "string" ? x.fromName : null,
         summary: typeof x.summary === "string" ? x.summary : "",
         differs: x.differs === true, offerPending: x.offerPending === true,
+        ...(x.replacesLocal === true ? { replacesLocal: true } : {}),
         ...(typeof x.notAvailableModel === "string" ? { notAvailableModel: x.notAvailableModel } : {}),
         restartNeeded: x.restartNeeded === true,
         localReasons: Array.isArray(x.localReasons) ? x.localReasons.filter((v): v is string => typeof v === "string") : [],

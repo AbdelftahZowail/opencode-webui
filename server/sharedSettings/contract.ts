@@ -134,17 +134,15 @@ export type EngineItemKind = "model" | "small_model" | "permission" | "agent" | 
 export interface EngineItemParts { kind: EngineItemKind; name?: string }
 const ENGINE_SIMPLE_RE = /^engine\.(model|small_model|permission)$/;
 const ENGINE_NAMED_RE = /^engine\.(agent|mcp)\.([A-Za-z0-9][A-Za-z0-9_.-]{0,99})$/;
+const ENGINE_AGENT_PERMISSION_RE = /^engine\.agent-permission\.([A-Za-z0-9][A-Za-z0-9_.-]{0,99})$/;
 const ENGINE_PLUGIN_RE = /^engine\.plugin\.([A-Za-z0-9_.:-]{1,181})$/;
 export function parseEngineItemId(id: string): EngineItemParts | null {
   const simple = ENGINE_SIMPLE_RE.exec(id);
   if (simple) return { kind: simple[1] as EngineItemKind };
+  const agentPermission = ENGINE_AGENT_PERMISSION_RE.exec(id);
+  if (agentPermission) return { kind: "agent-permission", name: agentPermission[1]! };
   const named = ENGINE_NAMED_RE.exec(id);
-  if (named) {
-    const kind = named[1] as "agent" | "mcp";
-    const name = named[2]!;
-    if (kind === "agent" && name.endsWith(".permission") && name.length > 11) return { kind: "agent-permission", name: name.slice(0, -11) };
-    return { kind, name };
-  }
+  if (named) return { kind: named[1] as "agent" | "mcp", name: named[2]! };
   const plugin = ENGINE_PLUGIN_RE.exec(id);
   return plugin ? { kind: "plugin", name: decodeEnginePluginName(plugin[1]!) } : null;
 }
@@ -160,7 +158,7 @@ function decodeEnginePluginName(encoded: string): string {
   try { return decodeURIComponent(encoded.replace(/:/g, "%")); } catch { return encoded; }
 }
 export function engineItemId(kind: EngineItemKind, nameOrPackage?: string): string {
-  if (kind === "agent-permission") return `engine.agent.${nameOrPackage}.permission`;
+  if (kind === "agent-permission") return `engine.agent-permission.${nameOrPackage}`;
   if (kind === "plugin") return `engine.plugin.${encodeEnginePluginName(nameOrPackage ?? "")}`;
   return kind === "agent" || kind === "mcp" ? `engine.${kind}.${nameOrPackage}` : `engine.${kind}`;
 }
@@ -168,9 +166,70 @@ export interface EngineItemValue { kind: EngineItemKind; config: unknown; needsK
 export interface EnginePermissionRule { action: string; resource: string; effect: "allow" | "deny" | "ask" }
 /** Kinds that can run code or loosen a rule: always offered, only written by a click here. */
 export function isEngineOfferedKind(kind: EngineItemKind): boolean {
-  return kind === "agent" || kind === "agent-permission" || kind === "plugin" || kind === "permission";
+  return kind === "agent" || kind === "agent-permission" || kind === "plugin" || kind === "permission" || kind === "mcp";
 }
 export const ENGINE_BUILTIN_AGENTS = ["build", "general", "explore", "compaction", "title", "summary", "plan"] as const;
+function decodePunycodeLabel(encoded: string): string {
+  const base = 36, tmin = 1, tmax = 26, skew = 38, damp = 700, initialBias = 72, initialN = 128;
+  const output: string[] = [];
+  const basic = encoded.indexOf("-");
+  let n = initialN, i = 0, bias = initialBias, index = 0;
+  if (basic > 0) {
+    for (let j = 0; j < basic; j++) {
+      const c = encoded.charCodeAt(j);
+      if (c >= 128) throw new Error("bad punycode");
+      output.push(String.fromCharCode(c));
+    }
+    index = basic + 1;
+  }
+  const adapt = (delta: number, numPoints: number, firstTime: boolean): number => {
+    let k = 0;
+    delta = firstTime ? Math.floor(delta / damp) : delta >> 1;
+    delta += Math.floor(delta / numPoints);
+    for (; delta > ((base - tmin) * tmax) >> 1; k += base) delta = Math.floor(delta / (base - tmin));
+    return Math.floor(k + ((base - tmin + 1) * delta) / (delta + skew));
+  };
+  while (index < encoded.length) {
+    const oldi = i;
+    let w = 1;
+    for (let k = base; ; k += base) {
+      if (index >= encoded.length) throw new Error("bad punycode");
+      const c = encoded.charCodeAt(index++);
+      const digit = c >= 48 && c <= 57 ? c - 22 : c >= 65 && c <= 90 ? c - 65 : c >= 97 && c <= 122 ? c - 97 : -1;
+      if (digit < 0) throw new Error("bad punycode");
+      i += digit * w;
+      const t = k <= bias ? tmin : k >= bias + tmax ? tmax : k - bias;
+      if (digit < t) break;
+      w *= base - t;
+      if (i > 0x7fffffff || w > 0x7fffffff) throw new Error("bad punycode");
+    }
+    const outLen = output.length + 1;
+    bias = adapt(i - oldi, outLen, oldi === 0);
+    n += Math.floor(i / outLen);
+    i %= outLen;
+    if (n > 0x10ffff) throw new Error("bad punycode");
+    output.splice(i, 0, String.fromCodePoint(n));
+    i++;
+  }
+  return output.join("");
+}
+export function decodePunycodeHost(host: string): string {
+  return host.split(".").map((label) => {
+    const low = label.toLowerCase();
+    if (!low.startsWith("xn--")) return label;
+    try { return decodePunycodeLabel(low.slice(4)); } catch { return label; }
+  }).join(".");
+}
+export function mcpAddressLabel(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const rawHost = u.hostname;
+    const decoded = decodePunycodeHost(rawHost);
+    const shown = decoded !== rawHost ? `${decoded} (${rawHost})` : rawHost;
+    const port = u.port && u.port !== "443" ? `:${u.port}` : "";
+    return `${shown}${port}`;
+  } catch { return raw; }
+}
 export function engineItemSummary(kind: EngineItemKind, config: unknown): string {
   const obj = config && typeof config === "object" && !Array.isArray(config) ? (config as Record<string, unknown>) : null;
   const modelText = (v: unknown): string => {
@@ -185,7 +244,7 @@ export function engineItemSummary(kind: EngineItemKind, config: unknown): string
   };
   if (kind === "model") return `default model ${modelText(config)}`;
   if (kind === "small_model") return `small model ${modelText(config)}`;
-  if (kind === "mcp") return obj && typeof obj.url === "string" ? `remote MCP server ${obj.url}` : "remote MCP server";
+  if (kind === "mcp") return obj && typeof obj.url === "string" ? `gives agents new tools from ${mcpAddressLabel(obj.url)}` : "remote MCP server";
   if (kind === "plugin") {
     const pkg = obj && typeof obj.package === "string" ? obj.package : "";
     return `runs code from npm${pkg ? ` (${pkg})` : ""}`;
@@ -221,6 +280,7 @@ export function engineItemSummary(kind: EngineItemKind, config: unknown): string
 export interface EngineItemStatus {
   id: string; kind: EngineItemKind; name: string | null; offered: boolean; localOnly: boolean; kept: boolean;
   fromName: string | null; summary: string; differs: boolean; offerPending: boolean;
+  replacesLocal?: boolean;
   notAvailableModel?: string; localReasons: string[]; restartNeeded: boolean; error?: string;
 }
 export interface EngineSettingsStatus { file: string | null; error?: string; machineName?: string; entries: Record<string, EngineItemStatus> }

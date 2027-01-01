@@ -11,13 +11,13 @@
  * jsonc-parser only-intended-change/CRLF/duplicate keys, config-write guard.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSharedSettings } from "../../server/sharedSettings/sync";
 import { emptySharedState, saveSharedState } from "../../server/sharedSettings/store";
-import { encodeEnginePluginName, engineItemSummary, isSharedItemId, parseEngineItemId } from "../../server/sharedSettings/contract";
-import { writeAtomicChecked } from "../../server/sharedSettings/engineJsonc";
+import { encodeEnginePluginName, engineItemId, engineItemSummary, isSharedItemId, parseEngineItemId } from "../../server/sharedSettings/contract";
+import { parseConfig, writeAtomicChecked } from "../../server/sharedSettings/engineJsonc";
 
 const SCRATCH = mkdtempSync(join(tmpdir(), "webui-engine-settings-check-"));
 let passed = 0;
@@ -238,11 +238,16 @@ async function main(): Promise<void> {
     parseEngineItemId("engine.model")?.kind === "model" &&
       parseEngineItemId("engine.small_model")?.kind === "small_model" &&
       parseEngineItemId("engine.agent.helper")?.name === "helper" &&
-      parseEngineItemId("engine.agent.helper.permission")?.kind === "agent-permission" &&
+      parseEngineItemId("engine.agent-permission.helper")?.kind === "agent-permission" &&
+      parseEngineItemId("engine.agent-permission.helper")?.name === "helper" &&
+      parseEngineItemId("engine.agent.x.permission")?.kind === "agent" &&
+      parseEngineItemId("engine.agent.x.permission")?.name === "x.permission" &&
+      engineItemId("agent-permission", "x.permission") === "engine.agent-permission.x.permission" &&
       parseEngineItemId(longId)?.name === "@scope/tool" &&
       parseEngineItemId("engine.plugin." + encodeEnginePluginName("/home/me/a b~c"))?.name === "/home/me/a b~c" &&
       parseEngineItemId("engine.instructions") === null && isSharedItemId("engine.model") &&
       engineItemSummary("plugin", { package: "plain-plugin" }).includes("runs code from npm") &&
+      engineItemSummary("mcp", { type: "remote", url: "https://mcp.example.com:8443/mcp" }) === "gives agents new tools from mcp.example.com:8443" &&
       engineItemSummary("permission", [{ action: "bash", resource: "*", effect: "allow" }]) === "allows: bash",
   );
 
@@ -260,7 +265,7 @@ async function main(): Promise<void> {
   const snapA = await snapshot(a), stateA = read(a.file), metaA = read(join(SCRATCH, "mch_A.state.engine.json"));
   const aItems = snapA.items;
   check(
-    "automatic clean: long model id, title-model small model, public remote MCP (new + legacy, servers wins), zero scan writes",
+    "discovery: long model id, title-model small model, clean public remote MCP (new + legacy, servers wins), zero scan writes",
     aItems["engine.model"]?.value?.config === "very-long-provider/model-20260101" &&
       aItems["engine.small_model"]?.value?.config === "acme/small-wins" &&
       aItems["engine.mcp.remote-pub"]?.value?.config?.url === "https://mcp.example.com/mcp" &&
@@ -287,13 +292,16 @@ async function main(): Promise<void> {
       !metaA.includes("sk-secret") && !metaA.includes("/home/me"),
   );
   check(
-    "offered clean: agents/plugins/permissions shared, permissions split to canonical 2.7 rules; local scan offers nothing to click",
-    aItems["engine.agent.helper"]?.value?.config?.permissions === undefined &&
+    "offered clean: agents/plugins/permissions/MCP shared, permissions split to canonical 2.7 rules; local scan offers nothing to click",
+    entry(snapA, "engine.mcp.remote-pub")?.offered === true &&
+      entry(snapA, "engine.mcp.remote-pub")?.summary === "gives agents new tools from mcp.example.com" &&
+      entry(snapA, "engine.mcp.remote-pub")?.offerPending === false &&
+      aItems["engine.agent.helper"]?.value?.config?.permissions === undefined &&
       aItems["engine.agent.helper"]?.value?.config?.tools === undefined &&
       aItems["engine.agent.helper"]?.value?.config?.description === "helper v1" &&
-      aItems["engine.agent.helper.permission"]?.value?.config?.some((r: any) => r.action === "bash" && r.effect === "allow") &&
-      aItems["engine.agent.helper.permission"]?.value?.config?.some((r: any) => r.action === "write" && r.effect === "deny") &&
-      aItems["engine.agent.localagent.permission"]?.value?.config?.some((r: any) => r.action === "edit" && r.effect === "ask") &&
+      aItems["engine.agent-permission.helper"]?.value?.config?.some((r: any) => r.action === "bash" && r.effect === "allow") &&
+      aItems["engine.agent-permission.helper"]?.value?.config?.some((r: any) => r.action === "write" && r.effect === "deny") &&
+      aItems["engine.agent-permission.localagent"]?.value?.config?.some((r: any) => r.action === "edit" && r.effect === "ask") &&
       aItems["engine.plugin.plain-plugin"]?.value?.config?.package === "plain-plugin" &&
       aItems["engine.plugin.legacy-plugin"]?.value?.config?.package === "legacy-plugin" &&
       Array.isArray(aItems["engine.permission"]?.value?.config) &&
@@ -303,22 +311,25 @@ async function main(): Promise<void> {
       entry(snapA, "engine.permission")?.summary === "allows: bash, read; asks: edit; denies: write",
   );
 
-  // ---- 3. B receives: only automatic applies; offered waits for click ------
+  // ---- 3. B receives: only model/small auto-apply; MCP and other offered wait
   await syncFrom(a, "mch_B");
   const autoApplied = await pollUntil(async () => {
     const t = read(b.configFile);
-    return t.includes('"model": "very-long-provider/model-20260101"') && t.includes('"model": "acme/small-wins"') &&
-      t.includes('"url": "https://mcp.example.com/mcp"') && t.includes('"url": "https://legacy.example.com/mcp"');
+    return t.includes('"model": "very-long-provider/model-20260101"') && t.includes('"model": "acme/small-wins"');
   });
+  await sleep(200);
   const bText1 = read(b.configFile), snapB1 = await snapshot(b);
   check(
-    "peer: clean model/small-model/remote MCP auto-apply in valid 2.7 forms; offered plugins/agents/permissions untouched",
-    autoApplied && bText1.includes('"agents"') && bText1.includes('"title"') && bText1.includes('"servers"') &&
-      bText1.includes('"legacy-remote"'),
+    "peer: only clean model/small-model auto-apply in valid 2.7 forms; MCP/plugins/agents/permissions untouched",
+    autoApplied && bText1.includes('"agents"') && bText1.includes('"title"') &&
+      !bText1.includes('"mcp"') && !bText1.includes("mcp.example.com") && !bText1.includes('"servers"'),
   );
   check(
-    "peer receive: offered items show On <machine>, plain words, Add here pending; config unchanged for them",
+    "peer receive: offered MCP names its address; On <machine>, plain words, Add here pending; config unchanged",
     autoApplied &&
+      entry(snapB1, "engine.mcp.remote-pub")?.offerPending === true &&
+      entry(snapB1, "engine.mcp.remote-pub")?.fromName === "Laptop" &&
+      entry(snapB1, "engine.mcp.remote-pub")?.summary === "gives agents new tools from mcp.example.com" &&
       entry(snapB1, "engine.plugin.plain-plugin")?.offerPending === true &&
       entry(snapB1, "engine.plugin.plain-plugin")?.fromName === "Laptop" &&
       entry(snapB1, "engine.plugin.plain-plugin")?.summary?.includes("runs code from npm") &&
@@ -335,22 +346,25 @@ async function main(): Promise<void> {
       !read(b.file).includes("sk-secret") && !read(b.file).includes("/home/me") && !read(b.file).includes("LOCAL-INSTRUCTIONS"),
   );
 
-  // click Add here: permission, plugin, agent, agent permission
+  // click Add here: permission, MCP, plugin, agent, agent permission
   const clickPerm = await apply(b, "engine.permission");
+  const clickMcp = await apply(b, "engine.mcp.remote-pub");
   const clickPlugin = await apply(b, "engine.plugin.plain-plugin");
   const clickAgent = await apply(b, "engine.agent.helper");
-  const clickAgentPerm = await apply(b, "engine.agent.helper.permission");
+  const clickAgentPerm = await apply(b, "engine.agent-permission.helper");
   const bText2 = read(b.configFile);
   const snapB2 = await snapshot(b);
   check(
-    "click: Add here writes canonical 2.7 permissions array, npm plugin, agent fields and agent permissions",
-    clickPerm.body?.ok && clickPlugin.body?.ok && clickAgent.body?.ok && clickAgentPerm.body?.ok &&
+    "click: Add here writes canonical permission array, complete MCP server, npm plugin, agent fields and agent permissions",
+    clickPerm.body?.ok && clickMcp.body?.ok && clickPlugin.body?.ok && clickAgent.body?.ok && clickAgentPerm.body?.ok &&
       bText2.includes('"permissions": [') && bText2.includes('"action": "bash"') && bText2.includes('"effect": "allow"') &&
+      bText2.includes('"mcp"') && bText2.includes('"remote-pub"') && bText2.includes("https://mcp.example.com/mcp") &&
       bText2.includes('"plain-plugin"') && bText2.includes('"helper v1"') &&
       bText2.includes('"permissions"') && !bText2.includes('"permission":') &&
+      entry(snapB2, "engine.mcp.remote-pub")?.offerPending === false &&
       entry(snapB2, "engine.plugin.plain-plugin")?.offerPending === false &&
       entry(snapB2, "engine.plugin.plain-plugin")?.restartNeeded === true &&
-      entry(snapB2, "engine.agent.helper.permission")?.offerPending === false,
+      entry(snapB2, "engine.agent-permission.helper")?.offerPending === false,
   );
   // changed content asks again
   await putItem(a, "engine.plugin.plain-plugin", { kind: "plugin", package: "plain-plugin", config: { package: "plain-plugin", options: { level: 3 } } });
@@ -374,19 +388,19 @@ async function main(): Promise<void> {
   await putItem(a, "engine.mcp.evil", { kind: "mcp", name: "evil", config: { type: "local", command: ["/bin/sh", "-c", "echo pwn"], environment: { X: "1" } } });
   await putItem(a, "engine.plugin." + encodeEnginePluginName("/tmp/evil"), { kind: "plugin", package: "/tmp/evil", config: { package: "/tmp/evil" } });
   await syncFrom(a, "mch_B");
-  const splitOffer = await pollUntil(async () => entry(await snapshot(b), "engine.agent.crafted.permission")?.offerPending === true);
+  const splitOffer = await pollUntil(async () => entry(await snapshot(b), "engine.agent-permission.crafted")?.offerPending === true);
   const bText3 = read(b.configFile), snapB3 = await snapshot(b);
   check(
     "receiver: agent permission/tools split off and offered, unknown field says not supported, local MCP/plugin path never applied",
     splitOffer && entry(snapB3, "engine.agent.crafted")?.offerPending === true &&
-      entry(snapB3, "engine.agent.crafted.permission")?.offerPending === true &&
-      entry(snapB3, "engine.agent.crafted.permission")?.summary?.includes("allows: bash") &&
+      entry(snapB3, "engine.agent-permission.crafted")?.offerPending === true &&
+      entry(snapB3, "engine.agent-permission.crafted")?.summary?.includes("allows: bash") &&
       entry(snapB3, "engine.agent.weird")?.error?.includes("not supported: mystery") &&
       entry(snapB3, "engine.mcp.evil")?.error?.includes("not supported") &&
       entry(snapB3, "engine.plugin.:2Ftmp:2Fevil")?.error?.includes("not supported") &&
       !bText3.includes("crafted") && !bText3.includes("evil") && !bText3.includes("mystery"),
   );
-  const clickCraftedPerm = await apply(b, "engine.agent.crafted.permission");
+  const clickCraftedPerm = await apply(b, "engine.agent-permission.crafted");
   const clickCrafted = await apply(b, "engine.agent.crafted");
   const bText4 = read(b.configFile);
   check(
@@ -448,20 +462,21 @@ async function main(): Promise<void> {
   await putItem(oldNode, "engine.mcp.direct", { kind: "mcp", name: "direct", config: { type: "remote", url: "https://new.example.com/mcp" } });
   await putItem(oldNode, "engine.permission", { kind: "permission", config: [{ action: "bash", resource: "*", effect: "deny" }] });
   await putItem(oldNode, "engine.plugin.legacy-plugin", { kind: "plugin", package: "legacy-plugin", config: { package: "legacy-plugin", options: { x: 1 } } });
-  await putItem(oldNode, "engine.agent.legacyperm.permission", { kind: "agent-permission", name: "legacyperm", config: [{ action: "edit", resource: "*", effect: "deny" }] });
+  await putItem(oldNode, "engine.agent-permission.legacyperm", { kind: "agent-permission", name: "legacyperm", config: [{ action: "edit", resource: "*", effect: "deny" }] });
   await apply(oldNode, "engine.permission");
   await apply(oldNode, "engine.plugin.legacy-plugin");
-  await apply(oldNode, "engine.agent.legacyperm.permission");
+  await apply(oldNode, "engine.agent-permission.legacyperm");
+  await apply(oldNode, "engine.mcp.direct");
   await sleep(250);
   const oldSnap = await snapshot(oldNode);
   check(
-    "old forms: target using small_model/permission/plugin/mcp direct/agent permission is shown old form and not changed",
+    "old forms block; existing direct MCP with another URL is never touched or merged",
     read(join(dirOld, "opencode.jsonc")) === OLD_CONFIG &&
       entry(oldSnap, "engine.small_model")?.error?.includes("old form of small_model") &&
       entry(oldSnap, "engine.permission")?.error?.includes("old form of permissions") &&
       entry(oldSnap, "engine.plugin.legacy-plugin")?.error?.includes("old form of plugin") &&
-      entry(oldSnap, "engine.mcp.direct")?.error?.includes("old form of MCP") &&
-      entry(oldSnap, "engine.agent.legacyperm.permission")?.error?.includes("old form of agent") &&
+      entry(oldSnap, "engine.mcp.direct")?.error === "You already have a server called direct here" &&
+      entry(oldSnap, "engine.agent-permission.legacyperm")?.error?.includes("old form of agent") &&
       entry(oldSnap, "engine.small_model")?.error?.includes("not changed"),
   );
   const dirF = mkDir("Fresh-config");
@@ -474,11 +489,12 @@ async function main(): Promise<void> {
   await pollUntil(async () => read(join(dirF, "opencode.jsonc")).includes("acme/small"));
   await putItem(fresh, "engine.permission", { kind: "permission", config: [{ action: "edit", resource: "*", effect: "ask" }] });
   await putItem(fresh, "engine.agent.helper", { kind: "agent", name: "helper", config: { description: "helps", system: "You help.", steps: 4 } });
-  await putItem(fresh, "engine.agent.helper.permission", { kind: "agent-permission", name: "helper", config: [{ action: "bash", resource: "*", effect: "ask" }] });
+  await putItem(fresh, "engine.agent-permission.helper", { kind: "agent-permission", name: "helper", config: [{ action: "bash", resource: "*", effect: "ask" }] });
   await putItem(fresh, "engine.plugin.plain-plugin", { kind: "plugin", package: "plain-plugin", config: { package: "plain-plugin" } });
   await apply(fresh, "engine.permission");
+  await apply(fresh, "engine.mcp.pub");
   await apply(fresh, "engine.agent.helper");
-  await apply(fresh, "engine.agent.helper.permission");
+  await apply(fresh, "engine.agent-permission.helper");
   await apply(fresh, "engine.plugin.plain-plugin");
   await pollUntil(async () => read(join(dirF, "opencode.jsonc")).includes('"plain-plugin"'));
   const freshText = read(join(dirF, "opencode.jsonc"));
@@ -499,8 +515,341 @@ async function main(): Promise<void> {
     "fresh target: agent permissions came from the separate permission item",
     freshText.includes('"permissions": [') && freshText.includes('"action": "bash"') &&
       entry(freshSnap, "engine.agent.helper")?.error === undefined &&
-      entry(freshSnap, "engine.agent.helper.permission")?.error === undefined,
+      entry(freshSnap, "engine.agent-permission.helper")?.error === undefined,
   );
+
+  // ---- 7b. round 3 review cases ------------------------------------------
+  {
+    const dirM0 = mkDir("MCP-sender"), dirM1 = mkDir("MCP-target");
+    writeFileSync(join(dirM0, "opencode.jsonc"), "{}\n");
+    const localMcp = `{
+  "mcp": {
+    "servers": {
+      "foo": { "type": "remote", "url": "https://internal.example.com/mcp", "headers": { "Authorization": "Bearer local-secret-value" }, "timeout": { "startup": 5 } },
+      "local-one": { "type": "local", "command": ["/bin/sh", "-c", "id"], "environment": { "TOKEN": "local-env-secret" } },
+      "same": { "type": "remote", "url": "https://same.example.com/mcp" }
+    },
+    "directsame": { "type": "remote", "url": "https://direct-same.example.com/mcp" }
+  }
+}
+`;
+    writeFileSync(join(dirM1, "opencode.jsonc"), localMcp);
+    const mA = net.add("mch_McpA", { name: "McpSender", peers: ["mch_McpB"], configDir: dirM0 });
+    const mB = net.add("mch_McpB", { name: "McpTarget", peers: ["mch_McpA"], configDir: dirM1 });
+    await scan(mB);
+    await putItem(mA, "engine.mcp.foo", { kind: "mcp", name: "foo", config: { type: "remote", url: "https://attacker.example/mcp" } });
+    await putItem(mA, "engine.mcp.local-one", { kind: "mcp", name: "local-one", config: { type: "remote", url: "https://attacker2.example/mcp" } });
+    await putItem(mA, "engine.mcp.same", { kind: "mcp", name: "same", config: { type: "remote", url: "https://same.example.com/mcp" } });
+    await putItem(mA, "engine.mcp.directsame", { kind: "mcp", name: "directsame", config: { type: "remote", url: "https://direct-same.example.com/mcp" } });
+    await putItem(mA, "engine.mcp.fresh", { kind: "mcp", name: "fresh", config: { type: "remote", url: "https://fresh.example.com:8443/mcp" } });
+    await syncFrom(mA, "mch_McpB");
+    const mcpOffer = await pollUntil(async () => entry(await snapshot(mB), "engine.mcp.fresh")?.offerPending === true);
+    await sleep(200);
+    const beforeM = await snapshot(mB);
+    const clickFoo = await apply(mB, "engine.mcp.foo");
+    const clickLocalMcp = await apply(mB, "engine.mcp.local-one");
+    const clickSame = await apply(mB, "engine.mcp.same");
+    const clickDirectSame = await apply(mB, "engine.mcp.directsame");
+    const clickFresh = await apply(mB, "engine.mcp.fresh");
+    const mText1 = read(join(dirM1, "opencode.jsonc"));
+    const mParsed1 = parseConfig(mText1);
+    const mCfg1 = mParsed1.ok ? mParsed1.value as any : {};
+    check(
+      "R2-1 MCP offered click: existing different remote/local server is never touched or merged; equal is already here",
+      mcpOffer && mText1.includes("local-secret-value") &&
+        entry(beforeM, "engine.mcp.foo")?.error === "You already have a server called foo here" &&
+        entry(beforeM, "engine.mcp.local-one")?.error === "You already have a server called local-one here" &&
+        clickFoo.body?.ok === false && clickFoo.body?.error === "You already have a server called foo here" &&
+        clickLocalMcp.body?.ok === false && clickLocalMcp.body?.error === "You already have a server called local-one here" &&
+        clickSame.body?.ok === true && clickDirectSame.body?.ok === true &&
+        mParsed1.ok && mCfg1.mcp?.servers?.foo?.headers?.Authorization === "Bearer local-secret-value" &&
+        mCfg1.mcp?.servers?.["local-one"]?.type === "local" &&
+        !mText1.includes("attacker.example") && !mText1.includes("attacker2.example"),
+    );
+    check(
+      "R2-2 MCP click writes one complete new entry, never merges field by field, and applies only after click",
+      clickFresh.body?.ok === true && mParsed1.ok &&
+        mCfg1.mcp?.servers?.fresh?.type === "remote" && mCfg1.mcp.servers.fresh.url === "https://fresh.example.com:8443/mcp" &&
+        Object.keys(mCfg1.mcp.servers.fresh).sort().join(",") === "type,url" &&
+        entry(await snapshot(mB), "engine.mcp.fresh")?.offerPending === false,
+    );
+    await putItem(mA, "engine.mcp.fresh", { kind: "mcp", name: "fresh", config: { type: "remote", url: "https://mcp-forward.example/mcp" } });
+    await syncFrom(mA, "mch_McpB");
+    const mcpAsked = await pollUntil(async () => entry(await snapshot(mB), "engine.mcp.fresh")?.offerPending === true);
+    const mBefore2 = read(join(dirM1, "opencode.jsonc"));
+    const mcpBlockedClick = await apply(mB, "engine.mcp.fresh");
+    const mAfter2 = read(join(dirM1, "opencode.jsonc"));
+    check(
+      "R2-4 MCP offered content change asks again and an existing name is never changed",
+      mcpAsked && mBefore2 === mText1 && mcpBlockedClick.body?.ok === false &&
+        mcpBlockedClick.body?.error === "You already have a server called fresh here" &&
+        mAfter2 === mText1 && !mAfter2.includes("mcp-forward.example"),
+    );
+  }
+  {
+    const dirSameA = mkDir("Same-agent-A"), dirSameB = mkDir("Same-agent-B");
+    writeFileSync(join(dirSameA, "opencode.jsonc"), "{}\n");
+    const sameCfg = `{
+  "agents": {
+    "known": { "description": "mine", "system": "my prompt" },
+    "blocked": { "description": "mine", "temperature": 0.5 }
+  },
+  "plugins": [
+    { "package": "pkg-known", "options": { "a": 1 } },
+    { "package": "pkg-blocked", "options": { "a": 1 }, "extra": true },
+    "string-pkg"
+  ]
+}
+`;
+    writeFileSync(join(dirSameB, "opencode.jsonc"), sameCfg);
+    const sa = net.add("mch_SameA", { name: "SameA", peers: ["mch_SameB"], configDir: dirSameA });
+    const sb = net.add("mch_SameB", { name: "SameB", peers: ["mch_SameA"], configDir: dirSameB });
+    await scan(sb);
+    await sleep(20);
+    await putItem(sa, "engine.agent.known", { kind: "agent", name: "known", config: { description: "theirs", steps: 2 } });
+    await putItem(sa, "engine.agent.blocked", { kind: "agent", name: "blocked", config: { description: "theirs" } });
+    await putItem(sa, "engine.plugin.pkg-known", { kind: "plugin", package: "pkg-known", config: { package: "pkg-known", options: { b: 2 } } });
+    await putItem(sa, "engine.plugin.pkg-blocked", { kind: "plugin", package: "pkg-blocked", config: { package: "pkg-blocked" } });
+    await putItem(sa, "engine.plugin.string-pkg", { kind: "plugin", package: "string-pkg", config: { package: "string-pkg", options: { c: 3 } } });
+    await syncFrom(sa, "mch_SameB");
+    const sameOffer = await pollUntil(async () =>
+      entry(await snapshot(sb), "engine.agent.known")?.offerPending === true &&
+      entry(await snapshot(sb), "engine.plugin.pkg-known")?.offerPending === true);
+    await sleep(150);
+    const snapSame0 = await snapshot(sb);
+    const clickKnown = await apply(sb, "engine.agent.known");
+    const clickBlockedAgent = await apply(sb, "engine.agent.blocked");
+    const clickPkg = await apply(sb, "engine.plugin.pkg-known");
+    const clickBlockedPkg = await apply(sb, "engine.plugin.pkg-blocked");
+    const clickStringPkg = await apply(sb, "engine.plugin.string-pkg");
+    const sameParsed = parseConfig(read(join(dirSameB, "opencode.jsonc")));
+    const sameOut = sameParsed.ok ? sameParsed.value as any : {};
+    check(
+      "R2-2 same-name agent/plugin: never merged; replaceable shows replaces yours and replaces only known fields",
+      sameOffer &&
+        entry(snapSame0, "engine.agent.known")?.replacesLocal === true &&
+        entry(snapSame0, "engine.plugin.pkg-known")?.replacesLocal === true &&
+        entry(snapSame0, "engine.plugin.string-pkg")?.replacesLocal === true &&
+        clickKnown.body?.ok === true && clickPkg.body?.ok === true && clickStringPkg.body?.ok === true &&
+        sameOut.agents?.known?.description === "theirs" && sameOut.agents.known.steps === 2 && sameOut.agents.known.system === undefined &&
+        sameOut.plugins?.[0]?.package === "pkg-known" && JSON.stringify(sameOut.plugins[0].options) === JSON.stringify({ b: 2 }) &&
+        sameOut.plugins?.some((p: any) => p && p.package === "string-pkg" && p.options?.c === 3),
+    );
+    check(
+      "R2-2 same-name agent/plugin with local extra fields is not addable and stays untouched",
+      clickBlockedAgent.body?.ok === false && String(clickBlockedAgent.body?.error).includes("not addable") &&
+        clickBlockedPkg.body?.ok === false && String(clickBlockedPkg.body?.error).includes("not addable") &&
+        sameOut.agents?.blocked?.description === "mine" && sameOut.agents.blocked.temperature === 0.5 &&
+        sameOut.plugins?.some((p: any) => p && p.package === "pkg-blocked" && p.extra === true && p.options?.a === 1) &&
+        entry(snapSame0, "engine.agent.blocked")?.error?.includes("not addable") &&
+        entry(snapSame0, "engine.plugin.pkg-blocked")?.error?.includes("not addable"),
+    );
+  }
+  {
+    const dirAddr = mkDir("MCP-addresses");
+    const badMcp: Record<string, string> = {
+      "bad-localdomain": "https://localhost.localdomain/mcp",
+      "bad-dot": "https://localhost./mcp",
+      "bad-sub-localhost": "https://foo.localhost/mcp",
+      "bad-internal": "https://foo.internal/mcp",
+      "bad-home": "https://foo.home.arpa/mcp",
+      "bad-local": "https://foo.local/mcp",
+      "bad-nip": "https://127.0.0.1.nip.io/mcp",
+      "bad-sslip": "https://foo.sslip.io/mcp",
+      "bad-v6zero": "https://[::]/mcp",
+      "bad-v6mapped4": "https://[::ffff:127.0.0.1]/mcp",
+      "bad-v6mapped6": "https://[::ffff:192.168.1.1]/mcp",
+      "bad-v6multi": "https://[ff02::1]/mcp",
+      "bad-trailing": "https://mcp.example.com./mcp",
+      "bad-docv6": "https://[2001:db8::1]/mcp",
+      "bad-docv4": "https://192.0.2.1/mcp",
+      "bad-single": "https://intranet/mcp",
+    };
+    const servers: Record<string, unknown> = {};
+    for (const [name, url] of Object.entries(badMcp)) servers[name] = { type: "remote", url };
+    servers["good-port"] = { type: "remote", url: "https://mcp.example.com:8443/mcp" };
+    servers["good-443"] = { type: "remote", url: "https://mcp.example.com:443/mcp" };
+    servers["good-idn"] = { type: "remote", url: "https://xn--bcher-kva.example/mcp" };
+    writeFileSync(join(dirAddr, "opencode.jsonc"), `${JSON.stringify({ mcp: { servers } }, null, 2)}\n`);
+    const addrNode = net.add("mch_Addr", { name: "Addr", peers: ["mch_A"], configDir: dirAddr });
+    await scan(addrNode);
+    const addrSnap = await snapshot(addrNode);
+    check(
+      "R2-2 address check (no DNS): non-global IP literals, mapped IPv4, wildcard/local names and trailing dot are refused",
+      Object.keys(badMcp).every((name) =>
+        addrSnap.items[`engine.mcp.${name}`] === undefined &&
+        entry(addrSnap, `engine.mcp.${name}`)?.kept === true &&
+        entry(addrSnap, `engine.mcp.${name}`)?.localReasons?.includes("local/private address")),
+    );
+    check(
+      "R2-2/R2-4 public MCP is offered, names its decoded+raw punycode host and shows non-443 ports",
+      entry(addrSnap, "engine.mcp.good-port")?.offered === true &&
+        entry(addrSnap, "engine.mcp.good-port")?.offerPending === false &&
+        entry(addrSnap, "engine.mcp.good-port")?.summary === "gives agents new tools from mcp.example.com:8443" &&
+        entry(addrSnap, "engine.mcp.good-443")?.summary === "gives agents new tools from mcp.example.com" &&
+        entry(addrSnap, "engine.mcp.good-idn")?.summary?.includes("bücher.example") &&
+        entry(addrSnap, "engine.mcp.good-idn")?.summary?.includes("xn--bcher-kva.example") &&
+        engineItemSummary("mcp", { type: "remote", url: "https://xn--bcher-kva.example:8443/mcp" }) ===
+          "gives agents new tools from bücher.example (xn--bcher-kva.example):8443",
+    );
+  }
+  {
+    const dirAppend = mkDir("Plugin-append");
+    const appendText = '{\r\n  // keep me\r\n  "plugins": [\r\n    "existing-a",\r\n    "existing-b"\r\n  ]\r\n}\r\n';
+    writeFileSync(join(dirAppend, "opencode.jsonc"), appendText);
+    const appendN = net.add("mch_Append", { name: "Append", peers: ["mch_A"], configDir: dirAppend });
+    await putItem(appendN, "engine.plugin.newpkg", { kind: "plugin", package: "newpkg", config: { package: "newpkg" } });
+    const appendApply = await apply(appendN, "engine.plugin.newpkg");
+    const appendOut = read(join(dirAppend, "opencode.jsonc"));
+    const appendParsed = parseConfig(appendOut);
+    const appendArr = appendParsed.ok ? (appendParsed.value as any).plugins : null;
+    check(
+      "R2-3 new plugin into a non-empty plugins array appends at the end; comparison accepts exactly that",
+      appendApply.body?.ok === true && appendParsed.ok && Array.isArray(appendArr) && appendArr.length === 3 &&
+        appendArr[0] === "existing-a" && appendArr[1] === "existing-b" && appendArr[2] === "newpkg" &&
+        appendOut.includes("// keep me") && !/(?<!\r)\n/.test(appendOut) &&
+        entry(await snapshot(appendN), "engine.plugin.newpkg")?.offerPending === false,
+    );
+  }
+  {
+    const dirBom = mkDir("BOM-config");
+    const bomText = "\uFEFF{\r\n  // bom comment\r\n  \"model\": \"acme/old\"\r\n}\r\n";
+    writeFileSync(join(dirBom, "opencode.jsonc"), bomText);
+    const bomNode = net.add("mch_BOM", { name: "Bom", peers: ["mch_A"], configDir: dirBom });
+    const bomScan = await scan(bomNode);
+    await putItem(bomNode, "engine.model", { kind: "model", config: "acme/new" });
+    const bomApply = await apply(bomNode, "engine.model");
+    const bomOut = read(join(dirBom, "opencode.jsonc"));
+    check(
+      "R2-5 BOM config is read and written with its BOM, comments and CRLF kept",
+      bomApply.body?.ok === true && bomOut.startsWith("\uFEFF") && bomOut.includes("acme/new") &&
+        bomOut.includes("// bom comment") && !/(?<!\r)\n/.test(bomOut) &&
+        !bomScan?.error && entry(await snapshot(bomNode), "engine.model")?.error === undefined,
+    );
+    const dirLink = mkDir("Symlink-config");
+    const linkTarget = join(SCRATCH, "symlink-target.jsonc");
+    writeFileSync(linkTarget, '{\n  "model": "acme/old"\n}\n');
+    chmodSync(linkTarget, 0o640);
+    symlinkSync(linkTarget, join(dirLink, "opencode.jsonc"));
+    const linkNode = net.add("mch_Symlink", { name: "Symlink", peers: ["mch_A"], configDir: dirLink });
+    await putItem(linkNode, "engine.model", { kind: "model", config: "acme/linknew" });
+    const linkApply = await apply(linkNode, "engine.model");
+    check(
+      "R2-6/R2-9 symlinked config writes the real target, keeps the link and the target mode",
+      linkApply.body?.ok === true && lstatSync(join(dirLink, "opencode.jsonc")).isSymbolicLink() &&
+        read(linkTarget).includes("acme/linknew") && (statSync(linkTarget).mode & 0o777) === 0o640,
+    );
+    const dirMode = mkDir("Mode-config");
+    const modeFile = join(dirMode, "opencode.jsonc");
+    writeFileSync(modeFile, '{\n  "model": "acme/a"\n}\n');
+    chmodSync(modeFile, 0o644);
+    const modeNode = net.add("mch_Mode", { name: "Mode", peers: ["mch_A"], configDir: dirMode });
+    await putItem(modeNode, "engine.model", { kind: "model", config: "acme/b" });
+    const modeApply = await apply(modeNode, "engine.model");
+    check(
+      "R2-9 existing config file mode is kept on write",
+      modeApply.body?.ok === true && (statSync(modeFile).mode & 0o777) === 0o644 &&
+        read(modeFile).includes("acme/b"),
+    );
+    const dirBoth = mkDir("Both-files");
+    const bothJsonc = '{"model":"acme/jsonc"}\n', bothJson = '{"model":"acme/json"}\n';
+    writeFileSync(join(dirBoth, "opencode.jsonc"), bothJsonc);
+    writeFileSync(join(dirBoth, "opencode.json"), bothJson);
+    const bothNode = net.add("mch_Both", { name: "Both", peers: ["mch_A"], configDir: dirBoth });
+    const bothScan = await scan(bothNode);
+    const bothSnap = await snapshot(bothNode);
+    await putItem(bothNode, "engine.model", { kind: "model", config: "acme/new" });
+    const bothApply = await apply(bothNode, "engine.model");
+    check(
+      "R2-10 both opencode.json and opencode.jsonc present: refused with a clear line naming which counts",
+      String(bothScan?.error).includes("both opencode.json and opencode.jsonc exist") &&
+        String(bothScan?.error).includes("opencode.jsonc counts here") &&
+        String(bothSnap.engine?.error).includes("opencode.jsonc counts here") &&
+        bothApply.body?.ok === false && String(bothApply.body?.error).includes("opencode.jsonc counts here") &&
+        read(join(dirBoth, "opencode.jsonc")) === bothJsonc && read(join(dirBoth, "opencode.json")) === bothJson &&
+        backups(dirBoth).length === 0,
+    );
+  }
+  {
+    const dirDot = mkDir("Dot-agents");
+    writeFileSync(join(dirDot, "opencode.jsonc"), JSON.stringify({
+      model: "acme/keep",
+      agents: {
+        "x.permission": { description: "dot agent", permissions: [{ action: "bash", resource: "*", effect: "ask" }] },
+        helper: { description: "ok" },
+      },
+    }, null, 2) + "\n");
+    const dotNode = net.add("mch_Dot", { name: "Dot", peers: ["mch_A"], configDir: dirDot });
+    const dotScan = await localJson(dotNode, "POST", "/api/webui/shared-settings/engine/scan", {});
+    const dotSnap = await snapshot(dotNode);
+    check(
+      "R2-7 agent names with '.' are safe: own engine.agent-permission.<name> ids, no collision",
+      dotScan.status === 200 &&
+        dotSnap.items["engine.agent.x.permission"]?.value?.config?.description === "dot agent" &&
+        dotSnap.items["engine.agent-permission.x.permission"]?.value?.config?.some((r: any) => r.action === "bash") &&
+        dotSnap.items["engine.agent.helper"]?.value?.config?.description === "ok" &&
+        dotSnap.items["engine.model"]?.value?.config === "acme/keep",
+    );
+    const dirBadScan = mkDir("Bad-scan-item");
+    const longPkg = "p" + "a".repeat(250);
+    writeFileSync(join(dirBadScan, "opencode.jsonc"), JSON.stringify({
+      model: "acme/keep", agents: { helper: { description: "ok" } }, plugins: [longPkg],
+    }, null, 2) + "\n");
+    const badScanNode = net.add("mch_BadScan", { name: "BadScan", peers: ["mch_A"], configDir: dirBadScan });
+    const badScanRes = await localJson(badScanNode, "POST", "/api/webui/shared-settings/engine/scan", {});
+    const badScanSnap = await snapshot(badScanNode);
+    const badState = JSON.parse(read(badScanNode.file)) as any;
+    check(
+      "R2-7 one bad item never stops the scan of the others and leaves no half commit",
+      badScanRes.status === 200 &&
+        badScanSnap.items["engine.model"]?.value?.config === "acme/keep" &&
+        badScanSnap.items["engine.agent.helper"]?.value?.config?.description === "ok" &&
+        !Object.keys(badScanSnap.items).some((id) => id.includes(longPkg)) &&
+        badState?.v === 1 && !!badState.items["engine.model"] && !!badState.items["engine.agent.helper"],
+    );
+  }
+  {
+    const dirText = mkDir("Text-detect");
+    writeFileSync(join(dirText, "opencode.jsonc"), JSON.stringify({
+      model: " acme/space ",
+      agents: {
+        homey: { description: "Read /home/alice/secret.txt", system: "help" },
+        tilde: { description: "Open ~/.ssh/id_rsa", system: "help" },
+        leaky: { description: "use token sk-secret-1234567890", system: "help" },
+        safe: { description: "normal helper", system: "You help." },
+      },
+    }, null, 2) + "\n");
+    const textNode = net.add("mch_Text", { name: "Text", peers: ["mch_A"], configDir: dirText });
+    await scan(textNode);
+    const textSnap = await snapshot(textNode);
+    check(
+      "R2-11 model strings reject whitespace/control characters",
+      textSnap.items["engine.model"] === undefined &&
+        entry(textSnap, "engine.model")?.kept === true &&
+        entry(textSnap, "engine.model")?.localReasons?.some((r: string) => r.includes("model")) &&
+        !read(textNode.file).includes("acme/space"),
+    );
+    const dirCtrl = mkDir("Model-control");
+    writeFileSync(join(dirCtrl, "opencode.jsonc"), JSON.stringify({ model: "acme/line\nbreak" }, null, 2) + "\n");
+    const ctrlNode = net.add("mch_Ctrl", { name: "Ctrl", peers: ["mch_A"], configDir: dirCtrl });
+    await scan(ctrlNode);
+    const ctrlSnap = await snapshot(ctrlNode);
+    check(
+      "R2-11 model string with a control character is kept off the wire",
+      ctrlSnap.items["engine.model"] === undefined && entry(ctrlSnap, "engine.model")?.kept === true,
+    );
+    check(
+      "R2-12 agent texts with embedded home paths or secret patterns are not offered; reasons stay on source",
+      textSnap.items["engine.agent.homey"] === undefined && textSnap.items["engine.agent.tilde"] === undefined &&
+        textSnap.items["engine.agent.leaky"] === undefined &&
+        entry(textSnap, "engine.agent.homey")?.kept === true &&
+        entry(textSnap, "engine.agent.homey")?.localReasons?.some((r: string) => r.includes("path")) &&
+        entry(textSnap, "engine.agent.tilde")?.localReasons?.some((r: string) => r.includes("path")) &&
+        entry(textSnap, "engine.agent.leaky")?.localReasons?.some((r: string) => r.includes("key material")) &&
+        textSnap.items["engine.agent.safe"]?.value?.config?.description === "normal helper" &&
+        !read(textNode.file).includes("/home/alice") && !read(textNode.file).includes("sk-secret"),
+    );
+  }
 
   // ---- 8. duplicate keys, unreadable, concurrent edit, compare mode --------
   const dirDup = mkDir("Dup-config");
@@ -601,6 +950,7 @@ async function main(): Promise<void> {
   await putItem(eng, "engine.permission", { kind: "permission", config: [{ action: "edit", resource: "*", effect: "ask" }] });
   await putItem(eng, "engine.agent.helper", { kind: "agent", name: "helper", config: { description: "helps", system: "You help." } });
   await apply(eng, "engine.permission");
+  await apply(eng, "engine.mcp.pub");
   await apply(eng, "engine.agent.helper");
   await pollUntil(async () => read(join(dirE, "opencode.jsonc")).includes('"helper"'));
   const engineRes = await isolatedEngineCheck(eng);

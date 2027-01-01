@@ -46,6 +46,7 @@ import { createSharedSettingsRoutes } from "./routes";
 import { createFileItems, type FileItemsConfig, type FileItemsManager } from "./fileItems";
 import {
   createEngineSettings,
+  type EngineScanOp,
   type EngineSettingsConfig,
   type EngineSettingsManager,
 } from "./engineSettings";
@@ -553,6 +554,84 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       else schedulePush([id]);
     }
     return result.item;
+  }
+
+  function applyEngineScanOps(ops: EngineScanOp[]): { errors: Record<string, string> } {
+    const errors: Record<string, string> = {};
+    const valid: EngineScanOp[] = [];
+    for (const op of ops) {
+      try {
+        if (!isSharedItemId(op.id)) throw new SharedItemValidationError("unknown shared setting id", 400);
+        if (op.action === "put") validateLocalValue(op.id, op.value);
+        valid.push(op);
+      } catch (err) {
+        errors[op.id] = err instanceof Error ? err.message : String(err);
+      }
+    }
+    if (valid.length === 0) return { errors };
+    const result = commit((draft) => {
+      const changed = new Set<string>();
+      const shared = new Set<string>();
+      const self = deps.selfId();
+      for (const op of valid) {
+        const id = op.id;
+        if (op.action === "put") {
+          const existing = hasOwn(draft.items, id) ? draft.items[id] : undefined;
+          const rev = nextLocalRev(draft);
+          const now = Date.now();
+          let next: SharedItem;
+          if (existing) {
+            pushBackup(existing);
+            next = existing;
+            next.v = 1;
+            next.rev = rev;
+            next.origin = self;
+            next.updatedAt = now;
+            next.deleted = false;
+            next.value = op.value;
+            if (typeof op.localOnly === "boolean") next.localOnly = op.localOnly;
+          } else {
+            next = {
+              v: 1,
+              rev,
+              origin: self,
+              updatedAt: now,
+              value: op.value,
+              deleted: false,
+              localOnly: typeof op.localOnly === "boolean"
+                ? op.localOnly
+                : defaultLocalOnlyForItem(id, draft.localOnlyHints),
+              backups: [],
+              known: {},
+            };
+            draft.items[id] = next;
+          }
+          next.known[self] = localKnownOf(next);
+          changed.add(id);
+          if (!next.localOnly) shared.add(id);
+        } else {
+          const existing = hasOwn(draft.items, id) ? draft.items[id] : undefined;
+          if (!existing || existing.localOnly === (op.localOnly === true)) continue;
+          existing.localOnly = op.localOnly === true;
+          changed.add(id);
+          if (!existing.deleted && !existing.localOnly) {
+            const rev = nextLocalRev(draft);
+            existing.v = 1;
+            existing.rev = rev;
+            existing.origin = self;
+            existing.updatedAt = Date.now();
+            existing.known[self] = localKnownOf(existing);
+            shared.add(id);
+          }
+        }
+      }
+      return { changed: [...changed].sort(), shared: [...shared].sort() };
+    });
+    if (result.changed.length > 0) {
+      emitChanged(result.changed);
+      if (result.shared.length > 0) schedulePush(result.shared);
+    }
+    return { errors };
   }
 
   function restoreBackup(id: string, backupIndex: number): SharedItem {
@@ -1296,6 +1375,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       hasPairedPeer: () => deps.listDirectPeers().some((p) => p.encrypted === true) ||
         Object.values(state.peers).some((r) => r.reviewed && r.encrypted === true),
       getItems: () => state.items, putItem, deleteItem, setLocalOnly, notifyRefresh: () => emitChanged([]),
+      applyScan: applyEngineScanOps,
     });
   }
 

@@ -64,7 +64,7 @@ export function EngineItemLine({ itemId, showToggle = true }: { itemId: string; 
   const hasControls = offeredPending || hasSwitch;
   const switchLabel = offeredPending || ignored ? "Ignore" : "Only this machine";
   const hasMeta = kept || (localOnly && !kept) || (!offeredPending && !!from && !kept) ||
-    (!offeredPending && !kept && !!status?.differs) || peerDiffs.length > 0 ||
+    (!offeredPending && !kept && !!status?.differs) || status?.replacesLocal === true || peerDiffs.length > 0 ||
     !!status?.notAvailableModel || (status?.localReasons?.length ?? 0) > 0 ||
     !!status?.restartNeeded || !!status?.error;
   return (
@@ -86,6 +86,9 @@ export function EngineItemLine({ itemId, showToggle = true }: { itemId: string; 
               <span data-oc-shared-engine-origin={origin ?? ""}>from {from}</span>
             )}
             {!offeredPending && !kept && status?.differs && <span data-oc-shared-engine-differs>differs here</span>}
+            {status?.replacesLocal && (
+              <span data-oc-shared-engine-replaces className="text-[var(--surface-warning-strong)]">replaces yours</span>
+            )}
             {peerDiffs.map((p) => <span key={p.id} data-oc-shared-engine-diff={p.id}>differs on {p.name}</span>)}
             {status?.notAvailableModel && (
               <span data-oc-shared-engine-unavailable className="text-[var(--surface-warning-strong)]">

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import type { JSONPath } from "jsonc-parser";
 import {
-  ENGINE_BUILTIN_AGENTS, engineItemId, parseEngineItemId,
+  ENGINE_BUILTIN_AGENTS, decodePunycodeHost, engineItemId, parseEngineItemId,
   type EngineItemValue, type EnginePermissionRule,
 } from "./contract";
 
@@ -59,15 +59,112 @@ function isLocalPathLike(input: string, depth = 0): boolean {
   }
   return false;
 }
-function isPrivateHost(host: string): boolean {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
-  if (!h || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return true;
-  if (h === "::1" || /^(fc|fd)[0-9a-f:]*$/i.test(h) || /^fe80:/i.test(h)) return true;
-  const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(h);
-  if (!m) return false;
-  const a = Number(m[1]), b = Number(m[2]);
-  return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+function parseIPv4(s: string): number[] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+  if (!m) return null;
+  const out = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  return out.every((n) => n >= 0 && n <= 255) ? out : null;
+}
+function isGlobalIPv4(o: number[]): boolean {
+  const [a, b, c, d] = o as [number, number, number, number];
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 192 && b === 0 && c === 0) return false;
+  if (a === 192 && b === 0 && c === 2) return false;
+  if (a === 192 && b === 88 && c === 99) return false;
+  if (a === 192 && b === 52 && c === 193) return false;
+  if (a === 198 && (b === 18 || b === 19)) return false;
+  if (a === 198 && b === 51 && c === 100) return false;
+  if (a === 203 && b === 0 && c === 113) return false;
+  void d;
+  return true;
+}
+function parseIPv6(raw: string): number[] | null {
+  let s = raw.toLowerCase();
+  if (s.startsWith("[") && s.endsWith("]")) s = s.slice(1, -1);
+  let tail4: number[] | null = null;
+  if (s.includes(".")) {
+    const idx = s.lastIndexOf(":");
+    if (idx < 0) return null;
+    const v4 = parseIPv4(s.slice(idx + 1));
+    if (!v4) return null;
+    tail4 = v4;
+    s = s.slice(0, idx);
+  }
+  const parseSide = (side: string): number[] | null => {
+    if (side === "") return [];
+    const out: number[] = [];
+    for (const part of side.split(":")) {
+      if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+      out.push(parseInt(part, 16));
+    }
+    return out;
+  };
+  let groups: number[];
+  if (s.includes("::")) {
+    if (s.indexOf("::") !== s.lastIndexOf("::")) return null;
+    const [l, r] = s.split("::");
+    const left = parseSide(l ?? ""), right = parseSide(r ?? "");
+    if (!left || !right) return null;
+    const fill = 8 - left.length - right.length - (tail4 ? 2 : 0);
+    if (fill < 1) return null;
+    groups = [...left, ...Array(fill).fill(0), ...right];
+  } else {
+    const parsed = parseSide(s);
+    if (!parsed) return null;
+    groups = parsed;
+  }
+  if (tail4) groups.push((tail4[0]! << 8) | tail4[1]!, (tail4[2]! << 8) | tail4[3]!);
+  if (groups.length !== 8) return null;
+  return groups.flatMap((g) => [(g >> 8) & 255, g & 255]);
+}
+function isGlobalIPv6(bytes: number[]): boolean {
+  const b0 = bytes[0]!, b1 = bytes[1]!, b2 = bytes[2]!, b3 = bytes[3]!;
+  // ::/96 (unspecified, loopback, IPv4-compatible) and ::ffff:0:0/96 (IPv4-mapped).
+  if (bytes.slice(0, 10).every((x) => x === 0) &&
+    ((bytes[10] === 0xff && bytes[11] === 0xff) || bytes.slice(10, 12).every((x) => x === 0))) return false;
+  if (b0 === 0x00 && b1 === 0x64 && b2 === 0xff && b3 === 0x9b) return false; // NAT64
+  if (b0 === 0x01 && b1 === 0x00 && bytes.slice(2, 8).every((x) => x === 0)) return false; // 100::/64
+  if ((b0 & 0xe0) !== 0x20) return false; // only global unicast 2000::/3
+  if (b0 === 0x20 && b1 === 0x01) {
+    if (b2 === 0x0d && b3 === 0xb8) return false; // 2001:db8::/32 documentation
+    if (b2 === 0x00 && b3 === 0x00) return false; // 2001::/32 Teredo
+    if (b2 === 0x00 && b3 === 0x02) return false; // 2001:2::/48 benchmarking
+    if (b2 === 0x00 && ((b3 & 0xf0) === 0x10 || (b3 & 0xf0) === 0x20)) return false; // ORCHID
+  }
+  if (b0 === 0x20 && b1 === 0x02) {
+    const embedded = [bytes[2]!, bytes[3]!, bytes[4]!, bytes[5]!];
+    if (!isGlobalIPv4(embedded)) return false; // 6to4 embedded IPv4
+  }
+  if (b0 === 0x3f && b1 === 0xff && (b2 & 0xf0) === 0x00) return false; // 3fff::/20 documentation
+  return true;
+}
+const WILDCARD_HOSTS = ["nip.io", "sslip.io", "xip.io", "lvh.me", "localtest.me"];
+function hostReasons(hostname: string): string[] {
+  const raw = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!raw) return ["local/private address"];
+  const decoded = decodePunycodeHost(raw).toLowerCase();
+  const bad = (name: string): boolean => {
+    if (!name || name.endsWith(".")) return true;
+    if (name === "localhost" || name.endsWith(".localhost")) return true;
+    if (name === "localhost.localdomain" || name.endsWith(".localhost.localdomain")) return true;
+    if (name.endsWith(".local") || name.endsWith(".internal") || name.endsWith(".home.arpa") || name.endsWith(".localdomain")) return true;
+    for (const d of WILDCARD_HOSTS) if (name === d || name.endsWith(`.${d}`)) return true;
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(name)) {
+      const v4 = parseIPv4(name);
+      return !v4 || !isGlobalIPv4(v4);
+    }
+    if (name.includes(":")) {
+      const v6 = parseIPv6(name);
+      return !v6 || !isGlobalIPv6(v6);
+    }
+    if (!name.includes(".")) return true;
+    return false;
+  };
+  return bad(raw) || bad(decoded) ? ["local/private address"] : [];
 }
 function urlReasons(raw: string, requireHttps: boolean): string[] {
   const s = raw.trim();
@@ -80,7 +177,7 @@ function urlReasons(raw: string, requireHttps: boolean): string[] {
   if (u.username || u.password) out.push("credentials");
   if (u.search || s.includes("?")) out.push("query");
   if (u.hash || s.includes("#")) out.push("query");
-  if (isPrivateHost(u.hostname)) out.push("local/private address");
+  out.push(...hostReasons(u.hostname));
   if (looksLikeKey(u.pathname)) out.push("key material");
   return unique(out);
 }
@@ -90,6 +187,20 @@ function textReasons(s: string, opts: { path?: boolean; url?: boolean; secret?: 
   if (opts.url && /^[a-z][a-z0-9+.-]*:\/\//i.test(s)) out.push(...(/^file:/i.test(s) ? ["local path"] : urlReasons(s, false)));
   if (opts.secret && looksLikeKey(s)) out.push("key material");
   return out;
+}
+const HOME_PATH_RE = /(?:^|[^A-Za-z0-9_])(?:~[\\/]|\/(?:home|Users|root)\/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[^\\\s]+|\$HOME[\\/])/;
+const INLINE_SECRET_RE = /(?:^|[^A-Za-z0-9])(?:sk[-_]|pk[-_]|oc_sk_|ghp_|github_pat_|xox[baprs]-|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}|-----BEGIN)/;
+const INLINE_AUTH_RE = /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/i;
+function containsSecretText(s: string): boolean {
+  if (INLINE_SECRET_RE.test(s) || INLINE_AUTH_RE.test(s)) return true;
+  const candidates = s.match(/[A-Za-z0-9_\-./+=]{28,}/g) ?? [];
+  return candidates.some((c) => looksLikeKey(c));
+}
+function agentTextReasons(s: string): string[] {
+  const out = textReasons(s, { path: true, url: true });
+  if (HOME_PATH_RE.test(s)) out.push("home path");
+  if (containsSecretText(s)) out.push("key material");
+  return unique(out);
 }
 function optionReasons(v: unknown, depth = 0): string[] {
   if (depth > 8) return ["not supported: options"];
@@ -106,14 +217,18 @@ function optionReasons(v: unknown, depth = 0): string[] {
   return unique(out);
 }
 
+const BAD_MODEL_CHARS = /[\s\u0000-\u001f\u007f]/;
 export function validModel(v: unknown): Valid<unknown> {
-  if (typeof v === "string") return /^[^/#]+\/[^#]+(?:#[^#]+)?$/.test(v) ? { ok: true, value: v } : fail("not supported: model");
+  if (typeof v === "string") {
+    return !BAD_MODEL_CHARS.test(v) && /^[^/#]+\/[^#]+(?:#[^#]+)?$/.test(v)
+      ? { ok: true, value: v } : fail("not supported: model");
+  }
   if (!isObj(v)) return fail("not supported: model");
   const reasons: string[] = [];
   for (const k of Object.keys(v)) if (!["providerID", "model", "variant"].includes(k)) reasons.push(`not supported: ${k}`);
-  if (typeof v.providerID !== "string" || !v.providerID || /[/#]/.test(v.providerID)) reasons.push("not supported: model");
-  if (typeof v.model !== "string" || !v.model || v.model.includes("#")) reasons.push("not supported: model");
-  if (v.variant !== undefined && (typeof v.variant !== "string" || !v.variant || v.variant.includes("#"))) reasons.push("not supported: model");
+  if (typeof v.providerID !== "string" || !v.providerID || BAD_MODEL_CHARS.test(v.providerID) || /[/#]/.test(v.providerID)) reasons.push("not supported: model");
+  if (typeof v.model !== "string" || !v.model || BAD_MODEL_CHARS.test(v.model) || v.model.includes("#")) reasons.push("not supported: model");
+  if (v.variant !== undefined && (typeof v.variant !== "string" || !v.variant || BAD_MODEL_CHARS.test(v.variant) || v.variant.includes("#"))) reasons.push("not supported: model");
   if (reasons.length) return fail(...reasons);
   return { ok: true, value: { providerID: v.providerID, model: v.model, ...(v.variant !== undefined ? { variant: v.variant } : {}) } };
 }
@@ -197,7 +312,7 @@ function validAgentConfig(raw: unknown): Valid<Record<string, unknown>> {
       if (!m.ok) reasons.push(...m.reasons); else out.model = m.value;
     } else if (k === "system" || k === "description") {
       if (typeof v !== "string") reasons.push(`not supported: ${k}`);
-      else { reasons.push(...textReasons(v, { path: true, url: true })); out[k] = v; }
+      else { reasons.push(...agentTextReasons(v)); out[k] = v; }
     } else if (k === "mode") {
       if (v !== "subagent" && v !== "primary" && v !== "all") reasons.push("not supported: mode"); else out.mode = v;
     } else if (k === "hidden" || k === "disabled") {
@@ -358,6 +473,58 @@ export function discover(cfg: Record<string, unknown>): Discovered {
   return out;
 }
 
+export interface LocalSameName { exists: boolean; replaceable: boolean }
+/** Does the local config already have this name, and can a click safely replace it? */
+export function localSameNameInfo(p: EngineParts, cfg: Record<string, unknown>): LocalSameName {
+  const name = p.name ?? "";
+  if (p.kind === "mcp") {
+    const mcp = isObj(cfg.mcp) ? cfg.mcp : null;
+    const servers = mcp && isObj(mcp.servers) ? mcp.servers : null;
+    const exists = !!((servers && has(servers, name)) || (mcp && name !== "timeout" && has(mcp, name)));
+    return { exists, replaceable: false };
+  }
+  if (p.kind === "agent" || p.kind === "agent-permission") {
+    const newAgents = isObj(cfg.agents) ? cfg.agents : null;
+    const oldAgents = isObj(cfg.agent) ? cfg.agent : null;
+    if (oldAgents && has(oldAgents, name) && !(newAgents && has(newAgents, name))) return { exists: true, replaceable: false };
+    if (!newAgents || !has(newAgents, name)) return { exists: false, replaceable: false };
+    const raw = newAgents[name];
+    if (!isObj(raw)) return { exists: true, replaceable: false };
+    if (p.kind === "agent") {
+      const knownOnly = Object.keys(raw).every((k) =>
+        AGENT_FIELDS.has(k) || (k === "permissions" && Array.isArray(raw.permissions)));
+      return { exists: true, replaceable: knownOnly };
+    }
+    if (has(raw, "permission") || has(raw, "tools") || (has(raw, "permissions") && !Array.isArray(raw.permissions))) {
+      return { exists: true, replaceable: false };
+    }
+    const allowed = new Set([...AGENT_FIELDS, "permissions"]);
+    return { exists: true, replaceable: Object.keys(raw).every((k) => allowed.has(k)) };
+  }
+  if (p.kind === "plugin") {
+    const plugins = Array.isArray(cfg.plugins) ? cfg.plugins : null;
+    const legacy = Array.isArray(cfg.plugin) ? cfg.plugin : null;
+    const pkgOf = (e: unknown): string => typeof e === "string" ? e : isObj(e) && typeof e.package === "string" ? e.package : "";
+    const idx = plugins ? plugins.findIndex((e) => pkgOf(e) === name) : -1;
+    if (idx < 0) {
+      const inLegacy = !!legacy && legacy.some((e) => pkgOf(e) === name);
+      return { exists: inLegacy, replaceable: false };
+    }
+    const existing = plugins![idx];
+    const known = typeof existing === "string" ||
+      (isObj(existing) && Object.keys(existing).every((k) => k === "package" || k === "options"));
+    return { exists: true, replaceable: known };
+  }
+  return { exists: false, replaceable: false };
+}
+export function sameNameError(p: EngineParts): string {
+  const name = p.name ?? "";
+  if (p.kind === "mcp") return `You already have a server called ${name} here`;
+  if (p.kind === "agent") return `You already have an agent called ${name} here with other settings — not addable`;
+  if (p.kind === "agent-permission") return `You already have permissions for agent ${name} here with other settings — not addable`;
+  if (p.kind === "plugin") return `You already have a plugin called ${name} here with other settings — not addable`;
+  return `You already have a ${p.kind} called ${name} here`;
+}
 function oldForm(what: string): { ok: false; error: string } {
   return { ok: false, error: `This machine uses the old form of ${what}; not changed` };
 }
@@ -375,12 +542,13 @@ export function planWrites(p: EngineParts, cfg: Record<string, unknown>, config:
     const mcp = isObj(cfg.mcp) ? cfg.mcp : null;
     if (mcp && has(mcp, "servers") && !isObj(mcp.servers)) return { ok: false, error: "opencode config is unreadable or invalid JSONC — doing nothing" };
     const servers = mcp && isObj(mcp.servers) ? mcp.servers : null;
-    if (servers && has(servers, name)) {
-      const current = servers[name];
-      if (!isObj(current)) return { ok: true, changes: [{ path: ["mcp", "servers", name], value: config }] };
-      return { ok: true, changes: Object.entries(config as Record<string, unknown>).map(([k, v]) => ({ path: ["mcp", "servers", name, k], value: v })) };
+    const existing: unknown[] = [];
+    if (servers && has(servers, name)) existing.push(servers[name]);
+    if (mcp && name !== "timeout" && has(mcp, name)) existing.push(mcp[name]);
+    if (existing.length > 0) {
+      if (existing.every((value) => isObj(value) && deepEqual(value, config))) return { ok: true, changes: [] };
+      return { ok: false, error: sameNameError(p) };
     }
-    if (mcp && has(mcp, name) && name !== "timeout") return oldForm(`MCP ${name}`);
     return { ok: true, changes: [{ path: ["mcp", "servers", name], value: config }] };
   }
   if (p.kind === "permission") {
@@ -398,14 +566,28 @@ export function planWrites(p: EngineParts, cfg: Record<string, unknown>, config:
     if (oldAgents && has(oldAgents, name) && !(newAgents && has(newAgents, name))) return oldForm(`agent ${name}`);
     const desired = config as Record<string, unknown>;
     if (Object.keys(desired).length === 0) return { ok: false, error: "not supported: no agent fields" };
-    return { ok: true, changes: Object.entries(desired).map(([k, v]) => ({ path: ["agents", name, k], value: v })) };
+    const existing = newAgents && has(newAgents, name) ? newAgents[name] : undefined;
+    if (existing !== undefined) {
+      const knownOnly = isObj(existing) && Object.keys(existing).every((k) =>
+        AGENT_FIELDS.has(k) || (k === "permissions" && Array.isArray(existing.permissions)));
+      if (!knownOnly || !isObj(existing)) return { ok: false, error: sameNameError(p) };
+      const nextAgent = { ...desired, ...(has(existing, "permissions") ? { permissions: existing.permissions } : {}) };
+      if (deepEqual(existing, nextAgent)) return { ok: true, changes: [] };
+      return { ok: true, changes: [{ path: ["agents", name], value: nextAgent }] };
+    }
+    return { ok: true, changes: [{ path: ["agents", name], value: desired }] };
   }
   if (p.kind === "agent-permission") {
     if (oldAgents && has(oldAgents, name) && !(newAgents && has(newAgents, name))) return oldForm(`agent ${name}`);
     const agent = newAgents && has(newAgents, name) ? newAgents[name] : undefined;
     if (agent !== undefined && !isObj(agent)) return { ok: false, error: "opencode config is unreadable or invalid JSONC — doing nothing" };
-    if (isObj(agent) && (has(agent, "permission") || has(agent, "tools") || (has(agent, "permissions") && !Array.isArray(agent.permissions)))) {
-      return oldForm(`agent ${name} permissions`);
+    if (isObj(agent)) {
+      if (has(agent, "permission") || has(agent, "tools") || (has(agent, "permissions") && !Array.isArray(agent.permissions))) {
+        return oldForm(`agent ${name} permissions`);
+      }
+      const allowed = new Set([...AGENT_FIELDS, "permissions"]);
+      if (Object.keys(agent).some((k) => !allowed.has(k))) return { ok: false, error: sameNameError(p) };
+      if (has(agent, "permissions") && deepEqual(agent.permissions, config)) return { ok: true, changes: [] };
     }
     return { ok: true, changes: [{ path: ["agents", name, "permissions"], value: config }] };
   }
@@ -423,19 +605,17 @@ export function planWrites(p: EngineParts, cfg: Record<string, unknown>, config:
     const writeVal: unknown = cfgVal.options !== undefined ? { package: name, options: cfgVal.options } : name;
     if (idx >= 0) {
       const existing = plugins![idx];
-      if (isObj(existing)) {
-        if (cfgVal.options !== undefined) {
-          return has(existing, "options")
-            ? { ok: true, changes: [{ path: ["plugins", idx, "options"], value: cfgVal.options }] }
-            : { ok: true, changes: [{ path: ["plugins", idx], value: writeVal }] };
-        }
-        return has(existing, "options")
-          ? { ok: true, changes: [{ path: ["plugins", idx, "options"], value: undefined }] }
-          : { ok: true, changes: [] };
+      if (typeof existing !== "string" && !isObj(existing)) return { ok: false, error: sameNameError(p) };
+      if (isObj(existing) && Object.keys(existing).some((k) => k !== "package" && k !== "options")) {
+        return { ok: false, error: sameNameError(p) };
       }
+      const normalized: Record<string, unknown> = typeof existing === "string"
+        ? { package: existing }
+        : { package: existing.package, ...(has(existing, "options") ? { options: existing.options } : {}) };
+      if (deepEqual(normalized, cfgVal)) return { ok: true, changes: [] };
       return { ok: true, changes: [{ path: ["plugins", idx], value: writeVal }] };
     }
-    return { ok: true, changes: [{ path: ["plugins", 0], value: writeVal, insert: true }] };
+    return { ok: true, changes: [{ path: ["plugins", plugins ? plugins.length : 0], value: writeVal, insert: true }] };
   }
   return { ok: false, error: "not supported: kind" };
 }
