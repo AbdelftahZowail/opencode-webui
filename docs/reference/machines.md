@@ -313,7 +313,17 @@ and restored older copies, marks and notes on temporary destination records,
 staging files). An in-place reuse rolls back from its path-scoped backup
 manifest instead of clearing the checkout, and an interrupted reuse is
 restored from that manifest on the next proxy start; the backup directory
-itself is retained for 7 days. Protocol version is `1`.
+itself is retained for 7 days. Rollback removes only paths this apply created
+(recorded with their expected content before writing) whose content still
+matches; a path the user changed meanwhile is never overwritten or deleted, and
+fast-forward rollback is content/mode-checked the same way. Protocol version
+is `1`.
+
+Every `/api/webui/move/peer/*` and `/api/webui/move/dest/*` route requires the
+link-layer `peer` identity; a body machine id (`requesterId`, `from.id`,
+`fromId`, `movedTo`) must equal `peer.id` or the request is refused with 403.
+Incoming requests decide whether `.env*`/ignored files may travel from
+`peer.encrypted`; outgoing requests use the live link's encryption state.
 
 ### Files
 
@@ -349,11 +359,11 @@ When the session directory is inside a git repository:
 - In-place reuse is path-scoped and never clears the directory. It touches only
   paths the session sent when it left or that the returning snapshot contains.
   A path is deleted only when it was sent, is absent from the returning
-  snapshot because the other machine deleted it (not merely skipped on the way
-  back: present ignored files that were not transferred back are reported via
-  `ignoredPresent`), and still has the recorded content. Unsupported or unsent
-  entries — ignored files skipped on an unencrypted return link and symlinks
-  that escape — are left alone. Ignored directories are sent with their empty
+  snapshot because the other machine deleted it, is not on the returning
+  not-sent list (which covers tracked files too, including `.env*`), and still
+  has the recorded content. A missing or incomplete not-sent list deletes
+  nothing. Unsupported or unsent entries — ignored or tracked files skipped on
+  an unencrypted return link and symlinks that escape — are left alone. Ignored directories are sent with their empty
   directories, modes and safe symlinks; nested repository and submodule
   contents use a separate worktree because reuse is not attempted when the
   checkout contains them.
@@ -374,8 +384,10 @@ When the session directory is inside a git repository:
 - There are no file-size, total-size, file-count or skipped-directory limits.
   Ignored directories and files (`node_modules`, `dist`, `.venv`, caches,
   `.env*`, everything) are sent in full over a link marked encrypted. Untracked
-  `.env*` files are never included in the git snapshot over an unencrypted
-  link; ignored entries and nested/submodule contents are reported instead.
+  `.env*` files (tracked or untracked) are excluded from the staged and working
+  trees over an unencrypted link before the bundle is built, so no `.env*` blob
+  or index entry is sent; ignored entries and nested/submodule contents are
+  reported instead.
 - Ignored directories keep their empty directories, exact modes and safe
   symlinks (for example `node_modules/.bin/...`). Directory symlinks whose
   target resolves inside the moved repository arrive as symlinks; escaping
