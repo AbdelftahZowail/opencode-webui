@@ -29,6 +29,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createRequire } from "node:module";
 import { MACHINE_ENGINE_PLUGIN_SOURCE } from "../../server/machineEnginePlugin";
+import { MOVE_PROTOCOL_VERSION } from "../../server/machines/move";
 
 const ROOT = join(import.meta.dir, "..", "..");
 const SCRATCH = mkdtempSync(join(tmpdir(), "webui-move-check-"));
@@ -435,6 +436,7 @@ function proxyEnv(name: string, port: number, engineUrl: string, extra: Record<s
     "XDG_STATE_HOME",
     "XDG_CONFIG_HOME",
     "WEBUI_MACHINES_INVITE_TTL_MS",
+    "WEBUI_MACHINES_TEST_LOOPBACK_ENCRYPTED",
   ]) {
     delete env[k];
   }
@@ -444,6 +446,7 @@ function proxyEnv(name: string, port: number, engineUrl: string, extra: Record<s
   env.WEBUI_PROXY_PORT = String(port);
   env.WEBUI_HOST = "127.0.0.1";
   env.WEBUI_SANDBOX = "1";
+  env.WEBUI_MACHINES_TEST_LOOPBACK_ENCRYPTED = "1";
   env.WEBUI_NO_SETUP = "1";
   env.WEBUI_ENGINE_URL = engineUrl;
   env.WEBUI_ENGINE_PASSWORD = "";
@@ -1994,7 +1997,7 @@ async function run(): Promise<void> {
       from: { id: idA, name: "A" },
       by: "user",
       continue: false,
-      protocolVersion: 1,
+      protocolVersion: MOVE_PROTOCOL_VERSION,
       sourceHome: A.home,
       sessionDir: join(A.home, "work", "forgedtar"),
       sessionRelHome: "work/forgedtar",
@@ -2039,7 +2042,7 @@ async function run(): Promise<void> {
       from: { id: idA, name: "A" },
       by: "user",
       continue: false,
-      protocolVersion: 1,
+      protocolVersion: MOVE_PROTOCOL_VERSION,
       sourceHome: A.home,
       sessionDir: join(A.home, "work", "forgedgit"),
       sessionRelHome: "work/forgedgit",
