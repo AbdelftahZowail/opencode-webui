@@ -365,9 +365,11 @@ the supplied instruction, or `Briefly say what was in flight, then continue.`
 (`opencode-webui-machines`), installed by first-run setup under
 `<config>/opencode/plugins/opencode-webui-machines/` alongside the lifecycle,
 shelf and preview plugins (and embedded in compiled binaries the same way).
-It reads `<state>/opencode-webui/machines.json` when the engine activates it
-and registers nothing while no machine is paired (it keeps the tools available
-if the file is absent/unreadable). Once paired it registers:
+It watches `<state>/opencode-webui/machines.json` and registers its tools once
+at least one machine is paired; when the last pair is removed they vanish again
+without an engine restart (the plugin re-registers its tool transform). A new
+or upgraded plugin file is still picked up by the engine on its next plugin
+load; the webui never restarts the engine for it. While paired it registers:
 
 - `machines_list` — this machine plus paired machines (ids, online, encrypted,
   via, home, version).

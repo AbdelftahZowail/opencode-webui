@@ -81,10 +81,7 @@ function outputOf(data) {
   return JSON.stringify(data);
 }
 
-async function setup(api) {
-  if (!api || !api.tool || typeof api.tool.transform !== "function") return undefined;
-  if (!hasPairedMachines()) return undefined;
-  await api.tool.transform(function (tools) {
+function addTools(tools) {
     tools.add({
       name: "machines_list",
       description:
@@ -164,10 +161,59 @@ async function setup(api) {
         }
       },
     });
-  });
-  return undefined;
 }
 
+async function setup(api) {
+  if (!api || !api.tool || typeof api.tool.transform !== "function") return undefined;
+  var stopped = false;
+  var registration = null;
+  var active = false;
+  var lastPaired = false;
+  var applying = false;
+  var pending = false;
+
+  async function applyPairing(force) {
+    if (stopped) return;
+    if (applying) { pending = true; return; }
+    applying = true;
+    try {
+      var paired = hasPairedMachines();
+      if (!force && paired === lastPaired && active === paired) return;
+      lastPaired = paired;
+      var old = registration;
+      registration = null;
+      active = false;
+      if (old) {
+        try { await old.dispose(); } catch (err) {}
+      }
+      if (paired && !stopped) {
+        registration = await api.tool.transform(function (tools) {
+          if (hasPairedMachines()) addTools(tools);
+        });
+        active = true;
+      }
+    } catch (err) {
+      active = false;
+    } finally {
+      applying = false;
+      if (pending) { pending = false; applyPairing(false).catch(function () {}); }
+    }
+  }
+
+  await applyPairing(true);
+  var timer = setInterval(function () { applyPairing(false).catch(function () {}); }, 750);
+  if (timer && typeof timer.unref === "function") timer.unref();
+  return async function cleanup() {
+    stopped = true;
+    if (timer) clearInterval(timer);
+    var old = registration;
+    registration = null;
+    active = false;
+    if (old) {
+      try { await old.dispose(); } catch (err) {}
+    }
+  };
+}
 module.exports = { id: ID, setup };
 `;
 

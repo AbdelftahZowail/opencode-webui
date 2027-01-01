@@ -31,12 +31,13 @@ users don't pay for `bunx` on every start and the webui comes up with OpenCode.
     what makes it used.
   - `opencode-webui-machines/` — the machine tools plugin
     (`server/machineEnginePlugin.ts`): `machines_list`, `session_move` and
-    `machine_get_files` over the move agent bridge. It is always installed
-    (pairing can happen after the engine starts, so a conditional install could
-    not take effect without an engine restart) but stays silent — registers no
-    tools — while `<state>/opencode-webui/machines.json` has no paired peers.
-    If the state file is absent/unreadable it keeps the tools available rather
-    than hiding them on a read error.
+    `machine_get_files` over the move agent bridge. It is always installed and
+    watches `<state>/opencode-webui/machines.json`: it registers its three tools
+    when at least one machine is paired and unregisters them when the last pair
+    is removed, live without an engine restart. Installing or updating the
+    plugin file itself is discovered by the engine when it loads plugin
+    locations, so an engine already running with the old file needs a restart
+    to pick up the new plugin version (never done automatically).
   This is the documented exception to "the webui never installs engine plugins"
   (see `engine-payload-convention.md` §2).
 - **Handoff**: each boot writes `launch.json` in the state dir (argv + port +
