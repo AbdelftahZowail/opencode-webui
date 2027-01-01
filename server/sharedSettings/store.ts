@@ -73,6 +73,8 @@ export interface SharedPeerRecord {
   /** Latest revision number observed from this peer, for clock diagnosis. */
   clockSample?: { n: number; at: number };
   pendingReview?: SharedPendingReview;
+  /** The other side's own "reviewed" flag, from its latest snapshot (absent = no). */
+  peerReviewed?: boolean;
 }
 
 export interface SharedState {
@@ -183,6 +185,7 @@ function normalizePeer(raw: unknown): SharedPeerRecord | null {
     dirty: p.dirty === true,
   };
   if (typeof p.encrypted === "boolean") out.encrypted = p.encrypted;
+  if (typeof p.peerReviewed === "boolean") out.peerReviewed = p.peerReviewed;
   if (p.clockSample && typeof p.clockSample === "object") {
     const cs = p.clockSample as Record<string, unknown>;
     if (typeof cs.n === "number" && Number.isFinite(cs.n) && cs.n > 0) {

@@ -6,6 +6,8 @@ import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { Spinner } from "../ui";
 import { Empty, ErrorNote, SectionHeader } from "./shared";
+import { SharedFileItemLine } from "./SharedFileItems";
+import { extFileItemId, useSharedSettings } from "../../lib/sharedSettings";
 
 /**
  * Settings › Plugins (P4). The deliberately de-surfaced informational tab is
@@ -29,6 +31,16 @@ export interface PluginsSectionProps {
 
 export function PluginsSection(props: PluginsSectionProps) {
   const { plugins, busy, error, onCheck, onUpdate } = props;
+  const sharedSnap = useSharedSettings();
+  const matchedPluginFiles = new Set<string>();
+  for (const plugin of plugins) {
+    if (plugin.source.type !== "local") continue;
+    const folder = pluginFolderName(plugin.source.path);
+    if (folder) matchedPluginFiles.add(extFileItemId("plugin", folder));
+  }
+  const orphanPluginFiles = Object.values(sharedSnap.files?.entries ?? {})
+    .filter((entry) => entry.kind === "plugin" && !matchedPluginFiles.has(entry.id))
+    .sort((a, b) => a.name.localeCompare(b.name));
 
   // The store reports a bare action ("check" | "update"); remember which row
   // started it so the spinner lands on the action that is actually in flight.
@@ -143,6 +155,12 @@ export function PluginsSection(props: PluginsSectionProps) {
                     </div>
 
                     <SourceDetail source={source} />
+                    {source.type === "local" && pluginFolderName(source.path) && (
+                      <SharedFileItemLine
+                        itemId={extFileItemId("plugin", pluginFolderName(source.path)!)}
+                        className="mt-0.5"
+                      />
+                    )}
 
                     {state.status === "failed" && (
                       <div className="flex items-start gap-1.5 text-[11px] text-[var(--surface-critical-strong)]">
@@ -196,8 +214,28 @@ export function PluginsSection(props: PluginsSectionProps) {
           })}
         </div>
       )}
+
+      {orphanPluginFiles.length > 0 && (
+        <div
+          data-oc-shared-plugin-files
+          className="space-y-1 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-2"
+        >
+          <div className="text-[11px] font-medium text-[var(--text-strong)]">Shared plugin files</div>
+          {orphanPluginFiles.map((entry) => (
+            <SharedFileItemLine key={entry.id} itemId={entry.id} />
+          ))}
+        </div>
+      )}
     </div>
   );
+}
+
+function pluginFolderName(path: string): string | null {
+  const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
+  const idx = parts.lastIndexOf("plugins");
+  if (idx < 0 || idx + 1 >= parts.length) return null;
+  const next = parts[idx + 1]!;
+  return next;
 }
 
 // ---------------------------------------------------------------------------

@@ -20,7 +20,11 @@ import { subscribeEvents } from "./eventBus";
 import {
   SHARED_ITEM_V,
   defaultLocalOnlyForItem,
+  isNeverHereMarker,
+  parseExtFileItemId,
   validateSharedItemValue,
+  type SharedFileItemStatus,
+  type SharedFilesStatus,
 } from "../../server/sharedSettings/contract";
 
 export type SharedApplyStatus = "incompatible" | "missing-extension" | "missing-theme" | "newer-version";
@@ -89,6 +93,7 @@ export interface SharedSettingsSnapshot {
   peers: SharedPeerView[];
   compat: Record<string, SharedApplyStatus>;
   notice?: string | null;
+  files?: SharedFilesStatus;
 }
 
 export interface SharedStoreAdapter {
@@ -105,9 +110,14 @@ export interface SharedStoreAdapter {
 // ---- shared item contract (same module the proxy imports) -----------------
 
 export {
+  extEnabledItemId,
+  extFileItemId,
   extSharedItemId,
+  isNeverHereMarker,
   isSharedItemId,
   looksSecretOrPathKey,
+  parseExtEnabledItemId,
+  parseExtFileItemId,
   parseExtItemId as parseExtSharedItemId,
   registerSharedExtensionSchema,
   validateSharedItemValue,
@@ -117,8 +127,23 @@ export function sharedItemStartsLocalOnly(id: string): boolean {
   return defaultLocalOnlyForItem(id);
 }
 
+function formatFileBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 102.4) / 10} KB`;
+  return `${Math.round(bytes / (1024 * 102.4)) / 10} MB`;
+}
+
 export function formatSharedValue(id: string, value: unknown, deleted = false): string {
   if (deleted || value === undefined) return "Not set";
+  const file = parseExtFileItemId(id);
+  if (file && value && typeof value === "object" && !Array.isArray(value)) {
+    const v = value as Record<string, unknown>;
+    const files = Array.isArray(v.files) ? v.files.length : 0;
+    const size = typeof v.size === "number" ? v.size : 0;
+    const skipped = Array.isArray(v.skipped) ? v.skipped.length : 0;
+    const base = `${file.kind} ${file.name} · ${files} file${files === 1 ? "" : "s"} · ${formatFileBytes(size)}`;
+    return skipped > 0 ? `${base} · ${skipped} not sent` : base;
+  }
   if (typeof value === "boolean") return value ? "On" : "Off";
   if (id === "pref.attention.volume" && typeof value === "number") {
     return `${Math.round(value * 100)}%`;
@@ -224,6 +249,22 @@ export function useSharedCompat(id: string): SharedApplyStatus | null {
   );
 }
 
+export function useSharedFiles(): SharedFilesStatus | undefined {
+  return useSyncExternalStore(
+    subscribeSharedSettings,
+    () => snapshot.files,
+    () => snapshot.files,
+  );
+}
+
+export function useSharedFileStatus(id: string): SharedFileItemStatus | undefined {
+  return useSyncExternalStore(
+    subscribeSharedSettings,
+    () => snapshot.files?.entries[id],
+    () => snapshot.files?.entries[id],
+  );
+}
+
 export function hasPairedSharedPeer(snap: SharedSettingsSnapshot = snapshot): boolean {
   return snap.peers.some((p) => p.encrypted === true);
 }
@@ -279,6 +320,8 @@ function applyItemsToAdapters(
   try {
     for (const [id, item] of Object.entries(items)) {
       if (filter && !filter(id)) continue;
+      // A never-here marker (rev 0, deleted, local-only) is not a deletion.
+      if (isNeverHereMarker(item)) continue;
       if ((item.v ?? SHARED_ITEM_V) > SHARED_ITEM_V) {
         compat[id] = "newer-version";
         continue;
@@ -459,11 +502,62 @@ function normalizePeers(raw: unknown): SharedPeerView[] {
   return out;
 }
 
+function normalizeFilesStatus(raw: unknown): SharedFilesStatus | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const entries: Record<string, SharedFileItemStatus> = {};
+  if (r.entries && typeof r.entries === "object" && !Array.isArray(r.entries)) {
+    for (const [id, rawEntry] of Object.entries(r.entries as Record<string, unknown>)) {
+      if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) continue;
+      const e = rawEntry as Record<string, unknown>;
+      if (typeof e.kind !== "string" || typeof e.name !== "string" || typeof e.state !== "string") continue;
+      const skipped = Array.isArray(e.skipped)
+        ? (e.skipped as unknown[]).filter(
+            (x): x is { path: string; reason: string } =>
+              !!x && typeof x === "object" && typeof (x as Record<string, unknown>).path === "string" &&
+              typeof (x as Record<string, unknown>).reason === "string",
+          )
+        : [];
+      const missing = Array.isArray(e.missingRequirements)
+        ? (e.missingRequirements as unknown[]).filter((x): x is string => typeof x === "string")
+        : [];
+      entries[id] = {
+        id,
+        kind: e.kind as SharedFileItemStatus["kind"],
+        name: e.name,
+        state: e.state as SharedFileItemStatus["state"],
+        localPresent: e.localPresent === true,
+        localHash: typeof e.localHash === "string" ? e.localHash : null,
+        itemHash: typeof e.itemHash === "string" ? e.itemHash : null,
+        localOnly: e.localOnly === true,
+        origin: typeof e.origin === "string" ? e.origin : null,
+        originName: typeof e.originName === "string" ? e.originName : null,
+        tracked: e.tracked === true,
+        compareBlocked: e.compareBlocked === true,
+        skipped,
+        missingRequirements: missing,
+        needsBunInstall: e.needsBunInstall === true,
+        restartNeeded: e.restartNeeded === true,
+        ...(typeof e.error === "string" ? { error: e.error } : {}),
+      };
+    }
+  }
+  return {
+    replaceGit: r.replaceGit === true,
+    gitRepo: typeof r.gitRepo === "string" ? r.gitRepo : null,
+    gitRemote: r.gitRemote === true,
+    compareMode: r.compareMode === true,
+    gone: Array.isArray(r.gone) ? (r.gone as unknown[]).filter((x): x is string => typeof x === "string" && !!entries[x]) : [],
+    entries,
+  };
+}
+
 function ingestSnapshot(raw: unknown): void {
   const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const items = normalizeItemMap(r.items);
   const compat = applyItemsToAdapters(items);
   const peers = normalizePeers(r.peers);
+  const files = normalizeFilesStatus(r.files);
   setSnapshot({
     started: true,
     loaded: true,
@@ -474,6 +568,7 @@ function ingestSnapshot(raw: unknown): void {
     peers,
     compat,
     notice: typeof r.notice === "string" && r.notice.length > 0 ? r.notice : null,
+    ...(files ? { files } : {}),
   });
 }
 
@@ -770,6 +865,92 @@ export function syncSharedSettingsNow(peerId?: string): Promise<boolean> {
   return request<{ ok: boolean }>(
     "/api/webui/shared-settings/sync",
     jsonInit("POST", peerId ? { peerId } : {}),
+  )
+    .then(async () => {
+      await refreshSharedSettings();
+      return true;
+    })
+    .catch((err) => {
+      setError(errorText(err));
+      return false;
+    });
+}
+
+// ---- shared file items (step 2) -------------------------------------------
+
+export function scanSharedFiles(): Promise<SharedFilesStatus | null> {
+  if (!started) return Promise.resolve(null);
+  return request<{ ok: boolean; files?: unknown }>(
+    "/api/webui/shared-settings/files/scan",
+    jsonInit("POST"),
+  )
+    .then(async (res) => {
+      await refreshSharedSettings();
+      return normalizeFilesStatus(res.files) ?? snapshot.files ?? null;
+    })
+    .catch((err) => {
+      setError(errorText(err));
+      return null;
+    });
+}
+
+export function setSharedFilesReplaceGit(replaceGit: boolean): Promise<SharedFilesStatus | null> {
+  if (!started) return Promise.resolve(null);
+  return request<{ ok: boolean; files?: unknown }>(
+    "/api/webui/shared-settings/files/config",
+    jsonInit("POST", { replaceGit }),
+  )
+    .then(async (res) => {
+      await refreshSharedSettings();
+      return normalizeFilesStatus(res.files) ?? snapshot.files ?? null;
+    })
+    .catch((err) => {
+      setError(errorText(err));
+      return null;
+    });
+}
+
+export function installSharedFileDependencies(
+  id: string,
+): Promise<{ ok: boolean; output?: string; error?: string }> {
+  if (!started) return Promise.resolve({ ok: false, error: "not started" });
+  return request<{ ok: boolean; output?: string; error?: string }>(
+    "/api/webui/shared-settings/files/install",
+    jsonInit("POST", { id }),
+  )
+    .then(async (res) => {
+      await refreshSharedSettings();
+      return res;
+    })
+    .catch((err) => {
+      setError(errorText(err));
+      return { ok: false, error: errorText(err) };
+    });
+}
+
+export function resolveSharedGoneFiles(removeEverywhere: boolean): Promise<SharedFilesStatus | null> {
+  if (!started) return Promise.resolve(null);
+  return request<{ ok: boolean; files?: unknown }>(
+    "/api/webui/shared-settings/files/gone",
+    jsonInit("POST", { removeEverywhere }),
+  )
+    .then(async (res) => {
+      const files = normalizeFilesStatus(res.files) ?? snapshot.files ?? null;
+      if (files) setSnapshot({ ...snapshot, files });
+      await refreshSharedSettings();
+      return files;
+    })
+    .catch((err) => {
+      setError(errorText(err));
+      return null;
+    });
+}
+
+export function applySharedFileItem(id: string): Promise<boolean> {
+  if (!started) return Promise.resolve(false);
+  return request<{ ok: boolean }>(
+    "/api/webui/shared-settings/files/apply",
+    jsonInit("POST", { id }),
   )
     .then(async () => {
       await refreshSharedSettings();
