@@ -22,6 +22,7 @@ import {
   defaultLocalOnlyForItem,
   engineItemSummary,
   isNeverHereMarker,
+  isSecretSharedItem,
   parseExtFileItemId,
   parseEngineItemId,
   validateSharedItemValue,
@@ -122,7 +123,10 @@ export {
   extSharedItemId,
   isEngineItemId,
   isNeverHereMarker,
+  isSecretSharedItem,
   isSharedItemId,
+  looksLocalKey,
+  looksSecretKey,
   looksSecretOrPathKey,
   parseEngineItemId,
   parseExtEnabledItemId,
@@ -151,8 +155,30 @@ function formatFileBytes(bytes: number): string {
   return `${Math.round(bytes / (1024 * 102.4)) / 10} MB`;
 }
 
-export function formatSharedValue(id: string, value: unknown, deleted = false): string {
+function sameSharedValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
+/** Masked dots + same/different when compared with another value (secrets only). */
+function formatSecretValue(value: unknown, compare?: { value?: unknown; deleted?: boolean }): string {
+  if (!compare) return "••••••";
+  const same = compare.deleted === false && sameSharedValue(value, compare.value);
+  return `•••••• ${same ? "same" : "different"}`;
+}
+
+export function formatSharedValue(
+  id: string,
+  value: unknown,
+  deleted = false,
+  compare?: { value?: unknown; deleted?: boolean },
+): string {
   if (deleted || value === undefined) return "Not set";
+  if (isSecretSharedItem(id)) return formatSecretValue(value, compare);
   const engine = parseEngineItemId(id);
   if (engine && value && typeof value === "object" && !Array.isArray(value)) {
     const v = value as EngineItemValue;
@@ -693,7 +719,7 @@ async function seedNow(opts?: { extId?: string }): Promise<unknown> {
  * Called by extSettings whenever a manifest schema is registered/changed:
  * re-apply stored server values to the now-schema-aware adapter, and seed any
  * local extension fields that do not exist on the server yet (with their
- * secret/path defaults as local-only hints).
+ * path/address/command defaults as local-only hints).
  */
 export function notifySharedExtensionSchema(extId: string): void {
   if (!started) return;

@@ -1160,13 +1160,21 @@ before memory changes and an over-limit peer write answers 413.
   (the proxy reads the installed extension manifests server-side), are never
   stored; the peer answer lists them in `unknown` with `message: "unknown
   here"`, and the sender keeps its item to send again after an app update.
-- **Only this machine by default** — `pref.autoAcceptPermissions` and any
-  extension setting whose key looks secret/path/address/command (`secret`,
-  `token`, `password`, `path`, `dir`, `url`, `uri`, `host`, `endpoint`,
-  `webhook`, `command`, `exec`, `script`, `binary`, `shell`, `args`, …), or
-  whose manifest field has `"secret": true` (known from the server-side
-  manifest too, not only after a browser opens the extension), starts
-  local-only. A local-only
+- **Only this machine by default** — any extension setting whose key looks
+  like a path, address or command (`path`, `dir`, `url`, `uri`, `host`,
+  `endpoint`, `webhook`, `command`, `exec`, `script`, `binary`, `shell`,
+  `args`, …) starts local-only. Secret extension settings — a manifest field
+  with `"secret": true` (known from the server-side manifest too, not only
+  after a browser opens the extension) or a key that looks secret (`secret`,
+  `token`, `password`, `key`, `credential`, `apiKey`, …) — start shared, unless
+  the name also looks like a path, address or command (then it stays local).
+  `pref.autoAcceptPermissions` starts shared too: turning it on on one machine
+  turns it on for paired machines, and each machine still answers its own
+  permission requests. Everything a user set to "Only this machine" stays so,
+  and the per-item switch remains. Secret values travel only over encrypted
+  direct links (never relayed) and never appear readable in compare/review
+  lists, history/backups, logs, notices or event payloads — they show as dots
+  plus "same"/"different". A local-only
   item is neither sent nor overwritten by incoming values. An absent
   local-only item is never created shared by a peer; the first-pairing global
   choice does not enable it either — only an explicit per-item pick does.

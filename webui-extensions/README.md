@@ -315,11 +315,13 @@ Schema subset per field: `{ key, type, title, description?, default?, secret? }`
 where `type` is `boolean | number (min/max/step) | string (placeholder) | enum
 (options: string[])`. That covers the common toggle/threshold/format option
 with no bespoke settings component or storage. `"secret": true` marks a field
-that starts as "Only this machine" when shared settings sync runs (alongside
-keys that look like secrets, paths, addresses or commands), so a paired
-machine cannot change it; the proxy reads the manifest too and refuses
-settings for an extension whose manifest it does not know. `ask-user`'s
-`webhookUrl` is marked this way.
+as secret: it starts shared like a secret-looking key, its value travels only
+over encrypted links and shows as masked dots (plus "same"/"different") in
+shared compare/review lists, history and notices. Keys that look like paths,
+addresses or commands still start as "Only this machine" (a name that is both
+stays local), and the proxy reads the manifest too and refuses settings for an
+extension whose manifest it does not know. `ask-user`'s `webhookUrl` is marked
+this way and also looks like an address, so it stays "Only this machine".
 
 When an extension folder is shared between the user's paired machines, its
 `manifest.json` `disabled` flag travels as the separate `ext.enabled.<id>`

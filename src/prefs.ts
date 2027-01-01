@@ -196,7 +196,7 @@ registerSharedAdapter({
     }
     return out;
   },
-  localOnlyHints: () => ["pref.autoAcceptPermissions"],
+  localOnlyHints: () => [],
   applyItem: (id, item: SharedItemView): SharedApplyStatus | void => {
     if (id.startsWith("pref.attention.")) {
       const field = ATTENTION_FIELD_BY_ID[id];
