@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Archive, ClipboardPaste, ListTree, Paperclip, Pencil, Send, Square, Terminal, X } from "lucide-react";
 import { api } from "../api/client";
-import { machineOfSession, newSessionMachine } from "../lib/machines";
+import { getMachines, getSelf, machineOfSession, newSessionMachine, setNewSessionMachine, type Machine } from "../lib/machines";
+import { machineMentionToken, withMachineMentions } from "../lib/machineMentions";
 import type { PromptFile, PtyInfo, ShellInfo } from "../api/client";
 import type { AgentInfo, CommandInfo, FileAttachment, ModelInfo, SkillInfo, UserMessage } from "../api/types";
 import {
@@ -42,6 +43,7 @@ import {
   openTimeline,
   redoSession,
   refreshStash,
+  refreshSessions,
   renameSession,
   requestInterrupt,
   requestShellPanel,
@@ -1312,6 +1314,37 @@ export function Composer({
     if (idx === -1) return;
     const queryLen = mentionQuery?.length ?? 0;
     const tail = text.slice(idx + 1 + queryLen);
+    const stripMentionToken = () => {
+      const head = text.slice(0, idx);
+      if (!tail) return head.replace(/[ \t]+$/, "");
+      if (!head) return tail.replace(/^[ \t]+/, "");
+      if (/[ \t]$/.test(head) && /^[ \t]/.test(tail)) return head + tail.slice(1);
+      return head + tail;
+    };
+    if (pick.kind === "model" && pick.model) {
+      // Same action as the model picker button; the typed `@query` goes away.
+      void switchModel(sessionID, { id: pick.model.modelID, providerID: pick.model.providerID }).then(
+        refreshSessions,
+      );
+      setText(stripMentionToken());
+      refocusComposer();
+      return;
+    }
+    if (pick.kind === "machine" && pick.machine) {
+      const chosen = pick.machine;
+      if (isDraftSession(sessionID)) {
+        // New chat: same action as the sidebar's machine choice.
+        setNewSessionMachine(chosen.id === getSelf()?.id ? null : chosen.id);
+        setText(stripMentionToken());
+        refocusComposer();
+        return;
+      }
+      // Existing chat: insert a text mention like `@file`; submit expands it
+      // with the exact machine name+id for the agent.
+      setText(text.slice(0, idx) + `${machineMentionToken(chosen)} ` + tail);
+      refocusComposer();
+      return;
+    }
     if (pick.kind === "file" && pick.entry) {
       const entry = pick.entry;
       const imageMime = entry.type === "file" ? engineImageMimeFromName(entry.path) : undefined;
@@ -1675,6 +1708,10 @@ export function Composer({
     // uses the trimmed form; the wire payload uses the raw expanded text.
     const outgoing = expandAllPastes(submittedRaw, pasteBlocks);
     const outgoingTrimmed = outgoing.trim();
+    const mentionedMachines = () => {
+      const self = getSelf();
+      return [...(self ? [self] : []), ...getMachines()] as Machine[];
+    };
     const isShellPath = shellMode || outgoingTrimmed.startsWith("!");
     setBusy(true);
     setHistIdx(null);
@@ -1796,7 +1833,7 @@ export function Composer({
         confirmSentDraft(stagedSend);
       } else if (matchedSkill) {
         stagedHandedOff = true;
-        await sendPromptTo(sid, slashArgs, {
+        await sendPromptTo(sid, withMachineMentions(slashArgs, mentionedMachines()), {
           ...opts,
           skills: [{ id: matchedSkill.id }],
           stagedSend,
@@ -1831,7 +1868,7 @@ export function Composer({
           if (files.length > 0) sendOpts = { ...sendOpts, files };
         }
         stagedHandedOff = true;
-        await sendPromptTo(sid, outgoing, sendOpts);
+        await sendPromptTo(sid, withMachineMentions(outgoing, mentionedMachines()), sendOpts);
         confirmSentDraft(stagedSend);
       }
       pasteUndoRef.current = [];
