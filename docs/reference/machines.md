@@ -844,7 +844,26 @@ When the session directory is inside a git repository:
   its own chat `<title> (older copy from this machine)` when it has messages
   the kept one lacks; the move record says so. If the chat cannot be read,
   nothing is deleted and the restore stays pending. The import's own
-  pre-delete check (recheck equals the backup) is unchanged. A move that later
+  pre-delete check (recheck equals the backup) is unchanged. When a pending
+  restore cannot succeed, the move card (destination, and the source card when
+  Try again is refused) shows in plain text that an older copy could not be put
+  back on the destination machine, the reason (backup file missing or damaged,
+  OpenCode refuses it, no space) and the backup path, with Try again and
+  Continue without it. Continue without it asks once more, then moves the
+  backup folder to `move-backups/kept/<moveID>/` (0700, never pruned), clears
+  the import journal entry so the chat is free for moves again, and notes it
+  on the record; it leaves everything in place and also works for a superseded
+  pending record. Both actions are accepted only from the logged-in browser on
+  the machine holding the backup, never through an agent token or a paired
+  link; the source card says on which machine to click. The 409 from a refused
+  plan names the cause instead of saying to wait for the engine. Older-copy
+  cleanup runs under the undo engine context, not the aborted import deadline.
+  Before `/fork` the journal records the source id and expected title, and the
+  returned fork id is recorded right after the call before verification, so
+  cleanup knows the fork; if it died in between, cleanup searches chats in the
+  same folder with the intended parent/title and identical content and only
+  names the match in the note, never deleting it. The stop message says
+  nothing was changed only when no such fork remains. A move that later
   finishes `done` clears its old `error` and `reason`. Move records carry an
   optional `reason` field: `interrupted` (stopped by a proxy restart),
   `refused` (a deliberate precondition refusal), or `error` (any other
@@ -1451,6 +1470,14 @@ to a later change.
   `data-oc-move-details`, `data-oc-move-try-again` (`= moveID`),
   `data-oc-move-outcome-stayed`, `data-oc-move-outcome-older-copy`,
   `data-oc-move-older-copy` (`= older copy session id`),
+  `data-oc-move-restore` (`= moveID`), `data-oc-move-restore-sentence`,
+  `data-oc-move-restore-reason`, `data-oc-move-restore-path`,
+  `data-oc-move-restore-try` (`= moveID`),
+  `data-oc-move-restore-continue` (`= moveID`),
+  `data-oc-move-restore-confirm-box`, `data-oc-move-restore-warning`,
+  `data-oc-move-restore-confirm` (`= moveID`),
+  `data-oc-move-restore-cancel` (`= moveID`),
+  `data-oc-move-restore-elsewhere`,
   `data-oc-move-agent-notice` (`= moveID`),
   `data-oc-move-notice-dismiss` (`= moveID`), `data-oc-move-notice-open`
   (`= moveID`), `data-oc-move-phone-line`, `data-oc-move-sheet`,
