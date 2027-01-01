@@ -351,8 +351,19 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
       const parsed = parseAccountItemId(key);
       if (!parsed) continue;
       const item = draft.items[key];
-      if (!item || !item.deleted || isNeverHereMarker(item)) continue;
+      if (!item || isNeverHereMarker(item)) continue;
       const uid = parsed.uid;
+      if (!item.deleted) {
+        if (item.localOnly) continue;
+        const meta = normalizeMeta(item.value);
+        if (!meta?.restoredAfter) continue;
+        if (hasOwn(local.removed, uid)) { delete local.removed[uid]; changed = true; }
+        const beforePending = local.pendingDeletes.length;
+        local.pendingDeletes = local.pendingDeletes.filter((p) => p.uid !== uid);
+        if (local.pendingDeletes.length !== beforePending) changed = true;
+        for (const st of missingRequests.values()) st.asked.delete(uid);
+        continue;
+      }
       if (local.pendingDeletes.some((p) => p.uid === uid)) continue;
       const prev = backupMeta(item);
       const removalAt = item.updatedAt || item.rev.n;

@@ -1440,6 +1440,124 @@ async function quiet(label: string, involved: Node[], waitMs = 30_000): Promise<
     const leak = keysP.some((k) => JSON.stringify(sp).includes(k) || readFileSync(P.file, "utf8").includes(k)) || keysQ.some((k) => JSON.stringify(sq).includes(k) || readFileSync(Q.file, "utf8").includes(k));
     check("G: received accounts bounded at 200 with one plain warning, nothing deleted or leaked", bounded && !leak, `P=${sp.accounts.length}/${P.creds.length} Q=${sq.accounts.length}/${Q.creds.length} warn=${JSON.stringify(sp.warnings)}`);
   }
+  // Restored live item from N clears M's removed marker and pending in the same commit (M engine off during removal).
+  {
+    const M = addNode("mch_5RM"); const N = addNode("mch_5RN"); case5.push(M, N);
+    await pairReady(M, N);
+    await addKey(N, KEY_ONE, "RestoredLive");
+    await waitFor("restore M got key", () => M.creds.some((c) => c.value.key === KEY_ONE));
+    const uid = uidOf("opencode-go", KEY_ONE);
+    await refresh(M); await refresh(N); await sleep(250);
+    M.engineMode = "down";
+    const rem = await removeAcct(M, uid, "everywhere");
+    const removedOnM = await waitFor("M tombstone + removed + pending while engine down", async () => {
+      const st = stateOf(M); const loc = st.local?.accounts ?? {};
+      return rem.status === 200 && st.items[`account.${uid}`]?.deleted === true && typeof loc.removed?.[uid] === "number" &&
+        (loc.pendingDeletes ?? []).some((p: any) => p.uid === uid) && M.creds.some((c) => c.value.key === KEY_ONE);
+    }, 6000);
+    const nGone = await waitFor("restore N got tombstone and deleted key", async () => {
+      await refresh(N); return N.creds.length === 0 && (await tombstonesOf(N)).includes(`account.${uid}`);
+    }, 7000);
+    N.creds.push({ id: "cred_restore_5RN", integrationID: "opencode-go", label: "RestoredLive", active: true, value: { type: "key", key: KEY_ONE } });
+    N.accounts.onEngineEvent({ type: "credential.updated", data: {} });
+    const nRow = await waitFor("restore N leftover row before Add back", async () => (await accountsOf(N)).leftoverKeys?.some((r: any) => r.uid === uid), 5000);
+    const addBack = await local(N, "POST", `/api/webui/shared-accounts/account/${encodeURIComponent(uid)}/add-back`, {});
+    const liveOnM = await waitFor("restore M live restored item with removed/pending cleared in same file", () => {
+      const disk = stateOf(M); const loc = disk.local?.accounts ?? {}; const acc = disk.items[`account.${uid}`];
+      return !!acc && acc.deleted === false && !!acc.value?.restoredAfter &&
+        !(uid in (loc.removed ?? {})) && !(loc.pendingDeletes ?? []).some((p: any) => p.uid === uid);
+    }, 8000);
+    M.engineMode = "normal";
+    const mSurvives = await waitFor("restore M key survives after engine returns", async () => {
+      await refresh(M);
+      const sm = await accountsOf(M); const acc = sm.accounts.find((a: any) => a.uid === uid);
+      return M.creds.some((c) => c.value.key === KEY_ONE) && acc?.keyMissing === false && !acc?.localOnly &&
+        !(sm.removedAccounts ?? []).some((r: any) => r.uid === uid) && !(sm.leftoverKeys ?? []).some((r: any) => r.uid === uid) &&
+        typeof localState(M).removed?.[uid] !== "number" && !(localState(M).pendingDeletes ?? []).some((p: any) => p.uid === uid);
+    }, 7000);
+    const onlyM = await local(M, "POST", `/api/webui/shared-accounts/account/${encodeURIComponent(uid)}/local-only`, { localOnly: true });
+    const listed = await waitFor("restore M Only this machine stays listed", async () => {
+      const sm = await accountsOf(M); const acc = sm.accounts.find((a: any) => a.uid === uid);
+      return onlyM.status === 200 && acc?.localOnly === true && acc?.keyMissing === false &&
+        !(sm.removedAccounts ?? []).some((r: any) => r.uid === uid) && !(sm.leftoverKeys ?? []).some((r: any) => r.uid === uid);
+    }, 4000);
+    check(
+      "restore: live shared restoredAfter clears M removed/pending in same commit; key survives; Only this machine stays listed",
+      removedOnM && nGone && nRow && addBack.status === 200 && liveOnM && mSurvives && listed,
+      `rem=${removedOnM} nGone=${nGone} nRow=${nRow} live=${liveOnM} survives=${mSurvives} listed=${listed}`,
+    );
+  }
+  // Restored live item resets the per-peer asked set and automatically fetches a missing key.
+  {
+    const M = addNode("mch_5AKM"); const N = addNode("mch_5AKN"); case5.push(M, N);
+    await pairReady(M, N);
+    await addKey(N, KEY_TWO, "AskRestored");
+    await waitFor("ask M got key", () => M.creds.some((c) => c.value.key === KEY_TWO));
+    const uid = uidOf("opencode-go", KEY_TWO);
+    await refresh(M); await refresh(N); await sleep(250);
+    // Break M's key and re-link so requestMissingKeys runs once and records this uid in asked.
+    M.creds = M.creds.filter((c) => c.value.key !== KEY_TWO);
+    M.accounts.onEngineEvent({ type: "credential.updated", data: {} });
+    await waitFor("ask M keyMissing", async () => (await accountsOf(M)).accounts.find((a: any) => a.uid === uid)?.keyMissing === true, 4000);
+    M.accounts.onPeerLink(N.id);
+    const gotAgain = await waitFor("ask M re-asked and got key", () => M.creds.some((c) => c.value.key === KEY_TWO), 5000);
+    await refresh(M); await sleep(150);
+    // Engine off and key missing at removal: pending holds the old credential id, key is gone.
+    M.engineMode = "down";
+    M.creds = M.creds.filter((c) => c.value.key !== KEY_TWO);
+    const rem = await removeAcct(M, uid, "everywhere");
+    const removedOnM = await waitFor("ask M tombstone + removed + pending while engine down", async () => {
+      const st = stateOf(M); const loc = st.local?.accounts ?? {};
+      return rem.status === 200 && st.items[`account.${uid}`]?.deleted === true && typeof loc.removed?.[uid] === "number" &&
+        (loc.pendingDeletes ?? []).some((p: any) => p.uid === uid);
+    }, 6000);
+    const nGone = await waitFor("ask N got tombstone and deleted key", async () => {
+      await refresh(N); return N.creds.length === 0 && (await tombstonesOf(N)).includes(`account.${uid}`);
+    }, 7000);
+    N.creds.push({ id: "cred_restore_5AKN", integrationID: "opencode-go", label: "AskRestored", active: true, value: { type: "key", key: KEY_TWO } });
+    N.accounts.onEngineEvent({ type: "credential.updated", data: {} });
+    const nRow = await waitFor("ask N leftover row before Add back", async () => (await accountsOf(N)).leftoverKeys?.some((r: any) => r.uid === uid), 5000);
+    M.engineMode = "normal";
+    const addBack = await local(N, "POST", `/api/webui/shared-accounts/account/${encodeURIComponent(uid)}/add-back`, {});
+    const fetched = await waitFor("ask M auto-asks again and gets missing key", async () => {
+      const disk = stateOf(M); const loc = disk.local?.accounts ?? {};
+      const sm = await accountsOf(M); const acc = sm.accounts.find((a: any) => a.uid === uid);
+      return !(uid in (loc.removed ?? {})) && !(loc.pendingDeletes ?? []).some((p: any) => p.uid === uid) &&
+        M.creds.some((c) => c.value.key === KEY_TWO) && acc?.keyMissing === false && acc?.localOnly === false &&
+        !(sm.removedAccounts ?? []).some((r: any) => r.uid === uid) && !(sm.leftoverKeys ?? []).some((r: any) => r.uid === uid);
+    }, 8000);
+    check(
+      "restore: live shared restoredAfter resets st.asked and fetches a missing key automatically",
+      gotAgain && removedOnM && nGone && nRow && addBack.status === 200 && fetched,
+      `again=${gotAgain} rem=${removedOnM} nGone=${nGone} nRow=${nRow} fetched=${fetched}`,
+    );
+  }
+  // Remove here stays a localOnly removed account (restore clearing must not touch it).
+  {
+    const R = addNode("mch_5RHH"); const S = addNode("mch_5RHS"); case5.push(R, S);
+    await pairReady(R, S);
+    await addKey(S, KEY_THREE, "HereStays");
+    await waitFor("here R got key", () => R.creds.some((c) => c.value.key === KEY_THREE));
+    const uid = uidOf("opencode-go", KEY_THREE);
+    await refresh(R); await refresh(S); await sleep(250);
+    R.engineMode = "down";
+    await removeAcct(R, uid, "here");
+    const mid = await waitFor("here R localOnly removed pending while engine down", async () => {
+      const st = stateOf(R); const loc = st.local?.accounts ?? {}; const acc = st.items[`account.${uid}`];
+      return acc?.deleted === false && acc?.localOnly === true && typeof loc.removed?.[uid] === "number" &&
+        (loc.pendingDeletes ?? []).some((p: any) => p.uid === uid);
+    }, 5000);
+    R.engineMode = "normal";
+    await refresh(R);
+    await addKey(S, KEY_FOUR, "Other");
+    await waitFor("here R got other key", () => R.creds.some((c) => c.value.key === KEY_FOUR), 5000);
+    await refresh(R); await sleep(200);
+    const st = stateOf(R); const loc = st.local?.accounts ?? {}; const acc = st.items[`account.${uid}`];
+    const snap = await accountsOf(R); const view = snap.accounts.find((a: any) => a.uid === uid);
+    const stayed = mid && acc?.localOnly === true && typeof loc.removed?.[uid] === "number" && view?.localOnly === true && view?.keyMissing === true &&
+      (snap.removedAccounts ?? []).some((r: any) => r.uid === uid) && S.creds.some((c) => c.value.key === KEY_THREE);
+    check("Remove here: live localOnly account keeps its removed marker and is not cleared as restored", stayed, `mid=${mid} view=${JSON.stringify(view)}`);
+  }
   const uiS = readFileSync(join(import.meta.dir, "../../src/components/settings/SharedAccountsSection.tsx"), "utf8");
   check("UI anchors: leftover row text with Add back and Delete here", /data-oc-account-leftover=/.test(uiS) && /was removed on/.test(uiS) && /still has the key\./.test(uiS) && /data-oc-account-add-back=/.test(uiS) && /data-oc-account-delete-here=/.test(uiS) && />\s*Add back\s*</.test(uiS) && />\s*Delete here\s*</.test(uiS));
   await quiet("case 5 round-6 removal/leftovers/timers/race/limit", case5);
