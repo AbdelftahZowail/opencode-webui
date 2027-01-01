@@ -46,6 +46,7 @@ it. `skills/webui/SKILL.md` and `skills/testkit/SKILL.md` are generated from
 | `reference/notices.md` | Product notices: the hub announcement + version feeds, the transient card + the permanent Settings › About home, fail-open, dismissal. |
 | `reference/machines.md` | Multi-machine pairing, mutual-HMAC link protocol, relay/events, trust model and route contract. |
 | `reference/complaints.md` | The shipped Complaints extension — agent `complain` tool/hint, per-machine store, dedupe/redaction, page and multi-machine link. |
+| `reference/voice-input.md` | The shipped Voice input extension (`groq-voice`) — composer mic button, Groq/OpenAI/OpenAI-compatible providers, server-side keys, saved recordings. |
 | `reference/performance.md` | Measured public/local/VPS paths, slow-network and phone timings, static/API compression, lazy chunks, attribution and budgets. |
 | `reference/openapi.json` | Generated OpenAPI snapshot. **Path is hard-coded in `scripts/*-openapi.ts` — do not move.** |
 | `operations.md` | Deployment: reverse proxy (Caddy/nginx), env vars, auth/exposure, serve/security config. |

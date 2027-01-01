@@ -1,0 +1,12 @@
+{
+  "id": "groq-voice",
+  "name": "Voice input",
+  "version": "2.0.0",
+  "description": "Mic button next to Send — record voice, transcribe with Groq, OpenAI or any OpenAI-compatible server (the key stays on the proxy, shared by all clients), append to the composer draft; every recording is saved server-side (audio + transcript + metadata sidecar) and survives a permission/question prompt replacing the composer.",
+  "requires": {
+    "api": 3,
+    "targets": ["composer.sendActions"],
+    "slots": ["composer.above"]
+  },
+  "capabilities": ["notify"]
+}
