@@ -1438,7 +1438,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   async function handlePair(req: Request, srv: BunServer): Promise<Response> {
     const ip = peerIP(req, srv, deps.trustProxy);
-    const limit = rateLimitStatus(ip);
+    const limit = rateLimitStatus(ip, "pair");
     if (limit.limited) {
       return Response.json(
         { error: `Too many attempts — try again in ${limit.retryAfter}s.` },
@@ -1446,7 +1446,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       );
     }
     const fail = (): Response => {
-      recordAuthFailure(ip);
+      recordAuthFailure(ip, "pair");
       return Response.json({ error: "pairing failed" }, { status: 403 });
     };
     const body = await readBodyLimited(req, 16 * 1024);
@@ -1494,7 +1494,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     state.peers[id] = peer;
     delete state.revocations[id];
     save();
-    clearAuthFailures(ip);
+    clearAuthFailures(ip, "pair");
     broadcastPeersToAll();
     notifyChanged();
     return Response.json({ id: state.self.id, name: state.self.name, secret });

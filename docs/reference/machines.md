@@ -41,8 +41,10 @@ always use their own per-port file.
    - is public (no login cookie), next to the login route after the Host/origin
      guard;
    - validates the invite code against the in-memory hash in constant time;
-   - uses the existing per-IP failed-attempt rate limit (five failures/min,
-     then 429 + `Retry-After`);
+   - uses its own per-IP failed-attempt rate limit (five failures/min, then
+     429 + `Retry-After`), separate from the login bucket. The key is the
+     rightmost `X-Forwarded-For` address when `trustProxy` is enabled,
+     otherwise the TCP peer;
    - caps the body at 16 KB;
    - answers every failure (bad body, wrong/expired/reused code) as the same
      403 `{ error: "pairing failed" }`.

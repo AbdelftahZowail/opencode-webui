@@ -1469,7 +1469,7 @@ async function handleRequest(
     // pairing and the machine link WebSocket (both authenticate themselves).
     if (method === "GET" && path === "/login") return loginPageResponse(url);
     if (method === "POST" && path === "/api/auth/login") {
-      return handleLogin(req, peerIP(req, bunServer), SECRET, AUTH.digest);
+      return handleLogin(req, peerIP(req, bunServer, CONFIG.trustProxy), SECRET, AUTH.digest);
     }
     if (method === "GET" && path === "/api/auth/logout") return logoutResponse();
     if (machines) {
