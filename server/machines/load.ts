@@ -73,12 +73,12 @@ export const MIN_AVAILABLE_MEMORY_BYTES = 1.5 * 1024 * 1024 * 1024;
 export const MEMORY_PRESSURE_SOME_PCT = 10;
 export const MEMORY_PRESSURE_FULL_PCT = 1;
 /**
- * Memory reserved per active agent helper, measured from the engine:
- * 8 concurrent streaming mock-model turns on engine v2.7.0 added 220 MB RSS
- * (27.5 MB per active turn), so 28 MB is used and the 1.5 GB free-memory
- * floor is kept as headroom.
+ * Memory budgeted per active agent helper: helpers run shell commands, builds
+ * and MCP servers, not only model wait, so each helper counts as 300 MB after
+ * keeping the 1.5 GB free-memory floor as headroom. A burst of helpers queues
+ * for a free place instead of being refused.
  */
-export const AGENT_MEMORY_COST_BYTES = 28 * 1024 * 1024;
+export const AGENT_MEMORY_COST_BYTES = 300 * 1024 * 1024;
 export const AGENT_CPU_BUSY_PCT = 90;
 
 export interface LoadSamplerOptions {
@@ -587,10 +587,8 @@ export function machineIsBusy(
     const capacity = agentCapacity(load);
     if (capacity !== null) {
       const countsKnown = load.chatsRunning !== null && load.subagentsRunning !== null;
-      const active = countsKnown
-        ? load.chatsRunning! + load.subagentsRunning! + reservationCount
-        : reservationCount;
-      if (active > capacity) return true;
+      const active = countsKnown ? load.chatsRunning! + load.subagentsRunning! : 0;
+      if (active >= capacity) return true;
     }
     return false;
   }
@@ -626,8 +624,8 @@ export interface RankResult {
  * 2. The machine that already has the project wins unless it is busy
  *    (reserved, low memory, high CPU/load). For "agent" many helpers fit:
  *    reservations do not make it busy, busy is memory-low, CPU >= 90 %, or
- *    chats+subagents+reservations over agentCapacity() (28 MB each measured
- *    from the engine, after keeping the 1.5 GB memory floor).
+ *    chats+subagents at agentCapacity() (300 MB each, after keeping the
+ *    1.5 GB memory floor).
  * 3. Active reservations count next, so several picks spread out.
  * 4. Then free cores; for "files" a slow/relayed link loses first.
  */

@@ -44,6 +44,12 @@ import type { PeerIdentity } from "../machines/index";
 import { SharedItemValidationError } from "./merge";
 import { createSharedSettingsRoutes } from "./routes";
 import { createFileItems, type FileItemsConfig, type FileItemsManager } from "./fileItems";
+import {
+  createEngineSettings,
+  type EngineScanOp,
+  type EngineSettingsConfig,
+  type EngineSettingsManager,
+} from "./engineSettings";
 
 export interface SharedPeerLinkInfo {
   known: boolean;
@@ -67,12 +73,14 @@ export interface SharedSettingsDeps {
   getPeerLinkInfo: (peerId: string) => SharedPeerLinkInfo;
   peerRequest: (peerId: string, method: string, path: string, body?: string) => Promise<Response>;
   emitEvent: (event: { type: string; data?: unknown }) => void;
-  /** When present, file items (step 2) are scanned and materialized. */
-  fileConfig?: FileItemsConfig;
   /** Local change hook for other proxy features using the same store. */
   onChange?: (detail: { keys: string[]; peerId?: string; review?: boolean }) => void;
   /** Extension manifests the proxy already knows (folder discovery). */
   extensionManifests?: () => ReadonlyArray<{ id?: unknown; settings?: unknown }>;
+  /** When present, file items (step 2) are scanned and materialized. */
+  fileConfig?: FileItemsConfig;
+  /** When present, OpenCode config items (step 4) are scanned and patched. */
+  engineConfig?: EngineSettingsConfig;
   /** Optional feature gate for incoming peer items (e.g. accounts need consent). */
   peerItemAllowed?: (peerId: string, itemId: string) => boolean;
 }
@@ -190,6 +198,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   const peerEpochs = new Map<string, number>();
   let disposed = false;
   let fileItems: FileItemsManager | null = null;
+  let engineItems: EngineSettingsManager | null = null;
 
   /** Apply a state change to a draft, save it, and only then replace memory. */
   function commit<T>(mutator: (draft: SharedState) => T): T {
@@ -210,6 +219,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
 
   function emitChanged(keys: string[], peerId?: string, review?: boolean): void {
     if (keys.length > 0 && fileItems) fileItems.onItemsChanged(keys, peerId);
+    if (keys.length > 0 && engineItems) engineItems.onItemsChanged(keys, peerId);
     const data: Record<string, unknown> = { keys };
     if (peerId) data.peerId = peerId;
     if (review !== undefined) data.review = review;
@@ -351,6 +361,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       peers,
       ...(state.notice ? { notice: state.notice } : {}),
       ...(fileItems ? { files: fileItems.getStatusPayload() } : {}),
+      ...(engineItems ? { engine: engineItems.getStatusPayload() } : {}),
     };
   }
 
@@ -593,6 +604,84 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     return result.item;
   }
 
+  function applyEngineScanOps(ops: EngineScanOp[]): { errors: Record<string, string> } {
+    const errors: Record<string, string> = {};
+    const valid: EngineScanOp[] = [];
+    for (const op of ops) {
+      try {
+        if (!isSharedItemId(op.id)) throw new SharedItemValidationError("unknown shared setting id", 400);
+        if (op.action === "put") validateLocalValue(op.id, op.value);
+        valid.push(op);
+      } catch (err) {
+        errors[op.id] = err instanceof Error ? err.message : String(err);
+      }
+    }
+    if (valid.length === 0) return { errors };
+    const result = commit((draft) => {
+      const changed = new Set<string>();
+      const shared = new Set<string>();
+      const self = deps.selfId();
+      for (const op of valid) {
+        const id = op.id;
+        if (op.action === "put") {
+          const existing = hasOwn(draft.items, id) ? draft.items[id] : undefined;
+          const rev = nextLocalRev(draft);
+          const now = Date.now();
+          let next: SharedItem;
+          if (existing) {
+            pushBackup(existing);
+            next = existing;
+            next.v = 1;
+            next.rev = rev;
+            next.origin = self;
+            next.updatedAt = now;
+            next.deleted = false;
+            next.value = op.value;
+            if (typeof op.localOnly === "boolean") next.localOnly = op.localOnly;
+          } else {
+            next = {
+              v: 1,
+              rev,
+              origin: self,
+              updatedAt: now,
+              value: op.value,
+              deleted: false,
+              localOnly: typeof op.localOnly === "boolean"
+                ? op.localOnly
+                : defaultLocalOnlyForItem(id, draft.localOnlyHints),
+              backups: [],
+              known: {},
+            };
+            draft.items[id] = next;
+          }
+          next.known[self] = localKnownOf(next);
+          changed.add(id);
+          if (!next.localOnly) shared.add(id);
+        } else {
+          const existing = hasOwn(draft.items, id) ? draft.items[id] : undefined;
+          if (!existing || existing.localOnly === (op.localOnly === true)) continue;
+          existing.localOnly = op.localOnly === true;
+          changed.add(id);
+          if (!existing.deleted && !existing.localOnly) {
+            const rev = nextLocalRev(draft);
+            existing.v = 1;
+            existing.rev = rev;
+            existing.origin = self;
+            existing.updatedAt = Date.now();
+            existing.known[self] = localKnownOf(existing);
+            shared.add(id);
+          }
+        }
+      }
+      return { changed: [...changed].sort(), shared: [...shared].sort() };
+    });
+    if (result.changed.length > 0) {
+      emitChanged(result.changed);
+      if (result.shared.length > 0) schedulePush(result.shared);
+    }
+    return { errors };
+  }
+
   function restoreBackup(id: string, backupIndex: number): SharedItem {
     if (!isSharedItemId(id)) throw new SharedItemValidationError("unknown shared setting id", 400);
     const item = commit((draft) => {
@@ -706,6 +795,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     emitChanged(result.changed, peerId, true);
     if (result.changed.length > 0) schedulePush(result.changed);
     fileItems?.retryPending();
+    engineItems?.refresh();
     void syncPeerFull(peerId);
     return { ok: true, unknown: result.unknown };
   }
@@ -941,6 +1031,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     clearRetry(peerId);
     emitChanged([], peerId);
     if (state.peers[peerId]?.reviewed) fileItems?.retryPending();
+    engineItems?.refresh();
     return true;
   }
 
@@ -973,6 +1064,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       const result = receiveSnapshot(senderId, senderName, b.items, Date.now(), b.reviewed === true);
       const rec = state.peers[senderId];
       if (!rec) return Response.json({ error: "unknown peer" }, { status: 404 });
+      engineItems?.refresh();
       const snapshot = sendSnapshot(rec);
       return Response.json({
         ...snapshot,
@@ -1039,6 +1131,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       });
       if (result.changed.length > 0) schedulePush(result.changed, senderId);
       if (result.changed.length > 0 || result.clockWrong) emitChanged(result.changed, senderId);
+      engineItems?.refresh();
       return Response.json({
         ok: true,
         unknown: result.unknown,
@@ -1257,6 +1350,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   function onPeerLink(peerId: string): void {
     fileItems?.refresh();
     fileItems?.retryPending();
+    engineItems?.refresh();
     clearRetry(peerId);
     retryAttempts.delete(peerId);
     const info = deps.getPeerLinkInfo(peerId);
@@ -1273,6 +1367,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     clearRetry(peerId);
     emitChanged([], peerId);
     fileItems?.refresh();
+    engineItems?.refresh();
   }
 
   function onPeerRemoved(peerId: string): void {
@@ -1296,6 +1391,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     void removed;
     emitChanged([], peerId);
     fileItems?.refresh();
+    engineItems?.refresh();
   }
 
   async function syncNow(peerId?: string): Promise<{ ok: true }> {
@@ -1381,6 +1477,17 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       notifyRefresh: () => emitChanged([]),
     });
   }
+  if (deps.engineConfig) {
+    engineItems = createEngineSettings({
+      ...deps.engineConfig, stateFile: deps.stateFile, selfId: deps.selfId, selfName: deps.selfName,
+      guardConfigWrite: fileItems?.guardConfigWrite,
+      peerName: (id) => peerName(id),
+      hasPairedPeer: () => deps.listDirectPeers().some((p) => p.encrypted === true) ||
+        Object.values(state.peers).some((r) => r.reviewed && r.encrypted === true),
+      getItems: () => state.items, putItem, deleteItem, setLocalOnly, notifyRefresh: () => emitChanged([]),
+      applyScan: applyEngineScanOps,
+    });
+  }
 
   // ---- HTTP entrypoint ------------------------------------------------------
 
@@ -1405,6 +1512,13 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
           installFileDeps: (id: string) => fileItems!.installDependencies(id),
           applyFileItem: (id: string) => fileItems!.applyNow(id),
           resolveGoneFiles: (remove: boolean) => fileItems!.resolveGone(remove),
+        }
+      : {}),
+    ...(engineItems
+      ? {
+          getEngineStatus: () => engineItems!.getStatusPayload(),
+          scanEngine: () => engineItems!.scanNow(),
+          applyEngineItem: (id: string) => engineItems!.applyNow(id),
         }
       : {}),
   });

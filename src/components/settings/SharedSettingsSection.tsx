@@ -16,6 +16,7 @@ import {
   deleteSharedItem,
   formatSharedValue,
   hasPairedSharedPeer,
+  isEngineItemId,
   isSharedItemId,
   parseExtEnabledItemId,
   parseExtFileItemId,
@@ -36,6 +37,7 @@ import {
   type SharedSettingsSnapshot,
 } from "../../lib/sharedSettings";
 import { SharedFilesSettings } from "./SharedFileItems";
+import { SharedEngineSettings, engineItemLabel } from "./SharedEngineItems";
 
 const ITEM_LABELS: Record<string, string> = {
   "pref.showReasoning": "Show thinking",
@@ -72,6 +74,7 @@ function itemLabel(id: string): string {
   if (file) return `${FILE_KIND_LABELS[file.kind] ?? file.kind}: ${file.name}`;
   const enabled = parseExtEnabledItemId(id);
   if (enabled) return `Extension on/off: ${enabled.extId}`;
+  if (isEngineItemId(id)) return engineItemLabel(id);
   return id;
 }
 
@@ -349,6 +352,7 @@ export function SharedSettingsSection({ embedded = false }: { embedded?: boolean
         </div>
       )}
       {snap.loaded && <SharedFilesSettings />}
+      {snap.loaded && <SharedEngineSettings />}
       {!snap.loaded ? (
         <p className="text-xs text-[var(--text-weaker)]">Loading shared settings…</p>
       ) : snap.peers.length === 0 ? (

@@ -8,9 +8,11 @@ import {
   MAX_SHARED_ITEM_BYTES,
   SHARED_ITEM_V,
   defaultLocalOnlyForItem,
+  isEngineOfferedKind,
   isJsonValue,
   isSharedIdShape,
   isSharedItemId,
+  parseEngineItemId,
   validateSharedItemValue,
   valueBytes,
 } from "./contract";
@@ -483,7 +485,9 @@ export function applyReviewDecisions(
     }
     if (choice === "remote") {
       if (!remote) continue;
-      if (remote.deleted || remote.rev.n === 0) overwriteFrom(remote, false);
+      const ep = parseEngineItemId(id);
+      const offered = ep !== null && isEngineOfferedKind(ep.kind);
+      if (remote.deleted || remote.rev.n === 0 || offered) overwriteFrom(remote, false);
       else overwriteFrom(remote, true);
       continue;
     }
