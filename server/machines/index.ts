@@ -23,6 +23,16 @@ import {
   recordAuthFailure,
 } from "../auth";
 import { INVITE_TTL_MS, PROTOCOL_VERSION, REVOCATION_TTL_MS } from "./constants";
+import {
+  cachedLoadEnvelope,
+  createLoadSampler,
+  formatMachineLine,
+  parseLoadPurpose,
+  sanitizeLoadSnapshot,
+  type LoadEnvelope,
+  type LoadPurpose,
+  type MachineLoadSnapshot,
+} from "./load";
 import { createMoves, type MovesManager } from "./move";
 import {
   Link,
@@ -298,6 +308,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   const revocationLoops = new Set<string>();
   const pendingUnpairAcks = new Map<Link, () => void>();
   const remoteSubs = new Map<string, { controller: AbortController; link: Link; target?: string }>();
+  const peerLoads = new Map<string, { load: MachineLoadSnapshot; receivedAt: number }>();
+  const sessionParents = new Map<string, string | null>();
   const browserWs = new Map<object, BrowserWsBridge>();
   let server: BunServer | null = null;
   let disposed = false;
@@ -487,6 +499,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
+    sendLoadToLink(link);
     return link;
   }
 
@@ -524,6 +537,16 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       return;
     }
     if (linksByPeer.get(link.peerId) !== link) return;
+    if (t === "load.request") {
+      sendLoadToLink(link);
+      return;
+    }
+    if (t === "load") {
+      const snapshot = sanitizeLoadSnapshot(msg.load);
+      if (!snapshot) return;
+      peerLoads.set(link.peerId, { load: snapshot, receivedAt: Date.now() });
+      return;
+    }
     if (t === "peers") {
       if (!Array.isArray(msg.list)) return;
       const next = new Map<string, RelayedPeer>();
@@ -579,6 +602,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     if (changed) save();
     relayedVia.delete(peerId);
+    peerLoads.delete(peerId);
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
@@ -626,6 +650,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     save();
     relayedVia.delete(peerId);
+    peerLoads.delete(peerId);
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
@@ -1941,6 +1966,136 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     );
   }
 
+  async function readRunningChats(): Promise<{ chats: number; subagents: number } | null> {
+    if (!server) return null;
+    try {
+      const res = await localRequest("/api/session/active", { signal: AbortSignal.timeout(1800) });
+      if (!res.ok) return null;
+      const body = (await res.json()) as unknown;
+      const root = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+      const dataRaw = root.data;
+      const map =
+        dataRaw && typeof dataRaw === "object" && !Array.isArray(dataRaw)
+          ? (dataRaw as Record<string, unknown>)
+          : root;
+      const ids = Object.keys(map).filter((id) => /^ses/.test(id));
+      if (ids.length === 0) return { chats: 0, subagents: 0 };
+      for (const id of ids) {
+        if (sessionParents.has(id)) continue;
+        try {
+          const infoRes = await localRequest(`/api/session/${encodeURIComponent(id)}`, {
+            signal: AbortSignal.timeout(1800),
+          });
+          if (!infoRes.ok) return null;
+          const infoBody = (await infoRes.json()) as unknown;
+          const infoRoot =
+            infoBody && typeof infoBody === "object" && !Array.isArray(infoBody)
+              ? (infoBody as Record<string, unknown>)
+              : {};
+          const info =
+            infoRoot.data && typeof infoRoot.data === "object" && !Array.isArray(infoRoot.data)
+              ? (infoRoot.data as Record<string, unknown>)
+              : infoRoot;
+          sessionParents.set(id, typeof info.parentID === "string" && info.parentID.length > 0 ? info.parentID : null);
+        } catch {
+          return null;
+        }
+      }
+      let chats = 0;
+      let subagents = 0;
+      for (const id of ids) {
+        if (sessionParents.get(id)) subagents++;
+        else chats++;
+      }
+      if (sessionParents.size > 2000) {
+        const active = new Set(ids);
+        for (const id of [...sessionParents.keys()]) {
+          if (!active.has(id)) sessionParents.delete(id);
+        }
+      }
+      return { chats, subagents };
+    } catch {
+      return null;
+    }
+  }
+
+  const loadSampler = createLoadSampler({
+    home: deps.selfInfo.home,
+    activeChats: readRunningChats,
+    isPaired: () => Object.keys(state.peers).length > 0,
+    onSample: (snapshot) => {
+      for (const link of linksByPeer.values()) link.sendControl({ t: "load", load: snapshot });
+    },
+  });
+
+  function sendLoadToLink(link: Link): void {
+    void loadSampler
+      .getLocalLoad(true)
+      .then((snapshot) => {
+        if (linksByPeer.get(link.peerId) !== link) return;
+        link.sendControl({ t: "load", load: snapshot });
+      })
+      .catch(() => undefined);
+  }
+
+  function selfLoadReport(selfSnap: MachineLoadSnapshot, now: number): {
+    id: string;
+    name: string;
+    online: true;
+    self: true;
+    encrypted: true;
+    load: MachineLoadSnapshot;
+    ageMs: number;
+    stale: boolean;
+    unknown: boolean;
+    reservationCount: number;
+    line: string;
+  } {
+    const ageMs = Math.max(0, now - selfSnap.at);
+    const stale = ageMs > 30_000;
+    const base = {
+      id: state.self.id,
+      name: state.self.name,
+      online: true as const,
+      self: true as const,
+      encrypted: true as const,
+      load: selfSnap,
+      ageMs,
+      stale,
+      unknown: false,
+      reservationCount: 0,
+    };
+    return { ...base, line: formatMachineLine(base) };
+  }
+
+  async function loadReport(purpose: LoadPurpose | null): Promise<Record<string, unknown>> {
+    const now = Date.now();
+    loadSampler.touch();
+    for (const link of linksByPeer.values()) link.sendControl({ t: "load.request" });
+    const selfSnap = await loadSampler.getLocalLoad(true);
+    const list = listPayload();
+    const self = { ...selfInfo(), ...selfLoadReport(selfSnap, now) };
+    const machines = list.machines.map((m) => {
+      const id = String(m.id);
+      const online = m.online === true;
+      const env: LoadEnvelope = cachedLoadEnvelope(peerLoads.get(id) ?? null, online, now);
+      const lineInput = {
+        id,
+        name: String(m.name ?? id),
+        online,
+        self: false,
+        encrypted: m.encrypted === true,
+        load: env.load,
+        ageMs: env.ageMs,
+        stale: env.stale,
+        unknown: env.unknown,
+        reservationCount: 0,
+      };
+      return { ...m, ...lineInput, line: formatMachineLine(lineInput) };
+    });
+    return { self, machines, at: now, for: purpose };
+  }
+
   function machineEncrypted(machineId: string): boolean {
     return linksByPeer.get(machineId)?.encrypted === true;
   }
@@ -2104,7 +2259,20 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     if (path === "/api/webui/machines") {
       if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      loadSampler.touch();
       return Response.json(listPayload());
+    }
+    if (path === "/api/webui/machines/load") {
+      if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const rawFor = url.searchParams.get("for");
+      let purpose: LoadPurpose | null = null;
+      if (rawFor !== null && rawFor.length > 0) {
+        purpose = parseLoadPurpose(rawFor);
+        if (!purpose) {
+          return Response.json({ error: "for must be build, agent, browser or files" }, { status: 400 });
+        }
+      }
+      return Response.json(await loadReport(purpose));
     }
     if (path === "/api/webui/machines/invite") {
       if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
