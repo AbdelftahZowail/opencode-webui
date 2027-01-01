@@ -282,22 +282,29 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     const keyCreds = creds.filter((c) => c.value.type === "key" && typeof c.value.key === "string" && c.value.key.length > 0);
     const byId = new Map(keyCreds.map((c) => [c.id, c]));
     let localChanged = false;
-    // Drop bindings whose engine credential disappeared (also tombstone metadata).
-    for (const [uid, binding] of Object.entries(local.bindings)) {
-      if (byId.has(binding.credentialID)) continue;
-      delete local.bindings[uid];
-      localChanged = true;
-      const item = shared.getItem(accountItemId(uid));
-      if (item && !item.deleted) storeDelete(accountItemId(uid));
-    }
+    // Absence is never a deletion: an engine with no credentials (or one that does
+    // not answer) must not drop bindings or tombstone metadata. Only a person's
+    // "Remove everywhere" deletes. A replaced credential rebinds the same uid.
+    const claimableUid = (meta: AccountMetaValue): string | null => {
+      for (const { id, item } of shared.listItems()) {
+        const parsed = parseAccountItemId(id);
+        if (!parsed || item.deleted) continue;
+        const m = normalizeMeta(item.value);
+        if (!m || m.integrationID !== meta.integrationID || m.label !== meta.label || (m.suffix ?? "") !== (meta.suffix ?? "")) continue;
+        const bound = getOwn(local.bindings, parsed.uid);
+        if (!bound || !byId.has(bound.credentialID)) return parsed.uid;
+      }
+      return null;
+    };
     for (const cred of keyCreds) {
       const found = bindingByCredential(cred.id);
       if (!found) {
-        const uid = `acc_${randomBytes(12).toString("hex")}`;
         const meta = metaFromCred(cred)!;
+        const uid = claimableUid(meta) ?? `acc_${randomBytes(12).toString("hex")}`;
+        const isNew = !shared.getItem(accountItemId(uid));
         local.bindings[uid] = { credentialID: cred.id, integrationID: cred.integrationID };
         localChanged = true;
-        storePut(accountItemId(uid), meta);
+        if (isNew) storePut(accountItemId(uid), meta);
         continue;
       }
       const { uid } = found;
@@ -340,7 +347,11 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
       return { account: uid, label: meta?.label ?? null, suffix: meta?.suffix ?? null };
     };
     if (switchEvent && !isApplyingRemote()) {
-      const bound = switchEvent.credentialID ? bindingByCredential(switchEvent.credentialID) : null;
+      if (!switchEvent.credentialID || lastActive[switchEvent.integrationID] !== switchEvent.credentialID) {
+        emitChanged();
+        return;
+      }
+      const bound = bindingByCredential(switchEvent.credentialID);
       if (bound && bound.binding.integrationID === switchEvent.integrationID) {
         const id = activeItemId(switchEvent.integrationID);
         const current = shared.getItem(id);
@@ -378,7 +389,9 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
   async function syncFromShared(): Promise<void> {
     for (const [uid, binding] of Object.entries(local.bindings)) {
       const item = shared.getItem(accountItemId(uid));
-      if (item && !item.deleted) continue;
+      // Only an explicit tombstone ("Remove everywhere") deletes a key; a
+      // missing item is not a deletion.
+      if (!item || !item.deleted) continue;
       delete local.bindings[uid];
       writeLocal();
       await deleteEngineCred(binding.credentialID);

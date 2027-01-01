@@ -938,50 +938,62 @@ Anchors: `data-oc-shared-settings`, `data-oc-shared-peer`,
 
 ## Shared key accounts
 
-`server/accounts.ts` shares key-based provider accounts and the active-account
-switch between paired machines. State is `shared-accounts.json` (`0600`,
-sandbox gets its own `shared-accounts.sandbox-<port>.json`). API keys live only
-in each machine's engine credential store; the proxy reads them transiently
-and never emits keys or fingerprints in logs, events, errors, backups or the
-browser payload (the page sees label and last 4 characters at most). Account
-identity is the integration plus HMAC-SHA256 of the key with the pairing
-secret.
+Account metadata and active switches are normal items of the shared-settings
+store (`shared-settings.json`): `account.<uid>` holds provider, label and
+optional last-4 suffix, and `accountactive.<integrationID>` holds the active
+account uid, label and suffix. They therefore inherit the one shared clock,
+revisions, conflicts, backups, tombstones, only-this-machine, first-pairing
+review, offline return and propagation to a third machine. Both proxy and
+browser register `account.` and `accountactive.` through
+`server/accountsContract.ts` with `server/sharedSettings/contract.ts`
+(metadata validators reject key/fingerprint fields; both default shared).
+A deletion is never deduced from absence: a new or empty machine, an engine
+with no credentials or one that does not answer, and the first-pairing choice
+"this machine's" for an account missing here leave accounts on the other
+machines untouched; only an explicit "Remove everywhere" tombstone deletes.
 
+`server/accounts.ts` keeps only the special key work:
+
+- **HMAC per pairing at send time** — no item, backup or browser value holds a
+  key or a fingerprint usable across pairings. When a non-local-only account
+  key is pushed, the sender computes HMAC-SHA256(integration, key) with THAT
+  pairing's secret for the request; the receiver recomputes it with the same
+  secret to verify and match the key to the target account uid. The key lives
+  only in each engine's credential store; the proxy reads it transiently and
+  never logs or returns it (page sees label and last 4 characters at most).
+  Machine-local uid→credential bindings and cached peer sign-ins live in the
+  shared store's `local.accounts` cache (never synced, kept by backups).
 - **Key transfer** — only over a link proven encrypted at request time
-  (`GET`/`POST /api/webui/shared-accounts/peer/{consent,sync}` require encrypted
-  peer links; unencrypted links get nothing). Adding an account shares it by
-  default; before the first exchange after pairing, Settings asks for OK with
-  the account list and a per-account "Only this machine" switch. Nothing is
-  sent until both sides OK. A local browser route (`POST
-  /api/webui/shared-accounts/key`) forwards a key to the engine's
-  `connect/key` and scrubs it from errors.
-- **Switch** — switching the active account travels by default (no "Switch
-  everywhere" button; only a per-switch "Only this machine"). Engine events
-  (`credential.switched`, `credential.updated`, `integration.updated`) feed the
-  sync, so script/terminal switches count; newest wins with backups; applying a
-  remote switch does not send a new revision back; offline machines catch up on
-  return; a machine without that account keeps its own active account and shows
-  a missing-account notice. Renaming travels. Removal asks "Remove here" /
-  "Remove everywhere".
+  (`POST /api/webui/shared-accounts/peer/keys` rejects unencrypted links and
+  returns 409 until the receiver pressed Apply in the first-pairing review).
+  The review is ONE screen with settings, accounts and extension sections and
+  per-account "Only this machine" toggles; both machines must press Apply
+  before keys move. `POST /api/webui/shared-accounts/key` forwards a key to
+  the engine's `connect/key` and scrubs it from errors.
+- **Switch** — switching is shared by default (no "Switch everywhere" button;
+  only a per-switch "Only this machine"). Engine events
+  (`credential.switched`, `credential.updated`, `integration.updated`) update
+  the shared switch item, so script/terminal switches count. Applying a switch
+  item activates the bound local credential; a machine without that account
+  keeps its own active account and the snapshot reports `missing`. Rename
+  updates the metadata item and the local engine label and travels.
+- **Remove** — "Remove here" deletes the local engine key and tombstones the
+  metadata item only-this-machine (peers keep it); "Remove everywhere"
+  tombstones the item (and its switch item if it targets the account) and
+  deletes the key here, and connected peers delete their keys when the
+  tombstone arrives.
 - **Sign-in accounts** — OAuth/command/external sign-ins are never transferred;
-  Settings › Providers shows on which machine a sign-in is missing.
-- **Hardening** — peer handlers return errors without throwing, caps are
-  checked before memory/engine mutation, reserved ids are rejected, unreadable
-  state is kept as `shared-accounts.json.unreadable-<time>`, and accepted
-  changes propagate to other consented peers with the original revision.
-- **Shared-settings contract** — both the proxy (`server/accounts.ts`) and
-  the browser (`src/lib/accounts.ts`) register the `account.` prefix with
-  `server/sharedSettings/contract.ts` through `server/accountsContract.ts`:
-  metadata values (provider, label, optional suffix/active; never key or
-  fingerprint) validate there and default shared (`defaultLocalOnly: false`),
-  matching the account sharing default; secret transfer remains in this
-  subsystem's encrypted-link consent flow.
-- **UI anchors** — `data-oc-shared-accounts`,
-  `data-oc-accounts-consent-panel`, `data-oc-accounts-consent`,
-  `data-oc-accounts-consent-share`, `data-oc-accounts-consent-localonly`,
-  `data-oc-accounts-peer`, `data-oc-accounts-missing-switch`,
-  `data-oc-accounts-missing-signin`, `data-oc-accounts-row`,
-  `data-oc-account-row`, `data-oc-account-activate`,
+  the key exchange also carries each machine's sign-in status so
+  Settings › Providers and the Accounts section show where a sign-in is
+  missing.
+- **UI** — Settings › Machines is short: machines on top, then folded
+  "Shared settings" and "Accounts" summaries. Review screen anchors:
+  `data-oc-shared-review`, `data-oc-review-section`,
+  `data-oc-review-account`, `data-oc-review-account-local-only`; folded
+  anchors `data-oc-machine-fold`, `data-oc-shared-summary`,
+  `data-oc-accounts-summary`; accounts anchors `data-oc-shared-accounts`,
+  `data-oc-accounts-missing-switch`, `data-oc-accounts-missing-signin`,
+  `data-oc-accounts-row`, `data-oc-account-row`, `data-oc-account-activate`,
   `data-oc-account-localonly`, `data-oc-account-remove`,
   `data-oc-account-remove-here`, `data-oc-account-remove-everywhere`,
   `data-oc-accounts-switch-localonly`.

@@ -462,24 +462,22 @@ export function applyReviewDecisions(
         }
         setKnown(local, opts.selfId, knownOf(local));
         changed.add(id);
-      } else {
-        overwriteFrom(null, true);
       }
+      // Absent here is not a deletion: "this machine's" for an item missing
+      // here leaves it unset and never tombstones the peer's value.
       continue;
     }
     if (choice === "remote") {
-      if (remote && remote.rev.n === 0) overwriteFrom(remote, false);
-      else overwriteFrom(remote ?? null, true);
+      if (!remote) continue;
+      if (remote.rev.n === 0) overwriteFrom(remote, false);
+      else overwriteFrom(remote, true);
       continue;
     }
     const bothSeeded = !!local && local.rev.n === 0 && !!remote && remote.rev.n === 0;
     if (remote && !bothSeeded && (!local || compareSharedRev(remote.rev, local.rev) > 0)) {
       overwriteFrom(remote, false);
-    } else if (local) {
-      // Local is already newest; nothing to change.
-    } else if (remote) {
-      overwriteFrom(remote, false);
     }
+    // No local value and no remote value is absence, not a deletion.
   }
   peer.reviewed = true;
   delete peer.pendingReview;
