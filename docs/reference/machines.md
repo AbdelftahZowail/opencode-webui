@@ -415,15 +415,17 @@ rename, then rename the batch; a crash leaves only complete old/new files and
 boot recovery removes the recorded temps. After the renames each touched
 folder is fsynced once (and the parent of a new folder after its final rename)
 before the move reports done; only "not supported" fsync errors are ignored. Boot sweeps only paths written in
-our own move record with device+inode: source temp folders are recorded with
-their path+device+inode when created and removed only when that directory
-still matches and holds only known move temp entries (otherwise left); a
-destination `move-staging/<moveID>` dir is removed only when its recorded
-path+device+inode matches. Unowned or same-looking directories are never
-touched and there is no age/wall-clock heuristic. Every move record stores the
-proxy's pid and process start time; a record whose owner process is still
-alive (or unproven, e.g. missing owner fields) is never touched by another
-process at boot. Boot recovery and cleanup remove a recorded temp file only when it has the exact
+our own move record with device+inode: source temp folders carry a marker
+file with the move id when created and are removed only when that directory
+still matches its recorded path+device+inode and the marker names this move
+(otherwise left); a destination `move-staging/<moveID>` dir is removed only
+when its recorded path+device+inode matches. Unowned or same-looking
+directories are never touched and there is no age/wall-clock heuristic. Every
+move record stores the proxy's pid and process start time; a record whose
+owner process is still alive (or unproven, e.g. missing owner fields) is never
+touched by another process at boot. A permission error (`EPERM`) on the
+liveness probe means the process exists (alive), and an unreadable `/proc`
+entry (hidepid) never proves an owner dead. Boot recovery and cleanup remove a recorded temp file only when it has the exact
 generated name for that move id: a regular file with a recorded device+inode
 must match that inode, and without one only an empty regular file is removed
 (the inode is recorded before the first byte is written); a symlink is removed
@@ -438,10 +440,10 @@ back to a worktree if it no longer matches. Cancelling while waiting for the
 lock and a failure thrown inside the lock both release it. Rollback removes only paths this apply created
 (recorded with their expected content before writing) whose content still
 matches; a path the user changed meanwhile is never overwritten or deleted, and
-fast-forward rollback is content/mode-checked the same way. Before a
-fast-forward apply, the original mode is recorded for every path in the
-incoming modes list; rollback restores a mode-only change when the current
-mode still equals the applied mode. Move protocol version is `2` (independent of the link protocol
+in-place updates use the same content/mode-checked rollback. There is one
+way of writing into an existing checkout: fast-forward and return-to-original
+both go through the path-scoped reuse manifest, backup and rollback. Move
+protocol version is `2` (independent of the link protocol
 version).
 
 Lists that permit deletion or overwrite — the not-sent list, departure
@@ -467,17 +469,22 @@ When the session directory is inside a git repository:
   remote are never matched by similarity) among the destination's known
   project directories (then the same home-relative repository path). Bring-back
   can also find its folder from our own record of the earlier move (same
-  session, original path, the folder's device+inode, and the root commit still
-  equal); forward moves without a remote never match an existing folder by
-  themselves. A moved or renamed original folder becomes a new folder and the
-  move report says so. If none matches, a new repository is created at the
-  same home-relative path from a git bundle; an existing non-empty directory
-  there is never used (a suffixed name is). A created copy gets the source's
-  remotes (names plus configured fetch and push URLs, URL values only, no other
-  config keys). A username/password/token inside a remote URL is never carried
-  over any link; the address with credentials removed is listed in the
-  not-sent list. Remote URLs beginning with `-` or using `ext::`/`fd::` helpers
-  are refused.
+  session, original path, the folder's device+inode, root commit still equal,
+  and the asking machine is the one that received the move); forward moves
+  without a remote never match an existing folder by themselves. A moved or
+  renamed original folder becomes a new folder and the move report says so.
+  If none matches, a new repository is created at the same home-relative path
+  from a git bundle; an existing non-empty directory there is never used (a
+  suffixed name is). A created copy gets the source's remotes (names,
+  configured fetch and push URLs, URL values only, no other config keys, plus
+  the standard fetch refspec), and the same URL parser runs on both sides.
+  http(s)/git URLs never carry user info; any query or fragment is dropped
+  whole and reported; ssh/scp keep only a plain login user name and never a
+  password part. Local paths and `file://` remotes are not carried and are
+  listed in the not-sent list; anything else that does not parse cleanly is
+  also not carried and reported. The receiving side refuses any URL the same
+  function would change. Remote URLs beginning with `-` or using `ext::`/`fd::`
+  helpers are refused.
 - Missing commits are sent as a bundle built from a throwaway bare repo
   (objects written to a temporary object directory with the source repo as an
   alternate), so the source's index, HEAD, branches, stash, and object store
@@ -488,15 +495,21 @@ When the session directory is inside a git repository:
   prerequisite as its base) and times out only when `--progress` output stops,
   not at a fixed total duration.
 - If the matching destination checkout is clean, on the same branch, and its
-  HEAD is an ancestor of or equal to the source's HEAD, it is fast-forwarded
-  and used. Otherwise a new git worktree is created beside it as
-  `<repo>-<branch>-<short id>`, with a new branch if the branch is checked out
-  or diverged. Uncommitted changes are restored as uncommitted (index set to
-  the staged tree, working tree patched, exact file modes restored). Directory
-  modes of the working tree (tracked and untracked directories, recorded next
-  to file modes in the modes file; ignored directories in their tar) are
-  restored on create, worktree, fast-forward and in-place reuse too, and
-  existing directory modes changed by in-place reuse are restored on rollback.
+  HEAD is an ancestor of or equal to the source's HEAD, the checkout is
+  updated in place through the reuse manifest/backup/rollback path (the
+  original checkout is backed up first, every changed/untracked path is
+  journaled, and the branch ref is updated last with its expected old value).
+  Otherwise a new git worktree is created beside it as
+  `<repo>-<branch>-<short id>`. A worktree never advances an existing branch:
+  an existing branch with the source branch's name is used only when it
+  already points at the source commit; otherwise the worktree gets a new
+  branch `<branch>-from-<source machine name>` (suffixed `-2`, `-3`, ... on
+  collisions). Uncommitted changes are restored as uncommitted (index set to
+  the staged tree, working tree materialized, exact file modes restored).
+  Directory modes of the working tree (tracked and untracked directories,
+  recorded next to file modes in the modes file; ignored directories in their
+  tar) are restored on create, worktree and in-place reuse too, and existing
+  directory modes changed by in-place reuse are restored on rollback.
   Folder modes are applied last, deepest first; every folder is owner-writable
   during work, and rollback makes folders writable first and restores their
   modes at the end (extraction, reuse, worktree and rollback alike). Sticky
@@ -545,10 +558,12 @@ When the session directory is inside a git repository:
   only when HEAD, the index tree, and every file (including untracked and
   ignored files/symlinks with hashes and modes) exactly equal what the move
   wrote; otherwise it is left and the move card names its path. A move killed
-  after a fast-forward or worktree apply but before session import is rolled
-  back on start only when the branch and files still exactly equal what the
-  move wrote, using expected-old-value ref updates; otherwise it is left and
-  the card names the path. Upload-phase
+  after a worktree apply but before session import is rolled back on start
+  only when the files still exactly equal what the move wrote; a created
+  worktree branch is removed only while it still equals the source commit, and
+  an existing branch is never advanced or restored. An in-place update is
+  rolled back from its reuse manifest (same expected-old-value ref updates).
+  Otherwise the checkout is left and the card names its path. Upload-phase
   incoming moves stay resumable for a source retry; an empty staging folder is
   removed and recreated on demand. A move that later finishes `done` clears
   its old `error` and `reason`. Move

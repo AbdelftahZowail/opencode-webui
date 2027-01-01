@@ -30,6 +30,7 @@ import { basename, dirname, join } from "node:path";
 import { createRequire } from "node:module";
 import { MACHINE_ENGINE_PLUGIN_SOURCE } from "../../server/machineEnginePlugin";
 import { MOVE_PROTOCOL_VERSION } from "../../server/machines/move";
+import { parseIncomingRemotes, sanitizeMoveRemoteUrl } from "../../server/machines/moveGit";
 
 const ROOT = join(import.meta.dir, "..", "..");
 const SCRATCH = mkdtempSync(join(tmpdir(), "webui-move-check-"));
@@ -1207,6 +1208,71 @@ async function run(): Promise<void> {
     );
   }
 
+  // ---- Scenario 3b: worktrees never advance an existing branch ----------
+  {
+    const sid = "ses_move_existing_branch";
+    const repoA = join(A.home, "work", "branch-collide");
+    const repoB = join(B.home, "work", "branch-collide");
+    initRepo(repoA);
+    writeFileSync(join(repoA, "base.txt"), "base\n");
+    const base = commitAll(repoA, "base");
+    writeFileSync(join(repoA, "ahead.txt"), "ahead\n");
+    const srcHead = commitAll(repoA, "ahead");
+    writeFileSync(join(repoA, "dirty.txt"), "dirty\n");
+    engA.createSession(sid, repoA);
+    initRepo(repoB);
+    runGit(repoB, ["fetch", "-q", repoA, base]);
+    runGit(repoB, ["checkout", "-q", "-B", "other", "FETCH_HEAD"]);
+    runGit(repoB, ["branch", "main", base]);
+    engB.projects.add(repoB);
+    const sourceNameA = (await machines(A.base)).self.name;
+    const res = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
+    const done = await waitStep(A.base, String(res.body.moveID ?? ""), (m) => m.step === "done" || m.step === "failed", 40_000);
+    const loc = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    check(
+      "worktree existing branch at old commit: new <branch>-from-<machine> branch, existing branch untouched",
+      done?.step === "done" &&
+        loc.startsWith(join(B.home, "work", "branch-collide-main-")) &&
+        runGit(loc, ["symbolic-ref", "--short", "HEAD"], true) === `main-from-${sourceNameA}` &&
+        runGit(loc, ["rev-parse", "HEAD"], true) === srcHead &&
+        readFileSync(join(loc, "dirty.txt"), "utf8") === "dirty\n" &&
+        runGit(repoB, ["rev-parse", "refs/heads/main"]) === base &&
+        runGit(repoB, ["symbolic-ref", "--short", "HEAD"], true) === "other",
+      `step=${done?.step} err=${done?.error ?? ""} loc=${loc} branch=${loc ? runGit(loc, ["symbolic-ref", "--short", "HEAD"], true) : "-"} main=${runGit(repoB, ["rev-parse", "refs/heads/main"], true)}`,
+    );
+    // Existing branch already at the source commit is taken as-is (never advanced).
+    const sid2 = "ses_move_existing_branch_same";
+    const repoA2 = join(A.home, "work", "branch-same");
+    const repoB2 = join(B.home, "work", "branch-same");
+    initRepo(repoA2);
+    writeFileSync(join(repoA2, "base.txt"), "base\n");
+    const base2 = commitAll(repoA2, "base");
+    writeFileSync(join(repoA2, "ahead.txt"), "ahead\n");
+    const srcHead2 = commitAll(repoA2, "ahead");
+    engA.createSession(sid2, repoA2);
+    initRepo(repoB2);
+    runGit(repoB2, ["fetch", "-q", repoA2, base2]);
+    runGit(repoB2, ["checkout", "-q", "-B", "other", "FETCH_HEAD"]);
+    runGit(repoB2, ["fetch", "-q", repoA2, srcHead2]);
+    runGit(repoB2, ["branch", "main", srcHead2]);
+    engB.projects.add(repoB2);
+    const res2 = await startMove(A.base, { sessionID: sid2, to: idB, by: "user" });
+    const done2 = await waitStep(A.base, String(res2.body.moveID ?? ""), (m) => m.step === "done" || m.step === "failed", 40_000);
+    const loc2 = String((engB.sessions.get(sid2)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    check(
+      "worktree existing branch already at source commit: used as-is with no new branch",
+      done2?.step === "done" &&
+        loc2.startsWith(join(B.home, "work", "branch-same-main-")) &&
+        runGit(loc2, ["symbolic-ref", "--short", "HEAD"], true) === "main" &&
+        runGit(loc2, ["rev-parse", "HEAD"], true) === srcHead2 &&
+        runGit(repoB2, ["show-ref", "--verify", "--quiet", "refs/heads/main-from-A"], true) === "" &&
+        !runGit(repoB2, ["for-each-ref", "--format=%(refname:short)", "refs/heads"], true).split("\n").some((b) => b.startsWith("main-from-")) &&
+        runGit(repoB2, ["rev-parse", "refs/heads/main"]) === srcHead2 &&
+        runGit(repoB2, ["symbolic-ref", "--short", "HEAD"], true) === "other",
+      `step=${done2?.step} err=${done2?.error ?? ""} loc=${loc2} branch=${loc2 ? runGit(loc2, ["symbolic-ref", "--short", "HEAD"], true) : "-"}`,
+    );
+  }
+
   // ---- Scenario 4: missing repository -> created from bundle, suffix ------
   {
     const sid = "ses_move_missingrepo";
@@ -1673,6 +1739,75 @@ async function run(): Promise<void> {
     }
   }
 
+  // ---- Scenario 5b-remote-forms: strict URL parsing, same on both sides ---
+  {
+    const sid = "ses_move_remote_forms";
+    const repoA = join(A.home, "work", "remote-forms");
+    const repoB = join(B.home, "work", "remote-forms");
+    initRepo(repoA, "https://example.invalid/org/q.git?token=SECRET");
+    runGit(repoA, ["remote", "add", "frag", "https://example.invalid/org/f.git#access_token=SECRET"]);
+    runGit(repoA, ["remote", "add", "creds", "https://alice:s3cret@example.invalid/org/c.git?private_token=SECRET&x=1"]);
+    runGit(repoA, ["config", "remote.creds2.url", "https://user%40name:p%3Ass@example.invalid/org/p.git"]);
+    runGit(repoA, ["remote", "add", "scppass", "user:pass@host:org/repo.git"]);
+    runGit(repoA, ["remote", "add", "sshplain", "git@github.com:org/repo.git"]);
+    runGit(repoA, ["remote", "add", "sshpass", "ssh://git:pw@host.example/org/r.git"]);
+    runGit(repoA, ["config", "remote.sshencoded.url", "ssh://user%3Apass@host.example/org/e.git"]);
+    runGit(repoA, ["remote", "add", "sshv6", "ssh://git@[2001:db8::1]/org/v6.git"]);
+    runGit(repoA, ["remote", "add", "sshv6q", "ssh://git@[2001:db8::2]/org/v6.git?token=SECRET"]);
+    runGit(repoA, ["config", "remote.local.url", "file:///tmp/secret-repo.git"]);
+    runGit(repoA, ["config", "remote.localpath.url", "/tmp/local-repo.git"]);
+    writeFileSync(join(repoA, "x.txt"), "x\n");
+    commitAll(repoA, "base");
+    engA.createSession(sid, repoA);
+    const res = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
+    const done = await waitStep(A.base, String(res.body.moveID ?? ""), (m) => m.step === "done" || m.step === "failed", 40_000);
+    const cfg = existsSync(join(repoB, ".git/config")) ? readFileSync(join(repoB, ".git/config"), "utf8") : "";
+    const getCfg = (key: string): string => runGit(repoB, ["config", "--get-all", key], true);
+    const notSentText = [
+      ...(done?.notTransferredSummary ?? []),
+      ...(done?.notTransferredPath && existsSync(done.notTransferredPath)
+        ? readFileSync(done.notTransferredPath, "utf8").split("\n")
+        : []),
+    ].join("\n");
+    const p1 = sanitizeMoveRemoteUrl("https://user%40name:p%3Ass@example.invalid/repo.git?x=1#y");
+    const p2 = sanitizeMoveRemoteUrl("ssh://user%3Apass@host/repo.git");
+    const p3 = sanitizeMoveRemoteUrl("ssh://git@[2001:db8::1]/repo.git");
+    let receiverRefused = false;
+    try {
+      parseIncomingRemotes([{ name: "origin", urls: ["https://example.invalid/org/q.git?token=SECRET"] }]);
+    } catch {
+      receiverRefused = true;
+    }
+    check(
+      "remote forms: credentials/query/fragment stripped, plain ssh user kept, local addresses not carried, fetch refspec written",
+      done?.step === "done" &&
+        getCfg("remote.origin.url") === "https://example.invalid/org/q.git" &&
+        getCfg("remote.frag.url") === "https://example.invalid/org/f.git" &&
+        getCfg("remote.creds.url") === "https://example.invalid/org/c.git" &&
+        getCfg("remote.creds2.url") === "https://example.invalid/org/p.git" &&
+        getCfg("remote.scppass.url") === "user@host:org/repo.git" &&
+        getCfg("remote.sshplain.url") === "git@github.com:org/repo.git" &&
+        getCfg("remote.sshpass.url") === "ssh://git@host.example/org/r.git" &&
+        getCfg("remote.sshencoded.url") === "ssh://user@host.example/org/e.git" &&
+        getCfg("remote.sshv6.url") === "ssh://git@[2001:db8::1]/org/v6.git" &&
+        getCfg("remote.sshv6q.url") === "ssh://git@[2001:db8::2]/org/v6.git" &&
+        getCfg("remote.local.url") === "" &&
+        getCfg("remote.localpath.url") === "" &&
+        getCfg("remote.origin.fetch") === "+refs/heads/*:refs/remotes/origin/*" &&
+        getCfg("remote.sshplain.fetch") === "+refs/heads/*:refs/remotes/sshplain/*" &&
+        !/SECRET|alice|s3cret|private_token|access_token|user:pass|:pw@|%3A|%40/i.test(cfg) &&
+        notSentText.includes("https://example.invalid/org/q.git") &&
+        notSentText.includes("not carried") &&
+        p1.ok && p1.changed && p1.url === "https://example.invalid/repo.git" &&
+        p2.ok && p2.changed && p2.url === "ssh://user@host/repo.git" &&
+        p3.ok && !p3.changed && p3.url === "ssh://git@[2001:db8::1]/repo.git" &&
+        !sanitizeMoveRemoteUrl("file:///tmp/x").ok &&
+        !sanitizeMoveRemoteUrl("/tmp/x").ok &&
+        receiverRefused,
+      `step=${done?.step} err=${done?.error ?? ""} cfg=${cfg.replace(/\n/g, " | ").slice(0, 600)} notSent=${notSentText.slice(0, 240)}`,
+    );
+  }
+
   // ---- Scenario 5c: path-scoped reuse never deletes user files ------------
   {
     const waitHook = (dir: string, phase: string): Promise<boolean> =>
@@ -2092,6 +2227,66 @@ async function run(): Promise<void> {
           afterStaged === beforeStaged &&
           existsSync(backupFile),
         `ready=${ready} killed=${killed} first=${first.done?.step}/${first.done?.error ?? ""} hookFiles=${existsSync(hookDir) ? readdirSync(hookDir).join(",") : "none"} diff=${mapDiff(afterTree, beforeTree)} status=${afterStatus.replace(/\n/g, " | ")} head=${afterHead === beforeHead} branch=${afterBranch === beforeBranch} staged=${afterStaged === beforeStaged} backup=${existsSync(backupFile)}`,
+      );
+    }
+
+    // 5c-7: killed proxy at each write phase of a fresh fast-forward (the
+    // one in-place path) restores the destination checkout and removes new files.
+    for (const phase of ["after-backup", "half-write", "before-commit"]) {
+      const sid = `ses_ff_kill_${phase.replace(/-/g, "_")}`;
+      const repoA = join(A.home, "work", `ff-kill-${phase}`);
+      const repoB = join(B.home, "work", `ff-kill-${phase}`);
+      initRepo(repoB);
+      writeFileSync(join(repoB, "base.txt"), "base\n");
+      writeFileSync(join(repoB, "tracked.txt"), "base tracked\n");
+      const base = commitAll(repoB, "base");
+      cloneAtBase(repoA, repoB, base);
+      writeFileSync(join(repoB, "tracked.txt"), "source tracked\n");
+      writeFileSync(join(repoB, "ahead.txt"), "ahead\n");
+      commitAll(repoB, "ahead");
+      writeFileSync(join(repoB, "dirty-ff.txt"), "dirty ff\n");
+      writeFileSync(join(repoB, "untracked-ff.txt"), "untracked ff\n");
+      engB.createSession(sid, repoB);
+      engA.projects.add(repoA);
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      const beforeStatus = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+      const beforeHead = runGit(repoA, ["rev-parse", "HEAD"]);
+      const beforeBranch = runGit(repoA, ["symbolic-ref", "--short", "HEAD"]);
+      const hookDir = mkdtempSync(join(SCRATCH, `hook-ff-kill-${phase}-`));
+      A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: hookDir });
+      if (!(await waitOnline())) throw new Error(`A/B did not reconnect for ff kill test ${phase}`);
+      if (phase === "half-write" || phase === "before-commit") releaseHook(hookDir, "after-backup");
+      if (phase === "before-commit") releaseHook(hookDir, "half-write");
+      const start = await startMove(B.base, { sessionID: sid, to: idA, continue: false, by: "user" });
+      const moveID = String(start.body.moveID ?? "");
+      const ready = await waitHook(hookDir, phase);
+      let killed = false;
+      if (ready) {
+        await crashProxy(A);
+        killed = true;
+        A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: undefined });
+        if (!(await waitOnline())) throw new Error(`A/B did not reconnect after ff kill restore ${phase}`);
+      } else {
+        A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: undefined });
+        if (!(await waitOnline())) throw new Error(`A/B did not reconnect without hook ${phase}`);
+      }
+      await waitStep(B.base, moveID, (m) => m.step === "done" || m.step === "failed", 15_000);
+      const afterTree = hashTree(repoA, { excludeGit: true });
+      const afterStatus = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+      const afterHead = runGit(repoA, ["rev-parse", "HEAD"]);
+      const afterBranch = runGit(repoA, ["symbolic-ref", "--short", "HEAD"]);
+      const backupFile = join(A.env.XDG_STATE_HOME!, "opencode-webui", "move-backups", moveID, "backup.json");
+      check(
+        `fast-forward kill at ${phase}: next start restores clean checkout and removes source untracked file`,
+        ready &&
+          killed &&
+          mapsEqual(afterTree, beforeTree) &&
+          afterStatus === beforeStatus &&
+          afterHead === beforeHead &&
+          afterBranch === beforeBranch &&
+          !existsSync(join(repoA, "untracked-ff.txt")) &&
+          existsSync(backupFile),
+        `ready=${ready} killed=${killed} hookFiles=${existsSync(hookDir) ? readdirSync(hookDir).join(",") : "none"} diff=${mapDiff(afterTree, beforeTree)} status=${afterStatus.replace(/\n/g, " | ")} head=${afterHead === beforeHead} branch=${afterBranch === beforeBranch} backup=${existsSync(backupFile)}`,
       );
     }
   }
