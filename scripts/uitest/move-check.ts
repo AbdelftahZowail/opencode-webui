@@ -2124,9 +2124,9 @@ async function run(): Promise<void> {
     const req = createRequire(import.meta.url);
     new Function("require", "module", "exports", MACHINE_ENGINE_PLUGIN_SOURCE)(req, mod, mod.exports);
     const tools: Array<{ name: string; execute: (args: Record<string, unknown>, ctx: Record<string, unknown>) => Promise<Record<string, unknown>> }> = [];
-    await mod.exports.setup({ tool: { transform: async (fn: (t: { add: (tool: unknown) => void }) => void) => fn({ add: (tool: unknown) => tools.push(tool as (typeof tools)[number]) }) } });
     const prevState = process.env.XDG_STATE_HOME;
     process.env.XDG_STATE_HOME = A.env.XDG_STATE_HOME!;
+    await mod.exports.setup({ tool: { transform: async (fn: (t: { add: (tool: unknown) => void }) => void) => fn({ add: (tool: unknown) => tools.push(tool as (typeof tools)[number]) }) } });
     const tool = (name: string) => tools.find((t) => t.name === name);
     const listOut = await tool("machines_list")!.execute({}, { sessionID: sid });
     check("agent tool machines_list: lists self and paired machine", String(listOut.output ?? "").includes(idA) && String(listOut.output ?? "").includes(idB) && String(listOut.output ?? "").includes("online=true"), String(listOut.output).slice(0, 140));
@@ -2277,7 +2277,6 @@ async function run(): Promise<void> {
     const req = createRequire(import.meta.url);
     new Function("require", "module", "exports", MACHINE_ENGINE_PLUGIN_SOURCE)(req, mod, mod.exports);
     const tools: Array<{ name: string; execute: (args: Record<string, unknown>, ctx: Record<string, unknown>) => Promise<Record<string, unknown>> }> = [];
-    await mod.exports.setup({ tool: { transform: async (fn: (t: { add: (tool: unknown) => void }) => void) => fn({ add: (tool: unknown) => tools.push(tool as (typeof tools)[number]) }) } });
     const prevState = process.env.XDG_STATE_HOME;
     process.env.XDG_STATE_HOME = C.env.XDG_STATE_HOME!;
     const out = await tools

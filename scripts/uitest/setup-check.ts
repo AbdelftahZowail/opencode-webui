@@ -13,8 +13,8 @@
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   ensureSetup,
@@ -32,6 +32,11 @@ import {
   LIFECYCLE_PLUGIN_SOURCE,
 } from "../../server/lifecyclePlugin";
 import {
+  MACHINE_ENGINE_PLUGIN_ID,
+  MACHINE_ENGINE_PLUGIN_PACKAGE_JSON,
+  MACHINE_ENGINE_PLUGIN_SOURCE,
+} from "../../server/machineEnginePlugin";
+import {
   PREVIEW_ENGINE_PLUGIN_ID,
   PREVIEW_ENGINE_PLUGIN_PACKAGE_JSON,
   PREVIEW_ENGINE_PLUGIN_SOURCE,
@@ -40,8 +45,29 @@ import {
   SHELF_ENGINE_PLUGIN_ID,
   SHELF_ENGINE_PLUGIN_SOURCE,
 } from "../../server/shelfEnginePlugin";
+import { xdgPath } from "../../server/xdg";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const REAL_HOME = resolve(homedir());
+
+function assertIsolatedSetupEnv(env: Record<string, string | undefined>, what: string): void {
+  const config = xdgPath(env.XDG_CONFIG_HOME, join(REAL_HOME, ".config"));
+  const state = xdgPath(env.XDG_STATE_HOME, join(REAL_HOME, ".local", "state"));
+  const bin = xdgPath(env.WEBUI_BIN_DIR, join(REAL_HOME, ".local", "bin"));
+  const underReal = (p: string): boolean => {
+    const r = resolve(p);
+    return r === REAL_HOME || r.startsWith(REAL_HOME + sep);
+  };
+  if (!isAbsolute(config) || !isAbsolute(state) || !isAbsolute(bin) || underReal(config) || underReal(state) || underReal(bin)) {
+    throw new Error(
+      `refusing ${what}: resolved setup dirs are inside the real home (${REAL_HOME}): config=${config} state=${state} bin=${bin}`,
+    );
+  }
+}
+
+function assertIsolatedCurrentEnv(what: string): void {
+  assertIsolatedSetupEnv(process.env as Record<string, string | undefined>, what);
+}
 
 let passed = 0;
 let failed = 0;
@@ -271,6 +297,84 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
 }
 
 // ---------------------------------------------------------------------------
+// machines plugin source — silent until a machine is paired, then three tools
+// ---------------------------------------------------------------------------
+{
+  let parses = true;
+  try {
+    new Function("module", "exports", "require", "__dirname", MACHINE_ENGINE_PLUGIN_SOURCE);
+  } catch {
+    parses = false;
+  }
+  check("machines: source parses as a CJS module", parses);
+  check("machines: no `${` leaked from the TS template", !MACHINE_ENGINE_PLUGIN_SOURCE.includes("${"));
+  check("machines: package.json is valid JSON", (() => {
+    try {
+      JSON.parse(MACHINE_ENGINE_PLUGIN_PACKAGE_JSON);
+      return true;
+    } catch {
+      return false;
+    }
+  })());
+
+  const tmp = mkdtempSync(join(tmpdir(), "webui-machines-plugin-check-"));
+  const state = join(tmp, "state");
+  const stateFile = join(state, "opencode-webui", "machines.json");
+  mkdirSync(dirname(stateFile), { recursive: true });
+  const load = () => {
+    const mod: { exports: { id?: string; setup?: (api: unknown) => Promise<void> } } = { exports: {} };
+    if (parses) {
+      new Function("module", "exports", "require", "__dirname", MACHINE_ENGINE_PLUGIN_SOURCE)(
+        mod,
+        mod.exports,
+        createRequire(import.meta.url),
+        tmp,
+      );
+    }
+    return mod.exports;
+  };
+  const runSetup = async (mod: { setup?: (api: unknown) => Promise<void> }) => {
+    const tools: Array<{ name: string }> = [];
+    await mod.setup?.({
+      tool: {
+        transform: async (fn: (api: { add: (tool: unknown) => void }) => void) =>
+          fn({ add: (tool: unknown) => tools.push(tool as { name: string }) }),
+      },
+    });
+    return tools;
+  };
+
+  await withEnv({ XDG_STATE_HOME: state, HOME: tmp }, async () => {
+    const mod = load();
+    check(
+      "machines: exports { id, setup }",
+      mod.id === MACHINE_ENGINE_PLUGIN_ID && typeof mod.setup === "function",
+      String(mod.id),
+    );
+
+    writeFileSync(stateFile, JSON.stringify({ self: { id: "mch_AAAAAAAAAAAAAAAAAAAAAAAAAA", name: "self" }, peers: {} }));
+    const silent = await runSetup(mod);
+    check("machines: silent (no tools) when nothing is paired", silent.length === 0, `tools=${silent.map((t) => t.name).join(",")}`);
+
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        self: { id: "mch_AAAAAAAAAAAAAAAAAAAAAAAAAA", name: "self" },
+        peers: { mch_BBBBBBBBBBBBBBBBBBBBBBBBBB: { id: "mch_BBBBBBBBBBBBBBBBBBBBBBBBBB", name: "peer" } },
+      }),
+    );
+    const paired = await runSetup(load());
+    const names = paired.map((t) => t.name).sort().join(",");
+    check(
+      "machines: registers the three tools once a machine is paired",
+      names === "machine_get_files,machines_list,session_move",
+      names || "(none)",
+    );
+  });
+  rmSync(tmp, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
 // the plugin actually runs: setup() spawns the launch command detached
 // ---------------------------------------------------------------------------
 {
@@ -344,6 +448,7 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
         const pluginIndex = join(config, "opencode", "plugins", "opencode-webui", "index.js");
         const launch = join(state, "opencode-webui", "launch.json");
 
+        assertIsolatedCurrentEnv("ensureSetup");
         const res = ensureSetup({ entryUrl: "file:///opt/app/server/index.ts", port: 4097, version: "9.9.9", force: true, quiet: true });
         check("install: first run installed", res.status === "installed", res.status);
         check("install: wrapper written", existsSync(wrapper), wrapper);
@@ -351,19 +456,29 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
         check("install: plugin written verbatim", existsSync(pluginIndex) && readFileSync(pluginIndex, "utf8") === LIFECYCLE_PLUGIN_SOURCE);
         const shelfIndex = join(config, "opencode", "plugins", SHELF_ENGINE_PLUGIN_ID, "index.js");
         const previewIndex = join(config, "opencode", "plugins", PREVIEW_ENGINE_PLUGIN_ID, "index.js");
+        const machineIndex = join(config, "opencode", "plugins", MACHINE_ENGINE_PLUGIN_ID, "index.js");
         check("install: shelf plugin written verbatim", existsSync(shelfIndex) && readFileSync(shelfIndex, "utf8") === SHELF_ENGINE_PLUGIN_SOURCE);
         check(
           "install: preview plugin written verbatim",
           existsSync(previewIndex) && readFileSync(previewIndex, "utf8") === PREVIEW_ENGINE_PLUGIN_SOURCE,
         );
-        check("install: every managed plugin carries the marker", [pluginIndex, shelfIndex, previewIndex].every((p) => existsSync(join(dirname(p), ".opencode-webui.json"))));
+        check(
+          "install: machines plugin written verbatim",
+          existsSync(machineIndex) && readFileSync(machineIndex, "utf8") === MACHINE_ENGINE_PLUGIN_SOURCE,
+        );
+        check(
+          "install: every managed plugin carries the marker",
+          [pluginIndex, shelfIndex, previewIndex, machineIndex].every((p) => existsSync(join(dirname(p), ".opencode-webui.json"))),
+        );
         check("install: launch handoff written", readLaunchConfig()?.version === "9.9.9" && readLaunchConfig()?.port === 4097);
         check("install: status reports present", setupStatus().wrapperPresent && setupStatus().pluginPresent);
 
+        assertIsolatedCurrentEnv("ensureSetup (idempotent)");
         const again = ensureSetup({ entryUrl: "file:///opt/app/server/index.ts", port: 4097, version: "9.9.9", force: true, quiet: true });
         check("idempotent: second run is a no-op", again.status === "present", again.status);
 
         // A bunx install must never be baked into the wrapper / launch handoff.
+        assertIsolatedCurrentEnv("ensureSetup (bunx)");
         ensureSetup({ entryUrl: pathToFileURL(bunxEntry).href, port: 4097, version: "9.9.9", force: true, quiet: true });
         const mirrorEntry = join(state, "opencode-webui", "entry", "9.9.9", "node_modules", "opencode-webui", "server", "index.ts");
         check("bunx: setup launches the stable mirror, not the temp path", readLaunchConfig()?.cmd[1] === mirrorEntry && readFileSync(wrapper, "utf8").includes(mirrorEntry), readLaunchConfig()?.cmd.join(" ") ?? "(none)");
@@ -383,6 +498,7 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
           };
           let code = -1;
           try {
+            assertIsolatedCurrentEnv("internal:setup");
             code = await runSetupCli("internal:setup", pathToFileURL(bunxEntry).href);
           } finally {
             console.log = original;
@@ -399,20 +515,23 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
         rmSync(bunx, { recursive: true, force: true });
         check("bunx: mirror survives the temp dir being wiped", existsSync(mirrorEntry));
 
+        assertIsolatedCurrentEnv("uninstallSetup");
         const un = uninstallSetup();
         check(
           "uninstall: removed wrapper + every managed plugin dir",
           un.removed.includes(wrapper) &&
             un.removed.includes(join(config, "opencode", "plugins", "opencode-webui")) &&
             un.removed.includes(join(config, "opencode", "plugins", SHELF_ENGINE_PLUGIN_ID)) &&
-            un.removed.includes(join(config, "opencode", "plugins", PREVIEW_ENGINE_PLUGIN_ID)),
+            un.removed.includes(join(config, "opencode", "plugins", PREVIEW_ENGINE_PLUGIN_ID)) &&
+            un.removed.includes(join(config, "opencode", "plugins", MACHINE_ENGINE_PLUGIN_ID)),
         );
-        check("uninstall: files gone", !existsSync(wrapper) && !existsSync(pluginIndex) && !existsSync(shelfIndex) && !existsSync(previewIndex) && !existsSync(launch));
+        check("uninstall: files gone", !existsSync(wrapper) && !existsSync(pluginIndex) && !existsSync(shelfIndex) && !existsSync(previewIndex) && !existsSync(machineIndex) && !existsSync(launch));
         check("uninstall: mirror gone", !existsSync(join(state, "opencode-webui", "entry")));
         check("uninstall: decline recorded", setupStatus().declined);
 
+        assertIsolatedCurrentEnv("runSetupCli setup");
         await runSetupCli("setup", "file:///opt/app/server/index.ts");
-        check("setup: re-enables after uninstall", existsSync(wrapper) && existsSync(pluginIndex) && existsSync(previewIndex) && !setupStatus().declined);
+        check("setup: re-enables after uninstall", existsSync(wrapper) && existsSync(pluginIndex) && existsSync(previewIndex) && existsSync(machineIndex) && !setupStatus().declined);
       },
     );
   } finally {
@@ -439,6 +558,7 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
     await withEnv(
       { XDG_CONFIG_HOME: config, XDG_STATE_HOME: state, HOME: tmp, WEBUI_BIN_DIR: bin },
       () => {
+        assertIsolatedCurrentEnv("ensureSetup (foreign)");
         ensureSetup({ entryUrl: "file:///opt/app/server/index.ts", port: 4097, version: "9.9.9", force: true, quiet: true });
         check("foreign: wrapper untouched", readFileSync(foreign, "utf8").includes("not ours"));
         check("foreign: plugin untouched", readFileSync(join(config, "opencode", "plugins", "opencode-webui", "index.js"), "utf8").includes("someone else"));
@@ -470,6 +590,7 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
   const run = (action: string) =>
     Bun.spawnSync(["bun", "server/index.ts", action], { cwd: ROOT, env: childEnv, stdout: "pipe", stderr: "pipe" });
   try {
+    assertIsolatedSetupEnv(childEnv, "cli internal:setup");
     const internal = run("internal:setup");
     const out = internal.stdout.toString();
     const line = out.split(/\r?\n/).find((l) => l.startsWith("WEBUI_LAUNCH_JSON="));

@@ -33,9 +33,10 @@
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, chmodSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { arch as osArch, cpus, homedir, platform as osPlatform, totalmem } from "node:os";
+import { arch as osArch, cpus, platform as osPlatform, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { xdgStateHome } from "./xdg";
 
 export const SCHEMA_VERSION = 1;
 /** Product discriminator — the hub separates installs of different apps by it. */
@@ -198,7 +199,7 @@ export function appVersionString(): string {
 // ---------------------------------------------------------------------------
 
 function stateDir(): string {
-  return join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "opencode-webui");
+  return join(xdgStateHome(), "opencode-webui");
 }
 
 /** Durable state file (mode 0600). Never contains user content. */

@@ -112,6 +112,8 @@ import { machineStatePath } from "./machines/state";
 import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager } from "./readState";
 import { createSessionFlags, parseFlagsBody, sessionFlagsPath, type SessionFlagsManager } from "./sessionFlags";
 import { readBodyLimited } from "./machines/transport";
+import { xdgStateHome } from "./xdg";
+import { packageVersion } from "./version";
 
 // `sandbox` argv — one command, every runtime: `bun run sandbox` (repo, the
 // script adds Vite), `bunx opencode-webui sandbox`, `./opencode-webui sandbox`
@@ -123,7 +125,7 @@ if (process.argv.includes("sandbox")) {
   process.env.WEBUI_SANDBOX ??= "1";
   process.env.WEBUI_PROXY_PORT ??= "4099";
   if (!process.env.WEBUI_EXTENSION_DIR) {
-    const state = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
+    const state = xdgStateHome();
     process.env.WEBUI_EXTENSION_DIR = join(state, "opencode-webui", "sandbox-extensions");
     mkdirSync(process.env.WEBUI_EXTENSION_DIR, { recursive: true, mode: 0o700 });
   }
@@ -255,7 +257,7 @@ async function serviceEndpoint() {
 
 const CRASH_LOG =
   process.env.WEBUI_CRASH_LOG ??
-  join(process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "opencode-webui", "proxy-crash.log");
+  join(xdgStateHome(), "opencode-webui", "proxy-crash.log");
 
 function persistCrashReason(kind: "uncaughtException" | "unhandledRejection", reason: unknown): void {
   const detail = reason instanceof Error ? (reason.stack ?? reason.message) : String(reason);
@@ -1169,17 +1171,7 @@ const EXPOSURE = analyzeExposure(CONFIG);
 const SECRET = loadSecret();
 const SKILL = await syncSkill(); // best-effort — never blocks the banner below it
 
-function readVersion(): string {
-  try {
-    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
-      version?: string;
-    };
-    return pkg.version ?? "0.0.0";
-  } catch {
-    return "0.0.0";
-  }
-}
-const PKG_VERSION = readVersion();
+const PKG_VERSION = packageVersion();
 
 // ---------------------------------------------------------------------------
 // R11b — update check + channel detection

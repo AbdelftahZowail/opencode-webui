@@ -25,23 +25,23 @@ my-extension/
    path to their opencode plugin config); the webui never installs, enables,
    or configures *extension* engine plugins on the user's behalf. The
    exception is the webui's **own built-in plugins**
-   (`server/lifecyclePlugin.ts`, `server/shelfEnginePlugin.ts` and
-   `server/previewEnginePlugin.ts`): on first
-   run the webui writes them to
+   (`server/lifecyclePlugin.ts`, `server/shelfEnginePlugin.ts`,
+   `server/previewEnginePlugin.ts` and `server/machineEnginePlugin.ts`): on
+   first run the webui writes them to
    `<config>/opencode/plugins/opencode-webui/`,
-   `…/plugins/opencode-webui-shelf/` and
-   `…/plugins/opencode-webui-preview/`, where the engine auto-discovers them —
+   `…/plugins/opencode-webui-shelf/`, `…/plugins/opencode-webui-preview/` and
+   `…/plugins/opencode-webui-machines/`, where the engine auto-discovers them —
    the lifecycle plugin so the proxy starts when OpenCode activates its
    plugins (lazily, on use), the shelf plugin so the `shelf_*` tools and
-   system hint exist with no extension involved, and the preview plugin so the
+   system hint exist with no extension involved, the preview plugin so the
    model learns the core `~~~` tilde-fence inline-preview convention (hint
-   only). They install only
-   themselves (separate marker-gated dirs), are announced in the boot banner,
-   and are removed by `opencode-webui uninstall` (or skipped with
+   only), and the machines plugin for the `machines_list` / `session_move` /
+   `machine_get_files` agent tools (silent while no machine is paired). They
+   install only themselves (separate marker-gated dirs), are announced in the
+   boot banner, and are removed by `opencode-webui uninstall` (or skipped with
    `WEBUI_NO_PLUGIN=1`). This exception exists because the webui's own
    lifecycle, core tools and core rendering hints are legitimately the webui's
-   concern; it does not
-   generalize to extension payloads.
+   concern; it does not generalize to extension payloads.
 3. **No webui loading, no webui hot reload.** The webui serves/carries the
    folder's other strata only. Editing `engine/` follows engine semantics:
    restart on edit, unless the plugin implements its own hot pattern (the

@@ -38,10 +38,14 @@ const path = require("node:path");
 const SERVICE = "opencode-webui";
 let started = false;
 
+function stateBase() {
+  const raw = process.env.XDG_STATE_HOME;
+  if (typeof raw === "string" && raw.length > 0 && path.isAbsolute(raw)) return raw;
+  return path.join(os.homedir(), ".local", "state");
+}
+
 function stateDir() {
-  const base =
-    process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
-  return path.join(base, SERVICE);
+  return path.join(stateBase(), SERVICE);
 }
 
 // The webui writes launch.json on every boot; it is the stable handoff.

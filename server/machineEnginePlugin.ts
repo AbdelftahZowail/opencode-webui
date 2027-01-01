@@ -25,9 +25,14 @@ const path = require("node:path");
 const ID = "opencode-webui-machines";
 const OUTPUT_SCHEMA = { type: "object", properties: { output: { type: "string" } }, additionalProperties: true };
 
+function stateBase() {
+  var raw = process.env.XDG_STATE_HOME;
+  if (typeof raw === "string" && raw.length > 0 && path.isAbsolute(raw)) return raw;
+  return path.join(os.homedir(), ".local", "state");
+}
+
 function agentFile() {
-  var base = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
-  return path.join(base, "opencode-webui", "move-agent.json");
+  return path.join(stateBase(), "opencode-webui", "move-agent.json");
 }
 
 function agentInfo() {
@@ -37,6 +42,47 @@ function agentInfo() {
     throw new Error("machine agent bridge is not ready");
   }
   return info;
+}
+
+// Silent until at least one machine is paired: registering machine tools on a
+// standalone install only adds noise to the model's tool list. A missing state
+// file means unpaired (no tools, no log); a broken one also means no tools and
+// logs one warning line.
+var warnedBrokenState = false;
+
+function warnBrokenState() {
+  if (warnedBrokenState) return;
+  warnedBrokenState = true;
+  console.warn("[opencode-webui-machines] ignoring broken machine state file");
+}
+
+function hasPairedMachines() {
+  var file = path.join(stateBase(), "opencode-webui", "machines.json");
+  var raw;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    if (err && err.code === "ENOENT") return false;
+    warnBrokenState();
+    return false;
+  }
+  var parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    warnBrokenState();
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    warnBrokenState();
+    return false;
+  }
+  var peers = parsed.peers;
+  if (!peers || typeof peers !== "object" || Array.isArray(peers)) {
+    warnBrokenState();
+    return false;
+  }
+  return Object.keys(peers).length > 0;
 }
 
 async function call(method, route, body, signal) {
@@ -62,9 +108,7 @@ function outputOf(data) {
   return JSON.stringify(data);
 }
 
-async function setup(api) {
-  if (!api || !api.tool || typeof api.tool.transform !== "function") return undefined;
-  await api.tool.transform(function (tools) {
+function addTools(tools) {
     tools.add({
       name: "machines_list",
       description:
@@ -144,10 +188,70 @@ async function setup(api) {
         }
       },
     });
-  });
-  return undefined;
 }
 
+async function setup(api) {
+  if (!api || !api.tool || typeof api.tool.transform !== "function") return undefined;
+  var stopped = false;
+  var registration = null;
+  var active = false;
+  var lastPaired = false;
+  var applying = false;
+  var pending = false;
+
+  async function applyPairing(force) {
+    if (stopped) return;
+    if (applying) { pending = true; return; }
+    applying = true;
+    try {
+      var paired = hasPairedMachines();
+      if (!force && paired === lastPaired && active === paired) return;
+      lastPaired = paired;
+      var old = registration;
+      registration = null;
+      active = false;
+      if (old) {
+        try { await old.dispose(); } catch (err) {}
+      }
+      if (paired && !stopped) {
+        var reg = await api.tool.transform(function (tools) {
+          if (!stopped && hasPairedMachines()) addTools(tools);
+        });
+        if (stopped) {
+          if (reg && typeof reg.dispose === "function") {
+            try { await reg.dispose(); } catch (err) {}
+          }
+          return;
+        }
+        // Cleanup may have claimed another registration while we awaited.
+        if (registration && registration !== reg) {
+          try { await registration.dispose(); } catch (err) {}
+        }
+        registration = reg;
+        active = true;
+      }
+    } catch (err) {
+      active = false;
+    } finally {
+      applying = false;
+      if (pending) { pending = false; applyPairing(false).catch(function () {}); }
+    }
+  }
+
+  await applyPairing(true);
+  var timer = setInterval(function () { applyPairing(false).catch(function () {}); }, 750);
+  if (timer && typeof timer.unref === "function") timer.unref();
+  return async function cleanup() {
+    stopped = true;
+    if (timer) clearInterval(timer);
+    var old = registration;
+    registration = null;
+    active = false;
+    if (old) {
+      try { await old.dispose(); } catch (err) {}
+    }
+  };
+}
 module.exports = { id: ID, setup };
 `;
 

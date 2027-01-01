@@ -546,7 +546,16 @@ the supplied instruction, or `Briefly say what was in flight, then continue.`
 ### Agent tools
 
 `server/machineEnginePlugin.ts` is the managed OpenCode engine plugin
-(`opencode-webui-machines`) that registers:
+(`opencode-webui-machines`), installed by first-run setup under
+`<config>/opencode/plugins/opencode-webui-machines/` alongside the lifecycle,
+shelf and preview plugins (and embedded in compiled binaries the same way).
+It watches `<state>/opencode-webui/machines.json` and registers its tools once
+at least one machine is paired; when the last pair is removed they vanish again
+without an engine restart (the plugin re-registers its tool transform). A
+missing machines file counts as unpaired (no tools); a broken one also leaves
+no tools and logs one warning line. A new or upgraded plugin file is still
+picked up by the engine on its next plugin load; the webui never restarts the
+engine for it. While paired it registers:
 
 - `machines_list` — this machine plus paired machines (ids, online, encrypted,
   via, home, version).
@@ -568,9 +577,12 @@ proxy boot; token sent via `Authorization: Bearer`). It calls the agent routes
 under `/api/webui/move/agent/` — `machines`, `session-move`, `get-files` — which
 are accepted only from loopback and only for those operations. Destination
 and source internals run over `/api/webui/move/dest/*` and
-`/api/webui/move/peer/*` over the paired link; the setup plugin installer must
-install `MACHINE_ENGINE_PLUGIN_SOURCE` / `MACHINE_ENGINE_PLUGIN_PACKAGE_JSON`
-under `opencode-webui-machines` like the shelf and preview plugins.
+`/api/webui/move/peer/*` over the paired link. `server/setup.ts` installs
+`MACHINE_ENGINE_PLUGIN_SOURCE` / `MACHINE_ENGINE_PLUGIN_PACKAGE_JSON` under
+`opencode-webui-machines` like the shelf and preview plugins, and
+`opencode-webui uninstall` removes that directory with the other managed
+plugins. The compiled binary runs the same install (and the same pairing,
+remote session and move paths).
 
 ## Extensions
 

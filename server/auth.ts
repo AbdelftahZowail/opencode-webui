@@ -28,8 +28,8 @@
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { xdgStateHome } from "./xdg";
 
 export const SESSION_COOKIE = "webui_session";
 /** 30 days — matches the Max-Age the login cookie advertises. */
@@ -48,7 +48,7 @@ const rateBuckets = new Map<string, { count: number; windowStart: number }>();
 // ---------------------------------------------------------------------------
 
 export function stateBaseDir(): string {
-  return process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
+  return xdgStateHome();
 }
 
 /**

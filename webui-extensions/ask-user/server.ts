@@ -19,7 +19,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 type Kind = "info" | "secret" | "action";
 type Status = "open" | "answered" | "timed_out" | "forgotten" | "cancelled";
@@ -93,8 +93,12 @@ const RESOLVED_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_BODY_BYTES = 1_000_000;
 const DEFAULT_TIMEOUT_MIN = 30;
 
+function xdgPath(value: string | undefined, fallback: string): string {
+  return typeof value === "string" && value.length > 0 && isAbsolute(value) ? value : fallback;
+}
+
 function stateRoot(): string {
-  const base = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
+  const base = xdgPath(process.env.XDG_STATE_HOME, join(homedir(), ".local", "state"));
   return join(base, "opencode-webui", "ask-user");
 }
 function stateFile(): string {
@@ -255,7 +259,7 @@ function seedDir(): void {
 function appBaseUrl(): string {
   let file: Record<string, unknown> = {};
   try {
-    const base = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "opencode", "webui");
+    const base = join(xdgPath(process.env.XDG_CONFIG_HOME, join(homedir(), ".config")), "opencode", "webui");
     const parsed: unknown = JSON.parse(readFileSync(join(base, "config.json"), "utf8"));
     if (parsed && typeof parsed === "object") file = parsed as Record<string, unknown>;
   } catch {
@@ -280,7 +284,7 @@ function sessionLink(sessionID: string): string {
 
 function engineServiceInfo(): { url: string; password?: string } | null {
   try {
-    const stateBase = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
+    const stateBase = xdgPath(process.env.XDG_STATE_HOME, join(homedir(), ".local", "state"));
     const parsed = JSON.parse(readFileSync(join(stateBase, "opencode", "service.json"), "utf8")) as {
       url?: unknown;
       password?: unknown;

@@ -29,6 +29,7 @@
     "scripts/testkit",
     "webui-extensions/README.md",
     "webui-extensions/ask-user",
+    "webui-extensions/report",
     "webui-extensions/status"
   ],
   "scripts": {

@@ -15,8 +15,8 @@
  */
 
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { xdgStateHome } from "../xdg";
 
 export interface ExtKV {
   get<T = unknown>(key: string): T | undefined;
@@ -26,8 +26,7 @@ export interface ExtKV {
 }
 
 function kvFile(): string {
-  const state = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
-  return join(state, "opencode-webui", "ext-kv.json");
+  return join(xdgStateHome(), "opencode-webui", "ext-kv.json");
 }
 
 type KVData = Record<string, Record<string, unknown>>;
