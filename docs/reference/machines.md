@@ -819,7 +819,19 @@ When the session directory is inside a git repository:
   `WEBUI_MOVE_IMPORT_TIMEOUT_MS`): if the destination engine does not answer
   in time the import aborts through the normal failure path and releases the
   chat gate and live-import marker. Losing the source request alone does not
-  abort a running import. A move that later finishes `done` clears
+  abort a running import. Before replacing a destination chat the import copies
+  its full transcript into `move-backups/<moveID>/import/`, outside staging.
+  Undo and restore engine calls run outside the aborted import context, each
+  with its own fresh limit (2 minutes by default, testable through
+  `WEBUI_MOVE_UNDO_TIMEOUT_MS`). A restore reads the real destination state
+  before restoring and again afterwards, so a late finish of the aborted
+  import cannot leave a wrong or doubled copy, and a deleted chat is only
+  counted restored when its content equals the backup. If any restore fails,
+  the import journal entry and backup files stay, the move record names each
+  missing chat and its backup path, and the restore is tried again at Try
+  again, at destination start and on cleanup. Superseding, retirement, the
+  24-hour sweep and the backup pruner never delete a backup that is still
+  referenced or needed. A move that later finishes `done` clears
   its old `error` and `reason`. Move
   records carry an optional `reason` field: `interrupted` (stopped by a proxy
   restart), `refused` (a deliberate precondition refusal), or `error` (any
