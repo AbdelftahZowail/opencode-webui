@@ -59,6 +59,8 @@ export interface OpenHttpOptions {
   relayed?: boolean;
   /** Original sender id to state when relaying this request to a direct peer. */
   relayedFrom?: string;
+  /** Relay assertion that every hop of this relayed request is encrypted. */
+  everyHopEncrypted?: boolean;
   method: string;
   path: string;
   headers: Record<string, string>;
@@ -85,6 +87,8 @@ export interface IncomingHttpRequest {
   relayed?: boolean;
   /** Original sender stated by a relay, if this request was relayed. */
   relayedFrom?: string;
+  /** Relay assertion that every hop of this relayed request is encrypted. */
+  everyHopEncrypted?: boolean;
   body: ReadableStream<Uint8Array>;
   signal: AbortSignal;
   respond: (status: number, statusText: string, headers: Array<[string, string]>, body?: ReadableStream<Uint8Array> | null) => void;
@@ -704,6 +708,7 @@ export class Link {
       relayed && typeof msg.from === "string" && msg.from.length > 0 && msg.from.length <= 64
         ? msg.from
         : undefined;
+    const everyHopEncrypted = relayed && msg.everyHopEncrypted === true;
     if (!this.hasStreamCapacity("peer")) {
       this.sendImmediateError(sid, 503, "stream limit reached");
       return;
@@ -718,6 +723,7 @@ export class Link {
       peerId: this.peerId,
       ...(relayed ? { relayed: true } : {}),
       ...(relayedFrom ? { relayedFrom } : {}),
+      ...(everyHopEncrypted ? { everyHopEncrypted: true } : {}),
       body: stream.recv.stream,
       signal: stream.abort.signal,
       respond: (status, statusText, responseHeaders, body) => {
@@ -830,6 +836,7 @@ export class Link {
         ...(opts.target ? { target: opts.target } : {}),
         ...(relayed ? { relayed: true } : {}),
         ...(relayed && opts.relayedFrom ? { from: opts.relayedFrom } : {}),
+        ...(relayed && opts.everyHopEncrypted === true ? { everyHopEncrypted: true } : {}),
       });
       if (opts.signal) {
         const onAbort = () => this.cancelHttpStream(stream, true, "aborted");

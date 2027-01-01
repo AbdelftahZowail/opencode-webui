@@ -29,6 +29,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { embeddedShippedExtensionsDir } from "./shippedExtensions";
 import { xdgConfigHome } from "./xdg";
+import { isIgnoredWorkDirName } from "./sharedSettings/contract";
 
 export type UIEntry = {
   id: string;
@@ -121,33 +122,46 @@ export function invalidateExtensionCache(): void {
   cache = null;
 }
 
-function readManifest(dir: string): {
-  id?: unknown;
-  disabled?: unknown;
-  name?: unknown;
-  description?: unknown;
-  settings?: unknown;
-  requires?: unknown;
-  capabilities?: unknown;
-} | null {
+export type ExtensionManifest =
+  | { status: "ok"; manifest: Record<string, unknown> }
+  | { status: "missing" }
+  | { status: "unreadable" };
+
+/** Strict manifest read: separates absent from present-but-unreadable. */
+export function readExtensionManifest(dir: string): ExtensionManifest {
+  const path = join(dir, "manifest.json");
+  if (!existsSync(path)) return { status: "missing" };
   try {
-    const raw = readFileSync(join(dir, "manifest.json"), "utf8");
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed && typeof parsed === "object") {
-      return parsed as {
-        id?: unknown;
-        disabled?: unknown;
-        name?: unknown;
-        description?: unknown;
-        settings?: unknown;
-        requires?: unknown;
-        capabilities?: unknown;
-      };
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return { status: "ok", manifest: parsed as Record<string, unknown> };
     }
-    return null;
+    return { status: "unreadable" };
   } catch {
-    return null; // absent or unreadable — legacy folder, id falls back to dir name
+    return { status: "unreadable" };
   }
+}
+
+/** One canonical byte form for manifest.json: `disabled` is stored separately. */
+export function canonicalExtensionManifest(raw: Record<string, unknown>): string {
+  const copy: Record<string, unknown> = { ...raw };
+  delete copy.disabled;
+  return `${JSON.stringify(copy, null, 2)}\n`;
+}
+
+/** True when `.opencode-webui.json` marks this directory managed by us. */
+export function hasManagedMarker(dir: string): boolean {
+  try {
+    const raw = JSON.parse(readFileSync(join(dir, ".opencode-webui.json"), "utf8")) as Record<string, unknown>;
+    return raw.managed === true;
+  } catch {
+    return false;
+  }
+}
+
+function readManifest(dir: string): Record<string, unknown> | null {
+  const r = readExtensionManifest(dir);
+  return r.status === "ok" ? r.manifest : null;
 }
 
 /** DOM-stratum entry: exactly `dom.ts` — one method per concern. */
@@ -171,8 +185,6 @@ function mtimeOf(path: string): number | null {
 
 /** Source files whose mtime can change a bundle. */
 const SOURCE_EXT = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json"]);
-/** Directories that can never contribute to a bundle. */
-const IGNORED_DIR = new Set(["node_modules", ".git", "dist", "build", ".cache"]);
 
 /**
  * Max mtime across an extension folder's SOURCE files.
@@ -202,7 +214,7 @@ export function folderSourceMtime(dir: string): number {
     for (const item of items) {
       const full = join(current, item.name);
       if (item.isDirectory()) {
-        if (IGNORED_DIR.has(item.name)) continue;
+        if (isIgnoredWorkDirName(item.name)) continue;
         walk(full, depth + 1);
         continue;
       }
@@ -388,6 +400,7 @@ function removeShippedShadow(shadowDir: string): void {
     if (others.length > 0) {
       // Not our pure marker — don't delete user files, just clear the flag.
       const raw = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+      if (raw.disabled !== true) return;
       delete raw.disabled;
       writeFileSync(manifestPath, `${JSON.stringify(raw, null, 2)}\n`);
       return;
@@ -416,14 +429,22 @@ export function setExtensionDisabled(
   const shadowDir = join(globalUserExtensionsDir(), id);
 
   if (entry.origin === "shipped") {
+    const shadowDir = join(globalUserExtensionsDir(), id);
+    const shadow = readExtensionManifest(shadowDir);
     try {
       if (disabled) {
+        if (shadow.status === "ok" && shadow.manifest.disabled === true) {
+          return { ok: true };
+        }
         mkdirSync(shadowDir, { recursive: true });
         writeFileSync(
           join(shadowDir, "manifest.json"),
           `${JSON.stringify({ id, name: entry.name, disabled: true }, null, 2)}\n`,
         );
       } else {
+        if (shadow.status !== "ok" && shadow.status !== "missing") return { ok: true, reload: true };
+        if (shadow.status === "missing") return { ok: true, reload: true };
+        if (shadow.manifest.disabled !== true) return { ok: true, reload: true };
         removeShippedShadow(shadowDir);
       }
     } catch (err) {
@@ -454,6 +475,10 @@ export function setExtensionDisabled(
     if (parsed && typeof parsed === "object") raw = parsed as Record<string, unknown>;
   } catch {
     raw = {};
+  }
+  if ((raw.disabled === true) === disabled) {
+    invalidateExtensionCache();
+    return { ok: true };
   }
   raw.id ??= id;
   if (disabled) raw.disabled = true;

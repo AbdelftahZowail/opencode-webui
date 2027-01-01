@@ -160,7 +160,7 @@ Control messages:
 
 | Message | Purpose |
 | --- | --- |
-| `http.req { sid, method, path, headers, target?, relayed?, from? }` | request head; `target` names a direct peer for one-hop relay; relayed requests carry `relayed: true` and original sender `from` |
+| `http.req { sid, method, path, headers, target?, relayed?, from?, everyHopEncrypted? }` | request head; `target` names a direct peer for one-hop relay; relayed requests carry `relayed: true`, original sender `from`, and `everyHopEncrypted: true` only when every hop is encrypted |
 | `http.res { sid, status, statusText, headers }` | response head (headers as `[name, value][]`) |
 | `http.end { sid }` | body end in the sender's direction |
 | `http.cancel { sid }` | abort/cancel in either direction (aborts the other side's fetch/signal) |
@@ -200,14 +200,18 @@ enter the recorder/replay buffer, the extension event tap, or local state.
 
 The link layer passes an internal request identity in
 `handleRequest`/`handleAuthedRoute` opts as
-`peer?: { id: string; encrypted: boolean }`; it is filled only by the link
-layer from the connection the request arrived on, never from a body, query
-field, or header. For a direct link, `id` is the machine authenticated by the
-link and `encrypted` is that link's authenticated transport bit. For a
-relayed request, `id` is the original sender as stated by the relay and
-`encrypted` is always false (the end-to-end path is not verified). Local
-browser requests have no `peer`. WebSocket routes carry the same identity
-(including through relay bridges).
+`peer?: { id: string; encrypted: boolean; everyHopEncrypted?: boolean }`; it
+is filled only by the link layer from the connection the request arrived on,
+never from a body, query field, or header. For a direct link, `id` is the
+machine authenticated by the link, `encrypted` is that link's authenticated
+transport bit, and `everyHopEncrypted` equals it. For a relayed request, `id`
+is the original sender as stated by the relay and `encrypted` is always
+false (the end-to-end path is not verified). `everyHopEncrypted` is a
+separate fact only the notes route reads: true only when the receiving hop
+is encrypted and the relay asserted that its incoming hop to the sender was
+also encrypted and trusted. It does not loosen `encrypted` for anything else.
+Local browser requests have no `peer`. WebSocket routes carry the same
+identity (including through relay bridges).
 
 Relayed link requests and WebSocket opens are always marked explicitly with
 `relayed: true` and `from: <original sender id>`. A request marked relayed is
@@ -220,10 +224,11 @@ never gets relayed-sender identity.
 ## Relay and machine list
 
 Each link announces the machine's **other directly paired machines** as
-`{ id, name, online }`. Receivers expose those as one-hop relay targets
-(`via: <relay machine id>`); relay announcements are not re-announced, so
-there is never more than one hop and no loops. A direct link always wins over
-a relayed entry for the same machine id.
+`{ id, name, online, encrypted }` (the relay's own link encryption bit).
+Receivers expose those as one-hop relay targets (`via: <relay machine id>`);
+relay announcements are not re-announced, so there is never more than one hop
+and no loops. A direct link always wins over a relayed entry for the same
+machine id.
 
 `GET /api/webui/machines` (cookie auth) returns:
 
@@ -232,14 +237,17 @@ a relayed entry for the same machine id.
   "self": { "id": "mch_…", "name": "…", "version": "…", "platform": "…", "home": "…" },
   "machines": [
     { "id": "mch_…", "name": "…", "online": true, "via": null, "encrypted": true,
-      "version": "…", "platform": "…", "home": "…", "lastSeen": 1730000000000 }
+      "everyHopEncrypted": true, "version": "…", "platform": "…", "home": "…",
+      "lastSeen": 1730000000000 }
   ]
 }
 ```
 
 Relayed entries carry `via: <id>`; their metadata (`version`, `platform`,
 `home`, `lastSeen`) is null and `encrypted` is false because the end-to-end
-path is not verified.
+path is not verified. They carry a separate `everyHopEncrypted` fact (true
+only when the receiving hop and the relay's hop to that machine are both
+encrypted); only the notes feature reads it.
 
 Other browser-facing routes (cookie auth):
 
@@ -303,11 +311,15 @@ Other browser-facing routes (cookie auth):
   - `POST /api/webui/machines/notes/<id>/restore` with
     `{ version, baseVersion }` — restores an earlier version as a new version.
   - Internal peer route `GET/POST /api/webui/move/notes/owner` (requires the
-    link-layer `peer` identity and `peer.encrypted === true`; browser requests
-    or unencrypted links get 403 `{ error: "connect encrypted to see notes" }`)
-    serves the owner payload `{ note, facts, guidance, agentsMdBlock }` and
-    accepts update / restore edits with the same base-version and secret
-    checks. The owner ignores any `by` field from a peer link and derives
+    link-layer `peer` identity; browser requests, unencrypted links, and
+    mixed chain hops get 403 `{ error: "connect encrypted to see notes" }`)
+    serves the owner payload `{ note, facts, guidance, agentsMdBlock }` on GET
+    to direct encrypted peers and to a relayed request whose every hop is
+    encrypted and trusted. POST update / restore edits are accepted only from
+    a direct encrypted peer (`peer.encrypted === true`); edits arriving over a
+    relay get 403 `{ error: "editing a note over a relay is refused; edit it
+    on the machine itself or connect directly", relayed: true }`. The owner
+    ignores any `by` field from a peer link and derives
     `<session> on <machine>` / `you on <machine>` from the authenticated peer.
   - Agent routes (loopback + bearer token only): `GET
     /api/webui/move/agent/notes` / `POST /api/webui/move/agent/notes` (read
@@ -356,13 +368,27 @@ machine owns **one** short Markdown note with fixed headings:
 - **Limits and ownership.** The rendered note is capped at 8 KB (fixed
   headings included). The owner stores its note and peer copies in
   `machines.notes.json` (mode `0600`, beside the machine state file). A note
-  edit made on a peer is sent to the owner over an **encrypted** link; if the
-  owner is offline the edit is refused with 503 and the cached copy stays
-  readable. Notes, facts and guidance never travel over an unencrypted link:
-  the peer route and the `note` control message are refused/ignored, remote
-  views report `encrypted: false` with “connect encrypted to see notes”, the
-  agent tool says the same, and `machines_list`/hint say “connect encrypted to see
-  notes” instead of an unencrypted peer’s `Good for`/`Do not`.
+  edit made on a peer is sent to the owner over an **encrypted** direct link;
+  if the owner is offline the edit is refused with 503 and the cached copy
+  stays readable. Notes, facts and guidance never travel over an unencrypted
+  link: the peer route and the `note` control message are refused/ignored,
+  remote views report `encrypted: false` with “connect encrypted to see notes”,
+  the agent tool says the same, and `machines_list`/hint say “connect
+  encrypted to see notes” instead of an unencrypted peer’s `Good for`/`Do not`.
+- **One relay hop for notes only.** In a chain A - B - C, C can read A's note
+  through B when **every hop** is an encrypted trusted link (C-B encrypted and
+  B's own link to A encrypted, announced by B in its peers list as
+  `encrypted`); mixed chains stay as above. The relayed note is read live via
+  the normal owner route (GET only), labelled `via <B>` in the note view,
+  agent output, hint and `machines_list`, and cached with its age. An explicit
+  `machine_notes` read waits for the owner; `hintText` and `machines_list`
+  never wait for a relayed machine: they answer synchronously from the saved
+  copy (or say “not loaded yet” the first time) and start a background
+  refresh at most once per minute per machine, single-flight. A machine in the
+  middle cannot be proven honest, so edits (browser PUT/POST, restore, agent
+  write) over a relay are refused with a clear sentence; keys, files, moves,
+  remote agents and accounts never use the relay fact and stay limited to
+  direct encrypted links.
 - **Versions and conflicts.** Every edit carries `baseVersion`; when it does
   not match the owner's current version the owner answers 409 with
   `conflict: true`, `current`, `currentMarkdown` (agent errors embed the
@@ -833,7 +859,9 @@ engine for it. While paired it registers:
   of the five fixed headings); a 409 conflict error includes the current
   Markdown to merge, and secret-like text is refused. Reading or writing a
   paired machine over an unencrypted link returns “connect encrypted to see
-  notes”.
+  notes”; a relayed note on a chain with every hop encrypted is readable and
+  says `via <B>`, while writing it over the relay is refused with a clear
+  sentence.
   Writes record the calling `sessionID` as `changedBy` (or `<session> on
   <machine>` when the owner is remote). The plugin adds a system hint
   through the same context-hook pattern as the shelf hint: ≤5 lines when
@@ -902,7 +930,13 @@ before memory changes and an over-limit peer write answers 413.
   pending review until chosen; while pending, newer arrivals refresh the
   pending snapshot. Applying a peer's value re-reads the latest snapshot, so
   a stale review cannot revert a newer peer value. Overwrites keep backups
-  (restorable per item).
+  (restorable per item). The choice is skipped only when both sides hold the
+  same set of items (equal both ways); file items are never approved on the
+  user's behalf. Choosing "this machine's" for an item that is absent or
+  deleted here means "only there": it leaves a local-only never-here marker
+  (revision 0) and never creates or sends a tombstone. A deletion is never
+  deduced from absence; only an explicit delete (uninstall here) or a folder
+  that disappeared here and the user then confirms creates a tombstone.
 - **Propagation and clocks** — an accepted newer value is passed on to the
   other paired encrypted machines with its original revision, never back to
   the source and never when already known, so chains and triangles converge
@@ -924,6 +958,73 @@ before memory changes and an over-limit peer write answers 413.
   Unpairing removes the peer record and its known values, and an in-flight
   sync for a removed peer is ignored.
 
+### Shared file items (extensions, plugins, skills, commands, themes)
+
+Each folder (extension, skill, plugin) or single command/theme file is one
+item in the same store: `extfile.<kind>.<name>` with a manifest of file hashes
+and sizes. The bytes travel as a validated tar over the encrypted machine link
+(`GET /api/webui/shared-settings/peer/file`), received into the webui state
+folder (never the config folder), verified file-by-file and only then moved
+into place through one temp name beside the target that is swept at start.
+Files and backups live in the state folder; cross-filesystem moves copy to
+that one temp name and rename. The previous unit is kept in the last 5
+backups and restorable through the normal backup button (hash and manifest
+hashing are the same canonical form everywhere). A replaced folder keeps this
+machine's own never-shared paths (`config.json`, `.env`, `node_modules`, …).
+Never sent: `node_modules`, `.git`, build output, extension config/state
+files, `.env*`, key files, symlinks and files over 20 MB (they are listed as
+"not sent"; one shared exclusion list with machine moves). Generated
+(`opencode-webui*`, `managed: true`) and npm plugin folders are never shared
+as files.
+
+- **Only whole, quiet folders**: a folder whose `manifest.json` is unreadable
+  is left alone and not published; a folder is published only after two equal
+  looks at least 5 s apart with no change in the last 5 s. A folder that
+  disappeared here is listed as "gone here" (`files.gone`,
+  `POST /api/webui/shared-settings/files/gone` with `removeEverywhere`): the
+  user answers "Only here" (default, local-only) or "Remove everywhere"
+  (tombstone). Nothing happens without an answer.
+- **No pairing, no work**: without a paired encrypted machine there is no
+  scan, no watcher, no timer and no files state written (a stale encrypted
+  record does not count while the live link is unencrypted). With one, roots and
+  folders are watched (`fs.watch`) with a slow look every 5 minutes; Git
+  state is cached until the repository index or ignore rules change, and
+  tracked files are read in one `git ls-files` call.
+- **Git sync stays untouched**: `sync.sh` is not edited. In a Git checkout with
+  a remote, or for tracked paths, the feature starts in compare mode: it
+  shows differences and holds back every change coming from ANOTHER machine
+  (one guard, `writeConfig`: no folder write, no peer-driven extension on/off
+  manifest edit, no dependency install for a peer's folder). The user's own
+  switches in Settings › Extensions are local actions on this machine and
+  work in compare mode exactly as before (they write this machine's manifest
+  and share the state, as on master). Host-only (ignored) paths start as
+  "only this machine". Settings › Machines › Shared files has the one switch
+  **"Share through the WebUI instead of Git"** (off by default); switching it
+  on lets the WebUI write tracked paths with backups. Extension on/off writes
+  only when the value really changes.
+- **File content only after the first choice on both sides**: each side
+  stores the other's `reviewed` flag from its snapshot per pairing (reset on
+  unpair/new pairing, absent = no). `/peer/file` is served only when this
+  machine has reviewed the requester and the requester states in the request
+  that it has reviewed this machine (`reviewed=1`; the stored flag is
+  updated from the next snapshot). A 403 for that missing choice is retried
+  quietly, not shown as an error to the user. The receiver checks every file
+  against the manifest (also for an empty manifest, so an archive with
+  unlisted files or empty directories is refused).
+- **Dependencies and requirements**: a folder with `package.json`
+  dependencies shows "needs: bun install" and installs only after the user
+  clicks Install (nothing in compare mode); nothing runs automatically.
+  Missing platform/program requirements (`requires.platforms`/`platforms`,
+  `requires.programs`/`bins`) are shown as "missing here" and the extension
+  stays switched off there; a plugin that needs a missing program is not
+  placed in `plugins/` and waits, shown as "needs …". Engine plugins show
+  "active after the next restart of OpenCode"; the proxy never restarts the
+  engine by itself.
+- **Enabled state separately**: extension on/off is the boolean item
+  `ext.enabled.<manifest id>` (seeded from `manifest.json` `disabled`), so the
+  folder can be present while paused on one machine; the extension manifest
+  hash ignores `disabled`.
+
 UI: Settings › Machines holds the shared-settings table (all known items,
 including unknown local items with Remove), peer status/review, backups and
 the notice. Inline row controls (Only this machine, peer diffs, "Use
@@ -934,7 +1035,9 @@ Anchors: `data-oc-shared-settings`, `data-oc-shared-peer`,
 `data-oc-shared-table-toggle`, `data-oc-shared-remove`, `data-oc-shared-diff`,
 `data-oc-shared-use-remote`, `data-oc-shared-review`,
 `data-oc-shared-review-item`, `data-oc-shared-review-apply`,
-`data-oc-shared-backups`, `data-oc-shared-restore`, `data-oc-shared-sync-now`.
+`data-oc-shared-backups`, `data-oc-shared-restore`, `data-oc-shared-sync-now`,
+`data-oc-shared-files`, `data-oc-shared-files-gone`,
+`data-oc-shared-files-gone-here`, `data-oc-shared-files-gone-all`.
 
 ## Shared key accounts
 

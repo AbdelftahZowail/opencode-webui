@@ -797,13 +797,14 @@ function MachineNoteBlock({ machineId }: { machineId: string }) {
       </div>
     );
   }
-  if (!view.encrypted) {
+  if (!view.encrypted && !view.everyHopEncrypted) {
     return (
       <p data-oc-machine-note={machineId} data-oc-machine-note-locked={machineId} className="mt-3 text-sm text-[var(--text-weak)]">
         {view.unavailable ?? "connect encrypted to see notes"}
       </p>
     );
   }
+  const relayed = !view.encrypted && view.everyHopEncrypted === true && !!view.via;
 
   const presentGuidance = view.guidance.filter((g) => g.exists);
   const headings = NOTE_HEADINGS.filter((h) => (view.sections[h] ?? "").trim().length > 0);
@@ -811,6 +812,11 @@ function MachineNoteBlock({ machineId }: { machineId: string }) {
 
   return (
     <div data-oc-machine-note={machineId} className="mt-3 min-w-0 space-y-2 text-sm text-[var(--text-base)]">
+      {relayed && view.via && (
+        <p data-oc-machine-note-via={view.via.id} className="text-xs text-[var(--text-weak)]">
+          via {view.via.name}: relayed over an encrypted chain; read-only here (edits over a relay are refused).
+        </p>
+      )}
       {view.stale && (
         <p data-oc-machine-note-stale={machineId} className="text-xs text-[var(--surface-warning-strong)]">
           {view.ageMs === null
@@ -885,14 +891,16 @@ function MachineNoteBlock({ machineId }: { machineId: string }) {
             ))}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Button
-              data-oc-machine-note-edit={machineId}
-              size="sm"
-              variant="outline"
-              onClick={() => startEdit(false)}
-            >
-              <Pencil /> Edit
-            </Button>
+            {!relayed && (
+              <Button
+                data-oc-machine-note-edit={machineId}
+                size="sm"
+                variant="outline"
+                onClick={() => startEdit(false)}
+              >
+                <Pencil /> Edit
+              </Button>
+            )}
             {view.updatedBy && (
               <span data-oc-machine-note-version={view.version} className="text-xs text-[var(--text-weak)]">
                 changed by {view.updatedBy}
@@ -914,9 +922,11 @@ function MachineNoteBlock({ machineId }: { machineId: string }) {
           <div data-oc-machine-note-empty className="space-y-1.5">
             <p className="text-sm text-[var(--text-base)]">No note yet — write what this machine is for and what not to do.</p>
             <div className="flex flex-wrap items-center gap-2">
-              <Button data-oc-machine-note-write={machineId} size="sm" onClick={() => startEdit(false)}>
-                <Pencil /> Write a note
-              </Button>
+              {!relayed && (
+                <Button data-oc-machine-note-write={machineId} size="sm" onClick={() => startEdit(false)}>
+                  <Pencil /> Write a note
+                </Button>
+              )}
               {view.owner && view.agentsMdBlock && (
                 <Button
                   data-oc-machine-note-take-agents-md
@@ -961,7 +971,7 @@ function MachineNoteBlock({ machineId }: { machineId: string }) {
                   data-oc-machine-note-restore={entry.version}
                   variant="ghost"
                   size="xs"
-                  disabled={saving}
+                  disabled={saving || relayed}
                   onClick={() => void restore(entry.version)}
                 >
                   <Undo2 /> Restore

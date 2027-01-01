@@ -23,6 +23,7 @@ import {
 import {
   MAX_SHARED_ITEM_BYTES,
   defaultLocalOnlyForItem,
+  extEnabledItemId,
   isJsonValue,
   isSharedIdShape,
   isSharedItemId,
@@ -42,6 +43,7 @@ import {
 import type { PeerIdentity } from "../machines/index";
 import { SharedItemValidationError } from "./merge";
 import { createSharedSettingsRoutes } from "./routes";
+import { createFileItems, type FileItemsConfig, type FileItemsManager } from "./fileItems";
 
 export interface SharedPeerLinkInfo {
   known: boolean;
@@ -65,6 +67,8 @@ export interface SharedSettingsDeps {
   getPeerLinkInfo: (peerId: string) => SharedPeerLinkInfo;
   peerRequest: (peerId: string, method: string, path: string, body?: string) => Promise<Response>;
   emitEvent: (event: { type: string; data?: unknown }) => void;
+  /** When present, file items (step 2) are scanned and materialized. */
+  fileConfig?: FileItemsConfig;
   /** Local change hook for other proxy features using the same store. */
   onChange?: (detail: { keys: string[]; peerId?: string; review?: boolean }) => void;
   /** Extension manifests the proxy already knows (folder discovery). */
@@ -79,6 +83,7 @@ export interface SharedPeerViewState {
   online: boolean;
   encrypted: boolean;
   reviewed: boolean;
+  peerReviewed?: boolean;
   status: string;
   pendingReview?: SharedPeerRecord["pendingReview"];
 }
@@ -107,6 +112,8 @@ export interface SharedSettingsManager {
   getLocal: <T = unknown>(key: string) => T | undefined;
   setLocal: (key: string, value: unknown) => void;
   syncNow: (peerId?: string) => Promise<{ ok: true }>;
+  /** Record a local extension on/off toggle as the shared `ext.enabled.<id>` item. */
+  recordExtensionEnabled: (extId: string, enabled: boolean) => void;
 }
 
 const PUSH_DEBOUNCE_MS = 100;
@@ -180,6 +187,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   const inFlightSync = new Map<string, Promise<boolean>>();
   const peerEpochs = new Map<string, number>();
   let disposed = false;
+  let fileItems: FileItemsManager | null = null;
 
   /** Apply a state change to a draft, save it, and only then replace memory. */
   function commit<T>(mutator: (draft: SharedState) => T): T {
@@ -199,6 +207,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   }
 
   function emitChanged(keys: string[], peerId?: string, review?: boolean): void {
+    if (keys.length > 0 && fileItems) fileItems.onItemsChanged(keys, peerId);
     const data: Record<string, unknown> = { keys };
     if (peerId) data.peerId = peerId;
     if (review !== undefined) data.review = review;
@@ -339,6 +348,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       items: getItemsPayload(),
       peers,
       ...(state.notice ? { notice: state.notice } : {}),
+      ...(fileItems ? { files: fileItems.getStatusPayload() } : {}),
     };
   }
 
@@ -539,7 +549,9 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     if (existing.localOnly === localOnly) return existing;
     const result = commit((draft) => {
       const item = draft.items[id]!;
-      if (!localOnly && item.deleted && item.backups.length === 0 && !Object.prototype.hasOwnProperty.call(item, "value")) {
+      // Sharing a deleted item again (including a never-here marker) is not a
+      // new deletion: drop the local entry and let the peers' values arrive.
+      if (!localOnly && item.deleted) {
         delete draft.items[id];
         return { item: { ...item, localOnly: false }, removed: true };
       }
@@ -556,7 +568,10 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       return { item, removed: false };
     });
     emitChanged([id]);
-    if (!localOnly) schedulePush([id]);
+    if (!localOnly) {
+      if (result.removed) void syncNow();
+      else schedulePush([id]);
+    }
     return result.item;
   }
 
@@ -672,6 +687,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     );
     emitChanged(result.changed, peerId, true);
     if (result.changed.length > 0) schedulePush(result.changed);
+    fileItems?.retryPending();
     void syncPeerFull(peerId);
     return { ok: true, unknown: result.unknown };
   }
@@ -683,23 +699,27 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   }
 
   function snapshotsIdenticalDraft(draft: SharedState, remoteItems: SharedWireItem[]): boolean {
+    // First-pairing review is skipped only for truly equal sets (both ways),
+    // and file items are never approved on the user's behalf.
+    if (fileItems?.hasLocalUnits()) return false;
     const localShared = new Map<string, SharedWireItem>();
     for (const w of nonLocalOnlyWireItems(draft)) localShared.set(w.id, w);
-    const remoteShared = new Map<string, SharedWireItem>();
+    const remoteIds = new Set<string>();
     for (const remote of remoteItems) {
       if (hasOwn(draft.items, remote.id) && draft.items[remote.id]?.localOnly === true) continue;
-      remoteShared.set(remote.id, remote);
+      if (isFileItemId(remote.id)) return false;
+      remoteIds.add(remote.id);
       const local = localShared.get(remote.id);
       if (!local) return false;
       if (local.deleted !== remote.deleted) return false;
       if (!local.deleted && !deepEqual(local.value, remote.value)) return false;
     }
-    // A machine with local shared items also gets the one consent screen so it
-    // can mark items only-this-machine before the first exchange.
-    for (const local of localShared.values()) {
-      if (!remoteShared.has(local.id)) return false;
-    }
+    for (const id of localShared.keys()) if (!remoteIds.has(id)) return false;
     return true;
+  }
+
+  function isFileItemId(id: string): boolean {
+    return id.startsWith("extfile.") || id.startsWith("ext.enabled.");
   }
 
   function refreshPendingReview(rec: SharedPeerRecord, items: SharedWireItem[], now: number): void {
@@ -729,12 +749,15 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     senderName: string,
     rawItems: unknown,
     now = Date.now(),
+    remoteReviewed = false,
   ): { changed: string[]; reviewed: boolean; unknown: string[]; clockWrong: boolean } {
     rawItems = allowedPeerItems(senderId, rawItems);
     const sanitized = sanitizeIncomingWireItems(rawItems, now);
     let clockWrong = sanitized.clockWrong;
     const result = commit((draft) => {
       const rec = ensurePeerRecordDraft(draft, senderId);
+      // The peer's own first choice about this machine, as stated in its snapshot.
+      rec.peerReviewed = remoteReviewed === true;
       observeClockSample(draft, senderId, rawItems, now);
       let changed: string[] = [];
       let reviewed = rec.reviewed;
@@ -771,9 +794,10 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       return { changed, reviewed, unknown: sanitized.unknown, clockWrong };
     });
     if (result.changed.length > 0) schedulePush(result.changed, senderId);
-    // Always tell local features that a peer snapshot arrived (link open,
-    // review state and later key exchange react to it).
-    emitChanged(result.changed, senderId, !result.reviewed ? true : undefined);
+    if (result.changed.length > 0 || result.clockWrong || !result.reviewed) {
+      emitChanged(result.changed, senderId, !result.reviewed ? true : undefined);
+    }
+    if (result.reviewed) fileItems?.retryPending();
     return result;
   }
 
@@ -880,7 +904,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       return false;
     }
     const name = info.name || peerId;
-    receiveSnapshot(peerId, name, reply.items);
+    receiveSnapshot(peerId, name, reply.items, Date.now(), reply.reviewed === true);
     if (isStalePeer(peerId, epoch)) return false;
     commit((draft) => {
       const after = ensurePeerRecordDraft(draft, peerId);
@@ -898,6 +922,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     dirtyIds.delete(peerId);
     clearRetry(peerId);
     emitChanged([], peerId);
+    if (state.peers[peerId]?.reviewed) fileItems?.retryPending();
     return true;
   }
 
@@ -927,7 +952,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       if (b.v !== 1) return Response.json({ error: "invalid protocol version" }, { status: 400 });
       if (!Array.isArray(b.items)) return Response.json({ error: "items array required" }, { status: 400 });
       const senderName = peerName(senderId);
-      const result = receiveSnapshot(senderId, senderName, b.items);
+      const result = receiveSnapshot(senderId, senderName, b.items, Date.now(), b.reviewed === true);
       const rec = state.peers[senderId];
       if (!rec) return Response.json({ error: "unknown peer" }, { status: 404 });
       const snapshot = sendSnapshot(rec);
@@ -1212,6 +1237,8 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   // ---- lifecycle ------------------------------------------------------------
 
   function onPeerLink(peerId: string): void {
+    fileItems?.refresh();
+    fileItems?.retryPending();
     clearRetry(peerId);
     retryAttempts.delete(peerId);
     const info = deps.getPeerLinkInfo(peerId);
@@ -1227,6 +1254,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   function onPeerClose(peerId: string): void {
     clearRetry(peerId);
     emitChanged([], peerId);
+    fileItems?.refresh();
   }
 
   function onPeerRemoved(peerId: string): void {
@@ -1249,6 +1277,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     });
     void removed;
     emitChanged([], peerId);
+    fileItems?.refresh();
   }
 
   async function syncNow(peerId?: string): Promise<{ ok: true }> {
@@ -1275,6 +1304,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       online: direct.online,
       encrypted: direct.online ? direct.encrypted : (rec?.encrypted ?? false),
       reviewed: rec?.reviewed === true,
+      peerReviewed: rec?.peerReviewed === true,
       status: peerStatus(direct, rec),
       ...(rec?.pendingReview ? { pendingReview: structuredClone(rec.pendingReview) } : {}),
     };
@@ -1304,6 +1334,36 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     });
   }
 
+  // ---- shared file items (step 2) -------------------------------------------
+
+  function hasEncryptedPeer(): boolean {
+    // A live encrypted link, or an offline peer whose last link was encrypted;
+    // never a live unencrypted one (even if an old record said encrypted).
+    return deps.listDirectPeers().some((p) =>
+      p.online ? p.encrypted === true : state.peers[p.id]?.encrypted === true,
+    );
+  }
+
+  if (deps.fileConfig) {
+    fileItems = createFileItems({
+      ...deps.fileConfig,
+      stateFile: deps.stateFile,
+      selfId: deps.selfId,
+      selfName: deps.selfName,
+      listDirectPeers: deps.listDirectPeers,
+      getPeerLinkInfo: deps.getPeerLinkInfo,
+      peerRequest: deps.peerRequest,
+      hasEncryptedPeer,
+      isReviewed: (peerId) => state.peers[peerId]?.reviewed === true,
+      isPeerReviewedByThem: (peerId) => state.peers[peerId]?.peerReviewed === true,
+      getItems: () => state.items,
+      putItem,
+      deleteItem,
+      setLocalOnly,
+      notifyRefresh: () => emitChanged([]),
+    });
+  }
+
   // ---- HTTP entrypoint ------------------------------------------------------
 
   const routes = createSharedSettingsRoutes({
@@ -1318,6 +1378,17 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     itemView,
     handlePeerSync,
     handlePeerItems,
+    ...(fileItems
+      ? {
+          handlePeerFile: (senderId: string, url: URL) => fileItems!.handlePeerFile(senderId, url),
+          getFilesStatus: () => fileItems!.getStatusPayload(),
+          scanFiles: () => fileItems!.scanNow(),
+          setFileConfig: (replaceGit: boolean) => fileItems!.setReplaceGit(replaceGit),
+          installFileDeps: (id: string) => fileItems!.installDependencies(id),
+          applyFileItem: (id: string) => fileItems!.applyNow(id),
+          resolveGoneFiles: (remove: boolean) => fileItems!.resolveGone(remove),
+        }
+      : {}),
   });
 
   return {
@@ -1338,5 +1409,13 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     getLocal,
     setLocal,
     syncNow,
+    recordExtensionEnabled: (extId: string, enabled: boolean) => {
+      try {
+        if (!isSharedItemId(extEnabledItemId(extId))) return;
+        putItem(extEnabledItemId(extId), enabled);
+      } catch (err) {
+        console.error("[webui] could not record extension state:", err instanceof Error ? err.message : err);
+      }
+    },
   };
 }
