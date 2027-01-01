@@ -286,6 +286,31 @@ export async function waitFor<T>(
   }
 }
 
+/**
+ * Write a shared-settings item through the proxy's item API (the same route
+ * the app's shared-settings client uses). Tests should set shared prefs here
+ * instead of writing localStorage mirrors: on boot the server snapshot wins,
+ * so a localStorage-only write is lost on reload.
+ */
+export async function putSharedSetting(
+  baseUrl: string,
+  id: string,
+  value: unknown,
+  opts: { localOnly?: boolean } = {},
+): Promise<void> {
+  const body: Record<string, unknown> = { value };
+  if (typeof opts.localOnly === "boolean") body.localOnly = opts.localOnly;
+  const res = await fetch(`${baseUrl}/api/webui/shared-settings/item/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text().catch(() => "");
+  if (!res.ok) {
+    throw new Error(`putSharedSetting(${id}) failed: ${res.status} ${text.slice(0, 200)}`);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // events — a buffered /api/event SSE reader
 // ---------------------------------------------------------------------------
