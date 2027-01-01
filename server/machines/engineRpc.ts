@@ -83,6 +83,7 @@ export interface EngineRpc {
   json: (path: string, init?: RequestInit) => Promise<EngineJsonResult>;
   sessionInfo: (sessionID: string) => Promise<Record<string, unknown> | null>;
   messagePage: (sessionID: string, cursor?: string | null) => Promise<{ ok: boolean; messages: Array<Record<string, unknown>>; next: string | null }>;
+  inbox: (sessionID: string) => Promise<{ ok: boolean; items: Array<Record<string, unknown>> }>;
   activeIds: () => Promise<Set<string>>;
   agents: (folder?: string | null) => Promise<Array<{ id: string; name: string }>>;
   models: (
@@ -135,6 +136,17 @@ export function createEngineRpc(
     const cur = raw.cursor && typeof raw.cursor === "object" && !Array.isArray(raw.cursor) ? (raw.cursor as Record<string, unknown>) : {};
     const messages = Array.isArray(list) ? list.filter((m): m is Record<string, unknown> => !!m && typeof m === "object" && !Array.isArray(m)) : [];
     return { ok: true, messages, next: typeof cur.next === "string" && cur.next ? cur.next : null };
+  }
+
+  async function inbox(sessionID: string): Promise<{ ok: boolean; items: Array<Record<string, unknown>> }> {
+    const res = await json("/api/session/" + encodeURIComponent(sessionID) + "/inbox");
+    if (!res.ok) return { ok: false, items: [] };
+    const data = unwrapData(res.data);
+    if (!Array.isArray(data)) return { ok: false, items: [] };
+    return {
+      ok: true,
+      items: data.filter((m): m is Record<string, unknown> => !!m && typeof m === "object" && !Array.isArray(m)),
+    };
   }
 
   async function activeIds(): Promise<Set<string>> {
@@ -219,5 +231,5 @@ export function createEngineRpc(
     return res.ok ? res.data : [];
   }
 
-  return { request, json, sessionInfo, messagePage, activeIds, agents, models, defaultModel, projectList };
+  return { request, json, sessionInfo, messagePage, inbox, activeIds, agents, models, defaultModel, projectList };
 }

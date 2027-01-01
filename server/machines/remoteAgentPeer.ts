@@ -50,6 +50,8 @@ export interface PeerContext {
 const START_QUEUE_TIMEOUT_MS = 30_000;
 export const STATUS_LOOK_TIME_MS = 750;
 export const PROMPT_GONE_NOTE = "could not match the start of this task";
+export const PROMPT_GONE_MIN_AGE_MS = 60_000;
+export const PROMPT_GONE_CONFIRM_GAP_MS = 10_000;
 
 function movedToOf(data: unknown): string {
   if (!data || typeof data !== "object" || Array.isArray(data)) return "";
@@ -83,15 +85,25 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
     return row && typeof row.name === "string" ? row.name : id;
   }
 
+  function clearRegion(rec: InboundRecord): void {
+    delete rec.scanRegionHasAssistant;
+    delete rec.scanRegionText;
+    delete rec.scanRegionError;
+  }
+
   function clearTurnScan(turn: InboundTurn): void {
-    delete turn.scanHasAssistant;
-    delete turn.scanText;
-    delete turn.scanError;
+    delete turn.scanExhaustedAt;
+  }
+
+  function clearScanProgress(rec: InboundRecord): void {
+    delete rec.scanCursor;
+    delete rec.messageCount;
+    delete rec.scanCapturedLastText;
+    clearRegion(rec);
   }
 
   function resetScan(rec: InboundRecord): void {
-    delete rec.scanCursor;
-    delete rec.messageCount;
+    clearScanProgress(rec);
     for (const turn of Object.values(rec.turns)) if (!turn.finalState) clearTurnScan(turn);
   }
 
@@ -714,9 +726,11 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
     const active = activeIds.has(rec.sessionID);
     const outcome = typeof info.outcome === "string" ? info.outcome : undefined;
     const openTurns = Object.entries(rec.turns).filter(([, turn]) => !turn.finalState);
+    const promptTurns = new Map<string, InboundTurn>();
+    for (const turn of Object.values(rec.turns)) promptTurns.set(turn.promptMessageId, turn);
+    const sessionID = rec.sessionID;
     let changed = false;
     let scanChanged = false;
-    const sessionID = rec.sessionID;
     function finalizeTurn(
       turn: InboundTurn,
       finalState: "completed" | "error" | "interrupted",
@@ -729,74 +743,106 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
       turn.finalAt = Date.now();
       clearTurnScan(turn);
     }
+    async function inboxClear(): Promise<boolean> {
+      if (typeof engine.inbox !== "function") return true;
+      try {
+        const res = await engine.inbox(sessionID);
+        return res.ok === true && res.items.length === 0;
+      } catch {
+        return false;
+      }
+    }
 
     // While the helper runs, look only at its state (session info + active
     // ids), never at its messages. Once idle, page newest-backwards with the
-    // saved cursor until every open turn's prompt is found (no fixed page
-    // limit, but a per-look time budget); resume from the cursor next look.
+    // saved cursor until every open turn's prompt is found: each look always
+    // finishes at least one page (the budget is checked only between pages),
+    // and resumes from the saved cursor on the next look. A failed page is
+    // visible ("cannot read the chat on <machine>") and retried, never
+    // terminal.
     if (!active && openTurns.length > 0) {
       const lookStart = Date.now();
       let exhausted = false;
       let resetNeeded = false;
+      let pagesScanned = 0;
       for (;;) {
         if (openTurns.every(([, turn]) => !!turn.finalState)) break;
-        const remaining = STATUS_LOOK_TIME_MS - (Date.now() - lookStart);
-        if (remaining <= 0) break;
-        let pageTimer: ReturnType<typeof setTimeout> | null = null;
-        const page = await Promise.race([
-          engine.messagePage(rec.sessionID, rec.scanCursor ?? null),
-          new Promise<null>((resolve) => {
-            pageTimer = setTimeout(() => resolve(null), remaining);
-          }),
-        ]);
-        if (pageTimer) clearTimeout(pageTimer);
-        if (!page || !page.ok) break;
+        if (pagesScanned > 0 && Date.now() - lookStart >= STATUS_LOOK_TIME_MS) break;
+        let page: { ok: boolean; messages: Array<Record<string, unknown>>; next: string | null };
+        try {
+          page = await engine.messagePage(sessionID, rec.scanCursor ?? null);
+        } catch {
+          page = { ok: false, messages: [], next: null };
+        }
+        pagesScanned++;
+        if (!page.ok) {
+          const message = "cannot read the chat on " + selfName();
+          if (rec.readError !== message) {
+            rec.readError = message;
+            scanChanged = true;
+          }
+          break;
+        }
+        if (rec.readError !== undefined) {
+          delete rec.readError;
+          scanChanged = true;
+        }
         scanChanged = true;
         rec.messageCount = (rec.messageCount ?? 0) + page.messages.length;
         for (const m of page.messages) {
           const messageId = typeof m.id === "string" ? m.id : "";
-          const messageType = m.type;
-          let assistantText: string | null = null;
-          let assistantError: string | null = null;
-          for (const [, turn] of openTurns) {
-            if (turn.finalState) continue;
-            if (messageId && messageId === turn.promptMessageId) {
+          const hit = messageId ? promptTurns.get(messageId) : undefined;
+          if (hit) {
+            if (!hit.finalState) {
               if (outcome === "interrupted") {
-                finalizeTurn(turn, "interrupted", turn.scanText ?? "", "remote helper was stopped");
+                finalizeTurn(hit, "interrupted", rec.scanRegionText ?? "", "remote helper was stopped");
                 changed = true;
-              } else if (outcome === "failed" || turn.scanError) {
-                finalizeTurn(turn, "error", turn.scanText ?? "", turn.scanError || "remote helper failed");
+              } else if (outcome === "failed" || rec.scanRegionError) {
+                finalizeTurn(hit, "error", rec.scanRegionText ?? "", rec.scanRegionError || "remote helper failed");
                 changed = true;
-              } else if (turn.scanHasAssistant === true) {
-                finalizeTurn(turn, "completed", turn.scanText ?? "");
+              } else if (rec.scanRegionHasAssistant === true) {
+                finalizeTurn(hit, "completed", rec.scanRegionText ?? "");
                 changed = true;
               } else {
                 resetNeeded = true;
               }
-              continue;
+              delete hit.scanExhaustedAt;
             }
-            if (messageType === "assistant") {
-              if (turn.scanText === undefined) {
-                if (assistantText === null) assistantText = assistantMessageText(m);
-                if (assistantText) {
-                  turn.scanText = capResultText(assistantText, selfName(), rec.sessionID);
-                  rec.lastText = turn.scanText;
-                  if (messageId) rec.lastAssistantId = messageId;
-                } else if (turn.scanHasAssistant !== true && messageId) {
-                  rec.lastAssistantId = messageId;
-                }
-              }
-              if (turn.scanError === undefined) {
-                if (assistantError === null) assistantError = assistantErrorMessage(m);
-                if (assistantError) turn.scanError = assistantError;
-              }
-              if (turn.scanHasAssistant !== true) {
-                turn.scanHasAssistant = true;
-                scanChanged = true;
-              }
+            if (resetNeeded) break;
+            clearRegion(rec);
+            continue;
+          }
+          if (m.type !== "assistant") continue;
+          if (rec.scanRegionHasAssistant !== true) {
+            rec.scanRegionHasAssistant = true;
+            scanChanged = true;
+          }
+          if (rec.scanRegionText === undefined) {
+            const t = assistantMessageText(m);
+            if (t) {
+              rec.scanRegionText = capResultText(t, selfName(), sessionID);
+              scanChanged = true;
             }
           }
-          if (resetNeeded) break;
+          if (rec.scanRegionError === undefined) {
+            const e = assistantErrorMessage(m);
+            if (e) {
+              rec.scanRegionError = e;
+              scanChanged = true;
+            }
+          }
+          if (rec.scanCapturedLastText !== true) {
+            const t = assistantMessageText(m);
+            if (t) {
+              rec.lastText = capResultText(t, selfName(), sessionID);
+              if (messageId) rec.lastAssistantId = messageId;
+              rec.scanCapturedLastText = true;
+              scanChanged = true;
+            } else if (messageId && rec.lastAssistantId === undefined) {
+              rec.lastAssistantId = messageId;
+              scanChanged = true;
+            }
+          }
         }
         if (resetNeeded) break;
         const next = page.next;
@@ -811,27 +857,47 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
         }
       }
       if (resetNeeded) {
-        resetScan(rec);
+        clearScanProgress(rec);
         scanChanged = true;
-      } else if (exhausted) {
+      } else if (exhausted && !rec.readError) {
+        const now = Date.now();
+        const clearInbox = await inboxClear();
         for (const [, turn] of openTurns) {
           if (turn.finalState) continue;
-          const answer = turn.scanText ?? rec.lastText ?? "";
-          finalizeTurn(turn, "completed", (answer ? answer + "\n\n" : "") + "Note: " + PROMPT_GONE_NOTE);
-          changed = true;
+          if (!clearInbox) {
+            if (turn.scanExhaustedAt !== undefined) {
+              delete turn.scanExhaustedAt;
+              scanChanged = true;
+            }
+            continue;
+          }
+          const oldEnough = now - turn.createdAt >= PROMPT_GONE_MIN_AGE_MS;
+          const prior = turn.scanExhaustedAt;
+          if (oldEnough && prior !== undefined && now - prior >= PROMPT_GONE_CONFIRM_GAP_MS) {
+            const answer = rec.lastText ?? "";
+            finalizeTurn(turn, "completed", (answer ? answer + "\n\n" : "") + "Note: " + PROMPT_GONE_NOTE);
+            changed = true;
+          } else if (prior === undefined) {
+            turn.scanExhaustedAt = now;
+            scanChanged = true;
+          }
         }
-        delete rec.scanCursor;
-        delete rec.messageCount;
+        clearScanProgress(rec);
         scanChanged = true;
       } else if (openTurns.every(([, turn]) => !!turn.finalState)) {
-        delete rec.scanCursor;
-        delete rec.messageCount;
+        clearScanProgress(rec);
         scanChanged = true;
       }
     } else if (
       active &&
       openTurns.length > 0 &&
-      (rec.scanCursor !== undefined || rec.messageCount !== undefined)
+      (rec.scanCursor !== undefined ||
+        rec.messageCount !== undefined ||
+        rec.scanCapturedLastText !== undefined ||
+        rec.scanRegionHasAssistant !== undefined ||
+        rec.scanRegionText !== undefined ||
+        rec.scanRegionError !== undefined ||
+        openTurns.some(([, turn]) => turn.scanExhaustedAt !== undefined))
     ) {
       resetScan(rec);
       scanChanged = true;
@@ -851,6 +917,7 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
         turnResults[turnId] = {
           state: "running",
           active,
+          ...(rec.readError ? { error: rec.readError, readError: rec.readError } : {}),
           ...(lastText ? { lastText } : {}),
         };
       }
@@ -874,6 +941,7 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
       lastText,
       lastAssistantId: rec.lastAssistantId ?? "",
       messageCount: rec.messageCount ?? 0,
+      readError: rec.readError ?? null,
       git: rec.git ?? null,
       turns: turnResults,
       createdAt: rec.createdAt,

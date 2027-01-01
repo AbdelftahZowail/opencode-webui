@@ -22,7 +22,13 @@ import {
 } from "../../server/machineEnginePlugin";
 import { AGENT_MEMORY_COST_BYTES } from "../../server/machines/load";
 import { CONFIRM_TTL_MS, createConfirmations } from "../../server/machines/remoteAgentConfirm";
-import { createRemoteAgentPeer, PROMPT_GONE_NOTE, STATUS_LOOK_TIME_MS } from "../../server/machines/remoteAgentPeer";
+import {
+  createRemoteAgentPeer,
+  PROMPT_GONE_CONFIRM_GAP_MS,
+  PROMPT_GONE_MIN_AGE_MS,
+  PROMPT_GONE_NOTE,
+  STATUS_LOOK_TIME_MS,
+} from "../../server/machines/remoteAgentPeer";
 import { capResultText, MAX_RESULT_CHARS } from "../../server/machines/remoteAgentState";
 
 const EVIDENCE_DIR = process.env.REMOTE_AGENTS_EVIDENCE ?? join(ROOT, ".uitest-remote-agents");
@@ -481,16 +487,17 @@ try {
         reloaded.listPending().length === 0 && reloaded.listUnclear().length === 1 && !replay.ok && replay.status === 409 && executed === 0,
       `status=${String(got?.status)} pending=${reloaded.listPending().length} executed=${executed}`);
   }
-  // L1 unit: >250 messages, newest-backwards cursors, complete window; gone prompt delivers with note.
+  // L1 unit: >250 messages, newest-backwards cursors, complete window; gone prompt needs two looks 10s apart.
   {
     const asc = Array.from({ length: 260 }, (_, i) => ({ id: i === 0 ? "msg_prompt" : "msg_" + i, type: i === 1 || i === 259 ? "assistant" : "user", ...(i === 1 ? { text: "EARLY" } : i === 259 ? { text: "FINAL" } : { text: "fill" }) }));
     let pages = 0, cut = false;
-    const mkRec = (requestId: string, promptMessageId: string, sessionID: string) => ({ requestId, callerId: "mch_C", sessionID, agent: "general", description: "d", model: "m", folder: "/tmp", parentRemoteLevel: 0, remoteLevel: 1, turns: { start: { promptMessageId, posted: true, createdAt: 1 } }, createdAt: 1, updatedAt: 1 });
+    const mkRec = (requestId: string, promptMessageId: string, sessionID: string, createdAt = 1) => ({ requestId, callerId: "mch_C", sessionID, agent: "general", description: "d", model: "m", folder: "/tmp", parentRemoteLevel: 0, remoteLevel: 1, turns: { start: { promptMessageId, posted: true, createdAt } }, createdAt, updatedAt: createdAt });
     const state = { version: 1 as const, outbound: {}, inbound: { "mch_C:req1": mkRec("req1", "msg_prompt", "ses_long"), "mch_C:req2": mkRec("req2", "msg_never", "ses_cut") } };
     const peer = createRemoteAgentPeer({
       deps: { self: () => ({ id: "mch_X", name: "X", home: "/tmp" }) } as never,
       engine: {
         sessionInfo: async (sid: string) => ({ id: sid }), activeIds: async () => new Set<string>(),
+        inbox: async () => ({ ok: true, items: [] }),
         messagePage: async (_sid: string, cursor?: string | null) => {
           pages++;
           if (cut) return { ok: true, messages: asc.slice(-200).reverse(), next: null };
@@ -503,13 +510,24 @@ try {
     const full = await peer.status("mch_C", { callerId: "mch_C", requestId: "req1", helperSessionID: "ses_long", turns: ["start"] });
     const turn1 = (full.body.turns as Json).start as Json, fullPages = pages;
     cut = true;
-    const truncated = await peer.status("mch_C", { callerId: "mch_C", requestId: "req2", helperSessionID: "ses_cut", turns: ["start"] });
-    const turn2 = (truncated.body.turns as Json).start as Json;
-    check("L1: newest-backwards pages past 200 messages to prompt; final text from complete window; gone prompt delivers last answer with note",
-      full.status === 200 && fullPages === 2 && turn1.state === "completed" && turn1.finalText === "FINAL" &&
-        turn2.state === "completed" && String(turn2.finalText ?? "").includes("FINAL") &&
-        String(turn2.finalText ?? "").includes(PROMPT_GONE_NOTE),
-      `pages=${fullPages} final=${String(turn1.finalText)} gone=${String(turn2.finalText)}`);
+    const realNow = Date.now;
+    const base = realNow();
+    let fakeNow = base;
+    Date.now = () => fakeNow;
+    try {
+      const firstGone = await peer.status("mch_C", { callerId: "mch_C", requestId: "req2", helperSessionID: "ses_cut", turns: ["start"] });
+      const turn2a = (firstGone.body.turns as Json).start as Json;
+      fakeNow += PROMPT_GONE_CONFIRM_GAP_MS;
+      const truncated = await peer.status("mch_C", { callerId: "mch_C", requestId: "req2", helperSessionID: "ses_cut", turns: ["start"] });
+      const turn2 = (truncated.body.turns as Json).start as Json;
+      check("L1: newest-backwards pages past 200 messages to prompt; final text from complete window; gone prompt waits then delivers with note",
+        full.status === 200 && fullPages === 2 && turn1.state === "completed" && turn1.finalText === "FINAL" &&
+          turn2a.state === "running" && turn2.state === "completed" && String(turn2.finalText ?? "").includes("FINAL") &&
+          String(turn2.finalText ?? "").includes(PROMPT_GONE_NOTE),
+        `pages=${fullPages} final=${String(turn1.finalText)} firstGone=${String(turn2a.state)} gone=${String(turn2.finalText)}`);
+    } finally {
+      Date.now = realNow;
+    }
   }
   // L1b unit: active status reads no messages; idle scan is time-limited and resumes the saved cursor.
   {
@@ -530,6 +548,7 @@ try {
       deps: { self: () => ({ id: "mch_X", name: "X", home: "/tmp" }) } as never,
       engine: {
         sessionInfo: async (sid: string) => ({ id: sid }),
+        inbox: async () => ({ ok: true, items: [] }),
         activeIds: async () => (active ? new Set(["ses_big"]) : new Set<string>()),
         messagePage: async (_sid: string, cursor?: string | null) => {
           cursors.push(cursor ?? null);
@@ -563,6 +582,234 @@ try {
         totalPages >= 8 && uniquePages === 8,
       `activePages=${activePages} first=${String(firstTurn.state)}/${firstPages} total=${totalPages} unique=${uniquePages} saved=${String(savedCursor)} next=${String(secondFirstCursor)} budget=${STATUS_LOOK_TIME_MS}`);
   }
+  // Fault 1 unit: a 1,000 ms page still completes one page per look (no livelock).
+  {
+    const asc = Array.from({ length: 600 }, (_, i) => ({
+      id: i === 0 ? "msg_prompt" : i === 599 ? "msg_final" : "msg_" + i,
+      type: i === 0 ? "user" : i === 599 ? "assistant" : "synthetic",
+      ...(i === 599 ? { content: [{ type: "text", text: "SLOW_FINAL" }] } : {}),
+    }));
+    const rec = {
+      requestId: "req_slow", callerId: "mch_C", sessionID: "ses_slow", agent: "general", description: "d",
+      model: "m", folder: "/tmp", parentRemoteLevel: 0, remoteLevel: 1,
+      turns: { start: { promptMessageId: "msg_prompt", posted: true, createdAt: 1 } }, createdAt: 1, updatedAt: 1,
+    };
+    const state = { version: 1 as const, outbound: {}, inbound: { "mch_C:req_slow": rec } };
+    const cursors: Array<string | null> = [];
+    const durations: number[] = [];
+    const peer = createRemoteAgentPeer({
+      deps: { self: () => ({ id: "mch_X", name: "X", home: "/tmp" }) } as never,
+      engine: {
+        sessionInfo: async (sid: string) => ({ id: sid }),
+        inbox: async () => ({ ok: true, items: [] }),
+        activeIds: async () => new Set<string>(),
+        messagePage: async (_sid: string, cursor?: string | null) => {
+          cursors.push(cursor ?? null);
+          await sleep(1000);
+          const end = cursor ? Number(cursor) : asc.length;
+          const start = Math.max(0, end - 200);
+          return { ok: true, messages: asc.slice(start, end).reverse(), next: start > 0 ? String(start) : null };
+        },
+      } as never,
+      state: state as never, save: () => {}, inboundBySession: new Map(), markOf: () => null,
+    });
+    let last: { body: Json } | null = null;
+    for (let i = 0; i < 3; i++) {
+      const t0 = Date.now();
+      last = await peer.status("mch_C", { callerId: "mch_C", requestId: "req_slow", helperSessionID: "ses_slow", turns: ["start"] });
+      durations.push(Date.now() - t0);
+    }
+    const slowTurn = (last!.body.turns as Json).start as Json;
+    check("L1: every 1,000 ms page still makes progress (one page per look, budget between pages) and finishes",
+      cursors.length === 3 && new Set(cursors.map((c) => String(c))).size === 3 &&
+        durations.every((d) => d >= 950 && d < 1800) &&
+        slowTurn.state === "completed" && String(slowTurn.finalText ?? "").includes("SLOW_FINAL"),
+      `cursors=${cursors.map(String).join(",")} durations=${durations.join(",")} state=${String(slowTurn.state)}`);
+  }
+  // Fault 1 unit: failed page is visible, retried (never silent), and recovers.
+  {
+    const rec = {
+      requestId: "req_fail", callerId: "mch_C", sessionID: "ses_fail", agent: "general", description: "d",
+      model: "m", folder: "/tmp", parentRemoteLevel: 0, remoteLevel: 1,
+      turns: { start: { promptMessageId: "msg_prompt", posted: true, createdAt: 1 } }, createdAt: 1, updatedAt: 1,
+    };
+    const state = { version: 1 as const, outbound: {}, inbound: { "mch_C:req_fail": rec } };
+    let calls = 0;
+    let fail = true;
+    const peer = createRemoteAgentPeer({
+      deps: { self: () => ({ id: "mch_X", name: "X", home: "/tmp" }) } as never,
+      engine: {
+        sessionInfo: async (sid: string) => ({ id: sid }),
+        inbox: async () => ({ ok: true, items: [] }),
+        activeIds: async () => new Set<string>(),
+        messagePage: async () => {
+          calls++;
+          if (fail) return { ok: false, messages: [], next: null };
+          return {
+            ok: true,
+            messages: [
+              { id: "msg_a", type: "assistant", content: [{ type: "text", text: "RECOVERED" }] },
+              { id: "msg_prompt", type: "user" },
+            ],
+            next: null,
+          };
+        },
+      } as never,
+      state: state as never, save: () => {}, inboundBySession: new Map(), markOf: () => null,
+    });
+    const r1 = await peer.status("mch_C", { callerId: "mch_C", requestId: "req_fail", helperSessionID: "ses_fail", turns: ["start"] });
+    const r2 = await peer.status("mch_C", { callerId: "mch_C", requestId: "req_fail", helperSessionID: "ses_fail", turns: ["start"] });
+    const failCalls = calls;
+    fail = false;
+    const r3 = await peer.status("mch_C", { callerId: "mch_C", requestId: "req_fail", helperSessionID: "ses_fail", turns: ["start"] });
+    const t1 = (r1.body.turns as Json).start as Json;
+    const t3 = (r3.body.turns as Json).start as Json;
+    check("L1: a failed page shows 'cannot read the chat on X', stays retried, and later recovers",
+      r1.body.readError === "cannot read the chat on X" && t1.state === "running" && t1.error === "cannot read the chat on X" &&
+        r2.body.readError === "cannot read the chat on X" && failCalls === 2 &&
+        r3.body.readError === null && t3.state === "completed" && String(t3.finalText ?? "").includes("RECOVERED"),
+      `r1=${String(r1.body.readError)} r2=${String(r2.body.readError)} failCalls=${failCalls} r3=${String(t3.state)}/${String(r3.body.readError)}`);
+  }
+  // Fault 2 unit: delayed follow-up prompt (appears 5 s later) is not pre-empted by the previous answer.
+  {
+    const realNow = Date.now;
+    let fakeNow = realNow();
+    Date.now = () => fakeNow;
+    try {
+      const oldMsgs = [
+        { id: "msg_start", type: "user" },
+        { id: "msg_old", type: "assistant", content: [{ type: "text", text: "OLD_ANSWER" }] },
+      ];
+      let messages = oldMsgs.slice();
+      const rec = {
+        requestId: "req_late", callerId: "mch_C", sessionID: "ses_late", agent: "general", description: "d",
+        model: "m", folder: "/tmp", parentRemoteLevel: 0, remoteLevel: 1,
+        turns: {
+          start: { promptMessageId: "msg_start", posted: true, createdAt: fakeNow - 5_000, finalState: "completed", finalText: "OLD_ANSWER", finalAt: fakeNow - 4_000 },
+          f1: { promptMessageId: "msg_f1", posted: true, createdAt: fakeNow },
+        },
+        createdAt: fakeNow - 5_000, updatedAt: fakeNow,
+      };
+      const state = { version: 1 as const, outbound: {}, inbound: { "mch_C:req_late": rec } };
+      const peer = createRemoteAgentPeer({
+        deps: { self: () => ({ id: "mch_X", name: "X", home: "/tmp" }) } as never,
+        engine: {
+          sessionInfo: async (sid: string) => ({ id: sid }),
+          inbox: async () => ({ ok: true, items: [] }),
+          activeIds: async () => new Set<string>(),
+          messagePage: async () => ({ ok: true, messages: messages.slice().reverse(), next: null }),
+        } as never,
+        state: state as never, save: () => {}, inboundBySession: new Map(), markOf: () => null,
+      });
+      const first = await peer.status("mch_C", { callerId: "mch_C", requestId: "req_late", helperSessionID: "ses_late", turns: ["start", "f1"] });
+      const f1a = (first.body.turns as Json).f1 as Json;
+      fakeNow += 5_000;
+      messages = [
+        ...oldMsgs,
+        { id: "msg_f1", type: "user" },
+        { id: "msg_new", type: "assistant", content: [{ type: "text", text: "NEW_ANSWER" }] },
+      ];
+      const second = await peer.status("mch_C", { callerId: "mch_C", requestId: "req_late", helperSessionID: "ses_late", turns: ["start", "f1"] });
+      const f1b = (second.body.turns as Json).f1 as Json;
+      check("L1: follow-up prompt admitted 5 s later never delivers the previous answer; only the new answer is delivered",
+        f1a.state === "running" && f1b.state === "completed" && f1b.finalText === "NEW_ANSWER" &&
+          !String(f1b.finalText).includes("OLD_ANSWER") && !String(f1b.finalText).includes(PROMPT_GONE_NOTE),
+        `first=${String(f1a.state)} second=${String(f1b.state)} final=${String(f1b.finalText)}`);
+    } finally {
+      Date.now = realNow;
+    }
+  }
+  // Fault 2 unit: fallback needs >60 s turn, two exhausted looks >=10 s apart, and empty engine inbox.
+  {
+    const realNow = Date.now;
+    let fakeNow = realNow();
+    Date.now = () => fakeNow;
+    try {
+      let inboxItems: Array<Record<string, unknown>> = [];
+      const rec = {
+        requestId: "req_gone", callerId: "mch_C", sessionID: "ses_gone", agent: "general", description: "d",
+        model: "m", folder: "/tmp", parentRemoteLevel: 0, remoteLevel: 1,
+        turns: { f1: { promptMessageId: "msg_missing", posted: true, createdAt: fakeNow - PROMPT_GONE_MIN_AGE_MS - 1000 } },
+        createdAt: fakeNow - PROMPT_GONE_MIN_AGE_MS - 1000, updatedAt: fakeNow,
+      };
+      const state = { version: 1 as const, outbound: {}, inbound: { "mch_C:req_gone": rec } };
+      const peer = createRemoteAgentPeer({
+        deps: { self: () => ({ id: "mch_X", name: "X", home: "/tmp" }) } as never,
+        engine: {
+          sessionInfo: async (sid: string) => ({ id: sid }),
+          inbox: async () => ({ ok: true, items: inboxItems.slice() }),
+          activeIds: async () => new Set<string>(),
+          messagePage: async () => ({
+            ok: true,
+            messages: [{ id: "msg_old", type: "assistant", content: [{ type: "text", text: "OLD_ANSWER" }] }],
+            next: null,
+          }),
+        } as never,
+        state: state as never, save: () => {}, inboundBySession: new Map(), markOf: () => null,
+      });
+      const call = () => peer.status("mch_C", { callerId: "mch_C", requestId: "req_gone", helperSessionID: "ses_gone", turns: ["f1"] });
+      const stateOf = (r: { body: Json }) => String(((r.body.turns as Json).f1 as Json).state);
+      const finalOf = (r: { body: Json }) => String(((r.body.turns as Json).f1 as Json).finalText ?? "");
+      const r1 = await call();
+      fakeNow += 5_000;
+      const r2 = await call();
+      inboxItems = [{ id: "msg_inbox", type: "user", payload: { text: "pending" } }];
+      fakeNow += 10_000;
+      const r3 = await call();
+      inboxItems = [];
+      const r4 = await call();
+      fakeNow += PROMPT_GONE_CONFIRM_GAP_MS;
+      const r5 = await call();
+      check("L1: prompt-gone fallback requires >60 s, two exhausted looks >=10 s apart, and no pending inbox input",
+        stateOf(r1) === "running" && stateOf(r2) === "running" && stateOf(r3) === "running" &&
+          stateOf(r4) === "running" && stateOf(r5) === "completed" &&
+          finalOf(r5).includes("OLD_ANSWER") && finalOf(r5).includes(PROMPT_GONE_NOTE),
+        `states=${[r1, r2, r3, r4, r5].map(stateOf).join(",")}`);
+    } finally {
+      Date.now = realNow;
+    }
+  }
+  // Fault 2 unit: two open follow-ups that ran one after the other each get their own answer.
+  {
+    const messages = [
+      { id: "msg_start", type: "user" },
+      { id: "msg_start_answer", type: "assistant", content: [{ type: "text", text: "START_ANSWER" }] },
+      { id: "msg_f1", type: "user" },
+      { id: "msg_f1_answer", type: "assistant", content: [{ type: "text", text: "FIRST_FOLLOWUP_ANSWER" }] },
+      { id: "msg_f2", type: "user" },
+      { id: "msg_f2_answer", type: "assistant", content: [{ type: "text", text: "SECOND_FOLLOWUP_ANSWER" }] },
+    ];
+    const now = Date.now();
+    const rec = {
+      requestId: "req_two", callerId: "mch_C", sessionID: "ses_two", agent: "general", description: "d",
+      model: "m", folder: "/tmp", parentRemoteLevel: 0, remoteLevel: 1,
+      turns: {
+        start: { promptMessageId: "msg_start", posted: true, createdAt: now - 3000, finalState: "completed", finalText: "START_ANSWER", finalAt: now - 2000 },
+        f1: { promptMessageId: "msg_f1", posted: true, createdAt: now - 1500 },
+        f2: { promptMessageId: "msg_f2", posted: true, createdAt: now - 500 },
+      },
+      createdAt: now - 3000, updatedAt: now,
+    };
+    const state = { version: 1 as const, outbound: {}, inbound: { "mch_C:req_two": rec } };
+    const peer = createRemoteAgentPeer({
+      deps: { self: () => ({ id: "mch_X", name: "X", home: "/tmp" }) } as never,
+      engine: {
+        sessionInfo: async (sid: string) => ({ id: sid }),
+        inbox: async () => ({ ok: true, items: [] }),
+        activeIds: async () => new Set<string>(),
+        messagePage: async () => ({ ok: true, messages: messages.slice().reverse(), next: null }),
+      } as never,
+      state: state as never, save: () => {}, inboundBySession: new Map(), markOf: () => null,
+    });
+    const res = await peer.status("mch_C", { callerId: "mch_C", requestId: "req_two", helperSessionID: "ses_two", turns: ["f1", "f2"] });
+    const turns = res.body.turns as Json;
+    const f1 = turns.f1 as Json, f2 = turns.f2 as Json;
+    check("L1: two open follow-ups that ran one after the other each get their own answer (no cross-answer)",
+      f1.state === "completed" && f1.finalText === "FIRST_FOLLOWUP_ANSWER" &&
+        f2.state === "completed" && f2.finalText === "SECOND_FOLLOWUP_ANSWER",
+      `f1=${String(f1.finalText)} f2=${String(f2.finalText)}`);
+  }
+
   // Bounded records unit.
   {
     const { pruneState, MAX_RECORDS } = await import("../../server/machines/remoteAgentState");

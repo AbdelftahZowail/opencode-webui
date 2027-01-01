@@ -1300,13 +1300,21 @@ responses and stored turn text are capped, and the state keeps bounded record
 and turn counts. While the helper runs, status looks only at its session
 state (session info and active ids), never reading message history. Once the
 helper is idle, status pages the engine history from the newest page backwards
-with the engine cursor, without a fixed page limit but with a time limit per
-look, saving the cursor and scan progress so the next look continues where it
-stopped without re-fetching pages. It finalizes a turn when it finds its
+with the engine cursor, without a fixed page limit and with a time budget per
+look checked only between pages, so every look finishes at least one page
+even on a slow engine; it saves the cursor and scan progress (including the
+current newest-to-prompt region) so the next look continues where it stopped
+without re-fetching pages. Each open turn receives only its own region —
+between its prompt and the next newer prompt — so open follow-ups that ran one
+after another never get each other's answer. A page read failure is visible
+as `cannot read the chat on <machine>` in status/helper output and is retried
+on the next look, never terminal. It finalizes a turn when it finds its
 prompt id and has the complete newest-to-prompt window; if the whole history
-is exhausted without finding the prompt, the last assistant text is still
-delivered with the note `could not match the start of this task` — never
-silence. Follow-up messages (deterministic prompt ids), stop (`interrupt` on X),
+is exhausted without finding the prompt, the last assistant text is delivered
+with the note `could not match the start of this task` only after the turn is
+older than 60 s, two exhausted looks at least 10 s apart agree, and the
+engine's `/api/session/<id>/inbox` has no pending input — never early and
+never silent. Follow-up messages (deterministic prompt ids), stop (`interrupt` on X),
 status and reading the last text are idempotent per caller/request id and work
 over the same link; the caller proxy exposes them to the tool surface and API.
 

@@ -109,6 +109,7 @@ export interface OutboundRecord {
   offlineNotified?: boolean;
   stopRequested?: boolean;
   stopSent?: boolean;
+  readError?: string;
   lastText?: string;
   /** Set when the helper's chat was moved; machineId/machineName follow it. */
   movedFromMachineId?: string;
@@ -130,10 +131,8 @@ export interface InboundTurn {
   finalText?: string;
   finalError?: string;
   finalAt?: number;
-  /** Incremental idle scan progress (newest-backwards; cleared on finalization). */
-  scanHasAssistant?: boolean;
-  scanText?: string;
-  scanError?: string;
+  /** First exhausted look timestamp when the prompt has not been found yet. */
+  scanExhaustedAt?: number;
 }
 
 export interface InboundRecord {
@@ -156,6 +155,13 @@ export interface InboundRecord {
   lastText?: string;
   lastAssistantId?: string;
   messageCount?: number;
+  /** Current newest-backwards region (messages since the last prompt boundary). */
+  scanRegionHasAssistant?: boolean;
+  scanRegionText?: string;
+  scanRegionError?: string;
+  scanCapturedLastText?: boolean;
+  /** Visible, retried page-read failure (never terminal). */
+  readError?: string;
   /** Created on a machine the helper chat was moved to. */
   adopted?: boolean;
   createdAt: number;
@@ -312,6 +318,7 @@ function validOutbound(raw: unknown): OutboundRecord | null {
     ...(r.offlineNotified === true ? { offlineNotified: true } : {}),
     ...(r.stopRequested === true ? { stopRequested: true } : {}),
     ...(r.stopSent === true ? { stopSent: true } : {}),
+    ...(optStr(r.readError, 500) ? { readError: optStr(r.readError, 500) } : {}),
     ...(typeof r.lastText === "string" ? { lastText: r.lastText.slice(0, MAX_RESULT_CHARS + 200) } : {}),
     ...(optStr(r.movedFromMachineId, 200) ? { movedFromMachineId: optStr(r.movedFromMachineId, 200) } : {}),
     ...(optStr(r.movedFromMachineName, 200) ? { movedFromMachineName: optStr(r.movedFromMachineName, 200) } : {}),
@@ -346,9 +353,9 @@ function validInbound(raw: unknown): InboundRecord | null {
         ...(typeof tv.finalText === "string" ? { finalText: tv.finalText.slice(0, MAX_RESULT_CHARS + 200) } : {}),
         ...(typeof tv.finalError === "string" ? { finalError: tv.finalError.slice(0, 2000) } : {}),
         ...(typeof tv.finalAt === "number" ? { finalAt: tv.finalAt } : {}),
-        ...(tv.scanHasAssistant === true ? { scanHasAssistant: true } : {}),
-        ...(typeof tv.scanText === "string" ? { scanText: tv.scanText.slice(0, MAX_RESULT_CHARS + 200) } : {}),
-        ...(typeof tv.scanError === "string" ? { scanError: tv.scanError.slice(0, 2000) } : {}),
+        ...(typeof tv.scanExhaustedAt === "number" && Number.isFinite(tv.scanExhaustedAt)
+          ? { scanExhaustedAt: tv.scanExhaustedAt }
+          : {}),
       };
     }
   }
@@ -374,6 +381,11 @@ function validInbound(raw: unknown): InboundRecord | null {
     ...(typeof r.messageCount === "number" && Number.isFinite(r.messageCount)
       ? { messageCount: Math.max(0, Math.floor(r.messageCount)) }
       : {}),
+    ...(r.scanRegionHasAssistant === true ? { scanRegionHasAssistant: true } : {}),
+    ...(typeof r.scanRegionText === "string" ? { scanRegionText: r.scanRegionText.slice(0, MAX_RESULT_CHARS + 200) } : {}),
+    ...(typeof r.scanRegionError === "string" ? { scanRegionError: r.scanRegionError.slice(0, 2000) } : {}),
+    ...(r.scanCapturedLastText === true ? { scanCapturedLastText: true } : {}),
+    ...(typeof r.readError === "string" && r.readError ? { readError: r.readError.slice(0, 500) } : {}),
     ...(r.adopted === true ? { adopted: true } : {}),
     createdAt: typeof r.createdAt === "number" ? r.createdAt : Date.now(),
     updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : Date.now(),

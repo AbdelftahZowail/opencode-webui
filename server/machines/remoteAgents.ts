@@ -844,7 +844,8 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
       state: rec.state,
       online: rec.state !== "offline",
       lastText: rec.lastText ?? null,
-      error: rec.error ?? null,
+      error: rec.error ?? rec.readError ?? null,
+      readError: rec.readError ?? null,
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
       turns: Object.values(rec.turns).map((t) => ({
@@ -876,6 +877,7 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
         "Remote helper " + (rec.remoteSessionID ?? "(starting)") + " on " + machineLabel(rec) + " — " + rec.state + ".",
       );
     }
+    if (rec.readError) lines.push(rec.readError);
     if (rec.folder) lines.push("Folder: " + rec.folder);
     if (rec.git !== undefined) lines.push("Git: " + formatGit(rec.git));
     if (rec.model) lines.push("Model: " + rec.model);
@@ -934,6 +936,14 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
       const capped = capResultText(body.lastText, rec.machineName, rec.remoteSessionID);
       if (capped !== rec.lastText) {
         rec.lastText = capped;
+        changed = true;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(body, "readError")) {
+      const nextReadError = typeof body.readError === "string" && body.readError ? body.readError.slice(0, 500) : undefined;
+      if (nextReadError !== rec.readError) {
+        if (nextReadError) rec.readError = nextReadError;
+        else delete rec.readError;
         changed = true;
       }
     }
@@ -1327,6 +1337,14 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
       const capped = capResultText(body.lastText, rec.machineName, rec.remoteSessionID);
       if (capped !== rec.lastText) {
         rec.lastText = capped;
+        changed = true;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(body, "readError")) {
+      const nextReadError = typeof body.readError === "string" && body.readError ? body.readError.slice(0, 500) : undefined;
+      if (nextReadError !== rec.readError) {
+        if (nextReadError) rec.readError = nextReadError;
+        else delete rec.readError;
         changed = true;
       }
     }
