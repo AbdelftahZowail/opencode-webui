@@ -130,7 +130,7 @@ and are intentionally excluded from `scripts/diff-openapi.ts`.
 | `POST /api/webui/machines/invite` → `{ invite, expiresAt }` | `server/machines/index.ts` | One-time pairing invite (`ocm1.` + base64url payload); code hashed in memory, single use, 10 min. Cookie auth |
 | `POST /api/webui/machines/join` `{ invite }` → `{ ok, machine }` | `server/machines/index.ts` | Joining side tries the invite's URLs, calls each `/pair`, stores the peer secret and dials the link. Cookie auth |
 | `PATCH /api/webui/machines/self` `{ name }` | `server/machines/index.ts` | Rename this machine; pushed to peers. Cookie auth |
-| `DELETE /api/webui/machines/<id>` | `server/machines/index.ts` | Unpair a direct peer (online: told now; offline: rejected/forgotten on next connect). Cookie auth |
+| `DELETE /api/webui/machines/<id>` | `server/machines/index.ts` | Unpair a direct peer (`{ ok, notified }`): online link closed before removal after `unpair`; offline revocation remembered and delivered when reachable, peer refused meanwhile. Cookie auth |
 | `POST /api/webui/machines/pair` `{ code, id, name }` → `{ id, name, secret }` | `server/machines/index.ts` | Peer-facing pairing exchange; public (after Host/origin guard), rate-limited, constant-time code check, generic 403 failures |
 | `GET /api/webui/machines/link` (WebSocket) | `server/machines/index.ts` | Peer-facing multiplexing link (mutual HMAC-SHA256 handshake, HTTP/SSE/WS streams, relay). Public handshake |
 | `ANY /api/webui/m/<machineId>/<path...>` | `server/machines/index.ts` | Forward to a direct or one-hop relayed machine (self id loops locally); streams both ways incl. SSE/HEAD/cancel/WebSocket; 404 unknown, 503 `{offline:true}` offline. Cookie auth |

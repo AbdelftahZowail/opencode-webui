@@ -17,8 +17,9 @@
  *   direct client can't spoof its Host through the guard. State-changing
  *   methods additionally get an Origin check: same-origin or no Origin
  *   (curl/scripts) passes.
- * - Login attempts are rate-limited per peer IP: 5 failures/min, then 429
- *   with Retry-After. A successful login clears the counter.
+ * - Login attempts are rate-limited per client IP (rightmost X-Forwarded-For
+ *   behind a trusted proxy, otherwise the TCP peer), with a separate bucket
+ *   from pairing: 5 failures/min, then 429 with Retry-After.
  *
  * This module is deliberately engine-agnostic: it never talks to the
  * opencode service.
@@ -26,6 +27,7 @@
 
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -34,7 +36,9 @@ export const SESSION_COOKIE = "webui_session";
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 2592000
 const SECRET_STATE_DIR = "opencode-webui";
 
-// Rate limiting: fixed 60s window that starts at the first failure.
+// Rate limiting: fixed 60s window that starts at the first failure, with a
+// separate bucket per scope (login vs pairing).
+export type RateLimitScope = "login" | "pair";
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_FAILURES = 5;
 const rateBuckets = new Map<string, { count: number; windowStart: number }>();
@@ -168,6 +172,7 @@ function loadOrGeneratePassword(): string {
 
 export function verifyPassword(input: string, digest: Buffer): boolean {
   const candidate = createHash("sha256").update(input, "utf8").digest();
+  if (digest.length !== candidate.length) return false;
   return timingSafeEqual(candidate, digest);
 }
 
@@ -282,8 +287,12 @@ export function clearSessionCookieHeader(): string {
 // Rate limiting (per peer IP, in-memory)
 // ---------------------------------------------------------------------------
 
-export function rateLimitStatus(ip: string): { limited: boolean; retryAfter: number } {
-  const entry = rateBuckets.get(ip);
+function rateBucketKey(ip: string, scope: RateLimitScope): string {
+  return `${scope}:${ip}`;
+}
+
+export function rateLimitStatus(ip: string, scope: RateLimitScope = "login"): { limited: boolean; retryAfter: number } {
+  const entry = rateBuckets.get(rateBucketKey(ip, scope));
   if (!entry || Date.now() - entry.windowStart >= RATE_WINDOW_MS) {
     return { limited: false, retryAfter: 0 };
   }
@@ -296,20 +305,21 @@ export function rateLimitStatus(ip: string): { limited: boolean; retryAfter: num
   return { limited: false, retryAfter: 0 };
 }
 
-export function recordAuthFailure(ip: string): void {
+export function recordAuthFailure(ip: string, scope: RateLimitScope = "login"): void {
   const now = Date.now();
-  const entry = rateBuckets.get(ip);
+  const key = rateBucketKey(ip, scope);
+  const entry = rateBuckets.get(key);
   if (entry && now - entry.windowStart < RATE_WINDOW_MS) entry.count += 1;
-  else rateBuckets.set(ip, { count: 1, windowStart: now });
+  else rateBuckets.set(key, { count: 1, windowStart: now });
   if (rateBuckets.size > 5000) {
-    for (const [key, value] of rateBuckets) {
-      if (now - value.windowStart >= RATE_WINDOW_MS) rateBuckets.delete(key);
+    for (const [k, value] of rateBuckets) {
+      if (now - value.windowStart >= RATE_WINDOW_MS) rateBuckets.delete(k);
     }
   }
 }
 
-export function clearAuthFailures(ip: string): void {
-  rateBuckets.delete(ip);
+export function clearAuthFailures(ip: string, scope: RateLimitScope = "login"): void {
+  rateBuckets.delete(rateBucketKey(ip, scope));
 }
 
 // ---------------------------------------------------------------------------
@@ -559,7 +569,7 @@ export async function handleLogin(
   passwordDigest: Buffer,
 ): Promise<Response> {
   let wantsHtml = (req.headers.get("content-type") ?? "").includes("form");
-  const limit = rateLimitStatus(ip);
+  const limit = rateLimitStatus(ip, "login");
   if (limit.limited) {
     const message = `Too many attempts — try again in ${limit.retryAfter}s.`;
     if (wantsHtml) return loginHtmlResponse({ error: message, status: 429 });
@@ -590,12 +600,12 @@ export async function handleLogin(
   }
 
   if (!verifyPassword(password, passwordDigest)) {
-    recordAuthFailure(ip);
+    recordAuthFailure(ip, "login");
     if (wantsHtml) return loginHtmlResponse({ error: "Incorrect password.", next, status: 401 });
     return Response.json({ error: "incorrect password" }, { status: 401 });
   }
 
-  clearAuthFailures(ip);
+  clearAuthFailures(ip, "login");
   const secure = firstHeaderValue(req, "x-forwarded-proto") === "https";
   const cookie = sessionCookieHeader(signToken(secret), secure);
   const target = safeNext(next);
@@ -605,11 +615,45 @@ export async function handleLogin(
   return Response.json({ ok: true, next: target }, { headers: { "set-cookie": cookie } });
 }
 
-/** Peer IP of a request (the honest TCP peer — never a spoofable header). */
+function normalizeAddress(raw: string): string | null {
+  let value = raw.trim();
+  if (!value) return null;
+  if (value.startsWith("[")) {
+    const end = value.indexOf("]");
+    if (end !== -1) value = value.slice(1, end);
+  }
+  if (isIP(value)) return value;
+  const v4WithPort = /^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/.exec(value);
+  if (v4WithPort && isIP(v4WithPort[1]!)) return v4WithPort[1]!;
+  return null;
+}
+
+/** Rightmost X-Forwarded-For address (added by the trusted proxy), if valid. */
+function forwardedPeerIP(req: Request): string | null {
+  const header = req.headers.get("x-forwarded-for");
+  if (!header) return null;
+  const parts = header.split(",").map((p) => p.trim()).filter((p) => p.length > 0);
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const normalized = normalizeAddress(parts[i]!);
+    if (normalized) return normalized;
+  }
+  return null;
+}
+
+/**
+ * Client address for rate-limit keys: with a trusted proxy, the rightmost
+ * X-Forwarded-For address; otherwise the TCP peer. Direct clients cannot
+ * spoof the key because forwarded headers are ignored unless trustProxy.
+ */
 export function peerIP(
   req: Request,
   // Structural: avoids depending on Bun's generic Server type here.
   server: { requestIP(req: Request): { address: string } | null },
+  trust = trustProxy(),
 ): string {
+  if (trust) {
+    const forwarded = forwardedPeerIP(req);
+    if (forwarded) return forwarded;
+  }
   return server.requestIP(req)?.address ?? "unknown";
 }

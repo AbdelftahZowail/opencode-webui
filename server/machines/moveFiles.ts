@@ -6,9 +6,10 @@
  */
 
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readlinkSync, realpathSync, rmdirSync, rmSync, chmodSync, symlinkSync } from "node:fs";
+import { lstatSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, chmodSync, symlinkSync, unlinkSync } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
+import { isMoveTempName, moveTempPathFor } from "./moveAtomic";
 
 export interface SkippedItem {
   path: string;
@@ -21,8 +22,41 @@ export interface ArchiveEntry {
   name: string;
 }
 
-export function isEnvName(name: string): boolean {
-  return name.startsWith(".env");
+const SENSITIVE_ENV_TEMPLATES = new Set([
+  ".env.example",
+  ".env.sample",
+  ".env.template",
+  ".env.dist",
+  ".env.defaults",
+]);
+
+/**
+ * Any path component starting with `.env` is sensitive, except the ordinary
+ * template names above. Used everywhere: git trees, untracked files, the
+ * non-git walker, machine_get_files and bundle-history checks.
+ */
+export function isKeyLikePath(path: string): boolean {
+  const base = path.replace(/\\/g, "/").split("/").pop() ?? "";
+  if (!base) return false;
+  const lower = base.toLowerCase();
+  if (lower.endsWith(".pub")) return false;
+  if (/^id_(rsa|dsa|ecdsa|ed25519)/.test(lower)) return true;
+  if (/\.(pem|key|p12|pfx|keystore|jks)$/.test(lower)) return true;
+  return (
+    lower === "credentials.json" ||
+    lower === ".netrc" ||
+    lower === ".npmrc" ||
+    lower === ".pypirc" ||
+    lower === ".git-credentials"
+  );
+}
+
+export function isSensitivePath(path: string): boolean {
+  for (const part of path.replace(/\\/g, "/").split("/")) {
+    if (!part || part === "." || part === "..") continue;
+    if (part.startsWith(".env") && !SENSITIVE_ENV_TEMPLATES.has(part)) return true;
+  }
+  return false;
 }
 
 /** Yield to the event loop so large walks/hashes never starve the proxy. */
@@ -182,6 +216,7 @@ export async function* streamDirectoryForArchive(opts: WalkOptions): AsyncGenera
     list.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of list) {
       throwIfAborted(signal);
+      if (isMoveTempName(ent.name)) continue;
       const abs = join(dir, ent.name);
       const childRel = rel === "" ? ent.name : `${rel}/${ent.name}`;
       let st;
@@ -219,7 +254,7 @@ export async function* streamDirectoryForArchive(opts: WalkOptions): AsyncGenera
         await reportSkip(childRel, "not a regular file");
         continue;
       }
-      if (!includeEnv && isEnvName(ent.name)) {
+      if (!includeEnv && (isSensitivePath(childRel) || isKeyLikePath(childRel))) {
         await reportSkip(childRel, "needs an encrypted link");
         continue;
       }
@@ -255,6 +290,7 @@ export function walkDirectoryForArchive(opts: WalkOptions): WalkResult {
     }
     list.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of list) {
+      if (isMoveTempName(ent.name)) continue;
       const abs = join(dir, ent.name);
       const childRel = rel === "" ? ent.name : `${rel}/${ent.name}`;
       let st;
@@ -288,7 +324,7 @@ export function walkDirectoryForArchive(opts: WalkOptions): WalkResult {
         reportSkip(childRel, "not a regular file");
         continue;
       }
-      if (!includeEnv && isEnvName(ent.name)) {
+      if (!includeEnv && (isSensitivePath(childRel) || isKeyLikePath(childRel))) {
         reportSkip(childRel, "needs an encrypted link");
         continue;
       }
@@ -327,7 +363,7 @@ export async function hashFile(abs: string, opts: { signal?: AbortSignal; onByte
 export async function copyFileStreaming(
   src: string,
   dest: string,
-  opts: { mode?: number; signal?: AbortSignal; hash?: boolean; onBytes?: (n: number) => void } = {},
+  opts: { mode?: number; signal?: AbortSignal; hash?: boolean; fsync?: boolean; onBytes?: (n: number) => void } = {},
 ): Promise<string | null> {
   const srcFh = await open(src, "r");
   const destFh = await open(dest, "w", opts.mode ?? 0o600);
@@ -351,11 +387,12 @@ export async function copyFileStreaming(
       opts.onBytes?.(total);
       await yieldEventLoop();
     }
+    if (opts.mode !== undefined) chmodSync(dest, opts.mode);
+    if (opts.fsync) await destFh.sync();
   } finally {
     await srcFh.close().catch(() => undefined);
     await destFh.close().catch(() => undefined);
   }
-  if (opts.mode !== undefined) chmodSync(dest, opts.mode);
   return hash ? hash.digest("hex") : null;
 }
 
@@ -551,6 +588,9 @@ const SPARSE_CHUNK = 1024 * 1024;
 const ZERO_CHUNK = Buffer.alloc(SPARSE_CHUNK);
 const SPARSE_HEADER_ENTRIES = 4;
 const SPARSE_EXT_ENTRIES = 21;
+const MAX_SPARSE_EXTENTS = 65536;
+const MAX_SPARSE_EXT_BLOCKS =
+  Math.ceil((MAX_SPARSE_EXTENTS - SPARSE_HEADER_ENTRIES) / SPARSE_EXT_ENTRIES) + 1;
 
 /** Scan a sparse file for its non-zero 1 MB extents (keeps holes as holes). */
 async function scanSparseExtents(
@@ -897,9 +937,18 @@ export interface ExtractResult {
   bytes: number;
 }
 
+export interface ExtractAtomicOptions {
+  moveID: string;
+  /** Called durably before each temp file/symlink/dir is created. */
+  beforeTemp: (tempPath: string) => void;
+  afterTemp?: (tempPath: string) => void;
+}
+
 export interface ExtractOptions {
   signal?: AbortSignal;
   onBytes?: (bytes: number) => void;
+  /** Write into a user checkout through sibling temp entries + rename. */
+  atomic?: ExtractAtomicOptions;
 }
 
 /**
@@ -1029,6 +1078,7 @@ export async function extractTarSafely(
           const last = sparseMap![sparseMap!.length - 1];
           if (last && eOff < last.offset + last.length) throw new Error("overlapping sparse tar entry");
           sparseMap!.push({ offset: eOff, length: eLen });
+          if (sparseMap!.length > MAX_SPARSE_EXTENTS) throw new Error("too many sparse extents in tar entry");
           return true;
         };
         for (let i = 0; i < SPARSE_HEADER_ENTRIES; i++) {
@@ -1038,7 +1088,12 @@ export async function extractTarSafely(
           }
         }
         let isext = !headerFull && hdr[482] !== 0;
+        let extBlocks = 0;
         while (isext) {
+          if (++extBlocks > MAX_SPARSE_EXT_BLOCKS) {
+            throw new Error("too many sparse extension blocks in tar entry");
+          }
+          await yieldEventLoop();
           const ext = await readBlock();
           if (!ext) throw new Error("truncated sparse tar header");
           let full = false;
@@ -1115,7 +1170,21 @@ export async function extractTarSafely(
         const resolvedLink = resolve(dirname(dest), rawLink.replace(/\\/g, "/"));
         if (!isInside(root, resolvedLink)) throw new Error("symlink escapes destination");
         await ensureParents(rel);
-        symlinkSync(rawLink, dest);
+        if (opts.atomic) {
+          const temp = moveTempPathFor(dest, opts.atomic.moveID);
+          opts.atomic.beforeTemp(temp);
+          try {
+            symlinkSync(rawLink, temp);
+            if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
+            renameSync(temp, dest);
+            opts.atomic.afterTemp?.(temp);
+          } catch (err) {
+            try { unlinkSync(temp); } catch { /* absent */ }
+            throw err;
+          }
+        } else {
+          symlinkSync(rawLink, dest);
+        }
         created.push(dest);
         entries++;
         if (entries % 64 === 0) await yieldEventLoop();
@@ -1123,8 +1192,19 @@ export async function extractTarSafely(
       }
       if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
       await ensureParents(rel);
-      const fh = await open(dest, "wx", (mode & 0o777) || 0o644);
-      created.push(dest);
+      const fileMode = (mode & 0o777) || 0o644;
+      const tempPath = opts.atomic ? moveTempPathFor(dest, opts.atomic.moveID) : "";
+      if (opts.atomic) opts.atomic.beforeTemp(tempPath);
+      let fh: Awaited<ReturnType<typeof open>>;
+      try {
+        fh = await open(opts.atomic ? tempPath : dest, "wx", fileMode);
+      } catch (err) {
+        if (opts.atomic) {
+          try { unlinkSync(tempPath); } catch { /* absent */ }
+        }
+        throw err;
+      }
+      let finalized = false;
       try {
         const chunk = new Uint8Array(1024 * 1024);
         if (typeflag === "S") {
@@ -1180,10 +1260,23 @@ export async function extractTarSafely(
         const pad = (512 - (size % 512)) % 512;
         if (pad) position += pad;
         if (position > fileSize) throw new Error("truncated tar padding");
-      } finally {
+        chmodSync(opts.atomic ? tempPath : dest, (mode & 0o7777) || 0o644);
+        await fh.sync();
         await fh.close();
+        finalized = true;
+        if (opts.atomic) {
+          if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
+          renameSync(tempPath, dest);
+        }
+        created.push(dest);
+      } catch (err) {
+        if (!finalized) await fh.close().catch(() => undefined);
+        if (opts.atomic) {
+          try { unlinkSync(tempPath); } catch { /* absent */ }
+        }
+        throw err;
       }
-      chmodSync(dest, (mode & 0o7777) || 0o644);
+      if (opts.atomic) opts.atomic.afterTemp?.(tempPath);
       entries++;
       if (entries % 64 === 0) await yieldEventLoop();
     }

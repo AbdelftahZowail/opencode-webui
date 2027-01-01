@@ -20,9 +20,12 @@ $XDG_STATE_HOME/opencode-webui/machines.json     # default: ~/.local/state/...
 $XDG_STATE_HOME/opencode-webui/machines.sandbox-<port>.json   # sandbox mode
 ```
 
-Writes are atomic (temp file + rename). Setting a separate `XDG_STATE_HOME`
-makes a test instance completely independent; sandboxes always use their own
-per-port file.
+Writes are atomic (temp file + rename). Pending unpair revocations (old
+peer id, secret and dial URL, kept only until confirmed delivery and dropped
+after 90 days) live in the same file and are wiped once the other side
+confirms. Setting a separate
+`XDG_STATE_HOME` makes a test instance completely independent; sandboxes
+always use their own per-port file.
 
 ## Pairing
 
@@ -39,8 +42,10 @@ per-port file.
    - is public (no login cookie), next to the login route after the Host/origin
      guard;
    - validates the invite code against the in-memory hash in constant time;
-   - uses the existing per-IP failed-attempt rate limit (five failures/min,
-     then 429 + `Retry-After`);
+   - uses its own per-IP failed-attempt rate limit (five failures/min, then
+     429 + `Retry-After`), separate from the login bucket. The key is the
+     rightmost `X-Forwarded-For` address when `trustProxy` is enabled,
+     otherwise the TCP peer;
    - caps the body at 16 KB;
    - answers every failure (bad body, wrong/expired/reused code) as the same
      403 `{ error: "pairing failed" }`.
@@ -57,18 +62,44 @@ per-port file.
 
 `urls` candidates are checked before any code is sent:
 
-| Candidate | Allowed | `encrypted` |
+| Candidate | Allowed | `encrypted` statement |
 | --- | --- | --- |
-| `https://` / `wss://` | yes | true |
-| `http://` loopback (`localhost`, `127.0.0.0/8`, `::1`) | yes | true |
-| `http://` Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`) | yes | true |
+| `https://` / `wss://` (certificate verified) | yes | true |
+| `http://` Tailscale address (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`) | yes | true only when this machine itself holds an `fd7a:115c:a1e0::/48` address (`networkInterfaces()`); otherwise false |
+| `http://` loopback (`localhost`, `127.0.0.0/8`, `::1`) | yes | false |
+| `http://` Tailscale name (`*.ts.net`) | yes | false |
 | `http://` private LAN (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `fc00::/7`, `fe80::/10`, `*.local`) | yes | false |
 | plain `http://` to anything else | refused with a clear message | — |
 
-Plain HTTP to a private LAN address is allowed but reported as
-`encrypted: false` in the machine list. A machine behind NAT (for example a
-laptop dialing a server) works because the joining side always makes the
-outbound connection; the accepting side never needs to reach back.
+Plain HTTP to a private LAN or Tailscale address is allowed but reported as
+`encrypted: false` unless the Tailscale IPv6 address condition holds. A
+machine behind NAT (for example a laptop dialing a server) works because the
+joining side always makes the outbound connection; the accepting side never
+needs to reach back.
+
+The `encrypted` statement is computed by one function (`checkPeerUrl`) used
+both for the handshake bit and for the flag stored by `/api/webui/machines/join`:
+HTTPS/WSS with certificate verification is true; plain HTTP to a Tailscale
+address is true only if this machine has an `fd7a:115c:a1e0::/48` address
+(`100.64/10` alone can be carrier NAT); everything else — loopback, Tailscale
+names and other host names over HTTP included — is false. The bit is bound
+into the mutual-HMAC proof (`ocm-link-v2|…|enc=0|1`); the accepting side
+records only that authenticated statement and never infers it from a
+loopback/Tailscale peer address or forwarding headers. Pairing starts with
+`encrypted: false` until the first authenticated link states it; a peer that
+omits the statement (older build) gets `false`. The value lives on the `Link`
+instance; request identity (`opts.peer`), outgoing file-transfer decisions
+and the machine-list `encrypted` label shown by the UI read the live link's
+value, not the stored peer record. Stored old `encrypted: true` values that
+cannot be verified are cleared at startup (accepting-side peers stay false
+until their next authenticated connect). Older peers still link with the v1
+proof domain and no statement.
+
+**Test-only switch:** `WEBUI_MACHINES_TEST_LOOPBACK_ENCRYPTED=1` lets loopback
+HTTP count as encrypted so checks that dial over loopback can exercise the
+encrypted path. It takes effect only when `WEBUI_SANDBOX=1` and the bind host
+is loopback; it is read from the process environment only and is never
+accepted from a request or config file.
 
 ## Link authentication and protocol
 
@@ -80,12 +111,16 @@ Handshake (JSON text frames, protocol version `v: 1`, app versions exchanged):
 
 1. Client sends `hello` with its machine id, target machine id, a fresh 32-byte
    nonce, protocol version and app version/name/platform/home.
+   An updated dialer also sends `pv: 2` and `enc: true|false` in `hello`;
+   the acceptor uses the v2 proof and echoes them in `challenge`. An older
+   dialer (no `pv`) uses v1.
 2. Server looks up the peer by id. If it has no record for that id it answers
    `{ t: "unpaired", id: <server id> }` and closes (the dialing side then
    forgets the pair). Otherwise it sends `challenge` with its own nonce and
-   `HMAC-SHA256(secret, "ocm-link-v1|server|<nonceC>|<nonceS>|<clientId>|<serverId>")`.
+   `HMAC-SHA256(secret, "ocm-link-v1|server|<nonceC>|<nonceS>|<clientId>|<serverId>")`
+   (or `"ocm-link-v2|server|<nonceC>|<nonceS>|<clientId>|<serverId>|enc=<0|1>"`).
 3. Client verifies the server proof, then sends
-   `auth` with the matching `"client"` proof.
+   `auth` with the matching `"client"` proof (same domain version/bit).
 4. Server verifies the client proof (constant-time), sends `ready`, and both
    sides consider the link authenticated. The secret itself is never
    transmitted.
@@ -95,22 +130,30 @@ After authentication both sides may open streams on the single connection:
 - **JSON text frames** are control messages.
 - **Binary frames** are `[uint32 big-endian stream id][payload]` with payload
   up to 64 KB. A binary frame belongs to the stream's body direction in flight.
-- Stream limit: 256 active streams per link. Control frames are capped at
-  1 MB; text WebSocket messages at 512 KB; binary WebSocket messages at 1 MB.
+- Stream limit: 256 active streams per link, with 64 slots reserved for each
+  direction (one side can use at most 192). Stream ids must be integers in
+  range and use the opener's parity (dialer odd, acceptor even); an id outside
+  the peer's parity or already in use fails the link. Control frames are
+  capped at 1 MB; text WebSocket messages at 512 KB; binary WebSocket
+  messages at 1 MB; queued WebSocket text/frames before open or accept at
+  1 MB and 1024 entries per stream (empty events count), and queued HTTP body
+  chunks at 8192 entries plus the 1 MB byte window (zero-length frames count).
 - Per-stream credit flow control: each body sender starts with a 1 MB window;
   the receiver returns `{ t: "flow", sid, bytes }` as its consumer pulls data.
-  A slow reader therefore applies backpressure instead of growing memory.
+  A slow reader therefore applies backpressure instead of growing memory, and
+  the receive window is enforced: a peer that buffers past 1 MB has that
+  stream canceled.
 
 Control messages:
 
 | Message | Purpose |
 | --- | --- |
-| `http.req { sid, method, path, headers, target? }` | request head; `target` names a direct peer for one-hop relay |
+| `http.req { sid, method, path, headers, target?, relayed?, from? }` | request head; `target` names a direct peer for one-hop relay; relayed requests carry `relayed: true` and original sender `from` |
 | `http.res { sid, status, statusText, headers }` | response head (headers as `[name, value][]`) |
 | `http.end { sid }` | body end in the sender's direction |
 | `http.cancel { sid }` | abort/cancel in either direction (aborts the other side's fetch/signal) |
-| `flow { sid, bytes }` | body credit |
-| `ws.open { sid, path, headers, target? }`, `ws.open.ok`, `ws.open.err` | WebSocket stream open/ack |
+| `flow { sid, bytes }` | body credit (`bytes` a positive integer) |
+| `ws.open { sid, path, headers, target?, relayed?, from? }`, `ws.open.ok`, `ws.open.err` | WebSocket stream open/ack (relayed opens carry `relayed: true` and `from`) |
 | `ws.text { sid, data }` | text message |
 | `ws.bin { sid, len }` followed by binary frames | binary message of `len` bytes |
 | `ws.close { sid, code, reason }` | close/echo close |
@@ -118,6 +161,7 @@ Control messages:
 | `peers { list: [{ id, name, online }] }` | direct peers announced to a link |
 | `self { id, name, appVersion, platform, home }` | self metadata update |
 | `unpair` | tell the other side to forget this pair now |
+| `unpair.ack { id }` | confirmation that the peer forgot the pair (sent before it closes) |
 
 ## Trust model — paired means fully trusted
 
@@ -140,6 +184,25 @@ Link requests are stripped of hop-by-hop headers, `cookie`, `authorization`,
 They run through the same route handler without a login cookie (`trusted`
 mode). Remote events are forwarded only to browser event streams and never
 enter the recorder/replay buffer, the extension event tap, or local state.
+
+The link layer passes an internal request identity in
+`handleRequest`/`handleAuthedRoute` opts as
+`peer?: { id: string; encrypted: boolean }`; it is filled only by the link
+layer from the connection the request arrived on, never from a body, query
+field, or header. For a direct link, `id` is the machine authenticated by the
+link and `encrypted` is that link's authenticated transport bit. For a
+relayed request, `id` is the original sender as stated by the relay and
+`encrypted` is always false (the end-to-end path is not verified). Local
+browser requests have no `peer`. WebSocket routes carry the same identity
+(including through relay bridges).
+
+Relayed link requests and WebSocket opens are always marked explicitly with
+`relayed: true` and `from: <original sender id>`. A request marked relayed is
+refused when `from` is missing/invalid, equals the relay itself (the
+immediate link peer), or equals the receiving machine. An intermediate older
+build without the explicit marker cannot occur between our builds; an
+untagged request is treated as a direct request from the immediate peer and
+never gets relayed-sender identity.
 
 ## Relay and machine list
 
@@ -170,10 +233,28 @@ Other browser-facing routes (cookie auth):
 - `POST /api/webui/machines/invite` → `{ invite, expiresAt }`
 - `POST /api/webui/machines/join { invite }` → `{ ok, machine: { id, name } }`
 - `PATCH /api/webui/machines/self { name }` → `{ ok, self }`
-- `DELETE /api/webui/machines/<id>` → unpairs a direct peer (`{ ok: true }`);
-  the other side is told immediately when online, and when offline it is
-  rejected on its next connect and forgets the pair. Relayed machines cannot
-  be unpaired here (409) — unpair at the machine they are directly paired
+- `DELETE /api/webui/machines/<id>` → unpairs a direct peer
+  (`{ ok: true, notified: boolean }`). `notified` says whether the other side
+  acknowledged the unpair. Local trust and access are cut at once (the peer
+  record and current-link entry are removed, new requests on that link get
+  403, and a revocation entry is kept immediately). When online, the server
+  sends `unpair` on that link and waits at most 3 s for `unpair.ack`; an ack
+  removes the revocation entry and returns `notified: true` (the receiving
+  side sends the ack before closing). Without an ack the entry stays,
+  `notified` is `false`, the link is closed, and the existing retry loop
+  delivers the revocation. When offline the local record is removed and the
+  pending revocation is kept (`notified: false`): the dialing side keeps the
+  old peer id, secret and dial URL until it can authenticate to the other
+  side again, deliver `unpair`, and get a confirmation (`unpair.ack` or an
+  `unpaired` answer) before wiping the tombstone; the accepting side rejects
+  its next connect as unpaired and forgets it. Retries use a few quick
+  jittered attempts then jittered exponential backoff. Undelivered
+  revocations expire after 90 days (with or without a dial URL). While a
+  revocation is pending, that peer's link is refused. If the pair is
+  recreated, every older link for that id is closed first and the pending
+  revocation is dropped; an `unpair` control is accepted only from the
+  current link with the current shared secret. Relayed machines cannot be
+  unpaired here (409) — unpair at the machine they are directly paired
   with.
 - `ANY /api/webui/m/<machineId>/<path...>` forwards to that machine. The path
   after the id is the target's own absolute path (`/api/…`), with the query
@@ -286,7 +367,38 @@ and restored older copies, marks and notes on temporary destination records,
 staging files). An in-place reuse rolls back from its path-scoped backup
 manifest instead of clearing the checkout, and an interrupted reuse is
 restored from that manifest on the next proxy start; the backup directory
-itself is retained for 7 days. Protocol version is `1`.
+itself is retained for 7 days. Every file or symlink written into a destination
+checkout (reuse, fast-forward, worktree, non-git, and rollback restores) goes
+through a sibling temp file named with the move id, recorded in the journal
+before it is created, fsynced, then renamed into place; temp files are excluded
+from snapshots, walks and not-sent lists, and boot recovery removes exactly the
+recorded temp paths. Rename replaces a symlink target itself and never follows
+it; replacing a hardlinked file breaks the link (other links keep the old
+inode). Destination planning and apply/rollback take one in-process lock per
+real repository common git dir (shared by linked worktrees), covering the
+checkout check, backup, mutation, commit and failure rollback; a second move
+waits (abortably) and re-checks the checkout, falling back to a worktree if it
+no longer matches. Rollback removes only paths this apply created
+(recorded with their expected content before writing) whose content still
+matches; a path the user changed meanwhile is never overwritten or deleted, and
+fast-forward rollback is content/mode-checked the same way. Before a
+fast-forward apply, the original mode is recorded for every path in the
+incoming modes list; rollback restores a mode-only change when the current
+mode still equals the applied mode. Move protocol version is `2` (independent of the link protocol
+version).
+
+Lists that permit deletion or overwrite — the not-sent list, departure
+record/modes file, ignored-sent extras list, reuse backup manifest and recorded
+created-files manifests — end with a `{ "kind": "end", "count": N }` record (the
+manifest carries an `end` object with the same fields). Anything without the
+matching end marker/count is treated as incomplete and behaves like a missing
+list: no deletions, overwrites or restores are allowed.
+
+Every `/api/webui/move/peer/*` and `/api/webui/move/dest/*` route requires the
+link-layer `peer` identity; a body machine id (`requesterId`, `from.id`,
+`fromId`, `movedTo`) must equal `peer.id` or the request is refused with 403.
+Incoming requests decide whether `.env*`/ignored files may travel from
+`peer.encrypted`; outgoing requests use the live link's encryption state.
 
 ### Files
 
@@ -322,11 +434,11 @@ When the session directory is inside a git repository:
 - In-place reuse is path-scoped and never clears the directory. It touches only
   paths the session sent when it left or that the returning snapshot contains.
   A path is deleted only when it was sent, is absent from the returning
-  snapshot because the other machine deleted it (not merely skipped on the way
-  back: present ignored files that were not transferred back are reported via
-  `ignoredPresent`), and still has the recorded content. Unsupported or unsent
-  entries — ignored files skipped on an unencrypted return link and symlinks
-  that escape — are left alone. Ignored directories are sent with their empty
+  snapshot because the other machine deleted it, is not on the returning
+  not-sent list (which covers tracked files too, including `.env*`), and still
+  has the recorded content. A missing or incomplete not-sent list deletes
+  nothing. Unsupported or unsent entries — ignored or tracked files skipped on
+  an unencrypted return link and symlinks that escape — are left alone. Ignored directories are sent with their empty
   directories, modes and safe symlinks; nested repository and submodule
   contents use a separate worktree because reuse is not attempted when the
   checkout contains them.
@@ -347,8 +459,25 @@ When the session directory is inside a git repository:
 - There are no file-size, total-size, file-count or skipped-directory limits.
   Ignored directories and files (`node_modules`, `dist`, `.venv`, caches,
   `.env*`, everything) are sent in full over a link marked encrypted. Untracked
-  `.env*` files are never included in the git snapshot over an unencrypted
-  link; ignored entries and nested/submodule contents are reported instead.
+  Sensitive paths — any path component starting with `.env` except the ordinary
+  templates `.env.example`, `.env.sample`, `.env.template`, `.env.dist` and
+  `.env.defaults` — are handled by one shared predicate in git trees, untracked
+  files, non-git walks, `machine_get_files` and history checks. Over an
+  unencrypted link, sensitive paths are excluded from the staged and working
+  trees before the bundle is built, so no such blob or index entry is sent. If
+  repository history reachable from the source HEAD (minus what the destination
+  already has) contains a sensitive path, the move is refused in preflight
+  before any transfer, listing up to five paths and telling you to pair over
+  https or Tailscale (or remove the committed secret first); it is never
+  reported as not sent when it would have been sent. Over an unencrypted link,
+  untracked key-like files (`id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*`
+  except `*.pub`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`, `*.jks`,
+  `credentials.json`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`) are
+  treated like `.env*`: not sent, listed as not transferred, and never deleted
+  on return. Tracked files of those kinds are sent because the repository may
+  need them, and the move report/note names them as sent unencrypted. A `.env`
+  renamed to an ordinary filename is no longer identifiable. Ignored entries
+  and nested/submodule contents are reported instead.
 - Ignored directories keep their empty directories, exact modes and safe
   symlinks (for example `node_modules/.bin/...`). Directory symlinks whose
   target resolves inside the moved repository arrive as symlinks; escaping
@@ -374,7 +503,9 @@ Files, tar archives, git bundles, hashes, uploads and session exports/imports
 are streamed in constant memory with event-loop yields, and tar supports
 8 GB+ sizes (GNU base-256) and long names/links. Every incoming archive path is
 validated entry by entry: absolute paths, `..`, symlink escapes, special files
-and overwrites are rejected; modes are preserved; git runs with hooks disabled
+and overwrites are rejected; sparse tar maps are capped at 65,536 extents and a
+bounded number of extension blocks with event-loop yields between blocks; modes
+are preserved; git runs with hooks disabled
 (`-c core.hooksPath=/dev/null`) and no shell. Staging uploads have no fixed
 byte cap (only JSON control messages are capped) and are removed on
 finish/cleanup. Large checkouts use staged line-oriented files for modes,
@@ -425,9 +556,11 @@ the supplied instruction, or `Briefly say what was in flight, then continue.`
 - `machine_get_files { from, paths, destination }` — fetches files or
   directories from a paired machine into a NEW path under the calling
   session's directory. Paths on the source are absolute or home-relative;
-  existing destination paths and escapes are refused. `.env` and other ignored
-  files travel only over an encrypted link and are otherwise skipped and
-  reported.
+  existing destination paths and escapes are refused. Sensitive, ignored and
+  untracked key-like files travel only over an encrypted link and are otherwise
+  skipped and reported. The skipped list is returned in the files-info JSON
+  body, never in an HTTP response header (the link layer bounds control
+  frames). Destination cleanup is idempotent even for an unknown move.
 
 The plugin reads a loopback URL and random bearer token from the `0600` state
 file `move-agent.json` (`<state>/opencode-webui/move-agent.json`, rotated each

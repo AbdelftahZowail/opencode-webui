@@ -10,9 +10,13 @@ import {
   MAX_BINARY_PAYLOAD,
   MAX_CONTROL_BYTES,
   MAX_STREAMS,
+  MAX_STREAM_QUEUE_CHUNKS,
   MAX_WS_MESSAGE_BYTES,
+  MAX_WS_QUEUE_BYTES,
+  MAX_WS_QUEUE_EVENTS,
   MAX_WS_TEXT_BYTES,
   PING_INTERVAL_MS,
+  STREAM_RESERVE,
   STREAM_WINDOW,
 } from "./constants";
 
@@ -39,12 +43,22 @@ export interface IncomingWsRequest {
   path: string;
   headers: Record<string, string>;
   target?: string;
+  /** Machine id authenticated by this link for the incoming stream. */
+  peerId: string;
+  /** Explicit marker that this stream was relayed. */
+  relayed?: boolean;
+  /** Original sender stated by a relay, if this stream was relayed. */
+  relayedFrom?: string;
   accept: (handlers: WsHandlers) => WsConn;
   reject: (status: number, error: string) => void;
 }
 
 export interface OpenHttpOptions {
   target?: string;
+  /** Explicit relay marker; set automatically when relayedFrom is present. */
+  relayed?: boolean;
+  /** Original sender id to state when relaying this request to a direct peer. */
+  relayedFrom?: string;
   method: string;
   path: string;
   headers: Record<string, string>;
@@ -65,6 +79,12 @@ export interface IncomingHttpRequest {
   path: string;
   headers: Record<string, string>;
   target?: string;
+  /** Machine id authenticated by this link for the incoming request. */
+  peerId: string;
+  /** Explicit marker that this request was relayed. */
+  relayed?: boolean;
+  /** Original sender stated by a relay, if this request was relayed. */
+  relayedFrom?: string;
   body: ReadableStream<Uint8Array>;
   signal: AbortSignal;
   respond: (status: number, statusText: string, headers: Array<[string, string]>, body?: ReadableStream<Uint8Array> | null) => void;
@@ -84,11 +104,16 @@ export interface LinkOptions {
   peerId: string;
   socket: LinkSocket;
   handlers: LinkHandlers;
+  /** Authenticated transport classification stored on this connection. */
+  encrypted?: boolean;
+  /** Shared-secret generation this link authenticated with. */
+  secretTag?: string;
 }
 
 class FlowReceiver {
   readonly stream: ReadableStream<Uint8Array>;
   private chunks: Uint8Array[] = [];
+  private buffered = 0;
   private ended = false;
   private error: Error | null = null;
   private closed = false;
@@ -104,6 +129,7 @@ class FlowReceiver {
           if (this.closed) return;
           const chunk = this.chunks.shift();
           if (chunk) {
+            this.buffered -= chunk.byteLength;
             controller.enqueue(chunk);
             this.sendCredit(chunk.byteLength);
             return;
@@ -130,10 +156,19 @@ class FlowReceiver {
     });
   }
 
-  push(chunk: Uint8Array): void {
-    if (this.closed || this.ended) return;
+  /** Buffer one chunk; false when it would exceed the advertised window. */
+  push(chunk: Uint8Array): boolean {
+    if (this.closed || this.ended) return true;
+    if (this.chunks.length >= MAX_STREAM_QUEUE_CHUNKS || this.buffered + chunk.byteLength > STREAM_WINDOW) {
+      this.chunks = [];
+      this.buffered = 0;
+      this.end();
+      return false;
+    }
     this.chunks.push(chunk);
+    this.buffered += chunk.byteLength;
     this.wake();
+    return true;
   }
 
   end(): void {
@@ -190,6 +225,7 @@ interface WsStream {
   accepted: boolean;
   opened: boolean;
   queued: Array<{ kind: "text"; text: string } | { kind: "binary"; bytes: Uint8Array } | { kind: "close"; code: number; reason: string }>;
+  queuedBytes: number;
   pendingBin: { expected: number; chunks: Uint8Array[]; received: number } | null;
   openResolve?: () => void;
   openReject?: (err: Error) => void;
@@ -208,6 +244,10 @@ function toBytes(data: unknown): Uint8Array | null {
 export class Link {
   readonly peerId: string;
   readonly role: "client" | "server";
+  /** Transport classification authenticated for this specific link. */
+  readonly encrypted: boolean;
+  /** Shared-secret generation authenticated for this specific link. */
+  readonly secretTag: string;
   private readonly socket: LinkSocket;
   private readonly handlers: LinkHandlers;
   private readonly streams = new Map<number, StreamState>();
@@ -222,6 +262,8 @@ export class Link {
   constructor(opts: LinkOptions) {
     this.role = opts.role;
     this.peerId = opts.peerId;
+    this.encrypted = opts.encrypted === true;
+    this.secretTag = opts.secretTag ?? "";
     this.socket = opts.socket;
     this.handlers = opts.handlers;
     this.nextSid = opts.role === "client" ? 1 : 2;
@@ -378,7 +420,12 @@ export class Link {
     const stream = this.streams.get(sid);
     if (!stream) return;
     if (stream.kind === "http") {
-      stream.recv.push(payload);
+      if (!stream.recv.push(payload)) {
+        stream.recv.fail(new Error("flow window exceeded"));
+        queueMicrotask(() => {
+          if (!stream.removed) this.cancelHttpStream(stream, true, "flow window exceeded");
+        });
+      }
     } else {
       this.handleWsBinary(stream, payload);
     }
@@ -393,13 +440,12 @@ export class Link {
     }
     if (t === "pong") return;
     if (t === "flow") {
-      const sid = msg.sid;
       const bytes = msg.bytes;
-      if (typeof sid !== "number" || typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return;
-      const stream = this.streams.get(sid);
+      if (typeof bytes !== "number" || !Number.isInteger(bytes) || bytes <= 0) return;
+      const stream = this.streamBySid(msg.sid);
       if (!stream || stream.kind !== "http") return;
-      stream.sendCredit = Math.min(STREAM_WINDOW * 2, stream.sendCredit + Math.floor(bytes));
-      this.wakeSendWaiters(stream, true);
+      stream.sendCredit = Math.min(STREAM_WINDOW * 2, stream.sendCredit + bytes);
+      if (stream.sendCredit > 0) this.wakeSendWaiters(stream, true);
       return;
     }
     if (t === "http.req") {
@@ -445,12 +491,44 @@ export class Link {
     this.handlers.onControl(this, msg);
   }
 
+  private ownParity(): number {
+    return this.role === "client" ? 1 : 0;
+  }
+
+  private isPeerSid(sid: unknown): sid is number {
+    return (
+      typeof sid === "number" &&
+      Number.isInteger(sid) &&
+      sid > 0 &&
+      sid <= 0xffffffff &&
+      (sid & 1) !== this.ownParity()
+    );
+  }
+
+  private streamBySid(sid: unknown): StreamState | undefined {
+    if (typeof sid !== "number" || !Number.isInteger(sid) || sid <= 0 || sid > 0xffffffff) return undefined;
+    return this.streams.get(sid);
+  }
+
+  private hasStreamCapacity(origin: "local" | "peer"): boolean {
+    if (this.streams.size >= MAX_STREAMS) return false;
+    const parity = origin === "local" ? this.ownParity() : 1 - this.ownParity();
+    let count = 0;
+    for (const stream of this.streams.values()) {
+      if ((stream.sid & 1) === parity) count++;
+    }
+    return count < MAX_STREAMS - STREAM_RESERVE;
+  }
+
   private allocSid(): number | null {
-    if (this.streams.size >= MAX_STREAMS) return null;
-    const sid = this.nextSid & 0xffffffff;
-    this.nextSid = (this.nextSid + 2) & 0xffffffff;
-    if (this.nextSid === 0) this.nextSid = this.role === "client" ? 1 : 2;
-    return sid;
+    if (!this.hasStreamCapacity("local")) return null;
+    for (let tries = 0; tries < MAX_STREAMS; tries++) {
+      const sid = this.nextSid & 0xffffffff;
+      this.nextSid = (this.nextSid + 2) & 0xffffffff;
+      if (this.nextSid === 0) this.nextSid = this.role === "client" ? 1 : 2;
+      if (sid > 0 && !this.streams.has(sid)) return sid;
+    }
+    return null;
   }
 
   private makeHttpStream(sid: number, role: "requester" | "responder"): HttpStream {
@@ -491,7 +569,7 @@ export class Link {
     if (stream.sendCredit > 0) return Promise.resolve(true);
     return new Promise<boolean>((resolve) => {
       stream.sendWaiters.push((granted) => {
-        resolve(granted && !stream.sendCanceled && !stream.removed && this.opened);
+        resolve(granted && stream.sendCredit > 0 && !stream.sendCanceled && !stream.removed && this.opened);
       });
     });
   }
@@ -597,12 +675,19 @@ export class Link {
     const sid = msg.sid;
     const method = msg.method;
     const path = msg.path;
-    if (typeof sid !== "number" || typeof method !== "string" || typeof path !== "string") return;
-    if (this.streams.has(sid)) return;
+    if (typeof method !== "string" || typeof path !== "string") return;
+    if (!this.isPeerSid(sid) || this.streams.has(sid)) {
+      this.failLink("invalid stream id");
+      return;
+    }
     const headers = sanitizeHeaderRecord(msg.headers);
     const target = typeof msg.target === "string" && msg.target.length > 0 ? msg.target : undefined;
-    const alloc = this.allocSidForIncoming(sid);
-    if (!alloc) {
+    const relayed = msg.relayed === true;
+    const relayedFrom =
+      relayed && typeof msg.from === "string" && msg.from.length > 0 && msg.from.length <= 64
+        ? msg.from
+        : undefined;
+    if (!this.hasStreamCapacity("peer")) {
       this.sendImmediateError(sid, 503, "stream limit reached");
       return;
     }
@@ -613,6 +698,9 @@ export class Link {
       path,
       headers,
       target,
+      peerId: this.peerId,
+      ...(relayed ? { relayed: true } : {}),
+      ...(relayedFrom ? { relayedFrom } : {}),
       body: stream.recv.stream,
       signal: stream.abort.signal,
       respond: (status, statusText, responseHeaders, body) => {
@@ -646,11 +734,6 @@ export class Link {
       },
     };
     this.handlers.onHttpRequest(this, req);
-  }
-
-  private allocSidForIncoming(sid: number): boolean {
-    if (this.streams.size >= MAX_STREAMS) return false;
-    return sid !== 0;
   }
 
   private sendImmediateError(sid: number, status: number, message: string): void {
@@ -720,6 +803,7 @@ export class Link {
     return new Promise<OpenHttpResult>((resolve, reject) => {
       stream.responseResolve = resolve;
       stream.responseReject = reject;
+      const relayed = opts.relayed === true || (typeof opts.relayedFrom === "string" && opts.relayedFrom.length > 0);
       this.sendControl({
         t: "http.req",
         sid,
@@ -727,6 +811,8 @@ export class Link {
         path: opts.path,
         headers: opts.headers,
         ...(opts.target ? { target: opts.target } : {}),
+        ...(relayed ? { relayed: true } : {}),
+        ...(relayed && opts.relayedFrom ? { from: opts.relayedFrom } : {}),
       });
       if (opts.signal) {
         const onAbort = () => this.cancelHttpStream(stream, true, "aborted");
@@ -754,14 +840,33 @@ export class Link {
       accepted: false,
       opened: false,
       queued: [],
+      queuedBytes: 0,
       pendingBin: null,
       removed: false,
     };
   }
 
+  private queueWsEvent(
+    stream: WsStream,
+    event: { kind: "text"; text: string } | { kind: "binary"; bytes: Uint8Array } | { kind: "close"; code: number; reason: string },
+  ): void {
+    const size =
+      event.kind === "text"
+        ? Buffer.byteLength(event.text, "utf8")
+        : event.kind === "binary"
+          ? event.bytes.byteLength
+          : 0;
+    if (stream.queued.length >= MAX_WS_QUEUE_EVENTS || stream.queuedBytes + size > MAX_WS_QUEUE_BYTES) {
+      this.wsCloseLocal(stream, 1009, "queue limit exceeded");
+      return;
+    }
+    stream.queued.push(event);
+    stream.queuedBytes += size;
+  }
+
   private dispatchWs(stream: WsStream, event: { kind: "text"; text: string } | { kind: "binary"; bytes: Uint8Array } | { kind: "close"; code: number; reason: string }): void {
     if (!stream.handlers) {
-      stream.queued.push(event);
+      this.queueWsEvent(stream, event);
       return;
     }
     if (event.kind === "text") stream.handlers.onText(event.text);
@@ -794,17 +899,25 @@ export class Link {
     if (stream.removed) return;
     stream.removed = true;
     stream.queued = [];
+    stream.queuedBytes = 0;
     this.streams.delete(stream.sid);
     if (this.opened) this.sendControl({ t: "ws.close", sid: stream.sid, code, reason });
   }
 
-  openWs(target: string | undefined, path: string, headers: Record<string, string>, handlers: WsHandlers): Promise<OpenWsResult> {
+  openWs(
+    target: string | undefined,
+    path: string,
+    headers: Record<string, string>,
+    handlers: WsHandlers,
+    opts?: { relayed?: boolean; relayedFrom?: string },
+  ): Promise<OpenWsResult> {
     if (!this.opened) return Promise.reject(new Error("machine link is closed"));
     const sid = this.allocSid();
     if (sid === null) return Promise.reject(new Error("machine link stream limit reached"));
     const stream = this.makeWsStream(sid, "requester", path, headers, target);
     stream.handlers = handlers;
     this.streams.set(sid, stream);
+    const relayed = opts?.relayed === true || (typeof opts?.relayedFrom === "string" && opts.relayedFrom.length > 0);
     return new Promise<OpenWsResult>((resolve, reject) => {
       stream.openResolve = () => {
         stream.opened = true;
@@ -821,6 +934,8 @@ export class Link {
         path,
         headers,
         ...(target ? { target } : {}),
+        ...(relayed ? { relayed: true } : {}),
+        ...(relayed && opts?.relayedFrom ? { from: opts.relayedFrom } : {}),
       });
     });
   }
@@ -828,24 +943,37 @@ export class Link {
   private onIncomingWsOpen(msg: Record<string, unknown>): void {
     const sid = msg.sid;
     const path = msg.path;
-    if (typeof sid !== "number" || typeof path !== "string" || this.streams.has(sid)) return;
-    if (this.streams.size >= MAX_STREAMS) {
+    if (typeof path !== "string") return;
+    if (!this.isPeerSid(sid) || this.streams.has(sid)) {
+      this.failLink("invalid stream id");
+      return;
+    }
+    if (!this.hasStreamCapacity("peer")) {
       this.sendControl({ t: "ws.open.err", sid, status: 503, error: "stream limit reached" });
       return;
     }
     const headers = sanitizeHeaderRecord(msg.headers);
     const target = typeof msg.target === "string" && msg.target.length > 0 ? msg.target : undefined;
+    const relayed = msg.relayed === true;
+    const relayedFrom =
+      relayed && typeof msg.from === "string" && msg.from.length > 0 && msg.from.length <= 64
+        ? msg.from
+        : undefined;
     const stream = this.makeWsStream(sid, "responder", path, headers, target);
     this.streams.set(sid, stream);
     const req: IncomingWsRequest = {
       path,
       headers,
       target,
+      peerId: this.peerId,
+      ...(relayed ? { relayed: true } : {}),
+      ...(relayedFrom ? { relayedFrom } : {}),
       accept: (handlers) => {
         stream.handlers = handlers;
         stream.accepted = true;
         this.sendControl({ t: "ws.open.ok", sid });
         const queued = stream.queued.splice(0, stream.queued.length);
+        stream.queuedBytes = 0;
         for (const ev of queued) this.dispatchWs(stream, ev);
         return {
           sendText: (text) => this.wsSendText(stream, text),
@@ -864,63 +992,61 @@ export class Link {
   }
 
   private onWsOpenOk(msg: Record<string, unknown>): void {
-    const sid = msg.sid;
-    if (typeof sid !== "number") return;
-    const stream = this.streams.get(sid);
+    const stream = this.streamBySid(msg.sid);
     if (!stream || stream.kind !== "ws" || stream.role !== "requester") return;
     stream.openResolve?.();
   }
 
   private onWsOpenErr(msg: Record<string, unknown>): void {
-    const sid = msg.sid;
-    if (typeof sid !== "number") return;
-    const stream = this.streams.get(sid);
+    const stream = this.streamBySid(msg.sid);
     if (!stream || stream.kind !== "ws" || stream.role !== "requester") return;
     stream.removed = true;
-    this.streams.delete(sid);
+    this.streams.delete(stream.sid);
     const status = typeof msg.status === "number" ? msg.status : 502;
     const error = typeof msg.error === "string" ? msg.error : "websocket rejected";
     stream.openReject?.(new Error(`${status} ${error}`));
   }
 
   private onWsText(msg: Record<string, unknown>): void {
-    const sid = msg.sid;
-    if (typeof sid !== "number") return;
-    const stream = this.streams.get(sid);
+    const stream = this.streamBySid(msg.sid);
     if (!stream || stream.kind !== "ws") return;
     const text = typeof msg.data === "string" ? msg.data : "";
-    if (stream.opened || stream.role === "responder") {
-      if (stream.handlers) stream.handlers.onText(text);
-      else stream.queued.push({ kind: "text", text });
+    if (Buffer.byteLength(text, "utf8") > MAX_WS_TEXT_BYTES) {
+      this.wsCloseLocal(stream, 1009, "message too large");
+      return;
+    }
+    if ((stream.opened || stream.role === "responder") && stream.handlers) {
+      stream.handlers.onText(text);
     } else {
-      stream.queued.push({ kind: "text", text });
+      this.queueWsEvent(stream, { kind: "text", text });
     }
   }
 
   private onWsBinHeader(msg: Record<string, unknown>): void {
-    const sid = msg.sid;
+    const stream = this.streamBySid(msg.sid);
+    if (!stream || stream.kind !== "ws") return;
     const len = msg.len;
-    if (typeof sid !== "number" || typeof len !== "number" || !Number.isInteger(len) || len < 0 || len > MAX_WS_MESSAGE_BYTES) {
-      if (typeof sid === "number") {
-        const stream = this.streams.get(sid);
-        if (stream && stream.kind === "ws") this.wsCloseLocal(stream, 1009, "invalid binary message");
-      }
+    if (typeof len !== "number" || !Number.isInteger(len) || len < 0 || len > MAX_WS_MESSAGE_BYTES) {
+      this.wsCloseLocal(stream, 1009, "invalid binary message");
       return;
     }
-    const stream = this.streams.get(sid);
-    if (!stream || stream.kind !== "ws") return;
     stream.pendingBin = { expected: len, chunks: [], received: 0 };
     if (len === 0) {
       stream.pendingBin = null;
       const bytes = new Uint8Array(0);
       if (stream.handlers) stream.handlers.onBinary(bytes);
-      else stream.queued.push({ kind: "binary", bytes });
+      else this.queueWsEvent(stream, { kind: "binary", bytes });
     }
   }
 
   private handleWsBinary(stream: WsStream, payload: Uint8Array): void {
     const pending = stream.pendingBin;
     if (!pending) return;
+    if (pending.chunks.length >= MAX_STREAM_QUEUE_CHUNKS) {
+      stream.pendingBin = null;
+      this.wsCloseLocal(stream, 1009, "binary message too fragmented");
+      return;
+    }
     pending.chunks.push(payload);
     pending.received += payload.byteLength;
     if (pending.received > pending.expected) {
@@ -938,16 +1064,14 @@ export class Link {
     stream.pendingBin = null;
     const bytes = full.slice(0, pending.expected);
     if (stream.handlers) stream.handlers.onBinary(bytes);
-    else stream.queued.push({ kind: "binary", bytes });
+    else this.queueWsEvent(stream, { kind: "binary", bytes });
   }
 
   private onWsRemoteClose(msg: Record<string, unknown>): void {
-    const sid = msg.sid;
-    if (typeof sid !== "number") return;
-    const stream = this.streams.get(sid);
+    const stream = this.streamBySid(msg.sid);
     if (!stream || stream.kind !== "ws") return;
     stream.removed = true;
-    this.streams.delete(sid);
+    this.streams.delete(stream.sid);
     const code = typeof msg.code === "number" ? msg.code : 1000;
     const reason = typeof msg.reason === "string" ? msg.reason : "";
     if (stream.role === "requester" && !stream.opened) {
@@ -955,7 +1079,7 @@ export class Link {
       return;
     }
     if (stream.handlers) stream.handlers.onClose(code, reason);
-    else stream.queued.push({ kind: "close", code, reason });
+    else this.queueWsEvent(stream, { kind: "close", code, reason });
   }
 
   private abortWsStream(stream: WsStream, code: number, reason: string): void {

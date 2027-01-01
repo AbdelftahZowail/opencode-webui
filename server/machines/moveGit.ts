@@ -4,6 +4,7 @@
  * destination restore primitives (fast-forward or worktree).
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, copyFileSync, rmSync, statSync, chmodSync } from "node:fs";
 import { open, readdir, lstat, rm, readlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11,7 +12,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import {
   hashFile,
   isSafeSymlinkTarget,
-  isEnvName,
+  isKeyLikePath,
+  isSensitivePath,
   isInside,
   pathExists,
   safeRelativePath,
@@ -21,6 +23,7 @@ import {
   type SkippedItem,
 } from "./moveFiles";
 import type { CheckoutFingerprint, DepartureRecord, SentFileRecord } from "./moveState";
+import { isMoveTempName, MOVE_TEMP_PREFIX } from "./moveAtomic";
 
 export interface GitRunOptions {
   cwd?: string;
@@ -60,16 +63,24 @@ export async function gitRun(args: string[], opts: GitRunOptions = {}): Promise<
   Object.assign(env, GIT_BASE_ENV, opts.env ?? {});
   const configArgs: string[] = [];
   for (const [k, v] of Object.entries(opts.config ?? {})) configArgs.push("-c", `${k}=${v}`);
-  const proc = Bun.spawn(
-    ["git", "-c", "core.hooksPath=/dev/null", ...configArgs, ...args],
-    {
-      cwd: opts.cwd,
-      env,
-      stdin: opts.input !== undefined ? (typeof opts.input === "string" ? new TextEncoder().encode(opts.input) : opts.input) : "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
+  let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
+  try {
+    proc = Bun.spawn(
+      ["git", "-c", "core.hooksPath=/dev/null", ...configArgs, ...args],
+      {
+        cwd: opts.cwd,
+        env,
+        stdin: opts.input !== undefined ? (typeof opts.input === "string" ? new TextEncoder().encode(opts.input) : opts.input) : "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err);
+    const stderr = `git ${args.slice(0, 3).join(" ")} could not start in ${opts.cwd ?? "."}: ${why}`;
+    if (!opts.allowFail) throw new Error(stderr);
+    return { code: 1, stdout: new Uint8Array(0), stderr };
+  }
   let timedOut = false;
   const timer = opts.timeoutMs
     ? setTimeout(() => {
@@ -110,6 +121,14 @@ export async function gitRepoRoot(dir: string): Promise<string | null> {
   if (r.code !== 0) return null;
   const root = trimText(r);
   return root === "" ? null : resolve(root);
+}
+
+export async function gitCommonDir(repo: string): Promise<string | null> {
+  const r = await gitRun(["rev-parse", "--git-common-dir"], { cwd: repo, allowFail: true });
+  if (r.code !== 0) return null;
+  const raw = trimText(r);
+  if (!raw) return null;
+  return resolve(repo, raw);
 }
 
 export async function gitBranch(repo: string): Promise<string | null> {
@@ -325,11 +344,18 @@ async function nestedRepoExclusions(repoRoot: string, signal?: AbortSignal): Pro
 
 async function addWorktreeFiles(repoRoot: string, env: Record<string, string>, signal?: AbortSignal): Promise<void> {
   const excluded = await nestedRepoExclusions(repoRoot, signal);
-  if (excluded.length === 0) {
-    await gitRun(["add", "-A"], { cwd: repoRoot, env, timeoutMs: 120_000, config: RAW_WORKTREE_CONFIG });
-    return;
-  }
-  const args = ["add", "-A", "--", ".", ...excluded.map((rel) => `:(exclude,literal)${rel}`)];
+  const tempExcludes = [
+    `:(exclude,glob)${MOVE_TEMP_PREFIX}*`,
+    `:(exclude,glob)**/${MOVE_TEMP_PREFIX}*`,
+  ];
+  const args = [
+    "add",
+    "-A",
+    "--",
+    ".",
+    ...excluded.map((rel) => `:(exclude,literal)${rel}`),
+    ...tempExcludes,
+  ];
   await gitRun(args, { cwd: repoRoot, env, timeoutMs: 120_000, config: RAW_WORKTREE_CONFIG });
 }
 
@@ -393,40 +419,43 @@ export async function buildGitSnapshot(
   const srcIndex = await gitIndexPath(repoRoot);
   if (existsSync(srcIndex)) copyFileSync(srcIndex, stagedIndex);
   else await gitRun(["read-tree", "HEAD"], { cwd: repoRoot, env: { ...baseEnv, GIT_INDEX_FILE: stagedIndex } });
-  const stagedTree = trimText(await gitRun(["write-tree"], { cwd: repoRoot, env: { ...baseEnv, GIT_INDEX_FILE: stagedIndex } }));
 
   // Working-tree tree from a fresh temp index initialized from HEAD.
   const workIndex = join(tempDir, "work.index");
   const gitBaseEnv = { ...baseEnv, GIT_INDEX_FILE: workIndex };
   await gitRun(["read-tree", "HEAD"], { cwd: repoRoot, env: gitBaseEnv });
   await addWorktreeFiles(repoRoot, gitBaseEnv, opts.signal);
-  // An unencrypted link must never carry untracked .env* working-tree content.
+  // An unencrypted link must never carry untracked sensitive working-tree
+  // content (or untracked key-like files); tracked key-like files are kept.
   const excludedEnvPaths: string[] = [];
   if (opts.encrypted === false) {
-    const headTreeEarly = await gitRun(["ls-tree", "-r", "-z", "HEAD"], { cwd: repoRoot });
-    const headPaths = new Set<string>();
-    for (const rec of text(headTreeEarly).split("\0")) {
-      if (!rec) continue;
-      const tab = rec.indexOf("\t");
-      if (tab >= 0) headPaths.add(rec.slice(tab + 1));
+    const untrackedKeyLike = new Set<string>();
+    const othersRes = await gitRun(["ls-files", "--others", "--exclude-standard", "-z"], {
+      cwd: repoRoot,
+      allowFail: true,
+    });
+    if (othersRes.code === 0) {
+      for (const p of text(othersRes).split("\0")) {
+        if (p && isKeyLikePath(p)) untrackedKeyLike.add(p);
+      }
     }
+    const excludedSet = new Set<string>();
     for (const idxPath of [stagedIndex, workIndex]) {
       const envCfg = { ...baseEnv, GIT_INDEX_FILE: idxPath };
       const listed = await gitRun(["ls-files", "-z"], { cwd: repoRoot, env: envCfg, allowFail: true });
-      const sensitive = text(listed)
-        .split("\0")
-        .filter((p) => p !== "" && basename(p).startsWith(".env"));
-      for (const rel of sensitive) {
-        if (headPaths.has(rel)) {
-          // Keep only the already-committed HEAD version (never a modified secret).
-          await gitRun(["reset", "-q", "HEAD", "--", rel], { cwd: repoRoot, env: envCfg, allowFail: true });
-        } else {
-          await gitRun(["update-index", "--force-remove", "--", rel], { cwd: repoRoot, env: envCfg, allowFail: true });
-          if (!excludedEnvPaths.includes(rel)) excludedEnvPaths.push(rel);
-        }
+      const isWorkIndex = idxPath === workIndex;
+      for (const rel of text(listed).split("\0")) {
+        if (!rel) continue;
+        const sensitive = isSensitivePath(rel);
+        const excludedKey = isWorkIndex && untrackedKeyLike.has(rel) && !sensitive;
+        if (!sensitive && !excludedKey) continue;
+        // Never put this content in the synthetic snapshot, and list the path
+        // as not sent so the destination never resets it.
+        await gitRun(["update-index", "--force-remove", "--", rel], { cwd: repoRoot, env: envCfg, allowFail: true });
+        excludedSet.add(rel);
       }
     }
-    excludedEnvPaths.sort();
+    excludedEnvPaths.push(...[...excludedSet].sort());
   }
 
   // Submodules are reported as not moved: pin their gitlinks back to HEAD in
@@ -452,6 +481,9 @@ export async function buildGitSnapshot(
   }
 
   const workTree = trimText(await gitRun(["write-tree"], { cwd: repoRoot, env: gitBaseEnv }));
+  // Computed after .env exclusions/submodule pinning so excluded blobs are not
+  // referenced by the staged snapshot (and never enter the bundle).
+  const stagedTree = trimText(await gitRun(["write-tree"], { cwd: repoRoot, env: { ...baseEnv, GIT_INDEX_FILE: stagedIndex } }));
 
   const identityEnv = {
     ...baseEnv,
@@ -534,6 +566,117 @@ export async function buildGitSnapshot(
   };
 }
 
+/** Split a rev-list object line into its path ("" for commits). */
+function objectLinePath(line: string): string {
+  const sp = line.indexOf(" ");
+  return sp < 0 ? "" : line.slice(sp + 1);
+}
+
+/**
+ * Stream `git rev-list --objects <sourceHead> --not <destination hashes>`
+ * and return up to five sensitive paths that would travel in the bundle.
+ * Yields between chunks and every few hundred lines for large repositories.
+ */
+export async function findSensitiveBundlePaths(
+  repoRoot: string,
+  sourceHead: string,
+  destinationKnownShas: string[],
+  opts: { signal?: AbortSignal } = {},
+): Promise<string[]> {
+  if (!/^[0-9a-f]{40,64}$/i.test(sourceHead)) return [];
+  const known: string[] = [];
+  for (const sha of destinationKnownShas) {
+    if (!/^[0-9a-f]{40,64}$/i.test(sha)) continue;
+    if (await gitObjectExists(repoRoot, sha)) known.push(sha);
+  }
+  const args = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "rev-list",
+    "--objects",
+    sourceHead,
+    ...(known.length > 0 ? ["--not", ...known] : []),
+  ];
+  const proc = Bun.spawn(["git", ...args], {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_OPTIONAL_LOCKS: "0",
+      LC_ALL: "C",
+      GIT_CONFIG_NOSYSTEM: "0",
+    },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const found: string[] = [];
+  const seen = new Set<string>();
+  let buffer = "";
+  let lineCount = 0;
+  let stopped = false;
+  try {
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    for (;;) {
+      if (opts.signal?.aborted) {
+        try { proc.kill(); } catch { /* ignore */ }
+        throw new Error("aborted");
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        buffer += decoder.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          if (++lineCount % 512 === 0) await yieldEventLoop();
+          const path = objectLinePath(line);
+          if (path && isSensitivePath(path) && !seen.has(path)) {
+            seen.add(path);
+            found.push(path);
+            if (found.length >= 5) {
+              stopped = true;
+              try { proc.kill(); } catch { /* ignore */ }
+              await reader.cancel().catch(() => undefined);
+              break;
+            }
+          }
+        }
+        if (stopped) break;
+      }
+      await yieldEventLoop();
+    }
+    if (!stopped) {
+      buffer += decoder.decode();
+      if (buffer) {
+        const path = objectLinePath(buffer);
+        if (path && isSensitivePath(path) && !seen.has(path) && found.length < 5) found.push(path);
+      }
+    }
+  } finally {
+    try { await readerCancelSafe(proc); } catch { /* ignore */ }
+  }
+  if (stopped) return found;
+  const [errText, code] = await Promise.all([
+    new Response(proc.stderr).text().catch(() => ""),
+    proc.exited,
+  ]);
+  if (code !== 0) {
+    throw new Error(`could not inspect repository history for the unencrypted move: ${errText.trim().slice(0, 200) || `git exit ${code}`}`);
+  }
+  return found;
+}
+
+async function readerCancelSafe(proc: ReturnType<typeof Bun.spawn>): Promise<void> {
+  try {
+    await proc.exited;
+  } catch {
+    /* ignore */
+  }
+}
+
 export interface IgnoredCollection {
   entries: ArchiveEntry[];
   sentPaths: string[];
@@ -561,7 +704,7 @@ async function listIgnoredRoots(repoRoot: string): Promise<Array<{ rel: string; 
     const norm = raw.replace(/\\/g, "/");
     const dir = norm.endsWith("/");
     const rel = safeRelativePath(dir ? norm.slice(0, -1) : norm);
-    if (!rel || seen.has(rel)) continue;
+    if (!rel || seen.has(rel) || rel.split("/").some(isMoveTempName)) continue;
     seen.add(rel);
     out.push({ rel, dir });
   }
@@ -608,6 +751,7 @@ async function reportSkippedTree(
     list.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of list) {
       if (opts.signal?.aborted) throw new Error("aborted");
+      if (isMoveTempName(ent.name)) continue;
       const childAbs = join(abs, ent.name);
       const childRel = `${curRel}/${ent.name}`;
       let childSt;
@@ -668,7 +812,7 @@ async function* walkExtraRoot(
       await opts.onSkipped?.({ path: rel, reason: "not a regular file" });
       return;
     }
-    if (!encrypted && isEnvName(basename(rel))) {
+    if (!encrypted && isSensitivePath(rel)) {
       await opts.onSkipped?.({ path: rel, reason: "needs an encrypted link" });
       return;
     }
@@ -716,7 +860,7 @@ async function findNestedRepoRoots(repoRoot: string, ignoredRoots: string[], sig
     list.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of list) {
       const childRel = rel === "" ? ent.name : `${rel}/${ent.name}`;
-      if (rel === "" && ent.name === ".git") continue;
+      if ((rel === "" && ent.name === ".git") || isMoveTempName(ent.name)) continue;
       if (underIgnored(childRel)) continue;
       const abs = join(dir, ent.name);
       let st;
@@ -775,7 +919,7 @@ async function* streamEmptyDirs(
       return;
     }
     for (const ent of list) {
-      if (relDir === "" && ent.name === ".git") continue;
+      if ((relDir === "" && ent.name === ".git") || isMoveTempName(ent.name)) continue;
       const childRel = relDir === "" ? ent.name : `${relDir}/${ent.name}`;
       if (isSkipped(childRel)) continue;
       const abs = join(dir, ent.name);
@@ -929,7 +1073,7 @@ export async function fingerprintCheckout(
   const modes: Record<string, number> = {};
   const listed = await gitRun(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root });
   for (const rel of text(listed).split("\0")) {
-    if (!rel) continue;
+    if (!rel || isMoveTempName(basename(rel))) continue;
     const abs = resolve(root, rel);
     if (!isInside(root, abs)) continue;
     try {
@@ -1043,6 +1187,11 @@ export async function writeDepartureRecordFile(
   };
   let lineBytes = 0;
   let fileCount = 0;
+  let recordLines = 0;
+  const writeRecordLine = async (obj: unknown): Promise<void> => {
+    await writeLine(obj);
+    recordLines++;
+  };
   try {
     await writeLine({
       kind: "meta",
@@ -1064,8 +1213,8 @@ export async function writeDepartureRecordFile(
       const rec = await sentRecordForPath(abs, rel, false, opts.signal);
       if (!rec) continue;
       seen.add(rec.path);
-      await writeLine({ kind: "mode", path: rec.path, mode: rec.mode });
-      await writeLine({ kind: "sent", rec });
+      await writeRecordLine({ kind: "mode", path: rec.path, mode: rec.mode });
+      await writeRecordLine({ kind: "sent", rec });
       fileCount++;
       lineBytes += rec.size ?? 0;
       opts.onBytes?.(lineBytes);
@@ -1088,12 +1237,13 @@ export async function writeDepartureRecordFile(
       const rec = await sentRecordForPath(abs, rel, true, opts.signal);
       if (!rec) continue;
       seen.add(rec.path);
-      await writeLine({ kind: "sent", rec });
+      await writeRecordLine({ kind: "sent", rec });
       fileCount++;
       lineBytes += rec.size ?? 0;
       opts.onBytes?.(lineBytes);
       if (fileCount % 50 === 0) await yieldEventLoop();
     }
+    await writeLine({ kind: "end", count: recordLines });
   } finally {
     await fh.close().catch(() => undefined);
   }
@@ -1122,6 +1272,12 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
   let textBuf = "";
   const decoder = new TextDecoder();
   let meta: Partial<DepartureRecord> = {};
+  let sawMeta = false;
+  let sawEnd = false;
+  let endCount = -1;
+  let recordLines = 0;
+  let bad = false;
+  let ended = false;
   try {
     const chunk = new Uint8Array(1024 * 1024);
     for (;;) {
@@ -1138,13 +1294,31 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
         try {
           obj = JSON.parse(line) as Record<string, unknown>;
         } catch {
+          bad = true;
           continue;
         }
-        if (obj.kind === "meta") meta = obj as Partial<DepartureRecord>;
-        else if (obj.kind === "mode" && typeof obj.path === "string" && typeof obj.mode === "number") {
-          modes[obj.path] = obj.mode;
-        } else if (obj.kind === "sent" && obj.rec && typeof obj.rec === "object") {
-          sentFiles.push(obj.rec as SentFileRecord);
+        if (ended) {
+          bad = true;
+          continue;
+        }
+        if (obj.kind === "meta") {
+          if (sawMeta) bad = true;
+          sawMeta = true;
+          meta = obj as Partial<DepartureRecord>;
+        } else if (obj.kind === "end") {
+          sawEnd = true;
+          ended = true;
+          if (typeof obj.count === "number" && Number.isInteger(obj.count) && obj.count >= 0) endCount = obj.count;
+          else bad = true;
+        } else {
+          recordLines++;
+          if (obj.kind === "mode" && typeof obj.path === "string" && typeof obj.mode === "number") {
+            modes[obj.path] = obj.mode;
+          } else if (obj.kind === "sent" && obj.rec && typeof obj.rec === "object") {
+            sentFiles.push(obj.rec as SentFileRecord);
+          } else {
+            bad = true;
+          }
         }
       }
       if (start > 0) textBuf = textBuf.slice(start);
@@ -1154,24 +1328,55 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
     if (tail) {
       try {
         const obj = JSON.parse(tail) as Record<string, unknown>;
-        if (obj.kind === "mode" && typeof obj.path === "string" && typeof obj.mode === "number") modes[obj.path] = obj.mode;
-        else if (obj.kind === "sent" && obj.rec && typeof obj.rec === "object") sentFiles.push(obj.rec as SentFileRecord);
+        if (ended) bad = true;
+        else if (obj.kind === "meta") {
+          if (sawMeta) bad = true;
+          sawMeta = true;
+          meta = obj as Partial<DepartureRecord>;
+        } else if (obj.kind === "end") {
+          sawEnd = true;
+          ended = true;
+          if (typeof obj.count === "number" && Number.isInteger(obj.count) && obj.count >= 0) endCount = obj.count;
+          else bad = true;
+        } else {
+          recordLines++;
+          if (obj.kind === "mode" && typeof obj.path === "string" && typeof obj.mode === "number") {
+            modes[obj.path] = obj.mode;
+          } else if (obj.kind === "sent" && obj.rec && typeof obj.rec === "object") {
+            sentFiles.push(obj.rec as SentFileRecord);
+          } else {
+            bad = true;
+          }
+        }
       } catch {
-        /* ignore incomplete tail */
+        bad = true;
       }
     }
   } finally {
     await fh.close().catch(() => undefined);
   }
   const { filesPath: _filesPath, ...rest } = departure;
+  const complete = !bad && sawMeta && sawEnd && endCount === recordLines;
+  if (!complete) {
+    return {
+      ...rest,
+      head: departure.head,
+      branch: departure.branch,
+      stagedTree: departure.stagedTree,
+      workTree: departure.workTree,
+      modes: {},
+      sentFiles: [],
+      incomplete: true,
+    };
+  }
   return {
     ...rest,
     head: typeof meta.head === "string" ? meta.head : departure.head,
     branch: meta.branch === null || typeof meta.branch === "string" ? (meta.branch as string | null) : departure.branch,
     stagedTree: typeof meta.stagedTree === "string" ? meta.stagedTree : departure.stagedTree,
     workTree: typeof meta.workTree === "string" ? meta.workTree : departure.workTree,
-    modes: Object.keys(modes).length > 0 ? modes : departure.modes ?? {},
-    sentFiles: sentFiles.length > 0 ? sentFiles : departure.sentFiles ?? [],
+    modes,
+    sentFiles,
   };
 }
 
@@ -1229,6 +1434,7 @@ export async function checkoutMatchesDeparture(
   if (resolve(departure.repoRoot) !== resolve(repoRoot)) return false;
   try {
     const dep = await loadDepartureRecord(departure, opts);
+    if (dep.incomplete) return false;
     const fp = await fingerprintCheckout(repoRoot);
     if (!checkoutFingerprintsEqual(fp, dep)) return false;
     for (const rec of dep.sentFiles) {
@@ -1302,6 +1508,33 @@ export async function gitReadBlob(repoRoot: string, sha: string): Promise<Uint8A
 }
 
 /** Stream a git blob directly to a file (constant memory, for large files). */
+/** Streaming SHA-256 of a git blob (constant memory). */
+export async function gitBlobSha256(repoRoot: string, sha: string): Promise<string> {
+  const proc = Bun.spawn(["git", "-c", "core.hooksPath=/dev/null", "cat-file", "blob", sha], {
+    cwd: repoRoot,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const hash = createHash("sha256");
+  let stderrText = "";
+  try {
+    const reader = proc.stdout.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) hash.update(value);
+      await yieldEventLoop();
+    }
+  } finally {
+    stderrText = await new Response(proc.stderr).text().catch(() => "");
+  }
+  const code = await proc.exited;
+  if (code !== 0) throw new Error(`git cat-file blob failed (${code}): ${stderrText.trim().slice(0, 200)}`);
+  return hash.digest("hex");
+}
+
 export async function gitStreamBlobToFile(
   repoRoot: string,
   sha: string,
@@ -1337,12 +1570,13 @@ export async function gitStreamBlobToFile(
       total += value.byteLength;
       await yieldEventLoop();
     }
+    chmodSync(destAbs, mode);
+    await fh.sync();
   } finally {
     await fh.close().catch(() => undefined);
   }
   const [code, err] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
   if (code !== 0) throw new Error(`git cat-file blob failed (${code}): ${err.trim().slice(0, 200)}`);
-  chmodSync(destAbs, mode);
   return total;
 }
 
@@ -1534,7 +1768,9 @@ export async function initRepoFromBundle(
   if (!(await gitHeadExists(targetRepoRoot, sourceHead))) {
     throw new Error("bundle did not provide the source HEAD commit");
   }
-  await gitRun(["reset", "--hard", sourceHead], { cwd: targetRepoRoot });
+  // Update the branch ref only; the caller materializes the working tree
+  // through atomic temp-file renames.
+  await gitRun(["update-ref", `refs/heads/${branch}`, sourceHead], { cwd: targetRepoRoot });
   return { branch, preexistedEmpty };
 }
 

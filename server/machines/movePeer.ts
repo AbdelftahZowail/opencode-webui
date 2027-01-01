@@ -6,7 +6,7 @@
  */
 
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
-import { open } from "node:fs/promises";
+import { lstat as lstatAsync, open, readdir as readdirAsync, readlink as readlinkAsync } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { MoveHttpError } from "./moveErrors";
@@ -14,7 +14,8 @@ import {
   copyFileStreaming,
   expandHomePath,
   extractTarSafely,
-  isEnvName,
+  isKeyLikePath,
+  isSensitivePath,
   isInside,
   isSafeSymlinkTarget,
   pathExists,
@@ -22,6 +23,7 @@ import {
   removeCreated,
   safeRelativePath,
   writeTarFile,
+  yieldEventLoop,
   type ArchiveEntry,
   type SkippedItem,
 } from "./moveFiles";
@@ -30,14 +32,18 @@ import { gitCheckIgnored, gitIsTracked, gitRepoRoot } from "./moveGit";
 export interface PeerFilesDeps {
   self: () => { id: string; name: string; home: string };
   machineList: () => { machines: Array<Record<string, unknown>> };
-  machineEncrypted: (machineId: string) => boolean;
   peerFetch: (machineId: string, path: string, init?: RequestInit) => Promise<Response>;
   sessionDirectory: (sessionID: string) => Promise<string>;
 }
 
+export interface PeerRequester {
+  id: string;
+  encrypted: boolean;
+}
+
 export interface PeerFilesApi {
-  handlePeerFilesInfo: (body: Record<string, unknown>) => Promise<Response>;
-  handlePeerFilesArchive: (body: Record<string, unknown>) => Promise<Response>;
+  handlePeerFilesInfo: (body: Record<string, unknown>, peer: PeerRequester) => Promise<Response>;
+  handlePeerFilesArchive: (body: Record<string, unknown>, peer: PeerRequester) => Promise<Response>;
   agentGetFiles: (body: Record<string, unknown>) => Promise<{ output: string }>;
 }
 
@@ -50,14 +56,19 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
     archiveRelPaths: Array<{ rel: string; abs: string; kind: "file" | "dir" | "symlink" }>;
   }
 
-  async function prepareCollectFiles(body: Record<string, unknown>): Promise<CollectPlan> {
+  async function prepareCollectFiles(body: Record<string, unknown>, peer: PeerRequester): Promise<CollectPlan> {
     const requesterId = typeof body.requesterId === "string" ? body.requesterId : "";
     const self = deps.self();
-    if (!requesterId || requesterId === self.id) throw new MoveHttpError(400, "invalid requesterId");
+    if (!peer || typeof peer.id !== "string" || peer.id.length === 0 || peer.id === self.id) {
+      throw new MoveHttpError(403, "peer identity is required");
+    }
+    if (requesterId !== peer.id) {
+      throw new MoveHttpError(403, "requester does not match the authenticated peer");
+    }
     const list = deps.machineList();
     const requester = list.machines.find((m) => m.id === requesterId);
     if (!requester) throw new MoveHttpError(404, "unknown requester machine");
-    const encrypted = deps.machineEncrypted(requesterId);
+    const encrypted = peer.encrypted === true;
     const rawPaths = Array.isArray(body.paths) ? body.paths : null;
     if (!rawPaths || rawPaths.length === 0 || !rawPaths.every((p) => typeof p === "string" && p.length > 0)) {
       throw new MoveHttpError(400, "paths must be a non-empty array of strings");
@@ -84,7 +95,7 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
     const repoCache = new Map<string, string | null>();
 
     const isIgnoredFile = async (abs: string): Promise<boolean> => {
-      if (isEnvName(basename(abs))) return true;
+      if (isSensitivePath(abs)) return true;
       let dir = dirname(abs);
       let root: string | null = null;
       if (repoCache.has(dir)) root = repoCache.get(dir)!;
@@ -101,19 +112,20 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
         }
         repoCache.set(dirname(abs), root);
       }
-      if (!root || !isInside(root, abs)) return false;
+      if (!root || !isInside(root, abs)) return isKeyLikePath(abs);
       const rel = abs.slice(root.length + 1).split(sep).join("/");
       const tracked = await gitIsTracked(root, rel);
       if (tracked) return false;
+      if (isKeyLikePath(rel)) return true;
       return await gitCheckIgnored(root, rel);
     };
 
     const considerFile = async (abs: string, relOut: string): Promise<void> => {
-      const st = lstatSync(abs);
+      const st = await lstatAsync(abs);
       if (st.isSymbolicLink()) {
         let target = "";
         try {
-          target = readlinkSync(abs);
+          target = await readlinkAsync(abs);
         } catch {
           skipped.push({ path: relOut, reason: "unreadable symlink" });
           return;
@@ -122,7 +134,7 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
           skipped.push({ path: relOut, reason: "symlink escapes the source home" });
           return;
         }
-        if (!encrypted && (await isIgnoredFile(abs))) {
+        if (!encrypted && (await isIgnoredFile(abs) || isKeyLikePath(relOut))) {
           skipped.push({ path: relOut, reason: "needs an encrypted link" });
           return;
         }
@@ -133,7 +145,7 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
         skipped.push({ path: relOut, reason: "not a regular file" });
         return;
       }
-      if (!encrypted && (await isIgnoredFile(abs))) {
+      if (!encrypted && ((await isIgnoredFile(abs)) || isKeyLikePath(relOut))) {
         skipped.push({ path: relOut, reason: "needs an encrypted link" });
         return;
       }
@@ -142,19 +154,27 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
       archiveEntries.push({ rel: relOut, abs, kind: "file" });
     };
 
+    let walked = 0;
     const walk = async (dir: string, relPrefix: string): Promise<void> => {
       let list;
       try {
-        list = readdirSync(dir, { withFileTypes: true });
+        list = await readdirAsync(dir, { withFileTypes: true });
       } catch {
         skipped.push({ path: relPrefix || ".", reason: "unreadable directory" });
         return;
       }
       list.sort((a, b) => a.name.localeCompare(b.name));
       for (const ent of list) {
+        if (++walked % 64 === 0) await yieldEventLoop();
         const abs = join(dir, ent.name);
         const rel = relPrefix === "" ? ent.name : `${relPrefix}/${ent.name}`;
-        const st = lstatSync(abs);
+        let st;
+        try {
+          st = await lstatAsync(abs);
+        } catch {
+          skipped.push({ path: rel, reason: "unreadable entry" });
+          continue;
+        }
         if (st.isSymbolicLink()) {
           await considerFile(abs, rel);
           continue;
@@ -174,7 +194,7 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
         const baseName = basename(abs);
         if (seenNames.has(baseName)) throw new MoveHttpError(400, `duplicate destination name: ${baseName}`);
         seenNames.add(baseName);
-        const st = lstatSync(abs);
+        const st = await lstatAsync(abs);
         if (st.isSymbolicLink()) {
           await considerFile(abs, baseName);
           continue;
@@ -198,8 +218,8 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
     return { mode, files, totalBytes, skipped, archiveRelPaths: archiveEntries };
   }
 
-  async function handlePeerFilesInfo(body: Record<string, unknown>): Promise<Response> {
-    const plan = await prepareCollectFiles(body);
+  async function handlePeerFilesInfo(body: Record<string, unknown>, peer: PeerRequester): Promise<Response> {
+    const plan = await prepareCollectFiles(body, peer);
     return Response.json({
       ok: true,
       mode: plan.mode,
@@ -209,8 +229,8 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
     });
   }
 
-  async function handlePeerFilesArchive(body: Record<string, unknown>): Promise<Response> {
-    const plan = await prepareCollectFiles(body);
+  async function handlePeerFilesArchive(body: Record<string, unknown>, peer: PeerRequester): Promise<Response> {
+    const plan = await prepareCollectFiles(body, peer);
     const tempDir = mkdtempSync(join(tmpdir(), "webui-move-getfiles-"));
     const tarPath = join(tempDir, "files.tar");
     try {
@@ -263,7 +283,6 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
         "content-type": "application/x-tar",
         "x-move-mode": plan.mode,
         "x-move-files": String(plan.files),
-        "x-move-skipped": Buffer.from(JSON.stringify(plan.skipped)).toString("base64url"),
       },
     });
   }
@@ -328,18 +347,11 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
       }
       throw new MoveHttpError(502, msg);
     }
-    const skippedHeader = archiveRes.headers.get("x-move-skipped");
-    let skipped: SkippedItem[] = Array.isArray(infoJson.skipped)
+    // The skipped list travels only in the files-info response body (never in
+    // an HTTP response header, which the link layer bounds at 1 MB).
+    const skipped: SkippedItem[] = Array.isArray(infoJson.skipped)
       ? (infoJson.skipped as Array<Record<string, unknown>>).map((s) => ({ path: String(s.path ?? ""), reason: String(s.reason ?? "") }))
       : [];
-    if (skippedHeader) {
-      try {
-        const raw = JSON.parse(Buffer.from(skippedHeader, "base64url").toString("utf8")) as unknown;
-        if (Array.isArray(raw)) skipped = raw as SkippedItem[];
-      } catch {
-        /* keep info skipped */
-      }
-    }
     const tmpDir = mkdtempSync(join(tmpdir(), "webui-move-gotfiles-"));
     const created: string[] = [];
     try {
