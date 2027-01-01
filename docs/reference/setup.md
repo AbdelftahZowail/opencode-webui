@@ -32,10 +32,16 @@ users don't pay for `bunx` on every start and the webui comes up with OpenCode.
   - `opencode-webui-machines/` — the machine tools plugin
     (`server/machineEnginePlugin.ts`): `machines_list`, `session_move` and
     `machine_get_files` over the move agent bridge. It is always installed and
-    watches `<state>/opencode-webui/machines.json`: it registers its three tools
-    when at least one machine is paired and unregisters them when the last pair
-    is removed, live without an engine restart. A missing or broken state file
-    counts as unpaired (no tools); a broken file logs one warning line.
+    reads only `<state>/opencode-webui/move-agent.json`; that bridge names the
+    state file of the same proxy (normally `machines.json`; a sandbox writes
+    `move-agent.sandbox-<port>.json` naming `machines.sandbox-<port>.json` and
+    never touches the normal bridge). It registers its three tools when at
+    least one machine is paired in that one state file and unregisters them
+    when the last pair is removed, live without an engine restart. A missing or
+    broken bridge or state file counts as unpaired (no tools); a broken file
+    logs one warning line. The plugin-only test hook
+    `WEBUI_MOVE_AGENT_BRIDGE` (absolute path) points a test engine at a
+    sandbox bridge; it is never set by normal installs.
     Installing or updating the plugin file itself is discovered by the engine
     when it loads plugin locations, so an engine already running with the old
     file needs a restart to pick up the new plugin version (never done

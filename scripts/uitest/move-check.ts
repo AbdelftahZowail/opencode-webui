@@ -839,7 +839,7 @@ async function run(): Promise<void> {
 
   // ---- Agent bridge token file + auth -------------------------------------
   {
-    const agentFile = join(A.env.XDG_STATE_HOME!, "opencode-webui", "move-agent.json");
+    const agentFile = join(A.env.XDG_STATE_HOME!, "opencode-webui", `move-agent.sandbox-${A.port}.json`);
     const mode = existsSync(agentFile) ? statSync(agentFile).mode & 0o777 : 0;
     const info = existsSync(agentFile) ? (JSON.parse(readFileSync(agentFile, "utf8")) as { url?: string; token?: string }) : {};
     const noAuth = await jsonGet<{ error?: string }>(`${A.base}/api/webui/move/agent/machines`);
@@ -2092,7 +2092,7 @@ async function run(): Promise<void> {
       `plan=${planGit.status} apply=${applyGit.status} ${applyGit.body.error ?? ""}`,
     );
     // Agent get-files destination path traversal + existing path.
-    const agentInfo = JSON.parse(readFileSync(join(B.env.XDG_STATE_HOME!, "opencode-webui", "move-agent.json"), "utf8")) as { token: string };
+    const agentInfo = JSON.parse(readFileSync(join(B.env.XDG_STATE_HOME!, "opencode-webui", `move-agent.sandbox-${B.port}.json`), "utf8")) as { token: string };
     // Use a known B session from the wait scenario.
     const bSession = "ses_move_wait";
     const sessDirB = String((engB.sessions.get(bSession)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
@@ -2125,7 +2125,9 @@ async function run(): Promise<void> {
     new Function("require", "module", "exports", MACHINE_ENGINE_PLUGIN_SOURCE)(req, mod, mod.exports);
     const tools: Array<{ name: string; execute: (args: Record<string, unknown>, ctx: Record<string, unknown>) => Promise<Record<string, unknown>> }> = [];
     const prevState = process.env.XDG_STATE_HOME;
+    const prevBridge = process.env.WEBUI_MOVE_AGENT_BRIDGE;
     process.env.XDG_STATE_HOME = A.env.XDG_STATE_HOME!;
+    process.env.WEBUI_MOVE_AGENT_BRIDGE = join(A.env.XDG_STATE_HOME!, "opencode-webui", `move-agent.sandbox-${A.port}.json`);
     await mod.exports.setup({ tool: { transform: async (fn: (t: { add: (tool: unknown) => void }) => void) => fn({ add: (tool: unknown) => tools.push(tool as (typeof tools)[number]) }) } });
     const tool = (name: string) => tools.find((t) => t.name === name);
     const listOut = await tool("machines_list")!.execute({}, { sessionID: sid });
@@ -2146,6 +2148,7 @@ async function run(): Promise<void> {
     // machine_get_files from B's proxy (destination) into new path under session dir.
     const stateB = B.env.XDG_STATE_HOME!;
     process.env.XDG_STATE_HOME = stateB;
+    process.env.WEBUI_MOVE_AGENT_BRIDGE = join(stateB, "opencode-webui", `move-agent.sandbox-${B.port}.json`);
     // Session now lives on B at B.home/work/agentdir
     const destDirB = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
     const filesOut = await tool("machine_get_files")!.execute(
@@ -2189,6 +2192,8 @@ async function run(): Promise<void> {
     check("agent tool machine_get_files: refuses existing destination path", String(existingOut.output ?? "").startsWith("Error:"), String(existingOut.output).slice(0, 120));
     if (prevState === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = prevState;
+    if (prevBridge === undefined) delete process.env.WEBUI_MOVE_AGENT_BRIDGE;
+    else process.env.WEBUI_MOVE_AGENT_BRIDGE = prevBridge;
   }
 
   // ---- Scenario 9b: quoted/spaced/non-ASCII names keep working modes ----
@@ -2278,7 +2283,9 @@ async function run(): Promise<void> {
     new Function("require", "module", "exports", MACHINE_ENGINE_PLUGIN_SOURCE)(req, mod, mod.exports);
     const tools: Array<{ name: string; execute: (args: Record<string, unknown>, ctx: Record<string, unknown>) => Promise<Record<string, unknown>> }> = [];
     const prevState = process.env.XDG_STATE_HOME;
+    const prevBridge = process.env.WEBUI_MOVE_AGENT_BRIDGE;
     process.env.XDG_STATE_HOME = C.env.XDG_STATE_HOME!;
+    process.env.WEBUI_MOVE_AGENT_BRIDGE = join(C.env.XDG_STATE_HOME!, "opencode-webui", `move-agent.sandbox-${C.port}.json`);
     await mod.exports.setup({ tool: { transform: async (fn: (t: { add: (tool: unknown) => void }) => void) => fn({ add: (tool: unknown) => tools.push(tool as (typeof tools)[number]) }) } });
     const out = await tools
       .find((t) => t.name === "machine_get_files")!
@@ -2295,6 +2302,8 @@ async function run(): Promise<void> {
     );
     if (prevState === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = prevState;
+    if (prevBridge === undefined) delete process.env.WEBUI_MOVE_AGENT_BRIDGE;
+    else process.env.WEBUI_MOVE_AGENT_BRIDGE = prevBridge;
   }
 }
 

@@ -20,6 +20,14 @@ $XDG_STATE_HOME/opencode-webui/machines.json     # default: ~/.local/state/...
 $XDG_STATE_HOME/opencode-webui/machines.sandbox-<port>.json   # sandbox mode
 ```
 
+Each proxy instance also writes a per-boot agent bridge file in the same
+directory: `move-agent.json` for normal mode and
+`move-agent.sandbox-<port>.json` for sandbox mode. It holds
+`{ url, token, stateFile }`, where `stateFile` names the state file of the same
+proxy (`machines.json` or `machines.sandbox-<port>.json`). A sandbox writes
+only its own bridge and never touches the normal one. The installed engine
+plugin reads only the normal bridge and the state file that bridge names.
+
 Writes are atomic (temp file + rename). Pending unpair revocations (old
 peer id, secret and dial URL, kept only until confirmed delivery and dropped
 after 90 days) live in the same file and are wiped once the other side
@@ -593,9 +601,15 @@ engine for it. While paired it registers:
   body, never in an HTTP response header (the link layer bounds control
   frames). Destination cleanup is idempotent even for an unknown move.
 
-The plugin reads a loopback URL and random bearer token from the `0600` state
-file `move-agent.json` (`<state>/opencode-webui/move-agent.json`, rotated each
-proxy boot; token sent via `Authorization: Bearer`). It calls the agent routes
+The plugin reads ONE bridge file, `<state>/opencode-webui/move-agent.json`
+(or `<state>/opencode-webui/move-agent.sandbox-<port>.json` in sandbox; a
+`0600` file rotated each proxy boot), and takes the loopback URL, the bearer
+token (`Authorization: Bearer`) and the `stateFile` naming the paired-state
+file from that proxy. It does not scan other instances' state files. For
+checks only, the plugin also honors the absolute-path environment variable
+`WEBUI_MOVE_AGENT_BRIDGE` (read only by the plugin, never by the proxy) to
+point a test engine at a sandbox bridge file; normal installs never set it.
+It calls the agent routes
 under `/api/webui/move/agent/` — `machines`, `session-move`, `get-files` — which
 are accepted only from loopback and only for those operations. Destination
 and source internals run over `/api/webui/move/dest/*` and

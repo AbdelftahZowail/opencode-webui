@@ -31,23 +31,32 @@ function stateBase() {
   return path.join(os.homedir(), ".local", "state");
 }
 
-function agentFile() {
+function bridgeFile() {
+  var override = process.env.WEBUI_MOVE_AGENT_BRIDGE;
+  if (typeof override === "string" && override.length > 0 && path.isAbsolute(override)) {
+    return override;
+  }
   return path.join(stateBase(), "opencode-webui", "move-agent.json");
 }
 
-function agentInfo() {
-  var raw = fs.readFileSync(agentFile(), "utf8");
+function readBridge() {
+  var raw = fs.readFileSync(bridgeFile(), "utf8");
   var info = JSON.parse(raw);
-  if (!info || typeof info.url !== "string" || typeof info.token !== "string") {
-    throw new Error("machine agent bridge is not ready");
-  }
+  if (!info || typeof info !== "object" || Array.isArray(info)) return null;
+  if (typeof info.url !== "string" || typeof info.token !== "string") return null;
+  return info;
+}
+
+function agentInfo() {
+  var info = readBridge();
+  if (!info) throw new Error("machine agent bridge is not ready");
   return info;
 }
 
 // Silent until at least one machine is paired: registering machine tools on a
-// standalone install only adds noise to the model's tool list. A missing state
-// file means unpaired (no tools, no log); a broken one also means no tools and
-// logs one warning line.
+// standalone install only adds noise to the model's tool list. A missing bridge
+// or state file means unpaired (no tools, no log); a broken one also means no
+// tools and logs one warning line.
 var warnedBrokenState = false;
 
 function warnBrokenState() {
@@ -56,53 +65,47 @@ function warnBrokenState() {
   console.warn("[opencode-webui-machines] ignoring broken machine state file");
 }
 
-function stateFiles() {
-  var dir = path.join(stateBase(), "opencode-webui");
-  var out = [path.join(dir, "machines.json")];
-  try {
-    var names = fs.readdirSync(dir);
-    for (var i = 0; i < names.length; i++) {
-      var name = names[i];
-      if (name.indexOf("machines.sandbox-") === 0 && name.slice(-5) === ".json") {
-        out.push(path.join(dir, name));
-      }
-    }
-  } catch (err) {}
-  return out;
+function stateFileForBridge(info) {
+  var name = info && typeof info.stateFile === "string" ? info.stateFile : "";
+  if (!name || path.basename(name) !== name) name = "machines.json";
+  return path.join(path.dirname(bridgeFile()), name);
 }
 
 function hasPairedMachines() {
-  var files = stateFiles();
-  var sawBroken = false;
-  for (var i = 0; i < files.length; i++) {
-    var raw;
-    try {
-      raw = fs.readFileSync(files[i], "utf8");
-    } catch (err) {
-      if (err && err.code === "ENOENT") continue;
-      sawBroken = true;
-      continue;
-    }
-    var parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch (err) {
-      sawBroken = true;
-      continue;
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      sawBroken = true;
-      continue;
-    }
-    var peers = parsed.peers;
-    if (!peers || typeof peers !== "object" || Array.isArray(peers)) {
-      sawBroken = true;
-      continue;
-    }
-    if (Object.keys(peers).length > 0) return true;
+  var info;
+  try {
+    info = readBridge();
+  } catch (err) {
+    if (err && err.code === "ENOENT") return false;
+    warnBrokenState();
+    return false;
   }
-  if (sawBroken) warnBrokenState();
-  return false;
+  if (!info) return false;
+  var raw;
+  try {
+    raw = fs.readFileSync(stateFileForBridge(info), "utf8");
+  } catch (err) {
+    if (err && err.code === "ENOENT") return false;
+    warnBrokenState();
+    return false;
+  }
+  var parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    warnBrokenState();
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    warnBrokenState();
+    return false;
+  }
+  var peers = parsed.peers;
+  if (!peers || typeof peers !== "object" || Array.isArray(peers)) {
+    warnBrokenState();
+    return false;
+  }
+  return Object.keys(peers).length > 0;
 }
 
 async function call(method, route, body, signal) {

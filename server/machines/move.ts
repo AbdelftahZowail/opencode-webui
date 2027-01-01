@@ -648,7 +648,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
   // Per-boot secret so only the move manager's own local engine calls bypass
   // the moved-away session route guard.
   const internalHeaderToken = randomBytes(32).toString("base64url");
-  writeJsonAtomic(moveAgentFilePath(), { url: `http://127.0.0.1:${deps.port}`, token: agentToken });
+  writeJsonAtomic(moveAgentFilePath(deps.sandbox, deps.port), {
+    url: `http://127.0.0.1:${deps.port}`,
+    token: agentToken,
+    stateFile: deps.sandbox ? `machines.sandbox-${deps.port}.json` : "machines.json",
+  });
 
   const peerFiles: PeerFilesApi = createPeerFiles({
     self: deps.self,

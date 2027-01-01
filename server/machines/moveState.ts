@@ -111,8 +111,8 @@ export function marksFilePath(sandbox: boolean, port: number): string {
   return join(moveStateDir(), instanceName("moved", sandbox, port));
 }
 
-export function moveAgentFilePath(): string {
-  return join(moveStateDir(), "move-agent.json");
+export function moveAgentFilePath(sandbox: boolean, port: number): string {
+  return join(moveStateDir(), instanceName("move-agent", sandbox, port));
 }
 
 function ensureStateDir(): void {
