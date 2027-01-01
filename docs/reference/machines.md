@@ -985,23 +985,32 @@ as files.
   user answers "Only here" (default, local-only) or "Remove everywhere"
   (tombstone). Nothing happens without an answer.
 - **No pairing, no work**: without a paired encrypted machine there is no
-  scan, no watcher, no timer and no files state written. With one, roots and
+  scan, no watcher, no timer and no files state written (a stale encrypted
+  record does not count while the live link is unencrypted). With one, roots and
   folders are watched (`fs.watch`) with a slow look every 5 minutes; Git
   state is cached until the repository index or ignore rules change, and
   tracked files are read in one `git ls-files` call.
 - **Git sync stays untouched**: `sync.sh` is not edited. In a Git checkout with
   a remote, or for tracked paths, the feature starts in compare mode: it
-  shows differences and writes nothing at all into the config folder (one
-  guard, `writeConfig`: no folder write, no extension on/off manifest edit,
-  no dependency install). Host-only (ignored) paths start as "only this
-  machine". Settings › Machines › Shared files has the one switch **"Share
-  through the WebUI instead of Git"** (off by default); switching it on lets
-  the WebUI write with backups. Extension on/off writes only when the value
-  really changes.
-- **File content only after the first choice on both sides**: a peer can
-  fetch `/peer/file` only while reviewed here and only if it reviewed this
-  machine; the receiver checks every file against the manifest (also for an
-  empty manifest, so an archive with unlisted files is refused).
+  shows differences and holds back every change coming from ANOTHER machine
+  (one guard, `writeConfig`: no folder write, no peer-driven extension on/off
+  manifest edit, no dependency install for a peer's folder). The user's own
+  switches in Settings › Extensions are local actions on this machine and
+  work in compare mode exactly as before (they write this machine's manifest
+  and share the state, as on master). Host-only (ignored) paths start as
+  "only this machine". Settings › Machines › Shared files has the one switch
+  **"Share through the WebUI instead of Git"** (off by default); switching it
+  on lets the WebUI write tracked paths with backups. Extension on/off writes
+  only when the value really changes.
+- **File content only after the first choice on both sides**: each side
+  stores the other's `reviewed` flag from its snapshot per pairing (reset on
+  unpair/new pairing, absent = no). `/peer/file` is served only when this
+  machine has reviewed the requester and the requester states in the request
+  that it has reviewed this machine (`reviewed=1`; the stored flag is
+  updated from the next snapshot). A 403 for that missing choice is retried
+  quietly, not shown as an error to the user. The receiver checks every file
+  against the manifest (also for an empty manifest, so an archive with
+  unlisted files or empty directories is refused).
 - **Dependencies and requirements**: a folder with `package.json`
   dependencies shows "needs: bun install" and installs only after the user
   clicks Install (nothing in compare mode); nothing runs automatically.

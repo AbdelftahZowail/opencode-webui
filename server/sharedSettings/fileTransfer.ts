@@ -18,12 +18,19 @@ export async function downloadArchive(
   id: string,
   value: FileItemValue,
   tarPath: string,
+  selfReviewed: boolean,
 ): Promise<void> {
-  const path = `/api/webui/shared-settings/peer/file?id=${encodeURIComponent(id)}&hash=${encodeURIComponent(value.hash)}`;
+  const path =
+    `/api/webui/shared-settings/peer/file?id=${encodeURIComponent(id)}&hash=${encodeURIComponent(value.hash)}` +
+    (selfReviewed ? "&reviewed=1" : "");
   const res = await peerRequest(peerId, "GET", path);
   if (!res.ok || !res.body) {
     const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
-    throw new Error(typeof body?.error === "string" ? body.error : `HTTP ${res.status}`);
+    const err = new Error(typeof body?.error === "string" ? body.error : `HTTP ${res.status}`) as Error & {
+      status?: number;
+    };
+    err.status = res.status;
+    throw err;
   }
   const maxBytes = value.size + value.files.length * 4096 + 64 * 1024;
   const file = await open(tarPath, "w", 0o600);

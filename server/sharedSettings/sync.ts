@@ -710,11 +710,14 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     senderName: string,
     rawItems: unknown,
     now = Date.now(),
+    remoteReviewed = false,
   ): { changed: string[]; reviewed: boolean; unknown: string[]; clockWrong: boolean } {
     const sanitized = sanitizeIncomingWireItems(rawItems, now);
     let clockWrong = sanitized.clockWrong;
     const result = commit((draft) => {
       const rec = ensurePeerRecordDraft(draft, senderId);
+      // The peer's own first choice about this machine, as stated in its snapshot.
+      rec.peerReviewed = remoteReviewed === true;
       observeClockSample(draft, senderId, rawItems, now);
       let changed: string[] = [];
       let reviewed = rec.reviewed;
@@ -861,7 +864,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       return false;
     }
     const name = info.name || peerId;
-    receiveSnapshot(peerId, name, reply.items);
+    receiveSnapshot(peerId, name, reply.items, Date.now(), reply.reviewed === true);
     if (isStalePeer(peerId, epoch)) return false;
     commit((draft) => {
       const after = ensurePeerRecordDraft(draft, peerId);
@@ -909,7 +912,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       if (b.v !== 1) return Response.json({ error: "invalid protocol version" }, { status: 400 });
       if (!Array.isArray(b.items)) return Response.json({ error: "items array required" }, { status: 400 });
       const senderName = peerName(senderId);
-      const result = receiveSnapshot(senderId, senderName, b.items);
+      const result = receiveSnapshot(senderId, senderName, b.items, Date.now(), b.reviewed === true);
       const rec = state.peers[senderId];
       if (!rec) return Response.json({ error: "unknown peer" }, { status: 404 });
       const snapshot = sendSnapshot(rec);
@@ -1245,7 +1248,11 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   // ---- shared file items (step 2) -------------------------------------------
 
   function hasEncryptedPeer(): boolean {
-    return deps.listDirectPeers().some((p) => p.encrypted || state.peers[p.id]?.encrypted === true);
+    // A live encrypted link, or an offline peer whose last link was encrypted;
+    // never a live unencrypted one (even if an old record said encrypted).
+    return deps.listDirectPeers().some((p) =>
+      p.online ? p.encrypted === true : state.peers[p.id]?.encrypted === true,
+    );
   }
 
   if (deps.fileConfig) {
@@ -1259,6 +1266,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       peerRequest: deps.peerRequest,
       hasEncryptedPeer,
       isReviewed: (peerId) => state.peers[peerId]?.reviewed === true,
+      isPeerReviewedByThem: (peerId) => state.peers[peerId]?.peerReviewed === true,
       getItems: () => state.items,
       putItem,
       deleteItem,
