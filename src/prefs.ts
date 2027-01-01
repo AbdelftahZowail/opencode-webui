@@ -36,7 +36,7 @@ export type Prefs = {
 const DEFAULTS: Prefs = {
   showReasoning: true,
   showToolDetails: true,
-  showTimestamps: false,
+  showTimestamps: true,
   streamMode: "full",
   autoAcceptPermissions: false,
   permissionFullscreen: false,
