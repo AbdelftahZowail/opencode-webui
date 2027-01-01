@@ -95,6 +95,25 @@ function entryMarkerContent(version: string): string {
   return JSON.stringify({ managed: true, managedBy: SERVICE_NAME, version }) + "\n";
 }
 
+/** 3.4.2 mirrors had no marker: accept only the exact package layout + version. */
+function legacyEntryDirIsOurs(dir: string, version: string): boolean {
+  try {
+    const nodeModules = join(dir, "node_modules");
+    const pkgDir = join(nodeModules, SERVICE_NAME);
+    for (const d of [nodeModules, pkgDir]) {
+      const st = lstatSync(d);
+      if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    }
+    const pkgPath = join(pkgDir, "package.json");
+    const pst = lstatSync(pkgPath);
+    if (!pst.isFile() || pst.isSymbolicLink()) return false;
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown; version?: unknown };
+    return parsed?.name === SERVICE_NAME && parsed.version === version;
+  } catch {
+    return false;
+  }
+}
+
 /** True only for a real directory created by stabilizeEntryUrl for this version. */
 function entryVersionDirIsOurs(dir: string, version: string): boolean {
   if (!isRealDir(dir)) return false;
@@ -104,7 +123,8 @@ function entryVersionDirIsOurs(dir: string, version: string): boolean {
     if (!st.isFile() || st.isSymbolicLink()) return false;
     const parsed = JSON.parse(readFileSync(marker, "utf8")) as { managed?: unknown; managedBy?: unknown; version?: unknown };
     return parsed?.managed === true && parsed.managedBy === SERVICE_NAME && parsed.version === version;
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return legacyEntryDirIsOurs(dir, version);
     return false;
   }
 }
@@ -766,13 +786,28 @@ function isAlive(pid: number): boolean {
   return true;
 }
 
+/** Path-shape check for an entry whose folder disappeared after the process started. */
+function entryScriptPathLooksOurs(scriptPath: string): boolean {
+  const normalized = resolve(scriptPath);
+  return (
+    basename(normalized) === "index.ts" &&
+    basename(dirname(normalized)) === "server" &&
+    basename(dirname(dirname(normalized))) === SERVICE_NAME
+  );
+}
+
 /** True when the path is an opencode-webui package's server/index.ts. */
-function isOurEntryScript(scriptPath: string): boolean {
-  let resolved: string;
+function isOurEntryScript(scriptPath: string, port: number | null): boolean {
+  let resolved: string | null = null;
   try {
     resolved = realpathSync(scriptPath);
   } catch {
-    return false;
+    resolved = null;
+  }
+  if (resolved === null) {
+    // The running version's own folder was replaced or removed: the path form
+    // alone is not enough — the pidfile port must answer as our webui too.
+    return entryScriptPathLooksOurs(scriptPath) && portAnswersAsOurWebui(port);
   }
   if (basename(resolved) !== "index.ts" || basename(dirname(resolved)) !== "server") return false;
   try {
@@ -837,17 +872,21 @@ function runtimeScriptArg(argv: string[]): string | null {
   return script;
 }
 
+function stripDeletedSuffix(path: string): string {
+  const suffix = " (deleted)";
+  return path.endsWith(suffix) ? path.slice(0, -suffix.length) : path;
+}
+
 /** Linux: verify the executable/script argument, not a substring of any arg. */
-function linuxProcessLooksLikeOurs(pid: number): boolean {
+function linuxProcessLooksLikeOurs(pid: number, port: number | null): boolean {
   let exe: string;
   try {
-    exe = readlinkSync(`/proc/${pid}/exe`);
+    exe = stripDeletedSuffix(readlinkSync(`/proc/${pid}/exe`));
   } catch {
     return false;
   }
-  if (exe.endsWith(" (deleted)")) return false;
   if (isOurBinary(exe)) return true;
-  if (!/^(bun|bunx|node|nodejs|deno)(\.exe)?$/i.test(basename(exe))) return false;
+  if (!/^(bun|bunx|node|nodejs|deno)(?:[._-].*)?$/i.test(basename(exe))) return false;
   let argv: string[];
   try {
     argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
@@ -861,12 +900,12 @@ function linuxProcessLooksLikeOurs(pid: number): boolean {
   let scriptPath = script;
   if (!isAbsolute(scriptPath)) {
     try {
-      scriptPath = resolve(readlinkSync(`/proc/${pid}/cwd`), scriptPath);
+      scriptPath = resolve(stripDeletedSuffix(readlinkSync(`/proc/${pid}/cwd`)), scriptPath);
     } catch {
       return false;
     }
   }
-  return isOurEntryScript(scriptPath);
+  return isOurEntryScript(scriptPath, port);
 }
 
 /** macOS/Windows fallback: the pidfile port must answer as our webui. */
@@ -887,7 +926,7 @@ function portAnswersAsOurWebui(port: number | null): boolean {
 /** Confirm the pid is really our webui before ever signaling it. */
 function pidLooksLikeOurs(pid: number, port: number | null): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  if (process.platform === "linux") return linuxProcessLooksLikeOurs(pid);
+  if (process.platform === "linux") return linuxProcessLooksLikeOurs(pid, port);
   return portAnswersAsOurWebui(port);
 }
 
