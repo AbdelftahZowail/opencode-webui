@@ -99,6 +99,8 @@ function scheduleUpdate(): void {
   if (raf) return;
   raf = requestAnimationFrame(() => {
     raf = 0;
+    const active = document.activeElement;
+    if (current && active && document.querySelector("[data-oc-selection-menu]")?.contains(active)) return;
     setCurrent(readSelection());
   });
 }
@@ -113,6 +115,8 @@ function onPointerDown(event: PointerEvent): void {
 
 function onKeyDown(event: KeyboardEvent): void {
   if (!current || event.isComposing) return;
+  const toolbar = document.querySelector("[data-oc-selection-menu]");
+  if (event.target instanceof Node && toolbar?.contains(event.target)) return;
   if (event.key === "Escape") {
     event.preventDefault();
     event.stopPropagation();
@@ -124,12 +128,9 @@ function onKeyDown(event: KeyboardEvent): void {
     !event.shiftKey &&
     !event.altKey &&
     !event.ctrlKey &&
-    !event.metaKey &&
-    !(event.target instanceof Node && document.querySelector("[data-oc-selection-menu]")?.contains(event.target))
+    !event.metaKey
   ) {
-    const first = document.querySelector<HTMLButtonElement>(
-      "[data-oc-selection-menu] button:not([disabled])",
-    );
+    const first = toolbar?.querySelector<HTMLButtonElement>("button:not([disabled])");
     if (first) {
       event.preventDefault();
       first.focus({ preventScroll: true });
@@ -194,36 +195,60 @@ function SelectionToolbar({
   onDismiss: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const [copied, setCopied] = useState(false);
+  const [asking, setAsking] = useState(false);
+  const [question, setQuestion] = useState("");
   const copyTimer = useRef<number | null>(null);
   const { rect, text, sessionID, rowEl } = selection;
 
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const margin = 8;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const width = el.offsetWidth;
-    const height = el.offsetHeight;
-    let x = rect.left + rect.width / 2 - width / 2;
-    x = Math.max(margin, Math.min(vw - width - margin, x));
-    let y = rect.top - height - margin;
-    if (y < margin) y = rect.bottom + margin;
-    y = Math.max(margin, Math.min(vh - height - margin, y));
-    el.style.left = `${Math.round(x)}px`;
-    el.style.top = `${Math.round(y)}px`;
-  }, [rect.left, rect.top, rect.bottom, rect.width, rect.height, sessionID, text]);
+    const place = () => {
+      const margin = 8;
+      const vv = window.visualViewport;
+      const left = vv?.offsetLeft ?? 0;
+      const top = vv?.offsetTop ?? 0;
+      const vw = vv?.width ?? window.innerWidth;
+      const vh = vv?.height ?? window.innerHeight;
+      const width = el.offsetWidth;
+      const height = el.offsetHeight;
+      let x = rect.left + rect.width / 2 - width / 2;
+      x = Math.max(left + margin, Math.min(left + vw - width - margin, x));
+      let y = rect.top - height - margin;
+      if (y < top + margin) y = rect.bottom + margin;
+      y = Math.max(top + margin, Math.min(top + vh - height - margin, y));
+      el.style.left = `${Math.round(x)}px`;
+      el.style.top = `${Math.round(y)}px`;
+    };
+    place();
+    const vv = window.visualViewport;
+    window.addEventListener("resize", place);
+    vv?.addEventListener("resize", place);
+    vv?.addEventListener("scroll", place);
+    return () => {
+      window.removeEventListener("resize", place);
+      vv?.removeEventListener("resize", place);
+      vv?.removeEventListener("scroll", place);
+    };
+  }, [rect.left, rect.top, rect.bottom, rect.width, rect.height, sessionID, text, asking]);
 
   useEffect(() => {
     setCopied(false);
+    setAsking(false);
+    setQuestion("");
     return () => {
       if (copyTimer.current !== null) {
         window.clearTimeout(copyTimer.current);
         copyTimer.current = null;
       }
     };
-  }, [text]);
+  }, [text, sessionID]);
+
+  useEffect(() => {
+    if (asking) inputRef.current?.focus({ preventScroll: true });
+  }, [asking]);
 
   const reply = () => {
     appendQuoteToDraft(sessionID, text);
@@ -232,12 +257,28 @@ function SelectionToolbar({
     onDismiss();
   };
 
-  const askAside = () => {
+  const sendAside = () => {
+    const q = question.trim();
+    if (!q) {
+      inputRef.current?.focus({ preventScroll: true });
+      return;
+    }
     window.dispatchEvent(
-      new CustomEvent<AskAsideDetail>(ASK_ASIDE_EVENT, { detail: { sessionID, text } }),
+      new CustomEvent<AskAsideDetail>(ASK_ASIDE_EVENT, {
+        detail: { sessionID, text, question: q },
+      }),
     );
     clearNativeSelection();
     onDismiss();
+  };
+
+  const backFromAsk = () => {
+    setAsking(false);
+    requestAnimationFrame(() => {
+      ref.current
+        ?.querySelector<HTMLButtonElement>('[data-oc-selection-action="ask-aside"]')
+        ?.focus({ preventScroll: true });
+    });
   };
 
   const copy = () => {
@@ -266,51 +307,88 @@ function SelectionToolbar({
       role="toolbar"
       aria-label="Selection actions"
       tabIndex={-1}
-      onPointerDown={(event) => event.preventDefault()}
+      onPointerDown={(event) => {
+        const target = event.target as Element | null;
+        if (target?.closest("input, textarea")) return;
+        event.preventDefault();
+      }}
       onKeyDown={(event) => {
         event.stopPropagation();
         if (event.key === "Escape" && !event.nativeEvent.isComposing) {
           event.preventDefault();
-          onDismiss();
+          if (asking) backFromAsk();
+          else onDismiss();
         }
       }}
       style={{ position: "fixed", left: 0, top: 0, zIndex: 50 }}
       className="flex max-w-[calc(100vw-1rem)] flex-wrap items-center gap-0.5 rounded-lg border border-[color:var(--border-weak-base)] bg-[color:var(--surface-float-base)] p-1 text-[color:var(--text-base)] shadow-lg"
     >
-      <button
-        type="button"
-        data-oc-selection-action="reply"
-        title="Put the selection as a quote in the message box"
-        onClick={reply}
-        className={buttonClass}
-      >
-        <Quote className="size-3.5" aria-hidden="true" />
-        Reply
-      </button>
-      <button
-        type="button"
-        data-oc-selection-action="ask-aside"
-        title="Ask a side question about the selection"
-        onClick={askAside}
-        className={buttonClass}
-      >
-        <MessagesSquare className="size-3.5" aria-hidden="true" />
-        Ask aside
-      </button>
-      <button
-        type="button"
-        data-oc-selection-action="copy"
-        title="Copy the selection"
-        onClick={copy}
-        className={buttonClass}
-      >
-        {copied ? (
-          <Check className="size-3.5 text-[color:var(--text-on-success-base)]" aria-hidden="true" />
-        ) : (
-          <Copy className="size-3.5" aria-hidden="true" />
-        )}
-        {copied ? "Copied" : "Copy"}
-      </button>
+      {asking ? (
+        <input
+          ref={inputRef}
+          value={question}
+          onChange={(event) => setQuestion(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              backFromAsk();
+              return;
+            }
+            if (event.key === "Enter") {
+              event.preventDefault();
+              event.stopPropagation();
+              sendAside();
+            }
+          }}
+          placeholder="Ask about this…"
+          aria-label="Ask about this"
+          autoComplete="off"
+          spellCheck={false}
+          className="h-8 w-[min(16rem,calc(100vw-2rem))] min-w-0 bg-transparent px-2 text-base text-[color:var(--text-strong)] outline-none placeholder:text-[color:var(--text-weaker)]"
+        />
+      ) : (
+        <>
+          <button
+            type="button"
+            data-oc-selection-action="reply"
+            title="Put the selection as a quote in the message box"
+            onClick={reply}
+            className={buttonClass}
+          >
+            <Quote className="size-3.5" aria-hidden="true" />
+            Reply
+          </button>
+          <button
+            type="button"
+            data-oc-selection-action="ask-aside"
+            title="Ask a side question about the selection"
+            onClick={() => {
+              setQuestion("");
+              setAsking(true);
+            }}
+            className={buttonClass}
+          >
+            <MessagesSquare className="size-3.5" aria-hidden="true" />
+            Ask aside
+          </button>
+          <button
+            type="button"
+            data-oc-selection-action="copy"
+            title="Copy the selection"
+            onClick={copy}
+            className={buttonClass}
+          >
+            {copied ? (
+              <Check className="size-3.5 text-[color:var(--text-on-success-base)]" aria-hidden="true" />
+            ) : (
+              <Copy className="size-3.5" aria-hidden="true" />
+            )}
+            {copied ? "Copied" : "Copy"}
+          </button>
+        </>
+      )}
     </div>,
     document.body,
   );

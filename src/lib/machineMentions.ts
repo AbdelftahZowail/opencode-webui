@@ -52,6 +52,22 @@ export function withMachineMentions(text: string, machines: readonly Machine[]):
   if (mentioned.length === 0) return text;
   const notes = mentioned.map(machineMentionNote).filter((note) => !text.includes(note));
   if (notes.length === 0) return text;
-  const sep = text.length === 0 ? "" : text.endsWith("\n\n") ? "" : text.endsWith("\n") ? "\n" : "\n\n";
-  return `${text}${sep}${notes.join(" ")}`;
+  const base = text.replace(/[ \t\n]+$/, "");
+  if (!base) return text;
+  return `${base}\n\n${notes.join(" ")}`;
+}
+
+// One exact recognisable form: the trailing paragraph we append, with a JSON
+// quoted machine name and a real `mch_` + 26 base32 id. Only this exact form
+// (never a user's own sentence) is hidden from the user-facing transcript.
+const MACHINE_NOTE_CORE =
+  'The user means the machine "(?:[^"\\\\]|\\\\.)*" \\(id: mch_[A-Z2-7]{26}\\); use it for shell, subagent, or move\\.';
+const TRAILING_MACHINE_NOTES = new RegExp(
+  `\\n\\n(?:${MACHINE_NOTE_CORE})(?: ${MACHINE_NOTE_CORE})*\\s*$`,
+);
+
+/** Hide our own trailing machine-note paragraph from displayed user text. */
+export function stripMachineMentionNotes(text: string): string {
+  if (!text.includes("The user means the machine ")) return text;
+  return text.replace(TRAILING_MACHINE_NOTES, "");
 }

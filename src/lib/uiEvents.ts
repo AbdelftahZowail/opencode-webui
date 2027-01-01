@@ -13,4 +13,5 @@ export const ASK_ASIDE_EVENT = "webui:ask-aside";
 export interface AskAsideDetail {
   sessionID: string;
   text: string;
+  question: string;
 }

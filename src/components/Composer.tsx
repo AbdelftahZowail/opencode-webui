@@ -710,9 +710,10 @@ export function Composer({
   useEffect(() => {
     const onAskAside = (event: Event) => {
       const detail = (event as CustomEvent<AskAsideDetail>).detail;
-      if (!detail || detail.sessionID !== sessionID || !detail.text) return;
+      if (!detail || detail.sessionID !== sessionID || !detail.text || !detail.question) return;
       const quoted = quoteLines(detail.text);
-      if (quoted) askBtwRef.current(quoted);
+      const question = detail.question.trim();
+      if (quoted && question) askBtwRef.current(`${question}\n\n${quoted}`);
     };
     window.addEventListener(ASK_ASIDE_EVENT, onAskAside);
     return () => window.removeEventListener(ASK_ASIDE_EVENT, onAskAside);

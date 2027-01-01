@@ -353,11 +353,7 @@ export function FilePicker({ open, query, location, machine, onOpenChange, onPic
                 <CommandGroup
                   key={kind}
                   data-oc-mention-group={kind}
-                  heading={
-                    <span className="font-mono text-[10px] font-medium uppercase tracking-wide text-[color:var(--text-weaker)]">
-                      {GROUP_LABEL[kind]}
-                    </span>
-                  }
+                  heading={GROUP_LABEL[kind]}
                 >
                   {rows.map((item) => (
                     <CommandItem
