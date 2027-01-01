@@ -268,7 +268,7 @@ Other browser-facing routes (cookie auth):
   local only) → `{ self, machines, at, for }` where each entry carries `line`
   (the same readable line the agent tool shows), `load` (cores, CPU % over
   ~15 s, load average, memory total/available, swap, PSI pressure, home volume
-  free/total, running chats/subagents, battery state/charge, platform), and
+  free/total, running chats/subagents, platform), and
   `ageMs`, `stale`, `unknown`, `reservationCount`. A peer's cached reading is
   marked `stale` when its link is offline and becomes `unknown` (load null)
   after 2 minutes. Sampling runs on ONE unref'd server timer at most every
@@ -672,12 +672,12 @@ engine for it. While paired it registers:
 - `machines_list { for? }` — this machine plus paired machines: one readable
   line plus fields per machine (ids, online, encrypted, via, home, version,
   cores, CPU %, free memory, pressure, disk free, running chats and
-  subagents, battery, reservation count). `for` is optional and one of
+  subagents, reservation count). `for` is optional and one of
   `build` | `agent` | `browser` | `files`: it sorts the machines with one
   sentence explaining the pick and leaves a light 3-minute reservation (see
   above) so parallel agents spread out. The shared ranking rule is: memory
   first (under 1.5 GB available or memory pressure is never first), then free
-  cores, battery below 30 % goes last, the machine that already has the
+  cores, the machine that already has the
   project wins unless busy, and for `files` a slow/relayed link counts
   against it. For `agent` many helpers fit: reservations do not make a
   machine busy, the project machine keeps winning until memory is low, CPU
@@ -820,7 +820,7 @@ let an agent start work on another machine using that information. A caller
 tool (for example `agent_start`) takes the agent type, prompt, optional working
 directory and `machine`: either a paired machine id or `auto`. `auto` calls the
 same ranking function with `for: "agent"` (or the caller's kind, e.g. `build`
-or `browser`), respects memory/cores/battery/busy rules, and leaves the same
+or `browser`), respects memory/cores/busy rules, and leaves the same
 3-minute reservation so concurrent callers spread out. The caller's proxy then
 opens a child session on machine X through the existing authenticated link and
 starts it there with the same agent/prompt; the child runs on X's engine with
