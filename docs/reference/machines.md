@@ -107,11 +107,18 @@ After authentication both sides may open streams on the single connection:
 - **JSON text frames** are control messages.
 - **Binary frames** are `[uint32 big-endian stream id][payload]` with payload
   up to 64 KB. A binary frame belongs to the stream's body direction in flight.
-- Stream limit: 256 active streams per link. Control frames are capped at
-  1 MB; text WebSocket messages at 512 KB; binary WebSocket messages at 1 MB.
+- Stream limit: 256 active streams per link, with 64 slots reserved for each
+  direction (one side can use at most 192). Stream ids must be integers in
+  range and use the opener's parity (dialer odd, acceptor even); an id outside
+  the peer's parity or already in use fails the link. Control frames are
+  capped at 1 MB; text WebSocket messages at 512 KB; binary WebSocket
+  messages at 1 MB; queued WebSocket text/frames before open or accept at
+  1 MB per stream.
 - Per-stream credit flow control: each body sender starts with a 1 MB window;
   the receiver returns `{ t: "flow", sid, bytes }` as its consumer pulls data.
-  A slow reader therefore applies backpressure instead of growing memory.
+  A slow reader therefore applies backpressure instead of growing memory, and
+  the receive window is enforced: a peer that buffers past 1 MB has that
+  stream canceled.
 
 Control messages:
 
