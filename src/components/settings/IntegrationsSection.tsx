@@ -15,9 +15,11 @@ import {
   activateAccount,
   connectAccountKey,
   providerDisplayName,
+  refreshAccountsEngine,
   relabelAccount,
   rememberIntegrationNames,
   removeAccount,
+  requestAccountKey,
   setAccountLocalOnly,
   setSwitchLocalOnly,
   useAccounts,
@@ -272,6 +274,11 @@ export function IntegrationsSection() {
   const models = useAsync(() => api.models());
   const providers = useAsync(() => api.providerList().then((r) => r.data));
   useEffect(() => {
+    // Settings › Providers is the one surface allowed to ask the engine when
+    // no machines are paired (app boot stays inert).
+    void refreshAccountsEngine();
+  }, []);
+  useEffect(() => {
     if (data) rememberIntegrationNames(data);
     if (providers.data) rememberIntegrationNames(providers.data);
   }, [data, providers.data]);
@@ -381,7 +388,11 @@ export function IntegrationsSection() {
       )}
       <div className="space-y-1">
         {filtered.map((it) => {
-          const accountsUsable = accountsSnap.loaded && !accountsSnap.error && !accountsSnap.checking;
+          const accountsUsable =
+            accountsSnap.loaded &&
+            !accountsSnap.error &&
+            !accountsSnap.checking &&
+            accountsSnap.engineReady;
           const keyAccounts = accountsUsable ? accountsSnap.accounts.filter((a) => a.integrationID === it.id) : [];
           const keyLabels = new Set(keyAccounts.map((a) => a.label));
           const otherConnections = it.connections.filter((c) => {
@@ -433,15 +444,27 @@ export function IntegrationsSection() {
               <div className="mt-1 ml-4 space-y-1.5 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-base)] p-2.5">
                 {keyAccounts.length > 0 && (
                   <div data-oc-accounts-integration={it.id} className="space-y-1">
-                    {keyAccounts.map((account) => (
-                      <SharedAccountRow
-                        key={account.uid}
-                        account={account}
-                        duplicate={accountsSnap.accounts.filter((a) => a.label === account.label).length > 1}
-                        selfId={accountsSnap.selfId}
-                        onChanged={refreshAll}
-                      />
-                    ))}
+                    {keyAccounts.map((account) => {
+                      const foreignSource =
+                        account.origin && account.origin !== accountsSnap.selfId && account.originName
+                          ? { id: account.origin, name: account.originName }
+                          : null;
+                      const peer =
+                        accountsSnap.peers.find((p) => p.localConsent && p.peerConsent) ??
+                        accountsSnap.peers[0];
+                      const keySource =
+                        foreignSource ?? (peer ? { id: peer.id, name: peer.name } : null);
+                      return (
+                        <SharedAccountRow
+                          key={account.uid}
+                          account={account}
+                          duplicate={accountsSnap.accounts.filter((a) => a.label === account.label).length > 1}
+                          selfId={accountsSnap.selfId}
+                          keySource={keySource}
+                          onChanged={refreshAll}
+                        />
+                      );
+                    })}
                   </div>
                 )}
                 {otherConnections.length === 0 && keyAccounts.length === 0 && (
@@ -478,7 +501,10 @@ export function IntegrationsSection() {
                       Active account switches apply on paired machines by default.
                       {sw?.missing && (
                         <span data-oc-accounts-missing-switch={it.id} className="ml-1 text-[var(--surface-warning-strong)]">
-                          Another machine switched to {sw.targetLabel ?? "an account"} — not on this machine; keeping this machine's active account.
+                          Another machine switched to {sw.targetLabel ?? "an account"} —{" "}
+                          {sw.keyMissing
+                            ? "key missing on this machine; keeping this machine's active account and trying again when the key is back."
+                            : "not on this machine; keeping this machine's active account."}
                         </span>
                       )}
                       {!sw?.missing && sw?.targetLabel && (
@@ -562,11 +588,13 @@ function SharedAccountRow({
   account,
   duplicate,
   selfId,
+  keySource,
   onChanged,
 }: {
   account: AccountView;
   duplicate: boolean;
   selfId: string | null;
+  keySource: { id: string; name: string } | null;
   onChanged: () => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -630,6 +658,33 @@ function SharedAccountRow({
         {label}
       </span>
       <span className="text-[10px] text-[var(--text-weaker)]">{providerDisplayName(account.integrationID)}</span>
+      {account.keyMissing && (
+        <>
+          <span data-oc-account-key-missing={account.uid} className="text-[10px] text-[var(--surface-warning-strong)]">
+            key missing on this machine
+          </span>
+          {keySource ? (
+            <button
+              type="button"
+              data-oc-account-get-key={account.uid}
+              disabled={busy}
+              className="rounded border border-[var(--border-weak-base)] px-1.5 py-0.5 text-[10px] text-[var(--text-base)] transition-colors hover:bg-[var(--surface-raised-base-hover)] hover:text-[var(--text-strong)] disabled:opacity-50"
+              onClick={() => run(() => requestAccountKey(account.uid, keySource.id), "Get key failed")}
+            >
+              Get it from {keySource.name}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            data-oc-account-key-remove={account.uid}
+            disabled={busy}
+            className="rounded border border-[var(--border-weak-base)] px-1.5 py-0.5 text-[10px] text-[var(--text-weak)] transition-colors hover:text-[var(--text-strong)] disabled:opacity-50"
+            onClick={() => run(() => removeAccount(account.uid, "here"), "Remove failed")}
+          >
+            Remove
+          </button>
+        </>
+      )}
       {(account.origin !== selfId || duplicate) && (
         <span data-oc-account-origin={account.uid} className="text-[10px] text-[var(--text-weaker)]">
           {account.origin !== selfId ? `added on ${account.originName ?? "another machine"}` : "this machine"}
@@ -638,8 +693,8 @@ function SharedAccountRow({
       <button
         type="button"
         data-oc-account-activate={account.uid}
-        disabled={busy || account.active}
-        title="Switch active account (applies on all paired machines)"
+        disabled={busy || account.active || !!account.keyMissing}
+        title={account.keyMissing ? "key missing on this machine" : "Switch active account (applies on all paired machines)"}
         className="rounded border border-[var(--border-weak-base)] px-1.5 py-0.5 text-[10px] text-[var(--text-weak)] transition-colors hover:bg-[var(--surface-raised-base-hover)] hover:text-[var(--text-strong)] disabled:opacity-50"
         onClick={() => run(() => activateAccount(account.uid), "Activate failed")}
       >

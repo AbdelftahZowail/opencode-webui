@@ -76,7 +76,7 @@ function itemLabel(id: string): string {
 }
 
 function isAccountItemId(id: string): boolean {
-  return id.startsWith("account.") || id.startsWith("accountactive.") || id.startsWith("accountmerge.");
+  return id.startsWith("account.") || id.startsWith("accountactive.");
 }
 
 function reviewItemLabel(id: string): string {

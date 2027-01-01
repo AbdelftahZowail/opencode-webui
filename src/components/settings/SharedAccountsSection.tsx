@@ -6,6 +6,8 @@ import {
   accountDisplayLabel,
   agreeAccounts,
   providerDisplayName,
+  removeAccount,
+  requestAccountKey,
   setAccountLocalOnly,
   setSwitchLocalOnly,
   switchNoticeText,
@@ -15,7 +17,21 @@ import {
   useProviderNamesRevision,
   type AccountPeerView,
   type AccountView,
+  type AccountsSnapshot,
 } from "../../lib/accounts";
+
+function keySource(
+  snap: AccountsSnapshot,
+  account: AccountView,
+): { id: string; name: string } | null {
+  if (account.origin && account.origin !== snap.selfId && account.originName) {
+    return { id: account.origin, name: account.originName };
+  }
+  const peer =
+    snap.peers.find((p) => p.localConsent && p.peerConsent) ??
+    snap.peers[0];
+  return peer ? { id: peer.id, name: peer.name } : null;
+}
 
 /** Missing sign-in notices: sign-in/OAuth accounts never leave their machine. */
 export function AccountsSigninWarnings({ className = "" }: { className?: string }) {
@@ -222,8 +238,10 @@ export function SharedAccountsSection({ embedded = false }: { embedded?: boolean
                 className="rounded-md border border-[var(--surface-warning-base)] bg-[var(--surface-warning-weak)] px-2.5 py-1.5 text-[11px] text-[var(--surface-warning-strong)]"
               >
                 {originName} switched {providerDisplayName(sw.integrationID)} to{" "}
-                {sw.targetLabel ? accountDisplayLabel(sw.targetLabel, sw.targetSuffix) : "an account"} — not on this
-                machine; keeping this machine's own active account.
+                {sw.targetLabel ? accountDisplayLabel(sw.targetLabel, sw.targetSuffix) : "an account"} —{" "}
+                {sw.keyMissing
+                  ? "key missing on this machine; keeping this machine's own active account and trying again when the key is back."
+                  : "not on this machine; keeping this machine's own active account."}
               </p>
             );
           })}
@@ -273,6 +291,36 @@ export function SharedAccountsSection({ embedded = false }: { embedded?: boolean
                           className="mt-0.5 text-[10px] text-[var(--text-weaker)]"
                         >
                           {originLabel}
+                        </div>
+                      )}
+                      {account.keyMissing && (
+                        <div data-oc-account-key-missing={account.uid} className="mt-0.5 space-y-1">
+                          <div className="text-[10px] text-[var(--surface-warning-strong)]">
+                            key missing on this machine
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {(() => {
+                              const source = keySource(snap, account);
+                              return source ? (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  data-oc-account-get-key={account.uid}
+                                  onClick={() => void requestAccountKey(account.uid, source.id).catch(() => undefined)}
+                                >
+                                  Get it from {source.name}
+                                </Button>
+                              ) : null;
+                            })()}
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              data-oc-account-key-remove={account.uid}
+                              onClick={() => void removeAccount(account.uid, "here").catch(() => undefined)}
+                            >
+                              Remove
+                            </Button>
+                          </div>
                         </div>
                       )}
                     </div>

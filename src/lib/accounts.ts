@@ -6,7 +6,7 @@
  * key or fingerprint ever reaches the browser) and calls those routes.
  */
 
-import { useEffect, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 import { subscribeEvents } from "./eventBus";
 import { api } from "../api/client";
 import { dismissToast, notify } from "./notify";
@@ -32,6 +32,7 @@ export interface AccountView {
   suffix: string;
   localOnly: boolean;
   active: boolean;
+  keyMissing?: boolean;
   createdAt?: number;
   keyRev?: number;
   rev: AccountRev;
@@ -57,6 +58,7 @@ export interface SwitchView {
   localOnly: boolean;
   deleted: boolean;
   missing: boolean;
+  keyMissing?: boolean;
   rev: AccountRev;
   origin: string;
   originName: string | null;
@@ -220,9 +222,6 @@ export function ensureIntegrationNames(force = false): Promise<void> {
 }
 
 export function useAccountProviderNames(): number {
-  useEffect(() => {
-    void ensureIntegrationNames();
-  }, []);
   return useProviderNamesRevision();
 }
 
@@ -575,4 +574,22 @@ export function setSwitchLocalOnly(integrationID: string, localOnly: boolean): P
 
 export function syncAccountsNow(peerId?: string): Promise<void> {
   return mutate(() => post("/api/webui/shared-accounts/sync", peerId ? { peerId } : {}));
+}
+
+/** Read the engine once (Settings › Providers asks for this with no peers). */
+let engineRefreshInFlight: Promise<void> | null = null;
+export function refreshAccountsEngine(): Promise<void> {
+  if (engineRefreshInFlight) return engineRefreshInFlight;
+  engineRefreshInFlight = mutate(() => post("/api/webui/shared-accounts/refresh", {}))
+    .catch(() => undefined)
+    .finally(() => {
+      engineRefreshInFlight = null;
+    });
+  return engineRefreshInFlight;
+}
+
+export function requestAccountKey(uid: string, peerId?: string | null): Promise<void> {
+  return mutate(() =>
+    post(`/api/webui/shared-accounts/account/${encodeURIComponent(uid)}/get-key`, peerId ? { peerId } : {}),
+  );
 }
