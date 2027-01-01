@@ -31,6 +31,7 @@ import { createRequire } from "node:module";
 import { MACHINE_ENGINE_PLUGIN_SOURCE } from "../../server/machineEnginePlugin";
 import { MOVE_PROTOCOL_VERSION } from "../../server/machines/move";
 import { parseIncomingRemotes, sanitizeMoveRemoteUrl } from "../../server/machines/moveGit";
+import { describeMove } from "../../src/lib/moveCard";
 
 const ROOT = join(import.meta.dir, "..", "..");
 const SCRATCH = mkdtempSync(join(tmpdir(), "webui-move-check-"));
@@ -245,6 +246,12 @@ class FakeMoveEngine {
     s.messages.push(msg);
   }
 
+  releaseHeldImport(): void {
+    const release = this.releaseImport;
+    this.releaseImport = null;
+    if (release) release();
+  }
+
   setActive(id: string, active: boolean): void {
     if (active) this.active.add(id);
     else this.active.delete(id);
@@ -298,6 +305,7 @@ class FakeMoveEngine {
       return Response.json({ data: list, cursor: { previous: null, next: null } });
     }
     if (path === "/api/experimental/session/import" && method === "POST") {
+      const body = await this.readJson(req);
       if (this.holdImport) {
         this.importReached = true;
         await new Promise<void>((res) => {
@@ -305,7 +313,6 @@ class FakeMoveEngine {
         });
         this.holdImport = false;
       }
-      const body = await this.readJson(req);
       const info = body.info && typeof body.info === "object" ? (body.info as Record<string, unknown>) : {};
       const id = typeof info.id === "string" ? info.id : "";
       if (!id) return Response.json({ error: "missing session id" }, { status: 400 });
@@ -2347,13 +2354,148 @@ async function run(): Promise<void> {
     const moveHoldID = String(resHold.body.moveID ?? "");
     const reached = await pollUntil(() => engB.importReached, 20_000, 50);
     const cancelHold = await jsonGet<{ error?: string }>(`${A.base}/api/webui/machines/moves/${moveHoldID}/cancel`, { method: "POST" });
-    if (engB.releaseImport) engB.releaseImport();
-    engB.releaseImport = null;
+    engB.releaseHeldImport();
     const doneHold = await waitStep(A.base, moveHoldID, (m) => m.step === "done" || m.step === "failed", 30_000);
     check(
       "cancel after import begins: rejected (409), move finishes",
       reached && cancelHold.status === 409 && typeof cancelHold.body.error === "string" && doneHold?.step === "done" && engB.hasSession(sidHold),
       `reached=${reached} cancel=${cancelHold.status} step=${doneHold?.step} err=${doneHold?.error ?? ""}`,
+    );
+  }
+
+  // ---- Scenario 6b: killed during import -> imported chat cleaned; changed kept
+  {
+    const crashProxy = async (h: ProxyHandle): Promise<void> => {
+      try {
+        process.kill(h.proc.pid, "SIGKILL");
+      } catch {
+        /* gone */
+      }
+      await Promise.race([h.proc.exited.catch(() => undefined), sleep(2000)]);
+      proxies.delete(h.name);
+    };
+    const waitOnlineAfterRestart = async (): Promise<boolean> =>
+      pollUntil(async () => {
+        const la = await machines(A.base);
+        const lb = await machines(B.base);
+        return (
+          la.machines.some((m) => m.id === idB && m.online === true) &&
+          lb.machines.some((m) => m.id === idA && m.online === true)
+        );
+      }, 20_000, 100);
+    // 6b-1: destination killed while the engine import is in flight; engine
+    // finishes it, boot/conflict removes it, Try again succeeds.
+    {
+      const sid = "ses_move_import_kill";
+      const dirA = join(A.home, "work", "import-kill");
+      mkdirSync(dirA, { recursive: true });
+      writeFileSync(join(dirA, "file.txt"), "import kill file\n");
+      engA.createSession(sid, dirA);
+      engB.holdImport = true;
+      engB.importReached = false;
+      const start1 = await startMove(A.base, { sessionID: sid, to: idB, continue: false, by: "user" });
+      const moveID1 = String(start1.body.moveID ?? "");
+      const reached = await pollUntil(() => engB.importReached, 20_000, 50);
+      await crashProxy(B);
+      engB.releaseHeldImport();
+      const importedBeforeRestart = await pollUntil(() => engB.hasSession(sid), 5_000, 50);
+      await waitStep(A.base, moveID1, (m) => m.step === "failed", 15_000);
+      B = await restartProxy(B, {});
+      const online1 = await waitOnlineAfterRestart();
+      const retry1 = await startMove(A.base, { sessionID: sid, to: idB, continue: false, by: "user" });
+      const retryID1 = String(retry1.body.moveID ?? "");
+      const done1 = await waitStep(A.base, retryID1, (m) => m.step === "done" || m.step === "failed", 40_000);
+      const loc1 = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+      check(
+        "killed during import: engine finished it, restart cleans it up and Try again succeeds",
+        reached && importedBeforeRestart && online1 && done1?.step === "done" && engB.hasSession(sid) && existsSync(join(loc1, "file.txt")),
+        `reached=${reached} imported=${importedBeforeRestart} online=${online1} retry=${done1?.step}/${done1?.error ?? ""} loc=${loc1}`,
+      );
+    }
+    // 6b-2: a message was added to the imported chat after the crash -> kept,
+    // card says so, and Try again is refused instead of deleting it.
+    {
+      const sid = "ses_move_import_kill_kept";
+      const dirA = join(A.home, "work", "import-kept");
+      mkdirSync(dirA, { recursive: true });
+      writeFileSync(join(dirA, "file.txt"), "import kept file\n");
+      engA.createSession(sid, dirA);
+      engB.holdImport = true;
+      engB.importReached = false;
+      const start2 = await startMove(A.base, { sessionID: sid, to: idB, continue: false, by: "user" });
+      const moveID2 = String(start2.body.moveID ?? "");
+      const reached2 = await pollUntil(() => engB.importReached, 20_000, 50);
+      await crashProxy(B);
+      engB.releaseHeldImport();
+      const imported2 = await pollUntil(() => engB.hasSession(sid), 5_000, 50);
+      engB.appendMessage(sid, {
+        id: "msg_added_after_import_crash",
+        time: { created: Date.now() },
+        type: "user",
+        text: "added after the crash",
+      });
+      await waitStep(A.base, moveID2, (m) => m.step === "failed", 15_000);
+      B = await restartProxy(B, {});
+      await waitOnlineAfterRestart();
+      const keptOk = await pollUntil(async () => {
+        const rec = (await listMoves(B.base)).find((m) => m.moveID === moveID2);
+        return !!rec && typeof rec.error === "string" && /was kept/.test(rec.error);
+      }, 10_000, 100);
+      const retry2 = await startMove(A.base, { sessionID: sid, to: idB, continue: false, by: "user" });
+      const retryID2 = String(retry2.body.moveID ?? "");
+      const retryDone2 = await waitStep(A.base, retryID2, (m) => m.step === "failed" || m.step === "done", 20_000);
+      const keptMsgs = engB.cloneMessages(sid);
+      const keptRec = (await listMoves(B.base)).find((m) => m.moveID === moveID2);
+      const keptError = keptRec && typeof keptRec.error === "string" ? keptRec.error : "";
+      check(
+        "killed during import, message added: imported chat kept, card says kept, retry refused",
+        reached2 &&
+          imported2 &&
+          keptOk &&
+          keptError.includes("messages were added") &&
+          engB.hasSession(sid) &&
+          keptMsgs.some((m) => m.id === "msg_added_after_import_crash") &&
+          retryDone2?.step === "failed" &&
+          retryDone2.reason === "refused" &&
+          /already has session/.test(retryDone2.error ?? ""),
+        `reached=${reached2} imported=${imported2} kept=${keptError || "none"} exists=${engB.hasSession(sid)} retry=${retryDone2?.step}/${retryDone2?.reason ?? ""}/${retryDone2?.error ?? ""}`,
+      );
+    }
+  }
+
+  // ---- Scenario 6c: interrupted card shows leftAt visibly ----------------
+  {
+    const leftPath = "/tmp/t3os-home/work/left-project";
+    const desc = describeMove(
+      {
+        moveID: "mov_card_left",
+        sessionID: "ses_card_left",
+        from: idA,
+        to: idB,
+        fromName: "laptop",
+        toName: "t3os-1",
+        step: "failed",
+        progress: 50,
+        error: `interrupted by proxy restart; repository left at ${leftPath} (changed file README.md)`,
+        by: "user",
+        continue: false,
+        startedAt: 1,
+        updatedAt: 1,
+        cancelable: false,
+        role: "destination",
+        leftAt: leftPath,
+      },
+      { chatTitle: "my chat", fromName: "laptop", toName: "t3os-1" },
+    );
+    check(
+      "move card: leftAt path is visible in the card headline/detail, not only Details",
+      desc.kind === "interrupted" &&
+        desc.title.includes(leftPath) &&
+        desc.title.includes("stayed on t3os-1") &&
+        desc.title.includes("because you changed it") &&
+        (desc.detail ?? "").includes("still on laptop") &&
+        desc.rawError === `interrupted by proxy restart; repository left at ${leftPath} (changed file README.md)`,
+      `title=${desc.title} detail=${desc.detail ?? ""}`,
     );
   }
 

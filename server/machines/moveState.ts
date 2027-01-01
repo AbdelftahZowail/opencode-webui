@@ -29,6 +29,12 @@ export interface OriginRepoRecord {
   receivedBy?: string;
 }
 
+export interface ImportJournalEntry {
+  sessionID: string;
+  title: string;
+  messageIds: string[];
+}
+
 export interface MoveRecord {
   moveID: string;
   sessionID: string;
@@ -65,6 +71,10 @@ export interface MoveRecord {
   ownerStart?: string;
   /** Source-side repository identity recorded for bring-back matching. */
   originRepo?: OriginRepoRecord;
+  /** Absolute path of a project folder left on the destination because it changed. */
+  leftAt?: string;
+  /** Durably journaled sessions this move imported (written before the import call). */
+  importJournal?: ImportJournalEntry[];
   /** Failure classification: interrupted by restart, deliberate refusal, or error. */
   reason?: "interrupted" | "refused" | "error";
 }
@@ -321,6 +331,20 @@ function validOriginRepo(raw: unknown): OriginRepoRecord | null {
   };
 }
 
+function validImportJournal(raw: unknown): ImportJournalEntry[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: ImportJournalEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const o = item as Record<string, unknown>;
+    if (typeof o.sessionID !== "string" || o.sessionID.length === 0) return null;
+    if (typeof o.title !== "string") return null;
+    if (!Array.isArray(o.messageIds) || !o.messageIds.every((id) => typeof id === "string")) return null;
+    out.push({ sessionID: o.sessionID, title: o.title, messageIds: o.messageIds as string[] });
+  }
+  return out.length > 0 ? out : null;
+}
+
 function validMoveRecord(raw: unknown): MoveRecord | null {
   if (!raw || typeof raw !== "object") return null;
   const m = raw as Record<string, unknown>;
@@ -362,6 +386,8 @@ function validMoveRecord(raw: unknown): MoveRecord | null {
     ...(typeof m.ownerPid === "number" && Number.isInteger(m.ownerPid) && m.ownerPid > 0 ? { ownerPid: m.ownerPid } : {}),
     ...(typeof m.ownerStart === "string" && m.ownerStart.length > 0 ? { ownerStart: m.ownerStart } : {}),
     ...(validOriginRepo(m.originRepo) ? { originRepo: validOriginRepo(m.originRepo)! } : {}),
+    ...(typeof m.leftAt === "string" && m.leftAt.length > 0 ? { leftAt: m.leftAt } : {}),
+    ...(validImportJournal(m.importJournal) ? { importJournal: validImportJournal(m.importJournal)! } : {}),
     ...(m.reason === "interrupted" || m.reason === "refused" || m.reason === "error" ? { reason: m.reason } : {}),
     ...(() => {
       if (!Array.isArray(m.olderCopies)) return {};

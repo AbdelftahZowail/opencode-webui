@@ -68,6 +68,8 @@ export interface Move {
   notTransferredSummary?: string[];
   transferredSummary?: string[];
   olderCopies?: OlderCopyInfo[];
+  /** Absolute path of a project folder left behind on the destination because it changed. */
+  leftAt?: string;
   /** Alias for the not-sent summary used by the move worker (wt/move). */
   notSent?: string[];
 }

@@ -210,10 +210,14 @@ export function describeMove(move: Move, ctx: MoveCardContext): MoveDescription 
   if (move.step === "failed") {
     const err = rawError ?? "";
     if (isInterruptedError(err)) {
+      const leftAt = typeof move.leftAt === "string" ? move.leftAt.trim() : "";
       return {
         kind: "interrupted",
         tone: "error",
-        title: `${base} was interrupted: the chat and files are still on ${fromName}`,
+        title: leftAt
+          ? `${base} was interrupted: the project folder stayed on ${toName} at ${leftAt} because you changed it`
+          : `${base} was interrupted: the chat and files are still on ${fromName}`,
+        ...(leftAt ? { detail: `The chat and files are still on ${fromName}.` } : {}),
         ...(rawError ? { rawError } : {}),
         stayed,
         ...(stayedLabel ? { stayedLabel } : {}),

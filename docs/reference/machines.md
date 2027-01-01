@@ -563,7 +563,19 @@ When the session directory is inside a git repository:
   worktree branch is removed only while it still equals the source commit, and
   an existing branch is never advanced or restored. An in-place update is
   rolled back from its reuse manifest (same expected-old-value ref updates).
-  Otherwise the checkout is left and the card names its path. Upload-phase
+  Otherwise the checkout is left and the card names its path. When a project
+  folder, repository or worktree is left behind because it changed, the move
+  record also carries `leftAt` (absolute path) and the interrupted card shows
+  that the folder stayed on the destination at that path because it was
+  changed. Before importing chats that did not exist on the destination, the
+  destination journals their ids, titles and exact message ids on the move
+  record. If the proxy dies while the engine import is still running, start
+  looks again in the background (bounded to two minutes, not blocking start)
+  and before any 409 for the same session id: when the engine chat still has
+  exactly those messages and title it is removed; when a message was added,
+  removed or reordered, or the chat was renamed, the chat is kept and the
+  card says so. A chat is never deleted without that pre-import journal
+  entry. Upload-phase
   incoming moves stay resumable for a source retry; an empty staging folder is
   removed and recreated on demand. A move that later finishes `done` clears
   its old `error` and `reason`. Move
@@ -792,7 +804,9 @@ to a later change.
   with the same list. All card wording comes from one helper: the chat title is
   always named, machines use names (never ids), restarts/link drops read
   `was interrupted: the chat and files are still on <machine>` with `Try
-  again`, `was refused` is used only for real refusals; the progress percent
+  again` (or, when `leftAt` is set, `the project folder stayed on <machine> at
+  <path> because you changed it`), `was refused` is used only for real
+  refusals; the progress percent
   and the byte line come from the same byte numbers when bytes are shown (for example committed
   secrets over an unencrypted link or an occupied destination), phases are
   plain words (packing, sending, unpacking, finishing), and the raw server

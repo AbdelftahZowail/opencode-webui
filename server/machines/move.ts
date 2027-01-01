@@ -117,6 +117,7 @@ import {
   movesFilePath,
   writeJsonAtomic,
   type DepartureRecord,
+  type ImportJournalEntry,
   type MarksFile,
   type MoveMark,
   type MoveRecord,
@@ -1156,6 +1157,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (rec.notTransferredPath !== undefined) data.notTransferredPath = rec.notTransferredPath;
     if (rec.backupPath !== undefined) data.backupPath = rec.backupPath;
     if (rec.olderCopies && rec.olderCopies.length > 0) data.olderCopies = rec.olderCopies;
+    if (rec.leftAt) data.leftAt = rec.leftAt;
     deps.emitEvent({ type: "webui.move", data });
   }
 
@@ -1551,6 +1553,304 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const init: RequestInit = { method, headers: { "content-type": "application/json" }, signal };
     if (body !== undefined) init.body = JSON.stringify(body);
     return init;
+  }
+
+  // ---- Interrupted import journal ------------------------------------------
+  // Before importing chats that did not exist here, the destination records
+  // their ids/titles/message ids on the move record. If the proxy dies while
+  // the engine is still importing, boot (and a later conflict check) can
+  // remove exactly those chats while they are still unchanged.
+
+  const importJournalTasks = new Map<string, Promise<void>>();
+  const IMPORT_JOURNAL_TIMEOUT_MS = 120_000;
+  const IMPORT_JOURNAL_POLL_MS = 250;
+
+  function importMessageIds(messages: unknown[]): string[] {
+    return messages.map((m) => {
+      if (!m || typeof m !== "object" || Array.isArray(m)) return "";
+      const id = (m as Record<string, unknown>).id;
+      return typeof id === "string" ? id : "";
+    });
+  }
+
+  type ImportedSessionRead =
+    | { state: "absent" }
+    | { state: "error" }
+    | { state: "present"; title: string; messageIds: string[] };
+
+  async function readImportedSessionState(sessionID: string): Promise<ImportedSessionRead> {
+    try {
+      const res = await engineJson(`/api/experimental/session/${encodeURIComponent(sessionID)}/export`);
+      if (res.status === 404) return { state: "absent" };
+      if (!res.ok) return { state: "error" };
+      const root =
+        res.data && typeof res.data === "object" && !Array.isArray(res.data)
+          ? (res.data as Record<string, unknown>)
+          : {};
+      const data =
+        root.data && typeof root.data === "object" && !Array.isArray(root.data)
+          ? (root.data as Record<string, unknown>)
+          : root;
+      if (!Array.isArray(data.messages)) return { state: "error" };
+      const info =
+        data.info && typeof data.info === "object" && !Array.isArray(data.info)
+          ? (data.info as Record<string, unknown>)
+          : {};
+      return {
+        state: "present",
+        title: typeof info.title === "string" ? info.title : "",
+        messageIds: importMessageIds(data.messages as unknown[]),
+      };
+    } catch {
+      return { state: "error" };
+    }
+  }
+
+  function matchImportJournalEntry(
+    entry: ImportJournalEntry,
+    current: { title: string; messageIds: string[] },
+  ): { ok: true } | { ok: false; reason: string; inProgress: boolean } {
+    if (current.title !== entry.title) {
+      return { ok: false, reason: "it was renamed after the move", inProgress: false };
+    }
+    if (
+      current.messageIds.length === entry.messageIds.length &&
+      current.messageIds.every((id, i) => id === entry.messageIds[i])
+    ) {
+      return { ok: true };
+    }
+    if (
+      current.messageIds.length < entry.messageIds.length &&
+      current.messageIds.every((id, i) => id === entry.messageIds[i])
+    ) {
+      return { ok: false, reason: "messages changed after the move", inProgress: true };
+    }
+    if (current.messageIds.length > entry.messageIds.length) {
+      return { ok: false, reason: "messages were added after the move", inProgress: false };
+    }
+    return { ok: false, reason: "messages changed after the move", inProgress: false };
+  }
+
+  async function deleteImportedSessionExact(
+    entry: ImportJournalEntry,
+    stillJournaled: () => boolean,
+  ): Promise<{ status: "deleted" | "absent" | "changed" | "error"; reason?: string }> {
+    const cur = await readImportedSessionState(entry.sessionID);
+    if (cur.state === "absent") return { status: "absent" };
+    if (cur.state === "error") return { status: "error" };
+    const match = matchImportJournalEntry(entry, cur);
+    if (!match.ok) return { status: "changed", reason: match.reason };
+    if (!stillJournaled()) return { status: "absent" };
+    try {
+      const res = await engineRequest(`/api/session/${encodeURIComponent(entry.sessionID)}`, { method: "DELETE" });
+      await res.text().catch(() => undefined);
+      if (res.ok || res.status === 404) return { status: "deleted" };
+      return { status: "error" };
+    } catch {
+      return { status: "error" };
+    }
+  }
+
+  function keepImportedChats(rec: MoveRecord, kept: Array<{ entry: ImportJournalEntry; reason: string }>): void {
+    for (const item of kept) {
+      appendRecordNote(rec, `imported chat ${item.entry.sessionID} was kept because ${item.reason}`);
+    }
+    delete rec.importJournal;
+    rec.updatedAt = Date.now();
+    saveMoves();
+    emitMove(rec);
+  }
+
+  async function reconcileImportJournalRecord(rec: MoveRecord, timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    for (;;) {
+      const entries = rec.importJournal ? rec.importJournal.slice() : [];
+      if (entries.length === 0) return;
+      const states: Array<{ entry: ImportJournalEntry; state: ImportedSessionRead }> = [];
+      let anyError = false;
+      for (const entry of entries) {
+        const state = await readImportedSessionState(entry.sessionID);
+        if (state.state === "error") anyError = true;
+        states.push({ entry, state });
+      }
+      if (!anyError) {
+        const mismatches: Array<{ entry: ImportJournalEntry; reason: string }> = [];
+        const inProgress: ImportJournalEntry[] = [];
+        const exact: ImportJournalEntry[] = [];
+        for (const { entry, state } of states) {
+          if (state.state !== "present") continue;
+          const match = matchImportJournalEntry(entry, state);
+          if (match.ok) exact.push(entry);
+          else if (match.inProgress) inProgress.push(entry);
+          else mismatches.push({ entry, reason: match.reason });
+        }
+        if (mismatches.length > 0) {
+          keepImportedChats(rec, mismatches);
+          return;
+        }
+        if (inProgress.length > 0) {
+          if (Date.now() >= deadline) {
+            keepImportedChats(
+              rec,
+              inProgress.map((entry) => ({ entry, reason: "messages changed after the move" })),
+            );
+            return;
+          }
+          await new Promise<void>((res) => setTimeout(res, IMPORT_JOURNAL_POLL_MS));
+          continue;
+        }
+        if (exact.length > 0) {
+          const delOrder = entries.filter((e) => exact.some((x) => x.sessionID === e.sessionID)).reverse();
+          let race: { entry: ImportJournalEntry; reason: string } | null = null;
+          let deleteError = false;
+          for (const entry of delOrder) {
+            const deleted = await deleteImportedSessionExact(
+              entry,
+              () =>
+                !!rec.importJournal?.some(
+                  (e) =>
+                    e.sessionID === entry.sessionID &&
+                    e.title === entry.title &&
+                    e.messageIds.length === entry.messageIds.length,
+                ),
+            );
+            if (deleted.status === "changed") {
+              race = { entry, reason: deleted.reason ?? "messages changed after the move" };
+              break;
+            }
+            if (deleted.status === "error") {
+              deleteError = true;
+              break;
+            }
+            if (rec.importJournal) {
+              rec.importJournal = rec.importJournal.filter((e) => e.sessionID !== entry.sessionID);
+              if (rec.importJournal.length === 0) delete rec.importJournal;
+            }
+          }
+          if (race) {
+            keepImportedChats(rec, [race]);
+            return;
+          }
+          rec.updatedAt = Date.now();
+          saveMoves();
+          if (deleteError) {
+            if (Date.now() >= deadline) return;
+            await new Promise<void>((res) => setTimeout(res, IMPORT_JOURNAL_POLL_MS));
+            continue;
+          }
+          if (!rec.importJournal || rec.importJournal.length === 0) return;
+          if (Date.now() >= deadline) {
+            delete rec.importJournal;
+            rec.updatedAt = Date.now();
+            saveMoves();
+            return;
+          }
+          await new Promise<void>((res) => setTimeout(res, IMPORT_JOURNAL_POLL_MS));
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          delete rec.importJournal;
+          rec.updatedAt = Date.now();
+          saveMoves();
+          return;
+        }
+      } else if (Date.now() >= deadline) {
+        return;
+      }
+      await new Promise<void>((res) => setTimeout(res, IMPORT_JOURNAL_POLL_MS));
+    }
+  }
+
+  function ensureImportJournalTask(rec: MoveRecord, timeoutMs = IMPORT_JOURNAL_TIMEOUT_MS): Promise<void> {
+    const existing = importJournalTasks.get(rec.moveID);
+    if (existing) return existing;
+    let task: Promise<void>;
+    task = reconcileImportJournalRecord(rec, timeoutMs)
+      .catch((err) => {
+        console.error(
+          `[webui] import journal recovery for ${rec.moveID} failed:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      })
+      .finally(() => {
+        if (importJournalTasks.get(rec.moveID) === task) importJournalTasks.delete(rec.moveID);
+      });
+    importJournalTasks.set(rec.moveID, task);
+    return task;
+  }
+
+  function kickPendingImportJournals(): void {
+    for (const rec of movesFile.moves) {
+      if (rec.importJournal && rec.importJournal.length > 0) void ensureImportJournalTask(rec);
+    }
+  }
+
+  function clearImportJournalEntriesForSessions(ids: Set<string>, exceptMoveID?: string): void {
+    if (ids.size === 0) return;
+    let changed = false;
+    for (const m of movesFile.moves) {
+      if (exceptMoveID && m.moveID === exceptMoveID) continue;
+      if (!m.importJournal) continue;
+      const kept = m.importJournal.filter((e) => !ids.has(e.sessionID));
+      if (kept.length !== m.importJournal.length) {
+        if (kept.length > 0) m.importJournal = kept;
+        else delete m.importJournal;
+        changed = true;
+      }
+    }
+    if (changed) saveMoves();
+  }
+
+  async function reconcileImportJournalsForSession(
+    sessionID: string,
+    fromId: string,
+    timeoutMs: number,
+  ): Promise<boolean> {
+    const matching = (): MoveRecord[] =>
+      movesFile.moves.filter(
+        (m) => m.from === fromId && !!m.importJournal?.some((e) => e.sessionID === sessionID),
+      );
+    const found = matching();
+    if (found.length === 0) return false;
+    for (const rec of found) void ensureImportJournalTask(rec);
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    let lastEngineCheck = 0;
+    while (Date.now() < deadline) {
+      if (matching().length === 0) return true;
+      if (Date.now() - lastEngineCheck >= 500) {
+        lastEngineCheck = Date.now();
+        const state = await readImportedSessionState(sessionID);
+        if (state.state === "absent") return true;
+      }
+      await new Promise<void>((res) => setTimeout(res, 50));
+    }
+    return true;
+  }
+
+  async function checkDestinationSessionConflict(
+    sessionID: string,
+    fromId: string,
+  ): Promise<{ status: number; error: string } | null> {
+    let reconciled = false;
+    for (;;) {
+      const sess = await engineJson(`/api/session/${encodeURIComponent(sessionID)}`);
+      if (sess.status !== 404 && !sess.ok) {
+        return { status: 502, error: `destination engine session check failed: ${errorTextOf(sess)}` };
+      }
+      if (sess.status === 404) return null;
+      const mark = marksFile.marks[sessionID];
+      if (mark?.movedTo === fromId) return null;
+      if (!reconciled) {
+        reconciled = true;
+        if (await reconcileImportJournalsForSession(sessionID, fromId, IMPORT_JOURNAL_TIMEOUT_MS)) continue;
+      }
+      return {
+        status: 409,
+        error:
+          `destination already has session ${sessionID} and it is not marked as moved away to this machine ` +
+          `(${fromId}); refusing to overwrite it`,
+      };
+    }
   }
 
   function errorTextOf(res: { status: number; data: unknown; text: string }): string {
@@ -2864,23 +3164,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     }
 
-    // Session conflict rule.
-    const sess = await engineJson(`/api/session/${encodeURIComponent(sessionID)}`);
-    if (sess.status !== 404 && !sess.ok) {
-      return Response.json({ error: `destination engine session check failed: ${errorTextOf(sess)}` }, { status: 502 });
-    }
-    if (sess.status !== 404) {
-      const mark = marksFile.marks[sessionID];
-      if (mark?.movedTo !== fromId) {
-        return Response.json(
-          {
-            error:
-              `destination already has session ${sessionID} and it is not marked as moved away to this machine ` +
-              `(${fromId}); refusing to overwrite it`,
-          },
-          { status: 409 },
-        );
-      }
+    // Session conflict rule (reconciles our own interrupted import first).
+    const sessionConflict = await checkDestinationSessionConflict(sessionID, fromId);
+    if (sessionConflict) {
+      return Response.json({ error: sessionConflict.error }, { status: sessionConflict.status });
     }
 
     const candidates: Array<Record<string, unknown>> = [];
@@ -2956,23 +3243,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const instruction = typeof body.instruction === "string" ? body.instruction : undefined;
     const estimated = typeof body.estimatedBytes === "number" && Number.isFinite(body.estimatedBytes) ? body.estimatedBytes : 0;
 
-    // Re-check session conflict rule.
-    const sess = await engineJson(`/api/session/${encodeURIComponent(sessionID)}`);
-    if (sess.status !== 404 && !sess.ok) {
-      return Response.json({ error: `destination engine session check failed: ${errorTextOf(sess)}` }, { status: 502 });
-    }
-    if (sess.status !== 404) {
-      const mark = marksFile.marks[sessionID];
-      if (mark?.movedTo !== fromId) {
-        return Response.json(
-          {
-            error:
-              `destination already has session ${sessionID} and it is not marked as moved away to this machine ` +
-              `(${fromId}); refusing to overwrite it`,
-          },
-          { status: 409 },
-        );
-      }
+    // Session conflict rule (reconciles our own interrupted import first).
+    const sessionConflict = await checkDestinationSessionConflict(sessionID, fromId);
+    if (sessionConflict) {
+      return Response.json({ error: sessionConflict.error }, { status: sessionConflict.status });
     }
 
     const noFiles = body.noFiles === true;
@@ -5053,11 +5327,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       const leftoverNotes: string[] = [];
       let leaveCheckout = false;
+      let leftAtPath: string | undefined;
       if (incoming.plan.fileKind === "git") {
         if (j.worktreeAttempt || j.worktree) {
           const res = bootRollbackWorktreeSync(j, incoming);
           if (res.left) {
             leaveCheckout = true;
+            leftAtPath = res.left;
             leftoverNotes.push(res.note);
           } else {
             leftoverNotes.push(res.note);
@@ -5088,6 +5364,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
               /* absent or non-empty */
             }
           }
+          if (existsSync(j.createdRoot)) {
+            leftAtPath = j.createdRoot;
+            leftoverNotes.push(`folder left at ${j.createdRoot}`);
+          }
         }
       }
       if (incoming.plan.fileKind === "git") {
@@ -5102,9 +5382,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
           try {
             const res = cleanupCreatedRepoSync(j.createdRepo, j.createdManifestPath, j.stageDir);
             if (!res.removed) {
+              leftAtPath = j.createdRepo.path;
               leftoverNotes.push(`repository left at ${j.createdRepo.path} (${res.reason ?? "changed after the move"})`);
             }
           } catch {
+            leftAtPath = j.createdRepo.path;
             leftoverNotes.push(`repository left at ${j.createdRepo.path}`);
           }
         }
@@ -5145,6 +5427,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             ? rec.error
             : "interrupted by proxy restart";
         for (const note of leftoverNotes) appendRecordNote(rec, note);
+        if (leftAtPath) rec.leftAt = leftAtPath;
         rec.updatedAt = Date.now();
       }
       touched = true;
@@ -6503,22 +6786,40 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }> = [];
     for (const s of sessions) {
       const id = s.info.id as string;
-      const st = await engineJson(`/api/session/${encodeURIComponent(id)}`);
-      if (st.status === 404) continue;
-      if (!st.ok) return Response.json({ error: `destination engine session check failed: ${errorTextOf(st)}` }, { status: 502 });
-      const mark = marksFile.marks[id];
-      const movedWithRoot =
-        id !== incoming.sessionID && marksFile.marks[incoming.sessionID]?.movedTo === incoming.fromId;
-      if (mark?.movedTo !== incoming.fromId && !movedWithRoot) {
-        return Response.json(
-          {
-            error:
-              `destination already has session ${id} and it is not marked as moved away to this machine ` +
-              `(${incoming.fromId}); refusing to overwrite it`,
-          },
-          { status: 409 },
-        );
+      let st = await engineJson(`/api/session/${encodeURIComponent(id)}`);
+      if (st.status !== 404 && !st.ok) {
+        return Response.json({ error: `destination engine session check failed: ${errorTextOf(st)}` }, { status: 502 });
       }
+      if (st.status !== 404) {
+        const mark = marksFile.marks[id];
+        const movedWithRoot =
+          id !== incoming.sessionID && marksFile.marks[incoming.sessionID]?.movedTo === incoming.fromId;
+        if (mark?.movedTo !== incoming.fromId && !movedWithRoot) {
+          // A previous interrupted import may have left exactly this chat.
+          const conflict = await checkDestinationSessionConflict(id, incoming.fromId);
+          if (conflict) return Response.json({ error: conflict.error }, { status: conflict.status });
+          st = await engineJson(`/api/session/${encodeURIComponent(id)}`);
+          if (st.status !== 404 && !st.ok) {
+            return Response.json({ error: `destination engine session check failed: ${errorTextOf(st)}` }, { status: 502 });
+          }
+          if (st.status !== 404) {
+            const markAfter = marksFile.marks[id];
+            const movedWithRootAfter =
+              id !== incoming.sessionID && marksFile.marks[incoming.sessionID]?.movedTo === incoming.fromId;
+            if (markAfter?.movedTo !== incoming.fromId && !movedWithRootAfter) {
+              return Response.json(
+                {
+                  error:
+                    `destination already has session ${id} and it is not marked as moved away to this machine ` +
+                    `(${incoming.fromId}); refusing to overwrite it`,
+                },
+                { status: 409 },
+              );
+            }
+          }
+        }
+      }
+      if (st.status === 404) continue;
       const root = st.data && typeof st.data === "object" ? (st.data as Record<string, unknown>) : {};
       const info = root.data && typeof root.data === "object" ? (root.data as Record<string, unknown>) : {};
       const loc = info.location && typeof info.location === "object" ? (info.location as Record<string, unknown>) : {};
@@ -6527,6 +6828,34 @@ export function createMoves(deps: MoveDeps): MovesManager {
         location: typeof loc.directory === "string" ? loc.directory : null,
         title: typeof info.title === "string" ? info.title : "",
         ...(typeof info.parentID === "string" ? { parentID: info.parentID } : {}),
+      });
+    }
+
+    // Journal every chat that did not exist here before the import starts.
+    const existingIds = new Set(existing.map((e) => e.id));
+    const importJournalEntries: ImportJournalEntry[] = [];
+    for (const s of sessions) {
+      const id = String(s.info.id);
+      if (existingIds.has(id)) continue;
+      let messageIds: string[];
+      try {
+        if (s.messagesFile) {
+          const raw = JSON.parse(readFileSync(join(stageDir, s.messagesFile), "utf8")) as unknown;
+          if (!Array.isArray(raw)) throw new Error("messages are not an array");
+          messageIds = importMessageIds(raw);
+        } else {
+          messageIds = importMessageIds(s.messages ?? []);
+        }
+      } catch (err) {
+        return Response.json(
+          { error: `could not read session messages for the import journal: ${err instanceof Error ? err.message : String(err)}` },
+          { status: 400 },
+        );
+      }
+      importJournalEntries.push({
+        sessionID: id,
+        title: typeof s.info.title === "string" ? s.info.title : "",
+        messageIds,
       });
     }
 
@@ -6683,6 +7012,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
       saveMoves();
     }
 
+    // Durable BEFORE the first delete/import: this move imports these chats.
+    if (importJournalEntries.length > 0) {
+      if (!rec) return Response.json({ error: "move record is missing" }, { status: 500 });
+      clearImportJournalEntriesForSessions(new Set(importJournalEntries.map((e) => e.sessionID)), incoming.moveID);
+      rec.importJournal = importJournalEntries;
+      rec.updatedAt = Date.now();
+      saveMoves();
+    }
+
     try {
       for (const ex of [...existing].reverse()) {
         const res = await engineRequest(`/api/session/${encodeURIComponent(ex.id)}`, { method: "DELETE" });
@@ -6817,7 +7155,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const body = preBody ?? (await readJsonBody(req));
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const incoming = incomingMap[moveID];
+    const rec = findMoveRecord(moveID);
+    const finishedIDs = new Set<string>();
+    if (rec) finishedIDs.add(rec.sessionID);
     if (incoming) {
+      finishedIDs.add(incoming.sessionID);
+      for (const id of incoming.journal.imported?.order ?? []) finishedIDs.add(id);
       if (incoming.journal.stageDir) {
         rmSync(incoming.journal.stageDir, { recursive: true, force: true });
       }
@@ -6828,8 +7171,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
       delete incomingMap[moveID];
       saveMoves();
     }
-    const rec = findMoveRecord(moveID);
+    clearImportJournalEntriesForSessions(finishedIDs);
     if (rec) {
+      delete rec.importJournal;
       updateMove(rec, { step: "done", progress: 100, error: undefined, reason: undefined, phase: "done" });
       delete rec.error;
       delete rec.reason;
@@ -7094,6 +7438,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       saveMarks();
     }
     const j = incoming.journal;
+    let leftAtPath: string | undefined;
     if (incoming.plan.fileKind === "non-git" && j.createdRootTemp) {
       removeRecordedTempDir(moveID, j.createdRootTemp);
       j.createdRootTemp = undefined;
@@ -7109,6 +7454,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       } catch {
         /* non-empty or already gone */
       }
+      if (existsSync(j.createdRoot)) leftAtPath = j.createdRoot;
     }
     if (incoming.plan.fileKind === "git") {
       if (j.reuse) await rollbackReuse(j);
@@ -7129,6 +7475,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
               incoming.plan.targetSessionDir,
             ).catch(() => true)
           : false;
+        if (leaveWorktree && wtPath) leftAtPath = wtPath;
         if (wtPath && !leaveWorktree) {
           if (existsSync(wtPath)) makeTreeDirsWritable(wtPath);
           if (repoRoot) {
@@ -7175,6 +7522,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
               /* ignore */
             }
           }
+        } else {
+          leftAtPath = root;
         }
       }
       if (j.createdManifestPath && existsSync(j.createdManifestPath)) {
@@ -7217,6 +7566,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           step: cancelled ? "cancelled" : "failed",
           ...(error ? { error } : {}),
           ...(failureReason ? { reason: failureReason } : {}),
+          ...(leftAtPath ? { leftAt: leftAtPath } : {}),
         });
       }
     }
@@ -7467,6 +7817,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             ...(m.notTransferredSummary ? { notTransferredSummary: m.notTransferredSummary } : {}),
             ...(m.transferredSummary ? { transferredSummary: m.transferredSummary } : {}),
             ...(m.olderCopies && m.olderCopies.length > 0 ? { olderCopies: m.olderCopies } : {}),
+            ...(m.leftAt ? { leftAt: m.leftAt } : {}),
           }));
         return Response.json({ moves });
       }
@@ -7657,6 +8008,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
   // Remove exact-named leftover source temp folders and stale staging dirs
   // (owned by a move in our state or older than 24 h; never active ones).
   sweepBootLeftovers();
+  // Look again for engine imports that were still finishing when we died.
+  kickPendingImportJournals();
 
   return { handlePublicRoute, handleAuthedRoute };
 }
