@@ -1,6 +1,16 @@
+import { useState } from "react";
+import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
 import { ErrorNote, SectionHeader } from "./shared";
-import { setAccountLocalOnly, setSwitchLocalOnly, useAccounts } from "../../lib/accounts";
+import {
+  agreeAccounts,
+  setAccountLocalOnly,
+  setSwitchLocalOnly,
+  undoSwitch,
+  useAccounts,
+  type AccountPeerView,
+  type AccountView,
+} from "../../lib/accounts";
 
 function accountName(label: string, suffix: string): string {
   return suffix ? `${label} ••••${suffix}` : label;
@@ -15,11 +25,8 @@ export function AccountsSigninWarnings({ className = "" }: { className?: string 
     for (const local of snap.signins) {
       const remote = peer.signins.find((s) => s.integrationID === local.integrationID);
       if (!remote) continue;
-      if (local.signedIn && !remote.signedIn) {
-        lines.push(`${local.name} not signed in on ${peer.name}`);
-      } else if (!local.signedIn && remote.signedIn) {
-        lines.push(`${local.name} not signed in on this machine`);
-      }
+      if (local.signedIn && !remote.signedIn) lines.push(`${local.name} not signed in on ${peer.name}`);
+      else if (!local.signedIn && remote.signedIn) lines.push(`${local.name} not signed in on this machine`);
     }
   }
   if (lines.length === 0) return null;
@@ -38,14 +45,115 @@ export function AccountsSigninWarnings({ className = "" }: { className?: string 
   );
 }
 
+export function AccountsSwitchNotices({ className = "" }: { className?: string }) {
+  const snap = useAccounts();
+  if (snap.switchNotices.length === 0) return null;
+  return (
+    <div data-oc-switch-notices className={`space-y-1 ${className}`}>
+      {snap.switchNotices.map((notice) => (
+        <div
+          key={notice.id}
+          data-oc-switch-notice={notice.id}
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-1.5 text-[11px] text-[var(--text-base)]"
+        >
+          <span className="min-w-0">{notice.message}</span>
+          {notice.previousUid && (
+            <button
+              type="button"
+              data-oc-switch-undo={notice.id}
+              onClick={() => void undoSwitch(notice.id)}
+              className="shrink-0 cursor-pointer rounded-sm border border-[var(--border-weak-base)] px-1.5 py-px text-[10px] text-[var(--text-base)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-strong)]"
+            >
+              Undo
+            </button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function AccountsConsentRow({
+  peer,
+  accounts,
+  onNotNow,
+}: {
+  peer: AccountPeerView;
+  accounts: AccountView[];
+  onNotNow: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const apply = () => {
+    setBusy(true);
+    setError(null);
+    void agreeAccounts(peer.id)
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+      .finally(() => setBusy(false));
+  };
+  return (
+    <div
+      data-oc-accounts-consent={peer.id}
+      className="space-y-1.5 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-2 text-[11px]"
+    >
+      <div className="font-medium text-[var(--text-strong)]">
+        Share your accounts with {peer.name}?
+      </div>
+      <p className="text-[10px] text-[var(--text-weak)]">
+        Keys go only to {peer.name}&apos;s own engine over the encrypted link after both machines press Apply.
+      </p>
+      <div data-oc-accounts-consent-list className="space-y-1">
+        {accounts.length === 0 ? (
+          <p className="text-[10px] text-[var(--text-weaker)]">No key accounts on this machine yet.</p>
+        ) : (
+          accounts.map((account) => (
+            <div
+              key={account.uid}
+              data-oc-accounts-consent-account={account.uid}
+              className="flex items-center justify-between gap-2"
+            >
+              <span className="min-w-0 truncate text-[var(--text-strong)]">
+                {accountName(account.label, account.suffix)}
+                <span className="ml-1 font-mono text-[10px] text-[var(--text-weaker)]">{account.integrationID}</span>
+              </span>
+              <label className="flex shrink-0 items-center gap-1.5 text-[10px] text-[var(--text-weak)]">
+                <span>Only this machine</span>
+                <Switch
+                  size="sm"
+                  data-oc-accounts-consent-localonly={account.uid}
+                  checked={account.localOnly}
+                  onCheckedChange={(checked) => void setAccountLocalOnly(account.uid, checked)}
+                />
+              </label>
+            </div>
+          ))
+        )}
+      </div>
+      {error && <ErrorNote message={error} />}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Button data-oc-accounts-consent-apply={peer.id} size="xs" disabled={busy} onClick={apply}>
+          {busy ? "Applying…" : "Apply"}
+        </Button>
+        <Button data-oc-accounts-consent-not-now={peer.id} size="xs" variant="ghost" disabled={busy} onClick={onNotNow}>
+          Not now
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 /**
- * Settings › Machines › Accounts (folded): key accounts, only-this-machine,
- * active switch, missing-account/sign-in notices. Consent lives in the one
- * first-pairing review screen alongside settings.
+ * Settings › Machines › Accounts (folded): key accounts, consent question for
+ * pairs without a review screen, origin/added-on labels, only-this-machine,
+ * active switch, missing-account/sign-in notices and quiet switch notices.
  */
 export function SharedAccountsSection({ embedded = false }: { embedded?: boolean } = {}) {
   const snap = useAccounts();
+  const [dismissed, setDismissed] = useState<Record<string, boolean>>({});
   const missingSwitches = Object.values(snap.switches).filter((sw) => sw.missing && !sw.deleted);
+  const labelCounts = new Map<string, number>();
+  for (const account of snap.accounts) labelCounts.set(account.label, (labelCounts.get(account.label) ?? 0) + 1);
 
   return (
     <section data-oc-shared-accounts className="space-y-3">
@@ -55,13 +163,53 @@ export function SharedAccountsSection({ embedded = false }: { embedded?: boolean
         <p className="text-xs text-[var(--text-weaker)]">Loading accounts…</p>
       ) : (
         <>
+          {snap.checking && (
+            <p data-oc-accounts-checking className="text-[10px] text-[var(--text-weaker)]">
+              Checking the engine…
+            </p>
+          )}
+          {snap.warnings.map((warning) => (
+            <p
+              key={warning}
+              data-oc-accounts-warning
+              className="rounded-md border border-[var(--surface-warning-base)] bg-[var(--surface-warning-weak)] px-2.5 py-1.5 text-[11px] text-[var(--surface-warning-strong)]"
+            >
+              {warning}
+            </p>
+          ))}
+          <AccountsSwitchNotices />
+          {snap.peers.map((peer) => {
+            if (peer.settingsReviewPending) return null;
+            if (!peer.localConsent && !dismissed[peer.id]) {
+              return (
+                <AccountsConsentRow
+                  key={peer.id}
+                  peer={peer}
+                  accounts={snap.accounts}
+                  onNotNow={() => setDismissed((prev) => ({ ...prev, [peer.id]: true }))}
+                />
+              );
+            }
+            if (peer.localConsent && !peer.peerConsent) {
+              return (
+                <p
+                  key={peer.id}
+                  data-oc-accounts-consent-waiting={peer.id}
+                  className="rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-1.5 text-[11px] text-[var(--text-base)]"
+                >
+                  Waiting for {peer.name} to agree to share accounts.
+                </p>
+              );
+            }
+            return null;
+          })}
           <AccountsSigninWarnings />
 
           {missingSwitches.map((sw) => {
             const originName =
               sw.origin === snap.selfId
                 ? "This machine"
-                : (snap.peers.find((p) => p.id === sw.origin)?.name ?? "Another machine");
+                : (sw.originName ?? snap.peers.find((p) => p.id === sw.origin)?.name ?? "Another machine");
             return (
               <p
                 key={sw.integrationID}
@@ -80,46 +228,61 @@ export function SharedAccountsSection({ embedded = false }: { embedded?: boolean
             {snap.accounts.length === 0 ? (
               <p className="text-[11px] text-[var(--text-weaker)]">No key accounts connected here yet.</p>
             ) : (
-              snap.accounts.map((account) => (
-                <div
-                  key={account.uid}
-                  data-oc-accounts-row={account.uid}
-                  className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-2"
-                >
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate text-[12px] text-[var(--text-strong)]">
-                        {accountName(account.label, account.suffix)}
-                      </span>
-                      <span className="font-mono text-[10px] text-[var(--text-weaker)]">
-                        {account.integrationID}
-                      </span>
-                      {account.active && (
-                        <span className="rounded-sm bg-[var(--surface-success-weak)] px-1 py-px text-[10px] text-[var(--surface-success-strong)]">
-                          active
+              snap.accounts.map((account) => {
+                const foreign = account.origin !== snap.selfId;
+                const duplicate = (labelCounts.get(account.label) ?? 0) > 1;
+                const originLabel = foreign
+                  ? `added on ${account.originName ?? "another machine"}`
+                  : "this machine";
+                return (
+                  <div
+                    key={account.uid}
+                    data-oc-accounts-row={account.uid}
+                    className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-[12px] text-[var(--text-strong)]">
+                          {accountName(account.label, account.suffix)}
                         </span>
-                      )}
-                      {account.localOnly && (
-                        <span
-                          data-oc-accounts-localonly-chip={account.uid}
-                          className="rounded-sm bg-[var(--surface-raised-strong)] px-1 py-px text-[10px] text-[var(--text-weak)]"
+                        <span className="font-mono text-[10px] text-[var(--text-weaker)]">
+                          {account.integrationID}
+                        </span>
+                        {account.active && (
+                          <span className="rounded-sm bg-[var(--surface-success-weak)] px-1 py-px text-[10px] text-[var(--surface-success-strong)]">
+                            active
+                          </span>
+                        )}
+                        {account.localOnly && (
+                          <span
+                            data-oc-accounts-localonly-chip={account.uid}
+                            className="rounded-sm bg-[var(--surface-raised-strong)] px-1 py-px text-[10px] text-[var(--text-weak)]"
+                          >
+                            Only this machine
+                          </span>
+                        )}
+                      </div>
+                      {(foreign || duplicate) && (
+                        <div
+                          data-oc-account-origin={account.uid}
+                          className="mt-0.5 text-[10px] text-[var(--text-weaker)]"
                         >
-                          Only this machine
-                        </span>
+                          {originLabel}
+                        </div>
                       )}
                     </div>
+                    <label className="flex shrink-0 items-center gap-1.5 text-[10px] text-[var(--text-weaker)]">
+                      <span>Only this machine</span>
+                      <Switch
+                        size="sm"
+                        data-oc-accounts-localonly={account.uid}
+                        checked={account.localOnly}
+                        onCheckedChange={(checked) => void setAccountLocalOnly(account.uid, checked)}
+                      />
+                    </label>
                   </div>
-                  <label className="flex shrink-0 items-center gap-1.5 text-[10px] text-[var(--text-weaker)]">
-                    <span>Only this machine</span>
-                    <Switch
-                      size="sm"
-                      data-oc-accounts-localonly={account.uid}
-                      checked={account.localOnly}
-                      onCheckedChange={(checked) => void setAccountLocalOnly(account.uid, checked)}
-                    />
-                  </label>
-                </div>
-              ))
+                );
+              })
             )}
           </section>
 

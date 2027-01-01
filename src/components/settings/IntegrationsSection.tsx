@@ -20,7 +20,7 @@ import {
   useAccounts,
   type AccountView,
 } from "../../lib/accounts";
-import { AccountsSigninWarnings } from "./SharedAccountsSection";
+import { AccountsSigninWarnings, AccountsSwitchNotices } from "./SharedAccountsSection";
 
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -346,6 +346,7 @@ export function IntegrationsSection() {
         onRefresh={refreshAll}
         loading={loading}
       />
+      <AccountsSwitchNotices className="mb-2" />
       <AccountsSigninWarnings className="mb-2" />
       <p className="-mt-1 mb-2 text-xs text-[var(--text-weaker)]">
         An integration is how the engine authenticates to a model provider. Connect one to enable its models.
@@ -371,11 +372,13 @@ export function IntegrationsSection() {
       )}
       <div className="space-y-1">
         {filtered.map((it) => {
-          const keyAccounts = accountsSnap.accounts.filter((a) => a.integrationID === it.id);
+          const accountsUsable = accountsSnap.loaded && !accountsSnap.error && !accountsSnap.checking;
+          const keyAccounts = accountsUsable ? accountsSnap.accounts.filter((a) => a.integrationID === it.id) : [];
           const keyLabels = new Set(keyAccounts.map((a) => a.label));
           const otherConnections = it.connections.filter((c) => {
             if (c.type !== "credential") return true;
             const method = (c as { method?: unknown }).method;
+            if (!accountsUsable) return true;
             if (method === "key") return false;
             return !keyLabels.has(c.label);
           });
@@ -425,6 +428,8 @@ export function IntegrationsSection() {
                       <SharedAccountRow
                         key={account.uid}
                         account={account}
+                        duplicate={accountsSnap.accounts.filter((a) => a.label === account.label).length > 1}
+                        selfId={accountsSnap.selfId}
                         onChanged={refreshAll}
                       />
                     ))}
@@ -546,9 +551,13 @@ export function IntegrationsSection() {
 
 function SharedAccountRow({
   account,
+  duplicate,
+  selfId,
   onChanged,
 }: {
   account: AccountView;
+  duplicate: boolean;
+  selfId: string | null;
   onChanged: () => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -612,6 +621,11 @@ function SharedAccountRow({
         {label}
       </span>
       <span className="font-mono text-[10px] text-[var(--text-weaker)]">{account.integrationID}</span>
+      {(account.origin !== selfId || duplicate) && (
+        <span data-oc-account-origin={account.uid} className="text-[10px] text-[var(--text-weaker)]">
+          {account.origin !== selfId ? `added on ${account.originName ?? "another machine"}` : "this machine"}
+        </span>
+      )}
       <button
         type="button"
         data-oc-account-activate={account.uid}

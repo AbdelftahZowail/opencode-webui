@@ -30,8 +30,11 @@ export interface AccountView {
   suffix: string;
   localOnly: boolean;
   active: boolean;
+  createdAt?: number;
+  keyRev?: number;
   rev: AccountRev;
   origin: string;
+  originName: string | null;
   updatedAt: number;
   backups: AccountBackupView[];
 }
@@ -54,6 +57,7 @@ export interface SwitchView {
   missing: boolean;
   rev: AccountRev;
   origin: string;
+  originName: string | null;
   updatedAt: number;
   backups: SwitchBackupView[];
 }
@@ -73,8 +77,24 @@ export interface AccountPeerView {
   peerConsent: boolean;
   needsConsent: boolean;
   status: string;
+  settingsReviewPending?: boolean;
   lastSyncAt: number | null;
   signins: SigninView[] | null;
+}
+
+export interface SwitchNoticeView {
+  id: string;
+  integrationID: string;
+  targetUid: string | null;
+  targetLabel: string | null;
+  targetSuffix: string | null;
+  previousUid: string | null;
+  previousLabel: string | null;
+  previousSuffix: string | null;
+  originPeerId: string;
+  originName: string;
+  message: string;
+  at: number;
 }
 
 export interface AccountsSnapshot {
@@ -87,6 +107,11 @@ export interface AccountsSnapshot {
   switches: Record<string, SwitchView>;
   peers: AccountPeerView[];
   signins: SigninView[];
+  checking: boolean;
+  engineReady: boolean;
+  warnings: string[];
+  switchNotices: SwitchNoticeView[];
+  mergedAccounts: Record<string, string>;
 }
 
 const EMPTY: AccountsSnapshot = {
@@ -99,6 +124,11 @@ const EMPTY: AccountsSnapshot = {
   switches: {},
   peers: [],
   signins: [],
+  checking: false,
+  engineReady: false,
+  warnings: [],
+  switchNotices: [],
+  mergedAccounts: {},
 };
 
 registerAccountSharedPrefix();
@@ -166,6 +196,14 @@ function normalize(raw: unknown): AccountsSnapshot {
       ? (r.switches as Record<string, SwitchView>)
       : {};
   const signins = Array.isArray(r.signins) ? (r.signins as SigninView[]) : [];
+  const warnings = Array.isArray(r.warnings) ? r.warnings.filter((w): w is string => typeof w === "string") : [];
+  const switchNotices = Array.isArray(r.switchNotices)
+    ? (r.switchNotices as SwitchNoticeView[]).filter((n) => n && typeof n.id === "string" && typeof n.message === "string")
+    : [];
+  const mergedAccounts =
+    r.mergedAccounts && typeof r.mergedAccounts === "object" && !Array.isArray(r.mergedAccounts)
+      ? (r.mergedAccounts as Record<string, string>)
+      : {};
   return {
     started: true,
     loaded: true,
@@ -176,6 +214,11 @@ function normalize(raw: unknown): AccountsSnapshot {
     switches,
     peers,
     signins,
+    checking: r.checking === true,
+    engineReady: r.engineReady === true,
+    warnings,
+    switchNotices,
+    mergedAccounts,
   };
 }
 
@@ -270,6 +313,14 @@ export function removeAccount(uid: string, scope: "here" | "everywhere"): Promis
   return mutate(() =>
     post(`/api/webui/shared-accounts/account/${encodeURIComponent(uid)}/remove`, { scope }),
   );
+}
+
+export function agreeAccounts(peerId: string): Promise<void> {
+  return mutate(() => post("/api/webui/shared-accounts/consent", { peerId }));
+}
+
+export function undoSwitch(noticeId: string): Promise<void> {
+  return mutate(() => post("/api/webui/shared-accounts/switch/undo", { noticeId }));
 }
 
 export function setSwitchLocalOnly(integrationID: string, localOnly: boolean): Promise<void> {

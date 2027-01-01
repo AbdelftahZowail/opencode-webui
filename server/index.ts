@@ -112,6 +112,7 @@ import { machineStatePath } from "./machines/state";
 import { createSharedSettings, type SharedSettingsManager } from "./sharedSettings/sync";
 import { sharedSettingsPath } from "./sharedSettings/store";
 import { createAccounts, type AccountsManager } from "./accounts";
+import { isAccountItemId } from "./accountsContract";
 import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager } from "./readState";
 import { createSessionFlags, parseFlagsBody, sessionFlagsPath, type SessionFlagsManager } from "./sessionFlags";
 import { readBodyLimited } from "./machines/transport";
@@ -2056,6 +2057,7 @@ sharedSettings = createSharedSettings({
   emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
   onChange: (detail) => accounts?.onSharedChange(detail),
   extensionManifests: () => discoverUserUIEntries(),
+  peerItemAllowed: (peerId, id) => !isAccountItemId(id) || (accounts?.allowSharedAccountItemsFrom(peerId) ?? false),
 });
 async function accountsEngineRequest(path: string, init: RequestInit = {}): Promise<Response> {
   const ep = await serviceEndpoint();

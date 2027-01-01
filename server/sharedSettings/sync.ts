@@ -69,6 +69,8 @@ export interface SharedSettingsDeps {
   onChange?: (detail: { keys: string[]; peerId?: string; review?: boolean }) => void;
   /** Extension manifests the proxy already knows (folder discovery). */
   extensionManifests?: () => ReadonlyArray<{ id?: unknown; settings?: unknown }>;
+  /** Optional feature gate for incoming peer items (e.g. accounts need consent). */
+  peerItemAllowed?: (peerId: string, itemId: string) => boolean;
 }
 
 export interface SharedPeerViewState {
@@ -713,12 +715,22 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     };
   }
 
+  function allowedPeerItems(senderId: string, rawItems: unknown): unknown {
+    if (!Array.isArray(rawItems) || !deps.peerItemAllowed) return rawItems;
+    return rawItems.filter((raw) => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return true;
+      const id = (raw as Record<string, unknown>).id;
+      return typeof id !== "string" || deps.peerItemAllowed!(senderId, id);
+    });
+  }
+
   function receiveSnapshot(
     senderId: string,
     senderName: string,
     rawItems: unknown,
     now = Date.now(),
   ): { changed: string[]; reviewed: boolean; unknown: string[]; clockWrong: boolean } {
+    rawItems = allowedPeerItems(senderId, rawItems);
     const sanitized = sanitizeIncomingWireItems(rawItems, now);
     let clockWrong = sanitized.clockWrong;
     const result = commit((draft) => {
@@ -944,13 +956,14 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       }
       if (b.v !== 1) return Response.json({ error: "invalid protocol version" }, { status: 400 });
       if (!Array.isArray(b.items)) return Response.json({ error: "items array required" }, { status: 400 });
+      const items = allowedPeerItems(senderId, b.items);
       const rec0 = hasOwn(state.peers, senderId) ? state.peers[senderId] : undefined;
       if (!rec0 || !rec0.reviewed) {
-        const sanitized = sanitizeIncomingWireItems(b.items, Date.now());
+        const sanitized = sanitizeIncomingWireItems(items, Date.now());
         if (rec0) {
           commit((draft) => {
             const rec = ensurePeerRecordDraft(draft, senderId);
-            observeClockSample(draft, senderId, b.items, Date.now());
+            observeClockSample(draft, senderId, items, Date.now());
             refreshPendingReview(rec, sanitized.items, Date.now());
             rec.lastSyncAt = Date.now();
             if (sanitized.clockWrong) {
@@ -968,8 +981,8 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       const senderName = peerName(senderId);
       const result = commit((draft) => {
         const rec = ensurePeerRecordDraft(draft, senderId);
-        observeClockSample(draft, senderId, b.items, Date.now());
-        const merged = mergeIncomingWireItems(draft, senderId, b.items, {
+        observeClockSample(draft, senderId, items, Date.now());
+        const merged = mergeIncomingWireItems(draft, senderId, items, {
           selfId: deps.selfId(),
           now: Date.now(),
         });

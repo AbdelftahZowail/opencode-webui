@@ -4,7 +4,7 @@ import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
 import { timeAgo } from "../ui";
 import { ErrorNote, SectionHeader } from "./shared";
-import { setAccountLocalOnly, useAccounts } from "../../lib/accounts";
+import { agreeAccounts, setAccountLocalOnly, useAccounts } from "../../lib/accounts";
 import {
   deleteSharedItem,
   formatSharedValue,
@@ -54,7 +54,7 @@ function itemLabel(id: string): string {
 }
 
 function isAccountItemId(id: string): boolean {
-  return id.startsWith("account.") || id.startsWith("accountactive.");
+  return id.startsWith("account.") || id.startsWith("accountactive.") || id.startsWith("accountmerge.");
 }
 
 function reviewItemLabel(id: string): string {
@@ -290,6 +290,7 @@ export function SharedSettingsSection({ embedded = false }: { embedded?: boolean
     try {
       const ok = await reviewSharedSettings(peer.id, [], choice);
       if (ok) {
+        await agreeAccounts(peer.id).catch(() => undefined);
         setReviewExpanded((prev) => ({ ...prev, [peer.id]: false }));
       }
     } finally {

@@ -36,7 +36,7 @@ export interface SharedSettingsRoutes {
   ) => Promise<Response | null>;
 }
 
-async function readJsonLimited(
+export async function readJsonLimited(
   req: Request,
   max: number,
   allowEmpty = false,

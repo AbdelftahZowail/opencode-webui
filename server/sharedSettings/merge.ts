@@ -400,18 +400,17 @@ export function applyReviewDecisions(
       }
       return item;
     };
-    const overwriteFrom = (wire: SharedWireItem | null, bumpLocalRev: boolean): void => {
+    const overwriteFrom = (wire: SharedWireItem, bumpLocalRev: boolean): void => {
       const existed = hasOwn(state.items, id);
       const item = ensure();
       if (existed) pushBackup(item);
-      if (bumpLocalRev || !wire) {
+      if (bumpLocalRev && !wire.deleted) {
         item.v = SHARED_ITEM_V;
         item.rev = nextSharedRev(state, opts.selfId, now);
         item.origin = opts.selfId;
         item.updatedAt = now;
-        item.deleted = wire ? wire.deleted : true;
-        if (item.deleted) delete item.value;
-        else item.value = wire!.value;
+        item.deleted = false;
+        item.value = wire.value;
       } else {
         item.v = wire.v;
         item.rev = { ...wire.rev };
@@ -423,16 +422,30 @@ export function applyReviewDecisions(
         observeRev(state, wire.rev);
       }
       item.localOnly = false;
-      if (wire) {
-        const known: SharedKnown = {
-          deleted: wire.deleted,
-          rev: { ...wire.rev },
-          updatedAt: wire.updatedAt,
-        };
-        if (!wire.deleted) known.value = wire.value;
-        setKnown(item, peerId, known);
-      }
+      const known: SharedKnown = {
+        deleted: wire.deleted,
+        rev: { ...wire.rev },
+        updatedAt: wire.updatedAt,
+      };
+      if (!wire.deleted) known.value = wire.value;
+      setKnown(item, peerId, known);
       setKnown(item, opts.selfId, knownOf(item));
+      changed.add(id);
+    };
+    // Absent (or deleted) here with a live value on the peer is "only there":
+    // a local-only never-here marker (rev 0) keeps the peer's value off this
+    // machine and is never sent or pushed, so it can never delete anything.
+    const keepOnlyThere = (): void => {
+      if (local) pushBackup(local);
+      const item = ensure();
+      item.localOnly = true;
+      item.deleted = true;
+      delete item.value;
+      item.rev = { n: 0, by: opts.selfId };
+      item.origin = opts.selfId;
+      item.updatedAt = now;
+      item.v = SHARED_ITEM_V;
+      item.known = {};
       changed.add(id);
     };
 
@@ -442,7 +455,7 @@ export function applyReviewDecisions(
       if (!local) {
         item.deleted = true;
         delete item.value;
-        item.rev = nextSharedRev(state, opts.selfId, now);
+        item.rev = { n: 0, by: opts.selfId };
         item.origin = opts.selfId;
         item.updatedAt = now;
       }
@@ -450,7 +463,7 @@ export function applyReviewDecisions(
       continue;
     }
     if (choice === "local") {
-      if (local) {
+      if (local && !local.deleted) {
         // Choosing a seeded value in the pairing choice does not promote it:
         // it keeps the lowest revision so a later real change still wins.
         if (local.rev.n > 0) {
@@ -462,14 +475,15 @@ export function applyReviewDecisions(
         }
         setKnown(local, opts.selfId, knownOf(local));
         changed.add(id);
+      } else if (remote && !remote.deleted) {
+        keepOnlyThere();
       }
-      // Absent here is not a deletion: "this machine's" for an item missing
-      // here leaves it unset and never tombstones the peer's value.
+      // Nothing live here and nothing live there: no item is invented.
       continue;
     }
     if (choice === "remote") {
       if (!remote) continue;
-      if (remote.rev.n === 0) overwriteFrom(remote, false);
+      if (remote.deleted || remote.rev.n === 0) overwriteFrom(remote, false);
       else overwriteFrom(remote, true);
       continue;
     }
@@ -477,7 +491,7 @@ export function applyReviewDecisions(
     if (remote && !bothSeeded && (!local || compareSharedRev(remote.rev, local.rev) > 0)) {
       overwriteFrom(remote, false);
     }
-    // No local value and no remote value is absence, not a deletion.
+    // Otherwise local is already newest (or absent with nothing to apply): no change.
   }
   peer.reviewed = true;
   delete peer.pendingReview;

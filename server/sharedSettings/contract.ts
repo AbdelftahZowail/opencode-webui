@@ -310,6 +310,11 @@ function hasLocalOnlyHint(
   return Object.prototype.hasOwnProperty.call(hints, id) && (hints as Record<string, true>)[id] === true;
 }
 
+/** A "never here" marker: the user chose "this machine's" for an item absent here. Not a deletion. */
+export function isNeverHereMarker(item: { deleted: boolean; localOnly: boolean; rev: { n: number; by?: string } } | null | undefined): boolean {
+  return !!item && item.deleted && item.localOnly && item.rev.n === 0;
+}
+
 /** Items that start as "only this machine" unless the user shares them. */
 export function defaultLocalOnlyForItem(
   id: string,
