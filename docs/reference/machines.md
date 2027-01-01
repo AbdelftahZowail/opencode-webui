@@ -559,12 +559,22 @@ other files are not touched). A new move of the same chat from the same source
 retires the older record there only while it is purely in the upload phase (no
 live transfer or active move, and nothing applied, imported, backed up, forked,
 or journaled as reuse/worktree/created root/lock): its own staging folder is
-removed, its incoming entry is gone, and the record becomes `failed`. Anything
-beyond the upload phase is left untouched and the new move goes through the
-older-copy routine; while an older import of the same chat is running, the new
-plan is refused with `409` until that import finishes. A record still waiting
-for a source that stays silent for 24 hours is retired the same way, and a live
-upload is never retired by the clock.
+removed, its incoming entry is gone, and the record becomes `failed`. Every
+older incoming record of the same chat (any source) that is past the upload
+phase gets `supersededBy` set to the new move id, saved before the new plan
+creates anything. A superseded record may only remove its own staging folder,
+its own proven temp files and its own proven index lock; it never again
+deletes or restores a chat, mark, repository, worktree, folder, branch or
+checkout on any path (boot recovery, 24 hour retirement, cleanup, the direct
+cleanup route, Try again or cancel). What it leaves untouched is named in its
+record note and `leftAt`. Before superseding a half-done in-place checkout,
+the existing rollback runs; if it cannot restore every path, ref and the index
+the new plan is refused with a sentence naming the backup folder. A record
+with a live owner (import, file apply or upload transfer) refuses the new plan
+with `409`; a live-apply marker also covers the window before the first
+journal write. A record still waiting for a source that stays silent for 24
+hours is retired the same way, and a live upload is never retired by the
+clock.
 
 ### Steps and failure cleanup
 
@@ -776,11 +786,13 @@ When the session directory is inside a git repository:
   the move failed interrupted. A repository created by the move is deleted
   only when HEAD, the index tree, and every file (including untracked and
   ignored files/symlinks with hashes and modes) exactly equal what the move
-  wrote; otherwise it is left and the move card names its path. A move killed
-  after a worktree apply but before session import is rolled back on start
-  only when the files still exactly equal what the move wrote; a created
-  worktree branch is removed only while it still equals the source commit, and
-  an existing branch is never advanced or restored. An in-place update is
+  wrote, and it has no worktree, branch, ref, stash or commit the record did
+  not create itself; otherwise it is left and the move card names its path. A
+  move killed after a worktree apply but before session import is rolled back
+  on start only when the files still exactly equal what the move wrote and
+  the repository has no worktree, branch, ref, stash or commit the record did
+  not create; a created worktree branch is removed only while it still equals
+  the source commit, and an existing branch is never advanced or restored. An in-place update is
   rolled back from its reuse manifest (same expected-old-value ref updates).
   Otherwise the checkout is left and the card names its path. When a project
   folder, repository or worktree is left behind because it changed, the move
@@ -801,7 +813,13 @@ When the session directory is inside a git repository:
   record only while it is purely in the upload phase (staging removed, record
   failed), a source silent for 24 hours is retired the same way, and a live
   upload or import is never retired. A new plan during a running older import
-  of the same chat is refused with `409` until it finishes. A move that later finishes `done` clears
+  of the same chat is refused with `409` until it finishes; the refusal says
+  when that import started and the latest time it will end. Engine calls made
+  by an import have a time limit (10 minutes by default, testable through
+  `WEBUI_MOVE_IMPORT_TIMEOUT_MS`): if the destination engine does not answer
+  in time the import aborts through the normal failure path and releases the
+  chat gate and live-import marker. Losing the source request alone does not
+  abort a running import. A move that later finishes `done` clears
   its old `error` and `reason`. Move
   records carry an optional `reason` field: `interrupted` (stopped by a proxy
   restart), `refused` (a deliberate precondition refusal), or `error` (any
