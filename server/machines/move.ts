@@ -623,8 +623,6 @@ async function withRepoLock<T>(
   }
 }
 
-}
-
 export function createMoves(deps: MoveDeps): MovesManager {
   const movesFile: MovesFile = loadMovesFile(movesFilePath(deps.sandbox, deps.port));
   if (!movesFile.departures) movesFile.departures = {};

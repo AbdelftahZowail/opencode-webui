@@ -2279,6 +2279,7 @@ async function run(): Promise<void> {
     const tools: Array<{ name: string; execute: (args: Record<string, unknown>, ctx: Record<string, unknown>) => Promise<Record<string, unknown>> }> = [];
     const prevState = process.env.XDG_STATE_HOME;
     process.env.XDG_STATE_HOME = C.env.XDG_STATE_HOME!;
+    await mod.exports.setup({ tool: { transform: async (fn: (t: { add: (tool: unknown) => void }) => void) => fn({ add: (tool: unknown) => tools.push(tool as (typeof tools)[number]) }) } });
     const out = await tools
       .find((t) => t.name === "machine_get_files")!
       .execute({ from: idB, paths: [join(dirB, "public.txt"), join(dirB, ".env")], destination: "fetched-unenc" }, { sessionID: sid });
