@@ -458,8 +458,15 @@ When the session directory is inside a git repository:
   already has) contains a sensitive path, the move is refused in preflight
   before any transfer, listing up to five paths and telling you to pair over
   https or Tailscale (or remove the committed secret first); it is never
-  reported as not sent when it would have been sent. Ignored entries and
-  nested/submodule contents are reported instead.
+  reported as not sent when it would have been sent. Over an unencrypted link,
+  untracked key-like files (`id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*`
+  except `*.pub`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`, `*.jks`,
+  `credentials.json`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`) are
+  treated like `.env*`: not sent, listed as not transferred, and never deleted
+  on return. Tracked files of those kinds are sent because the repository may
+  need them, and the move report/note names them as sent unencrypted. A `.env`
+  renamed to an ordinary filename is no longer identifiable. Ignored entries
+  and nested/submodule contents are reported instead.
 - Ignored directories keep their empty directories, exact modes and safe
   symlinks (for example `node_modules/.bin/...`). Directory symlinks whose
   target resolves inside the moved repository arrive as symlinks; escaping

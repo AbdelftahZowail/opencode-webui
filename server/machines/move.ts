@@ -38,6 +38,7 @@ import {
   extractTarSafely,
   hashFile,
   isInside,
+  isKeyLikePath,
   pathExists,
   removeCreated,
   safeRelativePath,
@@ -1569,6 +1570,22 @@ export function createMoves(deps: MoveDeps): MovesManager {
     };
   }
 
+  async function listTrackedKeyLikePaths(repoRoot: string): Promise<string[]> {
+    const r = await gitRun(["ls-files", "-z"], { cwd: repoRoot, allowFail: true });
+    if (r.code !== 0) return [];
+    const out: string[] = [];
+    for (const rel of new TextDecoder().decode(r.stdout).split("\0")) {
+      if (!rel || !isKeyLikePath(rel)) continue;
+      try {
+        const st = lstatSync(resolve(repoRoot, rel));
+        if (st.isFile() || st.isSymbolicLink()) out.push(rel);
+      } catch {
+        /* deleted tracked path */
+      }
+    }
+    return out.sort();
+  }
+
   async function runFilesStep(
     active: ActiveMove,
     gitInfo: GitSourceInfo | null,
@@ -1581,6 +1598,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const rec = active.record;
     const tempDir = mkdtempSync(join(tmpdir(), "webui-move-"));
     active.tempDir = tempDir;
+    const trackedKeyLikeSent =
+      gitInfo && !encrypted ? await listTrackedKeyLikePaths(gitInfo.repoRoot) : [];
     const reportDir = moveReportDir(rec.moveID);
     const reportPath = join(reportDir, "not-transferred.txt");
     mkdirSync(reportDir, { recursive: true, mode: 0o700 });
@@ -1731,6 +1750,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
             encrypted
               ? `ignored/nested working-tree entries over the encrypted link (${extraEntries} entries)`
               : "ignored/nested entries were not transferred (needs an encrypted link)",
+          );
+        }
+        if (!encrypted && trackedKeyLikeSent.length > 0) {
+          transferred.push(
+            `tracked key-like files sent unencrypted: ${trackedKeyLikeSent.join(", ")}`,
           );
         }
         const summary = skipAcc.summaryLines();

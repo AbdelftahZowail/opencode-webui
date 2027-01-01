@@ -14,6 +14,7 @@ import {
   copyFileStreaming,
   expandHomePath,
   extractTarSafely,
+  isKeyLikePath,
   isSensitivePath,
   isInside,
   isSafeSymlinkTarget,
@@ -110,10 +111,11 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
         }
         repoCache.set(dirname(abs), root);
       }
-      if (!root || !isInside(root, abs)) return false;
+      if (!root || !isInside(root, abs)) return isKeyLikePath(abs);
       const rel = abs.slice(root.length + 1).split(sep).join("/");
       const tracked = await gitIsTracked(root, rel);
       if (tracked) return false;
+      if (isKeyLikePath(rel)) return true;
       return await gitCheckIgnored(root, rel);
     };
 
@@ -131,7 +133,7 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
           skipped.push({ path: relOut, reason: "symlink escapes the source home" });
           return;
         }
-        if (!encrypted && (await isIgnoredFile(abs))) {
+        if (!encrypted && (await isIgnoredFile(abs) || isKeyLikePath(relOut))) {
           skipped.push({ path: relOut, reason: "needs an encrypted link" });
           return;
         }
@@ -142,7 +144,7 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
         skipped.push({ path: relOut, reason: "not a regular file" });
         return;
       }
-      if (!encrypted && (await isIgnoredFile(abs))) {
+      if (!encrypted && ((await isIgnoredFile(abs)) || isKeyLikePath(relOut))) {
         skipped.push({ path: relOut, reason: "needs an encrypted link" });
         return;
       }

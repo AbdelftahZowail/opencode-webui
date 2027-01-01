@@ -12,6 +12,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import {
   hashFile,
   isSafeSymlinkTarget,
+  isKeyLikePath,
   isSensitivePath,
   isInside,
   pathExists,
@@ -424,23 +425,37 @@ export async function buildGitSnapshot(
   const gitBaseEnv = { ...baseEnv, GIT_INDEX_FILE: workIndex };
   await gitRun(["read-tree", "HEAD"], { cwd: repoRoot, env: gitBaseEnv });
   await addWorktreeFiles(repoRoot, gitBaseEnv, opts.signal);
-  // An unencrypted link must never carry untracked .env* working-tree content.
+  // An unencrypted link must never carry untracked sensitive working-tree
+  // content (or untracked key-like files); tracked key-like files are kept.
   const excludedEnvPaths: string[] = [];
   if (opts.encrypted === false) {
+    const untrackedKeyLike = new Set<string>();
+    const othersRes = await gitRun(["ls-files", "--others", "--exclude-standard", "-z"], {
+      cwd: repoRoot,
+      allowFail: true,
+    });
+    if (othersRes.code === 0) {
+      for (const p of text(othersRes).split("\0")) {
+        if (p && isKeyLikePath(p)) untrackedKeyLike.add(p);
+      }
+    }
+    const excludedSet = new Set<string>();
     for (const idxPath of [stagedIndex, workIndex]) {
       const envCfg = { ...baseEnv, GIT_INDEX_FILE: idxPath };
       const listed = await gitRun(["ls-files", "-z"], { cwd: repoRoot, env: envCfg, allowFail: true });
-      const sensitive = text(listed)
-        .split("\0")
-        .filter((p) => p !== "" && isSensitivePath(p));
-      for (const rel of sensitive) {
-        // Never put working-tree .env* content in either synthetic snapshot,
-        // and list the path as not sent so the destination never resets it.
+      const isWorkIndex = idxPath === workIndex;
+      for (const rel of text(listed).split("\0")) {
+        if (!rel) continue;
+        const sensitive = isSensitivePath(rel);
+        const excludedKey = isWorkIndex && untrackedKeyLike.has(rel) && !sensitive;
+        if (!sensitive && !excludedKey) continue;
+        // Never put this content in the synthetic snapshot, and list the path
+        // as not sent so the destination never resets it.
         await gitRun(["update-index", "--force-remove", "--", rel], { cwd: repoRoot, env: envCfg, allowFail: true });
-        if (!excludedEnvPaths.includes(rel)) excludedEnvPaths.push(rel);
+        excludedSet.add(rel);
       }
     }
-    excludedEnvPaths.sort();
+    excludedEnvPaths.push(...[...excludedSet].sort());
   }
 
   // Submodules are reported as not moved: pin their gitlinks back to HEAD in

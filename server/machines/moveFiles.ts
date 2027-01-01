@@ -35,6 +35,22 @@ const SENSITIVE_ENV_TEMPLATES = new Set([
  * template names above. Used everywhere: git trees, untracked files, the
  * non-git walker, machine_get_files and bundle-history checks.
  */
+export function isKeyLikePath(path: string): boolean {
+  const base = path.replace(/\\/g, "/").split("/").pop() ?? "";
+  if (!base) return false;
+  const lower = base.toLowerCase();
+  if (lower.endsWith(".pub")) return false;
+  if (/^id_(rsa|dsa|ecdsa|ed25519)/.test(lower)) return true;
+  if (/\.(pem|key|p12|pfx|keystore|jks)$/.test(lower)) return true;
+  return (
+    lower === "credentials.json" ||
+    lower === ".netrc" ||
+    lower === ".npmrc" ||
+    lower === ".pypirc" ||
+    lower === ".git-credentials"
+  );
+}
+
 export function isSensitivePath(path: string): boolean {
   for (const part of path.replace(/\\/g, "/").split("/")) {
     if (!part || part === "." || part === "..") continue;
@@ -238,7 +254,7 @@ export async function* streamDirectoryForArchive(opts: WalkOptions): AsyncGenera
         await reportSkip(childRel, "not a regular file");
         continue;
       }
-      if (!includeEnv && isSensitivePath(childRel)) {
+      if (!includeEnv && (isSensitivePath(childRel) || isKeyLikePath(childRel))) {
         await reportSkip(childRel, "needs an encrypted link");
         continue;
       }
@@ -308,7 +324,7 @@ export function walkDirectoryForArchive(opts: WalkOptions): WalkResult {
         reportSkip(childRel, "not a regular file");
         continue;
       }
-      if (!includeEnv && isSensitivePath(childRel)) {
+      if (!includeEnv && (isSensitivePath(childRel) || isKeyLikePath(childRel))) {
         reportSkip(childRel, "needs an encrypted link");
         continue;
       }
