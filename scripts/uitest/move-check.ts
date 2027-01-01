@@ -221,6 +221,7 @@ class FakeMoveEngine {
   holdImport = false;
   holdImportOnce = false;
   holdImportOnceUsed = false;
+  holdImportTargetId: string | null = null;
   importReached = false;
   releaseImport: (() => void) | null = null;
   hangAll = false;
@@ -351,7 +352,10 @@ class FakeMoveEngine {
     }
     if (path === "/api/experimental/session/import" && method === "POST") {
       const body = await this.readJson(req);
-      const holdThis = this.holdImport || (this.holdImportOnce && !this.holdImportOnceUsed);
+      const info = body.info && typeof body.info === "object" ? (body.info as Record<string, unknown>) : {};
+      const id = typeof info.id === "string" ? info.id : "";
+      const targetOk = !this.holdImportTargetId || id === this.holdImportTargetId;
+      const holdThis = this.holdImport || (this.holdImportOnce && !this.holdImportOnceUsed && targetOk);
       if (holdThis) {
         this.importReached = true;
         if (this.holdImportOnce && !this.holdImport) this.holdImportOnceUsed = true;
@@ -360,8 +364,6 @@ class FakeMoveEngine {
         });
         this.holdImport = false;
       }
-      const info = body.info && typeof body.info === "object" ? (body.info as Record<string, unknown>) : {};
-      const id = typeof info.id === "string" ? info.id : "";
       if (!id) return Response.json({ error: "missing session id" }, { status: 400 });
       if (this.failImportIds.has(id)) {
         return Response.json({ error: `injected import failure for ${id}` }, { status: 500 });
@@ -4455,13 +4457,13 @@ async function run(): Promise<void> {
       const oldMsgs = ctx.eng.cloneMessages(sid);
       const p = await directPlan(ctx, moveID, sid);
       await directUploadSession(ctx, moveID, sid, [
-        ...oldMsgs,
         { id: "msg_r19_late_new", type: "user", text: "LATE NEW", time: { created: 3 } },
       ]);
       const prevImport = process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
       const prevUndo = process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
       ctx.eng.holdImportOnce = true;
       ctx.eng.holdImportOnceUsed = false;
+      ctx.eng.holdImportTargetId = sid;
       ctx.eng.importReached = false;
       let releasedLate = false;
       ctx.eng.afterImportWriteHook = async (id) => {
@@ -4480,6 +4482,7 @@ async function run(): Promise<void> {
       } finally {
         ctx.eng.afterImportWriteHook = null;
         ctx.eng.releaseHeldImport();
+        ctx.eng.holdImportTargetId = null;
         if (prevImport === undefined) delete process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
         else process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = prevImport;
         if (prevUndo === undefined) delete process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
@@ -4689,6 +4692,327 @@ async function run(): Promise<void> {
           rec?.leftAt === destRepo &&
           /could not be checked/.test(String(rec?.error ?? "")),
         `plan=${p.status} apply=${applied.status}/${String(applied.body.error ?? "")} cleanup=${cleanupRes.status} repo=${existsSync(destRepo)} head=${head === f.sourceHead} leftAt=${String(rec?.leftAt ?? "")} err=${String(rec?.error ?? "")}`,
+      );
+    });
+
+    // R20: kill after backup before delete + TUI message + restart keeps the grown chat.
+    {
+      const killSid = "ses_r20_kill_before";
+      const killMove = "mov_R20KILLBEF1";
+      const killBackupMsgs = [
+        { id: "msg_r20_kb_1", type: "user", text: "BACKUP OLD", time: { created: 1 } },
+      ];
+      const killTui = { id: "msg_r20_kb_tui", type: "user", text: "TUI ADDED", time: { created: 2 } };
+      await withDirect(
+        "r20-kill-before-delete",
+        async (ctx) => {
+          ctx.eng.sessions.set(killSid, {
+            info: { id: killSid, title: "chat", location: { directory: "/src" } },
+            messages: [...killBackupMsgs, killTui],
+          });
+          const st = readDirectMoves(ctx);
+          const inc = st.incoming[killMove] as Record<string, unknown> | undefined;
+          if (inc) {
+            inc.ownerPid = 4_000_000;
+            inc.ownerStart = "1";
+          }
+          const rec = st.moves.find((m) => m.moveID === killMove);
+          if (rec) {
+            rec.ownerPid = 4_000_000;
+            rec.ownerStart = "1";
+          }
+          writeFileSync(ctx.movesPath, JSON.stringify(st));
+          const mgr2 = makeDirectManager(ctx.home, ctx.eng, ctx.port);
+          void mgr2;
+          const settled = await pollUntil(() => readDirectMoves(ctx).incoming[killMove] === undefined, 5000, 10);
+          const msgs = ctx.eng.cloneMessages(killSid);
+          const texts = msgs.map((m) => String(m.text ?? ""));
+          const final = readDirectMoves(ctx);
+          const recFinal = final.moves.find((m) => m.moveID === killMove) as Record<string, unknown> | undefined;
+          const backupGone = !existsSync(join(ctx.base, "state", "opencode-webui", "move-backups", killMove, "import"));
+          check(
+            "R20 kill after backup before delete + TUI message + restart keeps the grown chat",
+            settled &&
+              texts.includes("BACKUP OLD") &&
+              texts.includes("TUI ADDED") &&
+              String(recFinal?.error ?? "").includes("kept destination chat"),
+            `settled=${settled} texts=${texts.join("|")} note=${String(recFinal?.error ?? "")} backupGone=${backupGone}`,
+          );
+        },
+        ({ stateRoot, movesPath }) => {
+          const sys = {
+            home: "/src",
+            sessionDir: "/src",
+            sessionRelHome: null,
+            noFiles: true,
+            by: "user",
+            continue: false,
+            knownShas: [],
+            fromId: "mA",
+            fromName: "mA",
+            fromHome: "/src",
+            sourceSessionDir: "/src",
+            sourceHome: "/src",
+            targetSessionDir: "/src",
+            createdAt: Date.now(),
+          };
+          const importDir = join(stateRoot, "move-backups", killMove, "import");
+          mkdirSync(importDir, { recursive: true, mode: 0o700 });
+          writeFileSync(join(importDir, "backup-safe.messages.json"), JSON.stringify(killBackupMsgs));
+          const backupPath = join(importDir, "backup-safe.json");
+          writeFileSync(
+            backupPath,
+            JSON.stringify({
+              version: 2,
+              info: { id: killSid, title: "chat", location: { directory: "/src" } },
+              messagesFile: "backup-safe.messages.json",
+              location: "/src",
+            }),
+          );
+          writeFileSync(join(importDir, "provenance.json"), JSON.stringify({ version: 1, sessions: {} }));
+          const incoming = {
+            ...sys,
+            moveID: killMove,
+            sessionID: killSid,
+            plan: { fileKind: "none", targetSessionDir: "/src" },
+            journal: {
+              stagedFiles: [],
+              createdPaths: [],
+              importing: true,
+              imported: {
+                order: [killSid],
+                createdIds: [],
+                replacedIds: [killSid],
+                backups: [
+                  {
+                    id: killSid,
+                    path: backupPath,
+                    location: "/src",
+                    title: "chat",
+                    messagesFile: "backup-safe.messages.json",
+                  },
+                ],
+                olderCopyIds: [],
+                provenancePath: join(importDir, "provenance.json"),
+                markPrev: null,
+                markSet: false,
+                noteAdded: false,
+              },
+            },
+            ownerPid: process.pid,
+          };
+          const rec = {
+            moveID: killMove,
+            sessionID: killSid,
+            from: "mA",
+            to: "mB",
+            fromName: "mA",
+            toName: "B",
+            by: "user",
+            continue: false,
+            step: "session",
+            progress: 60,
+            role: "destination",
+            startedAt: Date.now(),
+            updatedAt: Date.now(),
+            ownerPid: process.pid,
+          };
+          writeFileSync(movesPath, JSON.stringify({ version: 1, moves: [rec], incoming: { [killMove]: incoming }, departures: {} }));
+        },
+      );
+    }
+
+    // R20: import done, user message, then cleanup of that move keeps the chat and preserves backup as older copy.
+    await withDirect("r20-import-done-user-cleanup", async (ctx) => {
+      const sid = "ses_r20_done_user";
+      const moveID = "mov_R20DONEUSR1";
+      ctx.eng.createSession(sid, "/src");
+      ctx.eng.appendMessage(sid, { id: "msg_r20_done_old", type: "user", text: "OLD DONE", time: { created: 2 } });
+      ctx.eng.sessions.get(sid)!.info.title = "chat";
+      const oldMsgs = ctx.eng.cloneMessages(sid);
+      const p = await directPlan(ctx, moveID, sid);
+      await directUploadSession(ctx, moveID, sid, [
+        { id: "msg_r20_done_new", type: "user", text: "NEW DONE", time: { created: 3 } },
+      ]);
+      const imp = p.status === 200 ? await directImport(ctx, moveID) : { status: 0, body: {} };
+      ctx.eng.appendMessage(sid, { id: "msg_r20_done_user", type: "user", text: "USER AFTER IMPORT", time: { created: 4 } });
+      const cleanup = await directCleanup(ctx, moveID);
+      const msgs = ctx.eng.cloneMessages(sid);
+      const texts = msgs.map((m) => String(m.text ?? ""));
+      const older = [...ctx.eng.sessions.values()].filter((s) => String(s.info.title ?? "") === "chat (older copy from this machine)");
+      const olderTexts = older.flatMap((s) => s.messages.map((m) => String(m.text ?? "")));
+      const final = readDirectMoves(ctx);
+      const rec = final.moves.find((m) => m.moveID === moveID) as Record<string, unknown> | undefined;
+      const note = String(rec?.error ?? "");
+      check(
+        "R20 import done + user message + cleanup keeps chat and backup as older copy",
+        p.status === 200 &&
+          imp.status === 200 &&
+          cleanup.status === 200 &&
+          texts.includes("NEW DONE") &&
+          texts.includes("USER AFTER IMPORT") &&
+          !texts.includes("OLD DONE") &&
+          older.length === 1 &&
+          olderTexts.includes("OLD DONE") &&
+          note.includes("kept destination chat") &&
+          note.includes("older copy"),
+        `plan=${p.status} imp=${imp.status}/${String(imp.body.error ?? "")} cleanup=${cleanup.status}/${JSON.stringify(cleanup.body)} texts=${texts.join("|")} olderCount=${older.length} oldTexts=${olderTexts.join("|")} note=${note}`,
+      );
+      void oldMsgs;
+    });
+
+    // R20: late import + user message in it is kept; backup preserved as older copy.
+    await withDirect("r20-late-import-user", async (ctx) => {
+      const sid = "ses_r20_late_user";
+      const moveID = "mov_R20LATEUSR1";
+      ctx.eng.createSession(sid, "/src");
+      ctx.eng.appendMessage(sid, { id: "msg_r20_lu_old", type: "user", text: "OLD LATE USER", time: { created: 2 } });
+      ctx.eng.sessions.get(sid)!.info.title = "chat";
+      const oldMsgs = ctx.eng.cloneMessages(sid);
+      const p = await directPlan(ctx, moveID, sid);
+      await directUploadSession(ctx, moveID, sid, [
+        { id: "msg_r20_lu_new", type: "user", text: "NEW LATE USER", time: { created: 3 } },
+      ]);
+      const prevImport = process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+      const prevUndo = process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+      ctx.eng.holdImportOnce = true;
+      ctx.eng.holdImportOnceUsed = false;
+      ctx.eng.holdImportTargetId = sid;
+      ctx.eng.importReached = false;
+      let importWrites = 0;
+      ctx.eng.afterImportWriteHook = async (id) => {
+        if (id !== sid) return;
+        importWrites++;
+        if (importWrites === 1) {
+          ctx.eng.appendMessage(sid, { id: "msg_r20_lu_user", type: "user", text: "USER IN LATE", time: { created: 4 } });
+          await sleep(260);
+        }
+      };
+      let imp = { status: 0, body: {} as Record<string, unknown> };
+      try {
+        process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = "120";
+        process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS = "1000";
+        const impP = directImport(ctx, moveID);
+        const reached = await pollUntil(() => ctx.eng.importReached, 3000, 5);
+        if (!reached) throw new Error("late import did not reach held import");
+        ctx.eng.releaseHeldImport();
+        imp = await impP;
+        await sleep(300);
+      } finally {
+        ctx.eng.afterImportWriteHook = null;
+        ctx.eng.releaseHeldImport();
+        ctx.eng.holdImportTargetId = null;
+        if (prevImport === undefined) delete process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+        else process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = prevImport;
+        if (prevUndo === undefined) delete process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+        else process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS = prevUndo;
+      }
+      const msgs = ctx.eng.cloneMessages(sid);
+      const texts = msgs.map((m) => String(m.text ?? ""));
+      const older = [...ctx.eng.sessions.values()].filter((s) => String(s.info.title ?? "") === "chat (older copy from this machine)");
+      const olderTexts = older.flatMap((s) => s.messages.map((m) => String(m.text ?? "")));
+      const rec = readDirectMoves(ctx).moves.find((m) => m.moveID === moveID) as Record<string, unknown> | undefined;
+      const note = String(rec?.error ?? "");
+      check(
+        "R20 late import + user message: kept with user message, backup as older copy",
+        p.status === 200 &&
+          imp.status === 500 &&
+          importWrites >= 1 &&
+          texts.includes("NEW LATE USER") &&
+          texts.includes("USER IN LATE") &&
+          !texts.includes("OLD LATE USER") &&
+          older.length === 1 &&
+          olderTexts.includes("OLD LATE USER") &&
+          note.includes("kept destination chat") &&
+          note.includes("older copy"),
+        `plan=${p.status} imp=${imp.status}/${String(imp.body.error ?? "")} writes=${importWrites} texts=${texts.join("|")} older=${older.length}/${olderTexts.join("|")} note=${note}`,
+      );
+      void oldMsgs;
+    });
+
+    // R20: running chat at boot is not deleted; backup becomes an older copy.
+    await withDirect("r20-running-boot", async (ctx) => {
+      const sid = "ses_r20_running_boot";
+      const moveID = "mov_R20RUNBOOT1";
+      ctx.eng.createSession(sid, "/src");
+      ctx.eng.appendMessage(sid, { id: "msg_r20_rb_old", type: "user", text: "OLD RUNNING", time: { created: 2 } });
+      ctx.eng.sessions.get(sid)!.info.title = "chat";
+      const p = await directPlan(ctx, moveID, sid);
+      await directUploadSession(ctx, moveID, sid, [
+        { id: "msg_r20_rb_new", type: "user", text: "NEW RUNNING", time: { created: 3 } },
+      ]);
+      const prevImport = process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+      const prevUndo = process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+      ctx.eng.holdImportOnce = true;
+      ctx.eng.holdImportOnceUsed = false;
+      ctx.eng.holdImportTargetId = sid;
+      ctx.eng.importReached = false;
+      let imp = { status: 0, body: {} as Record<string, unknown> };
+      try {
+        process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = "120";
+        process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS = "60";
+        const impP = directImport(ctx, moveID);
+        const reached = await pollUntil(() => ctx.eng.importReached, 3000, 5);
+        if (!reached) throw new Error("boot test import did not reached held import");
+        ctx.eng.hangAll = true;
+        imp = await impP;
+        ctx.eng.hangAll = false;
+        ctx.eng.releaseAllHangs();
+      } finally {
+        ctx.eng.hangAll = false;
+        ctx.eng.releaseAllHangs();
+        if (prevImport === undefined) delete process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+        else process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = prevImport;
+        if (prevUndo === undefined) delete process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+        else process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS = prevUndo;
+      }
+      // Simulate the late engine import finishing while the chat is running.
+      ctx.eng.sessions.set(sid, {
+        info: { id: sid, title: "chat", location: { directory: "/src" } },
+        messages: [{ id: "msg_r20_rb_new", type: "user", text: "NEW RUNNING", time: { created: 3 } }],
+      });
+      ctx.eng.setActive(sid, true);
+      let settled = false;
+      try {
+        const st = readDirectMoves(ctx);
+        const inc = st.incoming[moveID] as Record<string, unknown> | undefined;
+        if (inc) {
+          inc.ownerPid = 4_000_000;
+          inc.ownerStart = "1";
+        }
+        const recTy = st.moves.find((m) => m.moveID === moveID);
+        if (recTy) {
+          recTy.ownerPid = 4_000_000;
+          recTy.ownerStart = "1";
+        }
+        writeFileSync(ctx.movesPath, JSON.stringify(st));
+        const mgr2 = makeDirectManager(ctx.home, ctx.eng, ctx.port);
+        void mgr2;
+        settled = await pollUntil(() => readDirectMoves(ctx).incoming[moveID] === undefined, 5000, 10);
+      } finally {
+        ctx.eng.setActive(sid, false);
+        ctx.eng.holdImportTargetId = null;
+        ctx.eng.releaseHeldImport();
+      }
+      const msgs = ctx.eng.cloneMessages(sid);
+      const texts = msgs.map((m) => String(m.text ?? ""));
+      const older = [...ctx.eng.sessions.values()].filter((s) => String(s.info.title ?? "") === "chat (older copy from this machine)");
+      const olderTexts = older.flatMap((s) => s.messages.map((m) => String(m.text ?? "")));
+      const rec = readDirectMoves(ctx).moves.find((m) => m.moveID === moveID) as Record<string, unknown> | undefined;
+      const note = String(rec?.error ?? "");
+      check(
+        "R20 running chat at boot: not deleted, backup preserved as older copy",
+        p.status === 200 &&
+          imp.status === 500 &&
+          settled &&
+          texts.includes("NEW RUNNING") &&
+          !texts.includes("OLD RUNNING") &&
+          older.length === 1 &&
+          olderTexts.includes("OLD RUNNING") &&
+          note.includes("kept destination chat") &&
+          note.includes("is running") &&
+          note.includes("older copy"),
+        `plan=${p.status} imp=${imp.status}/${String(imp.body.error ?? "")} settled=${settled} texts=${texts.join("|")} older=${older.length}/${olderTexts.join("|")} note=${note}`,
       );
     });
 

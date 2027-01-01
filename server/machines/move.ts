@@ -253,11 +253,15 @@ interface Journal {
       messagesFile?: string;
       stats?: ExportMessageStats;
       restored?: boolean;
+      /** Existing or created older-copy chat holding this backup's messages. */
+      olderCopyId?: string;
     }>;
     olderCopyIds?: string[];
     markPrev: MoveMark | null;
     markSet: boolean;
     noteAdded: boolean;
+    /** Message id + hash evidence for chats this move imported or copied itself. */
+    provenancePath?: string;
     /** True while a destination copy has been deleted but its backup was not restored yet. */
     restorePending?: boolean;
     restoreErrors?: string[];
@@ -4019,6 +4023,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const top = backupTopDirName(b.path);
         if (top) protectedNames.add(top);
       }
+      const provTop = backupTopDirName(inc?.journal?.imported?.provenancePath ?? "");
+      if (provTop) protectedNames.add(provTop);
     }
     const cutoff = Date.now() - REUSE_RETENTION_MS;
     for (const name of names) {
@@ -7220,15 +7226,70 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return `${base} (older copy from this machine)`;
   }
 
-  async function deleteSessionBestEffort(id: string): Promise<void> {
-    await withUndoEngineContext(async () => {
-      try {
-        const res = await engineRequest(`/api/session/${encodeURIComponent(id)}`, { method: "DELETE" });
-        await res.text().catch(() => undefined);
-      } catch {
-        /* best effort */
-      }
-    });
+  interface SessionEvidenceEntry {
+    id: string;
+    hash: string;
+  }
+
+  interface ImportProvenanceFile {
+    version: 1;
+    /** Message id + canonical content hash for chats this move imported or copied itself. */
+    sessions: Record<string, SessionEvidenceEntry[]>;
+  }
+
+  function messageEvidenceEntry(msg: unknown): SessionEvidenceEntry {
+    let id = "";
+    if (msg && typeof msg === "object" && !Array.isArray(msg)) {
+      const raw = (msg as Record<string, unknown>).id;
+      if (typeof raw === "string") id = raw;
+    }
+    const hash = createHash("sha256").update(canonicalJson(msg)).digest("hex");
+    return { id, hash };
+  }
+
+  function evidenceEntries(messages: unknown): SessionEvidenceEntry[] {
+    if (!Array.isArray(messages)) return [];
+    return messages.map((m) => messageEvidenceEntry(m));
+  }
+
+  function evidenceKeysFromEntries(entries: unknown): Set<string> {
+    const out = new Set<string>();
+    if (!Array.isArray(entries)) return out;
+    for (const item of entries) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.id === "string" && typeof rec.hash === "string") out.add(`${rec.id}\u0000${rec.hash}`);
+    }
+    return out;
+  }
+
+  function evidenceKeys(messages: unknown): Set<string> {
+    return evidenceKeysFromEntries(evidenceEntries(messages));
+  }
+
+  function writeImportProvenanceFile(path: string, data: ImportProvenanceFile): void {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    writeFileSync(path, JSON.stringify(data), { mode: 0o600 });
+  }
+
+  function readImportProvenanceKeys(incoming: IncomingRecord, id: string): Set<string> {
+    const path = incoming.journal.imported?.provenancePath;
+    if (!path) return new Set();
+    try {
+      const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+      const sessions = raw.sessions && typeof raw.sessions === "object" ? (raw.sessions as Record<string, unknown>) : {};
+      return evidenceKeysFromEntries(sessions[id]);
+    } catch {
+      return new Set();
+    }
+  }
+
+  function readBackupMessageEntries(backupMessagesPath: string): SessionEvidenceEntry[] {
+    try {
+      return evidenceEntries(JSON.parse(readFileSync(backupMessagesPath, "utf8")));
+    } catch {
+      return [];
+    }
   }
 
   async function renameSessionBestEffort(id: string, title: string): Promise<boolean> {
@@ -7244,7 +7305,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     backupMessagesPath: string,
     expectedTotal: number | undefined,
     stageDir: string,
-  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+  ): Promise<{ ok: true; entries: SessionEvidenceEntry[] } | { ok: false; reason: string }> {
     const safe = newId.replace(/[^A-Za-z0-9_-]/g, "_");
     const tmpPath = join(stageDir, `verify-${safe}.messages.json`);
     try {
@@ -7265,7 +7326,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (textSignature(before) !== textSignature(after)) {
         return { ok: false, reason: "text differs" };
       }
-      return { ok: true };
+      return { ok: true, entries: evidenceEntries(after) };
     } catch (err) {
       return { ok: false, reason: err instanceof Error ? err.message : String(err) };
     } finally {
@@ -7278,6 +7339,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
   }
 
   async function createOlderCopy(opts: {
+    incoming: IncomingRecord;
     oldId: string;
     oldLocation: string | null;
     title: string;
@@ -7288,9 +7350,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
     expectedTotal: number | undefined;
     targetSessionDir: string;
     stageDir: string;
-  }): Promise<string> {
+  }): Promise<{ id: string; entries: SessionEvidenceEntry[] }> {
     // Prefer the engine's own fork when it preserves the complete text.
     let forkId = "";
+    const fallbackBackupEntries = readBackupMessageEntries(opts.backupMessagesPath);
     try {
       let fres = await engineJson(
         `/api/session/${encodeURIComponent(opts.oldId)}/fork`,
@@ -7309,25 +7372,45 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (forkId) {
           const gotParent = info && typeof info.parentID === "string" ? info.parentID : undefined;
           if ((gotParent ?? undefined) !== (opts.expectedParentID ?? undefined)) {
-            await deleteSessionBestEffort(forkId);
+            await guardedDeleteSession({
+              incoming: opts.incoming,
+              id: forkId,
+              extraAllowedKeys: evidenceKeysFromEntries(fallbackBackupEntries),
+            });
             forkId = "";
           } else {
             const verified = await verifyOlderCopy(forkId, opts.backupMessagesPath, opts.expectedTotal, opts.stageDir);
             if (!verified.ok) {
-              await deleteSessionBestEffort(forkId);
+              await guardedDeleteSession({
+                incoming: opts.incoming,
+                id: forkId,
+                extraAllowedKeys: evidenceKeysFromEntries(fallbackBackupEntries),
+              });
               forkId = "";
             } else if (!(await renameSessionBestEffort(forkId, opts.copyTitle))) {
-              await deleteSessionBestEffort(forkId);
+              await guardedDeleteSession({
+                incoming: opts.incoming,
+                id: forkId,
+                extraAllowedKeys: evidenceKeysFromEntries(verified.entries),
+              });
               forkId = "";
+            } else {
+              return { id: forkId, entries: verified.entries };
             }
           }
         }
       }
     } catch {
-      if (forkId) await deleteSessionBestEffort(forkId);
+      if (forkId) {
+        await guardedDeleteSession({
+          incoming: opts.incoming,
+          id: forkId,
+          extraAllowedKeys: evidenceKeysFromEntries(fallbackBackupEntries),
+        });
+      }
       forkId = "";
     }
-    if (forkId) return forkId;
+    if (forkId) return { id: forkId, entries: [] };
 
     // Fallback: import the backed-up transcript under new session and message ids.
     let messages: unknown;
@@ -7362,10 +7445,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     const verified = await verifyOlderCopy(newId, opts.backupMessagesPath, opts.expectedTotal, opts.stageDir);
     if (!verified.ok) {
-      await deleteSessionBestEffort(newId);
+      await guardedDeleteSession({
+        incoming: opts.incoming,
+        id: newId,
+        extraAllowedKeys: evidenceKeys(remapped),
+      });
       throw new Error(`copy verification failed (${verified.reason})`);
     }
-    return newId;
+    return { id: newId, entries: verified.entries };
   }
 
   interface ImportBackupContent {
@@ -7440,15 +7527,231 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  async function deleteEngineSessionChecked(id: string): Promise<string | null> {
+  async function readSessionActiveState(id: string): Promise<{ ok: true; active: boolean } | { ok: false; error: string }> {
+    try {
+      const res = await engineJson("/api/session/active");
+      if (!res.ok) return { ok: false, error: `active check failed (HTTP ${res.status})` };
+      const root = res.data && typeof res.data === "object" ? (res.data as Record<string, unknown>) : {};
+      const data = root.data && typeof root.data === "object" ? (root.data as Record<string, unknown>) : root;
+      return { ok: true, active: Object.prototype.hasOwnProperty.call(data, id) };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async function performEngineDelete(id: string): Promise<{ ok: true } | { ok: false; error: string }> {
     try {
       const res = await engineRequest(`/api/session/${encodeURIComponent(id)}`, { method: "DELETE" });
       await res.text().catch(() => undefined);
-      if (!res.ok && res.status !== 404) return `delete failed (HTTP ${res.status})`;
-      return null;
+      if (!res.ok && res.status !== 404) return { ok: false, error: `delete failed (HTTP ${res.status})` };
+      return { ok: true };
     } catch (err) {
-      return err instanceof Error ? err.message : String(err);
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  type GuardedDeleteOutcome =
+    | { kind: "absent" }
+    | { kind: "deleted" }
+    | { kind: "kept-restored" }
+    | { kind: "kept-newer"; olderCopyId?: string }
+    | { kind: "error"; error: string };
+
+  interface GuardedDeleteOpts {
+    incoming: IncomingRecord;
+    id: string;
+    /** Pre-read backup content for this backup id (avoids a second read). */
+    backupContent?: ImportBackupContent | null;
+    /** Extra allowed keys for a just-created copy not yet in the journal provenance. */
+    extraAllowedKeys?: Set<string>;
+  }
+
+  async function findExistingOlderCopyForBackup(
+    incoming: IncomingRecord,
+    b: NonNullable<Journal["imported"]>["backups"][number],
+    backupContent: ImportBackupContent,
+  ): Promise<{ id: string; title?: string } | null> {
+    const candidates = new Set<string>();
+    if (b.olderCopyId) candidates.add(b.olderCopyId);
+    for (const oc of incoming.olderCopies ?? []) if (oc.originalID === b.id) candidates.add(oc.sessionID);
+    const expected = Array.isArray(backupContent.messages) ? backupContent.messages : [];
+    const expectedSig = textSignature(expected);
+    for (const id of candidates) {
+      const state = await exportCurrentSessionState(id);
+      if (state.kind !== "present" || !Array.isArray(state.messages)) continue;
+      if (state.messages.length !== expected.length) continue;
+      if (textSignature(state.messages) !== expectedSig) continue;
+      return { id, title: typeof state.info.title === "string" ? state.info.title : undefined };
+    }
+    return null;
+  }
+
+  async function createOlderCopyFromBackup(
+    incoming: IncomingRecord,
+    b: NonNullable<Journal["imported"]>["backups"][number],
+    backupContent: ImportBackupContent,
+  ): Promise<{ id: string; title: string }> {
+    const rawTitle =
+      typeof backupContent.info.title === "string" && backupContent.info.title.trim().length > 0
+        ? backupContent.info.title
+        : b.title ?? "";
+    const copyTitle = olderCopyTitle(rawTitle);
+    const messages = Array.isArray(backupContent.messages) ? backupContent.messages : [];
+    const remapped = messages.map((msg) => {
+      if (!msg || typeof msg !== "object" || Array.isArray(msg)) return msg;
+      const copy = { ...(msg as Record<string, unknown>) };
+      if (typeof copy.id === "string") copy.id = genMessageId();
+      return copy;
+    });
+    const newId = genSessionId();
+    const directory = backupContent.locationDir || incoming.targetSessionDir;
+    const info: Record<string, unknown> = {
+      ...backupContent.info,
+      id: newId,
+      title: copyTitle,
+      location: { directory },
+    };
+    const res = await engineJson(
+      "/api/experimental/session/import",
+      jsonRequestInit("POST", { info, messages: remapped, location: { directory } }),
+    );
+    if (!res.ok) throw new Error(`import failed (${errorTextOf(res)})`);
+    const state = await exportCurrentSessionState(newId);
+    if (
+      state.kind !== "present" ||
+      !Array.isArray(state.messages) ||
+      state.messages.length !== messages.length ||
+      textSignature(state.messages) !== textSignature(messages)
+    ) {
+      await guardedDeleteSession({
+        incoming,
+        id: newId,
+        extraAllowedKeys: evidenceKeys(remapped),
+      });
+      throw new Error(
+        state.kind === "present"
+          ? "older copy content differs from backup"
+          : state.kind === "absent"
+            ? "older copy missing after import"
+            : state.error,
+      );
+    }
+    return { id: newId, title: copyTitle };
+  }
+
+  /**
+   * The one guarded DELETE helper for undo, cleanup and boot.
+   * A present chat is deleted only when every message in it is proven by the
+   * backup or by message-id/hash provenance of what this move imported/copied,
+   * and the active state is read directly before the delete. A grown/running
+   * chat stays; any backup content it lacks is kept as an older copy.
+   */
+  async function guardedDeleteSession(opts: GuardedDeleteOpts): Promise<GuardedDeleteOutcome> {
+    const { incoming, id } = opts;
+    const imp = incoming.journal.imported;
+    const rec = findMoveRecord(incoming.moveID);
+    const addNote = (text: string): void => {
+      if (rec) appendRecordNote(rec, text);
+    };
+    const backupEntry = imp?.backups.find((b) => b.id === id);
+    let backupContent: ImportBackupContent | null = opts.backupContent ?? null;
+    if (backupEntry && !backupContent) {
+      try {
+        backupContent = readImportBackup(backupEntry, incoming.targetSessionDir);
+      } catch (err) {
+        const msg = `could not check backup for destination chat ${id}: ${err instanceof Error ? err.message : String(err)}`;
+        addNote(msg);
+        return { kind: "error", error: msg };
+      }
+    }
+    const backupKeys = backupContent ? evidenceKeys(backupContent.messages) : new Set<string>();
+    const importedKeys = readImportProvenanceKeys(incoming, id);
+    const allowedKeys = new Set<string>([...backupKeys, ...importedKeys, ...(opts.extraAllowedKeys ?? [])]);
+
+    const keepPresent = async (reason: "running" | "newer"): Promise<GuardedDeleteOutcome> => {
+      const why = reason === "running" ? "it is running" : "it has newer messages";
+      if (backupEntry && backupContent) {
+        const missingBackup = [...backupKeys].some((k) => !presentKeys.has(k));
+        if (missingBackup) {
+          let preserved = await findExistingOlderCopyForBackup(incoming, backupEntry, backupContent);
+          let created = false;
+          if (!preserved) {
+            try {
+              const made = await createOlderCopyFromBackup(incoming, backupEntry, backupContent);
+              preserved = { id: made.id, title: made.title };
+              created = true;
+            } catch (err) {
+              const msg = `kept destination chat ${id} because ${why}; could not keep its backup as an older copy: ${err instanceof Error ? err.message : String(err)}`;
+              addNote(msg);
+              return { kind: "error", error: msg };
+            }
+          }
+          backupEntry.olderCopyId = preserved.id;
+          backupEntry.restored = true;
+          if (created) {
+            const olderInfo: OlderCopyInfo = {
+              sessionID: preserved.id,
+              originalID: backupEntry.id,
+              title: preserved.title ?? olderCopyTitle(backupContent.info.title ?? backupEntry.title ?? ""),
+              location: backupContent.locationDir ?? null,
+              ...(typeof backupEntry.parentID === "string" ? { parentID: backupEntry.parentID } : {}),
+            };
+            incoming.olderCopies = [...(incoming.olderCopies ?? []), olderInfo];
+            if (rec) rec.olderCopies = [...(rec.olderCopies ?? []), olderInfo];
+          }
+          addNote(
+            `kept destination chat ${id} because ${why}; backup content kept as older copy ${preserved.id}${preserved.title ? ` "${preserved.title}"` : ""}`,
+          );
+          return { kind: "kept-newer", olderCopyId: preserved.id };
+        }
+        backupEntry.restored = true;
+        addNote(`kept destination chat ${id} because ${why}; it already holds every backup message`);
+        return { kind: "kept-newer" };
+      }
+      addNote(`kept destination chat ${id} because ${why}`);
+      return { kind: "kept-newer" };
+    };
+
+    // Read the real state right before deciding/deleting.
+    const before = await exportCurrentSessionState(id);
+    if (before.kind === "error") {
+      const msg = `could not read destination chat ${id}: ${before.error}; nothing deleted`;
+      addNote(msg);
+      return { kind: "error", error: msg };
+    }
+    if (before.kind === "absent") return { kind: "absent" };
+    const presentKeys = evidenceKeys(before.messages);
+
+    // Present holds the whole backup (and possibly more): this IS the restored chat.
+    if (backupEntry && backupContent && [...backupKeys].every((k) => presentKeys.has(k))) {
+      backupEntry.restored = true;
+      if ([...presentKeys].some((k) => !backupKeys.has(k))) {
+        addNote(`kept destination chat ${id} with newer messages; it already includes the backup`);
+      }
+      return { kind: "kept-restored" };
+    }
+
+    const allProven = [...presentKeys].every((k) => allowedKeys.has(k));
+    if (allProven) {
+      // Read active state directly before the delete; failure means no proof it is idle.
+      const active = await readSessionActiveState(id);
+      if (!active.ok) {
+        const msg = `could not check whether destination chat ${id} is running: ${active.error}; nothing deleted`;
+        addNote(msg);
+        return { kind: "error", error: msg };
+      }
+      if (!active.active) {
+        const del = await performEngineDelete(id);
+        if (!del.ok) {
+          const msg = `could not delete destination chat ${id}: ${del.error}`;
+          addNote(msg);
+          return { kind: "error", error: msg };
+        }
+        return { kind: "deleted" };
+      }
+      return await keepPresent("running");
+    }
+    return await keepPresent("newer");
   }
 
   async function restoreOneImportBackup(
@@ -7463,18 +7766,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     try {
       for (let round = 0; round < 2; round++) {
-        // Read the real destination state before restoring: the engine may have
-        // finished the aborted import late or left a partial copy behind.
-        const before = await exportCurrentSessionState(b.id);
-        if (before.kind === "error") return `could not read destination state: ${before.error}`;
-        if (before.kind === "present" && backupContentMatches(backup, before.info, before.messages)) {
+        const guard = await guardedDeleteSession({
+          incoming,
+          id: b.id,
+          backupContent: backup,
+        });
+        if (guard.kind === "error") return guard.error;
+        if (guard.kind === "kept-restored" || guard.kind === "kept-newer") {
           b.restored = true;
           return null;
         }
-        if (before.kind === "present") {
-          const delErr = await deleteEngineSessionChecked(b.id);
-          if (delErr) return `could not remove copy before restore: ${delErr}`;
-        }
+        // Absent or safely deleted: import the backup now.
         let res: { status: number; ok: boolean; data: unknown; text: string };
         if (!backup.legacy && backup.messagesPath) {
           res = await importSessionFromMessagesFile(backup.info, backup.messagesPath, backup.locationDir);
@@ -7489,8 +7791,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           );
         }
         if (!res.ok) return `restore import failed: ${errorTextOf(res)}`;
-        // Check once more after it; a late copy from the aborted request must
-        // not win and nothing may be left doubled.
+        // Check once more after it; a late copy must not win and nothing doubled.
         const after = await exportCurrentSessionState(b.id);
         if (after.kind === "error") return `could not verify restored chat: ${after.error}`;
         if (after.kind === "absent") return `chat ${b.id} is missing after restore`;
@@ -7534,11 +7835,16 @@ export function createMoves(deps: MoveDeps): MovesManager {
       saveMoves();
       const errors: string[] = [];
       const backupIds = new Set(imp.backups.map((b) => b.id));
-      const extraIds = new Set<string>([...imp.createdIds, ...(imp.olderCopyIds ?? []), ...imp.replacedIds]);
+      const extraIds = new Set<string>([
+        ...imp.order,
+        ...imp.createdIds,
+        ...(imp.olderCopyIds ?? []),
+        ...imp.replacedIds,
+      ]);
       for (const id of [...extraIds].reverse()) {
         if (backupIds.has(id)) continue;
-        const err = await deleteEngineSessionChecked(id);
-        if (err) errors.push(`could not remove new chat ${id}: ${err}`);
+        const guard = await guardedDeleteSession({ incoming, id });
+        if (guard.kind === "error") errors.push(`chat ${id}: ${guard.error}`);
       }
       for (const b of imp.backups) {
         const err = await restoreOneImportBackup(incoming, b);
@@ -7549,9 +7855,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       if (errors.length === 0) {
         incoming.journal.imported = undefined;
-        incoming.olderCopies = undefined;
         const rec = findMoveRecord(incoming.moveID);
-        if (rec && rec.olderCopies) delete rec.olderCopies;
+        if (rec && incoming.olderCopies && incoming.olderCopies.length > 0) {
+          rec.olderCopies = incoming.olderCopies;
+        }
         saveMoves();
         removeImportBackupDir(incoming.moveID);
         return null;
@@ -7693,16 +8000,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
       restored?: boolean;
     }> = [];
     const importBackupRoot = importBackupDir(moveID);
-    if (existing.length > 0) {
-      try {
-        mkdirSync(importBackupRoot, { recursive: true, mode: 0o700 });
-        chmodSync(importBackupRoot, 0o700);
-      } catch (err) {
-        return Response.json(
-          { error: `could not create backup folder for destination chats: ${err instanceof Error ? err.message : String(err)}` },
-          { status: 500 },
-        );
-      }
+    try {
+      mkdirSync(importBackupRoot, { recursive: true, mode: 0o700 });
+      chmodSync(importBackupRoot, 0o700);
+    } catch (err) {
+      return Response.json(
+        { error: `could not create backup folder for destination chats: ${err instanceof Error ? err.message : String(err)}` },
+        { status: 500 },
+      );
     }
     for (const ex of existing) {
       let exp: Response;
@@ -7761,12 +8066,41 @@ export function createMoves(deps: MoveDeps): MovesManager {
       });
     }
 
+    const provenance: ImportProvenanceFile = { version: 1, sessions: {} };
+    for (const s of sessions) {
+      const id = String(s.info.id);
+      let msgs: unknown = s.messages ?? [];
+      if (s.messagesFile) {
+        try {
+          msgs = JSON.parse(readFileSync(join(stageDir, s.messagesFile), "utf8"));
+        } catch (err) {
+          removeImportBackupDir(moveID);
+          return Response.json(
+            { error: `could not read session export for ${id}: ${err instanceof Error ? err.message : String(err)}` },
+            { status: 500 },
+          );
+        }
+      }
+      provenance.sessions[id] = evidenceEntries(msgs);
+    }
+    const provenancePath = join(importBackupRoot, "provenance.json");
+    try {
+      writeImportProvenanceFile(provenancePath, provenance);
+    } catch (err) {
+      removeImportBackupDir(moveID);
+      return Response.json(
+        { error: `could not write import provenance: ${err instanceof Error ? err.message : String(err)}` },
+        { status: 500 },
+      );
+    }
+
     incoming.journal.imported = {
       order: sessions.map((s) => s.info.id as string),
       createdIds: [],
       replacedIds: existing.map((e) => e.id),
       backups,
       olderCopyIds: [],
+      provenancePath,
       markPrev: marksFile.marks[incoming.sessionID] ?? null,
       markSet: false,
       noteAdded: false,
@@ -7793,6 +8127,19 @@ export function createMoves(deps: MoveDeps): MovesManager {
         snap.updated !== ex.stats.updated
       );
     });
+    const olderCopyEvidence = new Map<string, SessionEvidenceEntry[]>();
+    const cleanupOlderCopies = async (ids: string[]): Promise<string[]> => {
+      const failed: string[] = [];
+      for (const id of [...ids].reverse()) {
+        const res = await guardedDeleteSession({
+          incoming,
+          id,
+          extraAllowedKeys: evidenceKeysFromEntries(olderCopyEvidence.get(id) ?? []),
+        });
+        if (res.kind === "error") failed.push(`chat ${id}: ${res.error}`);
+      }
+      return failed;
+    };
     const olderCopies: OlderCopyInfo[] = [];
     if (needsOlderCopy && existing.length > 0) {
       const copyIdByOldId = new Map<string, string>();
@@ -7811,9 +8158,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
           const oldTitle = ex.title || (typeof backupInfo.title === "string" ? backupInfo.title : "");
           const copyTitle = olderCopyTitle(oldTitle);
           const expectedParentID = ex.parentID ? (copyIdByOldId.get(ex.parentID) ?? ex.parentID) : undefined;
-          let newId: string;
+          let createdCopy: { id: string; entries: SessionEvidenceEntry[] };
           try {
-            newId = await createOlderCopy({
+            createdCopy = await createOlderCopy({
+              incoming,
               oldId: ex.id,
               oldLocation: ex.location,
               title: oldTitle,
@@ -7830,6 +8178,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
               `could not keep the older copy of "${oldTitle || "Untitled"}": ${err instanceof Error ? err.message : String(err)}`,
             );
           }
+          const newId = createdCopy.id;
+          olderCopyEvidence.set(newId, createdCopy.entries);
+          provenance.sessions[newId] = createdCopy.entries;
+          writeImportProvenanceFile(provenancePath, provenance);
           copyIdByOldId.set(ex.id, newId);
           incoming.journal.imported!.olderCopyIds!.push(newId);
           saveMoves();
@@ -7842,8 +8194,16 @@ export function createMoves(deps: MoveDeps): MovesManager {
           });
         }
       } catch (err) {
-        for (const id of [...(incoming.journal.imported?.olderCopyIds ?? [])].reverse()) {
-          await deleteSessionBestEffort(id);
+        const failed = await cleanupOlderCopies(incoming.journal.imported?.olderCopyIds ?? []);
+        if (failed.length > 0 && incoming.journal.imported) {
+          incoming.journal.imported.restorePending = true;
+          incoming.journal.imported.restoreErrors = failed;
+          saveMoves();
+          const msg = err instanceof Error ? err.message : String(err);
+          return Response.json(
+            { error: `${msg}. Older copy cleanup could not finish: ${failed.join("; ")}` },
+            { status: 500 },
+          );
         }
         incoming.journal.imported = undefined;
         incoming.olderCopies = undefined;
@@ -7864,11 +8224,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     // running and must still be exactly what was backed up. Otherwise delete
     // nothing, undo any older copies just created, and stop with a clear message.
     const abortBeforeDelete = async (why: string): Promise<Response> => {
-      const failed: string[] = [];
-      for (const id of [...(incoming.journal.imported?.olderCopyIds ?? [])].reverse()) {
-        const delErr = await withUndoEngineContext(() => deleteEngineSessionChecked(id));
-        if (delErr) failed.push(`could not remove older copy ${id}: ${delErr}`);
-      }
+      const failed = await cleanupOlderCopies(incoming.journal.imported?.olderCopyIds ?? []);
       if (failed.length > 0 && incoming.journal.imported) {
         incoming.journal.imported.restorePending = true;
         incoming.journal.imported.restoreErrors = failed;
@@ -8111,9 +8467,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
         incoming.journal.indexLock = undefined;
       }
       const pendingImport = needsImportRestore(incoming.journal.imported);
-      const hadImportBackups = (incoming.journal.imported?.backups?.length ?? 0) > 0;
       delete incomingMap[moveID];
-      if (!pendingImport && hadImportBackups) removeImportBackupDir(moveID);
+      if (!pendingImport) removeImportBackupDir(moveID);
       saveMoves();
     }
     if (rec) {
@@ -8544,6 +8899,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           ? undefined
           : reason ?? (error ? (isMoveRefusalMessage(error) ? "refused" : "error") : "error");
         const failError = importRestorePending && rb ? (error ? `${error}; ${rb}` : rb) : error;
+        const notesBefore = rec.error;
         updateMove(rec, {
           step: cancelled ? "cancelled" : "failed",
           ...(failError ? { error: failError } : {}),
@@ -8552,8 +8908,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
         });
         if (importRestorePending && pendingImportNote) {
           appendRecordNote(rec, pendingImportNote);
-          saveMoves();
         }
+        if (notesBefore && rec.error !== notesBefore) {
+          const current = rec.error ?? "";
+          for (const segment of notesBefore.split("; ")) {
+            if (segment && !current.includes(segment)) appendRecordNote(rec, segment);
+          }
+        }
+        if (importRestorePending && pendingImportNote) saveMoves();
+        else if (notesBefore && rec.error !== notesBefore) saveMoves();
       }
     }
   }
