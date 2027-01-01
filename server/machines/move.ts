@@ -51,6 +51,7 @@ import {
   isMoveTempName,
   isMoveTempPathForMove,
   moveTempPathFor,
+  removeOwnedTempSync,
   symlinkAtomicSync,
   type SyncTempHooks,
 } from "./moveAtomic";
@@ -88,6 +89,7 @@ import {
   inspectBranchRef,
   inspectDestinationRepo,
   inspectSourceGit,
+  isShallowRepository,
   listKnownProjectDirs,
   homeRelativePath,
   type GitSourceInfo,
@@ -136,6 +138,8 @@ export interface MoveDeps {
   emitEvent: (event: { type: string; data?: unknown }) => void;
 }
 
+type TempFileJournalEntry = string | { path: string; dev?: number; ino?: number };
+
 interface Journal {
   stageDir?: string;
   stagedFiles: string[];
@@ -173,8 +177,8 @@ interface Journal {
   createdPaths: string[];
   createdPathsFile?: string;
   createdManifestPath?: string;
-  /** Sibling temp files recorded before creation (crash recovery removes exactly these). */
-  tempFiles?: string[];
+  /** Sibling temp files recorded before creation, with inode after creation. */
+  tempFiles?: TempFileJournalEntry[];
   imported?: {
     order: string[];
     createdIds: string[];
@@ -545,6 +549,11 @@ export interface MovesManager {
 }
 
 const repoLockChains = new Map<string, Promise<void>>();
+const MAX_TEMP_FILE_ATTEMPTS = 32;
+
+function isTempExistsError(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException | null)?.code === "EEXIST";
+}
 
 async function repoLockKeyFor(repoRoot: string): Promise<string> {
   let base = repoRoot;
@@ -566,7 +575,7 @@ async function repoLockKeyFor(repoRoot: string): Promise<string> {
  * worktrees of the same git dir). Waiting is abortable so cancels/timeouts
  * never deadlock; the lock is always released in finally.
  */
-async function withRepoLock<T>(
+export async function withRepoLock<T>(
   repoRoot: string | undefined,
   signal: AbortSignal | undefined,
   fn: () => Promise<T>,
@@ -655,37 +664,95 @@ export function createMoves(deps: MoveDeps): MovesManager {
     writeJsonAtomic(marksFilePath(deps.sandbox, deps.port), marksFile);
   }
 
-  function recordIncomingTemp(incoming: IncomingRecord, tempPath: string): void {
-    const j = incoming.journal;
+  function tempEntryOf(entry: TempFileJournalEntry | null | undefined): { path: string; dev?: number; ino?: number } | null {
+    if (typeof entry === "string") return { path: entry };
+    if (entry && typeof entry === "object" && typeof entry.path === "string") return entry;
+    return null;
+  }
+
+  function findJournalTempIndex(list: TempFileJournalEntry[], tempPath: string): number {
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (tempEntryOf(list[i])?.path === tempPath) return i;
+    }
+    return -1;
+  }
+
+  function recordJournalTemp(j: Journal, tempPath: string): void {
     if (!Array.isArray(j.tempFiles)) j.tempFiles = [];
-    j.tempFiles.push(tempPath);
+    j.tempFiles.push({ path: tempPath });
     // Durable journal write before the temp file is created or any target is touched.
     saveMoves();
   }
 
-  function forgetIncomingTemp(incoming: IncomingRecord, tempPath: string): void {
-    const list = incoming.journal.tempFiles;
-    if (!Array.isArray(list)) return;
-    const idx = list.lastIndexOf(tempPath);
-    if (idx >= 0) list.splice(idx, 1);
+  function markJournalTempCreated(j: Journal, tempPath: string, dev: number, ino: number): void {
+    if (!Array.isArray(j.tempFiles)) j.tempFiles = [];
+    const idx = findJournalTempIndex(j.tempFiles, tempPath);
+    const rec = { path: tempPath, dev, ino };
+    if (idx >= 0) j.tempFiles[idx] = rec;
+    else j.tempFiles.push(rec);
+    saveMoves();
   }
 
-  function incomingTempHooks(incoming: IncomingRecord): {
-    beforeTemp: (tempPath: string) => void;
-    afterTemp: (tempPath: string) => void;
-  } {
+  function discardJournalTemp(j: Journal, tempPath: string): void {
+    if (!Array.isArray(j.tempFiles)) return;
+    const idx = findJournalTempIndex(j.tempFiles, tempPath);
+    if (idx < 0) return;
+    j.tempFiles.splice(idx, 1);
+    saveMoves();
+  }
+
+  function forgetJournalTemp(j: Journal, tempPath: string): void {
+    if (!Array.isArray(j.tempFiles)) return;
+    const idx = findJournalTempIndex(j.tempFiles, tempPath);
+    if (idx >= 0) j.tempFiles.splice(idx, 1);
+  }
+
+  function journalTempHooks(j: Journal): SyncTempHooks {
     return {
-      beforeTemp: (tempPath) => recordIncomingTemp(incoming, tempPath),
-      afterTemp: (tempPath) => forgetIncomingTemp(incoming, tempPath),
+      beforeTemp: (tempPath) => recordJournalTemp(j, tempPath),
+      createdTemp: (tempPath, dev, ino) => markJournalTempCreated(j, tempPath, dev, ino),
+      discardTemp: (tempPath) => discardJournalTemp(j, tempPath),
+      afterTemp: (tempPath) => forgetJournalTemp(j, tempPath),
     };
   }
 
-  function removeRecordedTemp(moveID: string, p: string): boolean {
+  function recordIncomingTemp(incoming: IncomingRecord, tempPath: string): void {
+    recordJournalTemp(incoming.journal, tempPath);
+  }
+
+  function markIncomingTempCreated(incoming: IncomingRecord, tempPath: string, dev: number, ino: number): void {
+    markJournalTempCreated(incoming.journal, tempPath, dev, ino);
+  }
+
+  function discardIncomingTemp(incoming: IncomingRecord, tempPath: string): void {
+    discardJournalTemp(incoming.journal, tempPath);
+  }
+
+  function forgetIncomingTemp(incoming: IncomingRecord, tempPath: string): void {
+    forgetJournalTemp(incoming.journal, tempPath);
+  }
+
+  function incomingTempHooks(incoming: IncomingRecord): SyncTempHooks {
+    return journalTempHooks(incoming.journal);
+  }
+
+  function removeRecordedTemp(moveID: string, entry: TempFileJournalEntry | string): boolean {
+    const rec = tempEntryOf(entry);
+    if (!rec) return false;
+    const p = rec.path;
     if (typeof p !== "string" || !isMoveTempPathForMove(p, moveID)) return false;
+    let st;
     try {
-      const st = lstatSync(p);
-      if (st.isDirectory() && !st.isSymbolicLink()) rmdirSync(p);
-      else unlinkSync(p);
+      st = lstatSync(p);
+    } catch {
+      return false;
+    }
+    if (st.isDirectory() && !st.isSymbolicLink()) return false;
+    if (!st.isFile() && !st.isSymbolicLink()) return false;
+    if (typeof rec.dev === "number" && st.dev !== rec.dev) return false;
+    if (typeof rec.ino === "number" && st.ino !== rec.ino) return false;
+    try {
+      unlinkSync(p);
       return true;
     } catch {
       return false;
@@ -1865,6 +1932,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
             throw new Error("session repository is outside the home directory; cannot determine its home-relative path");
           }
           if (!gitInfo.rootCommit) throw new Error("source repository has no root commit to identify it");
+          if (await isShallowRepository(gitInfo.repoRoot)) {
+            throw new Error(
+              "cannot move a shallow repository: unshallow or deepen the clone before moving (for example git fetch --unshallow)",
+            );
+          }
         } else {
           sessionRelHome = homeRelativePath(sourceSessionDir, sourceHome);
           if (sessionRelHome === null) throw new Error("session directory is outside the home directory");
@@ -3543,20 +3615,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (!j.reuse) continue;
       try {
         const manifest = readReuseManifest(j.reuse.backupDir);
-        const hooks: SyncTempHooks = {
-          beforeTemp: (tempPath) => {
-            if (!Array.isArray(j.tempFiles)) j.tempFiles = [];
-            j.tempFiles.push(tempPath);
-            saveMoves();
-          },
-          afterTemp: (tempPath) => {
-            const list = j.tempFiles;
-            if (!Array.isArray(list)) return;
-            const idx = list.lastIndexOf(tempPath);
-            if (idx >= 0) list.splice(idx, 1);
-          },
-        };
-        restoreReuseManifest(j.reuse.backupDir, manifest, hooks);
+        restoreReuseManifest(j.reuse.backupDir, manifest, journalTempHooks(j));
         if (Array.isArray(j.tempFiles)) {
           for (const p of j.tempFiles) removeRecordedTemp(moveID, p);
           j.tempFiles = [];
@@ -3631,20 +3690,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (!r) return;
     try {
       const manifest = readReuseManifest(r.backupDir);
-      const hooks: SyncTempHooks = {
-        beforeTemp: (tempPath) => {
-          if (!Array.isArray(j.tempFiles)) j.tempFiles = [];
-          j.tempFiles.push(tempPath);
-          saveMoves();
-        },
-        afterTemp: (tempPath) => {
-          const list = j.tempFiles;
-          if (!Array.isArray(list)) return;
-          const idx = list.lastIndexOf(tempPath);
-          if (idx >= 0) list.splice(idx, 1);
-        },
-      };
-      restoreReuseManifest(r.backupDir, manifest, hooks);
+      restoreReuseManifest(r.backupDir, manifest, journalTempHooks(j));
     } catch (err) {
       console.error("[webui] reuse rollback failed:", err instanceof Error ? err.message : String(err));
     }
@@ -3737,22 +3783,32 @@ export function createMoves(deps: MoveDeps): MovesManager {
     mode: number,
     signal?: AbortSignal,
   ): Promise<void> {
-    const temp = moveTempPathFor(abs, incoming.moveID);
-    recordIncomingTemp(incoming, temp);
-    try {
-      await gitStreamBlobToFile(gitRepo, sha, temp, mode, { signal });
-      renameSync(temp, abs);
-      forgetIncomingTemp(incoming, temp);
-    } catch (err) {
+    for (let attempt = 0; ; attempt++) {
+      const temp = moveTempPathFor(abs, incoming.moveID);
+      recordIncomingTemp(incoming, temp);
+      let created = false;
+      let dev = 0;
+      let ino = 0;
       try {
-        const st = lstatSync(temp);
-        if (st.isDirectory() && !st.isSymbolicLink()) rmdirSync(temp);
-        else unlinkSync(temp);
-      } catch {
-        /* absent */
+        await gitStreamBlobToFile(gitRepo, sha, temp, mode, {
+          signal,
+          onCreated: (d, i) => {
+            created = true;
+            dev = d;
+            ino = i;
+            markIncomingTempCreated(incoming, temp, d, i);
+          },
+        });
+        renameSync(temp, abs);
+        created = false;
+        forgetIncomingTemp(incoming, temp);
+        return;
+      } catch (err) {
+        if (created) removeOwnedTempSync(temp, dev, ino);
+        discardIncomingTemp(incoming, temp);
+        if (!created && isTempExistsError(err) && attempt + 1 < MAX_TEMP_FILE_ATTEMPTS) continue;
+        throw err;
       }
-      forgetIncomingTemp(incoming, temp);
-      throw err;
     }
   }
 
@@ -3763,22 +3819,35 @@ export function createMoves(deps: MoveDeps): MovesManager {
     mode: number,
     signal?: AbortSignal,
   ): Promise<void> {
-    const temp = moveTempPathFor(abs, incoming.moveID);
-    recordIncomingTemp(incoming, temp);
-    try {
-      await copyFileStreaming(srcAbs, temp, { mode, signal, fsync: true });
-      renameSync(temp, abs);
-      forgetIncomingTemp(incoming, temp);
-    } catch (err) {
+    for (let attempt = 0; ; attempt++) {
+      const temp = moveTempPathFor(abs, incoming.moveID);
+      recordIncomingTemp(incoming, temp);
+      let created = false;
+      let dev = 0;
+      let ino = 0;
       try {
-        const st = lstatSync(temp);
-        if (st.isDirectory() && !st.isSymbolicLink()) rmdirSync(temp);
-        else unlinkSync(temp);
-      } catch {
-        /* absent */
+        await copyFileStreaming(srcAbs, temp, {
+          mode,
+          signal,
+          fsync: true,
+          exclusive: true,
+          onCreated: (d, i) => {
+            created = true;
+            dev = d;
+            ino = i;
+            markIncomingTempCreated(incoming, temp, d, i);
+          },
+        });
+        renameSync(temp, abs);
+        created = false;
+        forgetIncomingTemp(incoming, temp);
+        return;
+      } catch (err) {
+        if (created) removeOwnedTempSync(temp, dev, ino);
+        discardIncomingTemp(incoming, temp);
+        if (!created && isTempExistsError(err) && attempt + 1 < MAX_TEMP_FILE_ATTEMPTS) continue;
+        throw err;
       }
-      forgetIncomingTemp(incoming, temp);
-      throw err;
     }
   }
 
@@ -4398,8 +4467,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         signal: gitSignal,
         atomic: {
           moveID: incoming.moveID,
-          beforeTemp: (p) => recordIncomingTemp(incoming, p),
-          afterTemp: (p) => forgetIncomingTemp(incoming, p),
+          ...incomingTempHooks(incoming),
         },
       });
       if (result.created.length > 0) {
@@ -4480,8 +4548,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             signal: req.signal,
             atomic: {
               moveID: incoming.moveID,
-              beforeTemp: (p) => recordIncomingTemp(incoming, p),
-              afterTemp: (p) => forgetIncomingTemp(incoming, p),
+              ...incomingTempHooks(incoming),
             },
           });
           const manifestPath = join(incoming.journal.stageDir!, "created-non-git.ndjson");
@@ -4986,36 +5053,33 @@ export function createMoves(deps: MoveDeps): MovesManager {
     j: Journal,
   ): Promise<void> {
     const repoRoot = ff.repoRoot;
-    const hooks: SyncTempHooks = {
-      beforeTemp: (tempPath) => {
-        if (!Array.isArray(j.tempFiles)) j.tempFiles = [];
-        j.tempFiles.push(tempPath);
-        saveMoves();
-      },
-      afterTemp: (tempPath) => {
-        const list = j.tempFiles;
-        if (!Array.isArray(list)) return;
-        const idx = list.lastIndexOf(tempPath);
-        if (idx >= 0) list.splice(idx, 1);
-      },
-    };
+    const hooks = journalTempHooks(j);
     const writeRollbackFile = async (oid: string, abs: string, mode: number): Promise<void> => {
-      const temp = moveTempPathFor(abs, moveID);
-      hooks.beforeTemp(temp);
-      try {
-        await gitStreamBlobToFile(repoRoot, oid, temp, mode);
-        renameSync(temp, abs);
-        hooks.afterTemp?.(temp);
-      } catch (err) {
+      for (let attempt = 0; ; attempt++) {
+        const temp = moveTempPathFor(abs, moveID);
+        hooks.beforeTemp(temp);
+        let created = false;
+        let dev = 0;
+        let ino = 0;
         try {
-          const st = lstatSync(temp);
-          if (st.isDirectory() && !st.isSymbolicLink()) rmdirSync(temp);
-          else unlinkSync(temp);
-        } catch {
-          /* absent */
+          await gitStreamBlobToFile(repoRoot, oid, temp, mode, {
+            onCreated: (d, i) => {
+              created = true;
+              dev = d;
+              ino = i;
+              hooks.createdTemp?.(temp, d, i);
+            },
+          });
+          renameSync(temp, abs);
+          created = false;
+          hooks.afterTemp?.(temp);
+          return;
+        } catch (err) {
+          if (created) removeOwnedTempSync(temp, dev, ino);
+          hooks.discardTemp?.(temp);
+          if (!created && isTempExistsError(err) && attempt + 1 < MAX_TEMP_FILE_ATTEMPTS) continue;
+          throw err;
         }
-        hooks.afterTemp?.(temp);
-        throw err;
       }
     };
     const writeRollbackSymlink = (abs: string, link: string): void => {
