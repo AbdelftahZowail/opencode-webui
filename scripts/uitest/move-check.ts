@@ -883,14 +883,10 @@ async function run(): Promise<void> {
     engB.projects.add(repoB1);
     const srcStatus = runGit(repoA1, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
     const skippedIgnored = "ignored-3145728.bin";
-    const expectedDestStatus = srcStatus
-      .split("\n")
-      .filter((l) => !l.endsWith(` ${skippedIgnored}`))
-      .join("\n");
+    const expectedDestStatus = srcStatus;
     const srcTreeBefore = hashTree(repoA1);
     const srcWorkBefore = hashTree(repoA1, { excludeGit: true });
     const expectedDestWork = { ...srcWorkBefore };
-    delete expectedDestWork[skippedIgnored];
     const destHeadBefore = runGit(repoB1, ["rev-parse", "HEAD"]);
     const statusLines = srcStatus.split("\n");
     const hasLine = (code: string, name: string): boolean => statusLines.some((l) => l.startsWith(code) && l.endsWith(` ${name}`));
@@ -912,7 +908,7 @@ async function run(): Promise<void> {
     const destTree = hashTree(repoB1, { excludeGit: true });
     const srcTreeAfter = hashTree(repoA1);
     check(
-      "dirty repo move: destination git status matches source (except the >1MB ignored skip)",
+      "dirty repo move: destination git status matches source (all ignored files included)",
       destStatus === expectedDestStatus,
       `src=${expectedDestStatus.replace(/\n/g, " | ")} dest=${destStatus.replace(/\n/g, " | ")}`,
     );
@@ -944,10 +940,6 @@ async function run(): Promise<void> {
     const ignoredMismatches: string[] = [];
     for (const size of REALISTIC_SIZES) {
       const name = `ignored-${size}.bin`;
-      if (size === 3 * 1024 * 1024) {
-        if (existsSync(join(repoB1, name))) ignoredMismatches.push(`${name}: unexpectedly transferred`);
-        continue;
-      }
       try {
         if (!readFileSync(join(repoB1, name)).equals(patterned(size, size))) ignoredMismatches.push(`${name}: differs`);
       } catch (e) {
@@ -955,10 +947,10 @@ async function run(): Promise<void> {
       }
     }
     check(
-      "ignored files: realistic 0..64K+1 sizes arrive byte-for-byte, >1MB skipped and reported",
+      "ignored files: realistic 0..3 MB sizes arrive byte-for-byte (no size limit)",
       ignoredMismatches.length === 0 &&
-        !existsSync(join(repoB1, skippedIgnored)) &&
-        destNote.includes(`${skippedIgnored}: larger than 1 MB`),
+        existsSync(join(repoB1, skippedIgnored)) &&
+        readFileSync(join(repoB1, skippedIgnored)).equals(patterned(3 * 1024 * 1024, 3 * 1024 * 1024)),
       ignoredMismatches.join("; ") || destNote.slice(0, 200),
     );
     check(
@@ -1270,22 +1262,21 @@ async function run(): Promise<void> {
     const loc = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
     const note = (engA.synthetics.get(sid) ?? []).join("\n") + "\n" + (engB.synthetics.get(sid) ?? []).join("\n");
     check(
-      "non-git directory: copied to suffixed path, modes/env kept, dependency dirs skipped and reported",
+      "non-git directory: copied to suffixed path, modes/env/dependency dirs kept",
       done?.step === "done" &&
         loc === expected &&
         readFileSync(join(expected, "hello.txt"), "utf8") === "plain hello\n" &&
         readFileSync(join(expected, "nested", "deep.txt"), "utf8") === "deep\n" &&
         (statSync(join(expected, "run.sh")).mode & 0o777) === 0o755 &&
         readFileSync(join(expected, ".env"), "utf8") === "PLAIN_SECRET=1\n" &&
-        !existsSync(join(expected, "node_modules")) &&
-        !existsSync(join(expected, "dist")) &&
+        readFileSync(join(expected, "node_modules", "pkg", "index.js"), "utf8") === "skip me\n" &&
+        readFileSync(join(expected, "dist", "bundle.js"), "utf8") === "skip dist\n" &&
         readFileSync(join(existingB, "keep.txt"), "utf8") === "existing\n" &&
         REALISTIC_SIZES.every((size) =>
           existsSync(join(expected, `size-${size}.bin`)) &&
           readFileSync(join(expected, `size-${size}.bin`)).equals(patterned(size, 7)),
         ) &&
-        note.includes("node_modules") &&
-        note.includes("dist"),
+        note.includes("Transferred:"),
       `step=${done?.step} err=${done?.error ?? ""} loc=${loc} note=${note.slice(0, 200)}`,
     );
   }

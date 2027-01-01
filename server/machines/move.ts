@@ -130,9 +130,15 @@ interface Journal {
   stagedFiles: string[];
   stagedBytes?: number;
   createdRoot?: string;
-  createdRepo?: { path: string; preexistedEmpty: boolean };
+  createdRepo?: { path: string; preexistedEmpty: boolean; sourceHead?: string; workCommit?: string };
   tempRef?: { repoRoot: string; ref: string };
-  ff?: { repoRoot: string; originalHead: string; originalBranch: string | null; addedPaths: string[] };
+  ff?: {
+    repoRoot: string;
+    originalHead: string;
+    originalBranch: string | null;
+    workCommit: string;
+    addedPaths: string[];
+  };
   reuse?: {
     repoRoot: string;
     backupDir: string;
@@ -146,11 +152,14 @@ interface Journal {
     branch: string | null;
     branchCreated: boolean;
     branchOldHead: string | null;
+    sourceHead?: string;
+    workCommit?: string;
   };
   worktree?: { repoRoot: string; path: string };
   branchUpdated?: { repoRoot: string; branch: string; oldHead: string };
   createdPaths: string[];
   createdPathsFile?: string;
+  createdManifestPath?: string;
   imported?: {
     order: string[];
     createdIds: string[];
@@ -3352,7 +3361,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
               .split("\0")
               .filter(Boolean)
           : [];
-      j.ff = { repoRoot, originalHead, originalBranch: inspection.branch, addedPaths };
+      j.ff = { repoRoot, originalHead, originalBranch: inspection.branch, workCommit, addedPaths };
       saveMoves();
       await gitRun(["merge", "--ff-only", sourceHead], { cwd: repoRoot, timeoutMs: 120_000 });
       await deleteTempRef(repoRoot, tempRef);
@@ -3380,6 +3389,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
         branch: plan.branchName ?? null,
         branchCreated: plan.branchAction !== "existing-branch",
         branchOldHead: null,
+        sourceHead,
+        workCommit,
       };
       j.worktreeAttempt = attempt;
       saveMoves();
@@ -3417,6 +3428,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
         saveMoves();
       }
       j.worktree = { repoRoot, path: worktreePath };
+      attempt.workCommit = workCommit;
+      attempt.sourceHead = sourceHead;
       saveMoves();
       targetWorkingDir = worktreePath;
       targetGitRoot = repoRoot;
@@ -3696,7 +3709,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const existed = pathExists(target);
       const preexistedEmpty = existed && lstatSync(target).isDirectory() && readdirSync(target).length === 0;
       if (existed && !preexistedEmpty) throw new Error(`target repository path is not empty: ${target}`);
-      j.createdRepo = { path: target, preexistedEmpty };
+      j.createdRepo = { path: target, preexistedEmpty, sourceHead, workCommit };
       saveMoves();
       await initRepoFromBundle(target, bundlePath, sourceHead, plan.sourceBranch ?? null);
       targetWorkingDir = target;
@@ -3725,20 +3738,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (stageHasIgnored(stageDir)) {
       const targetDir = mode === "worktree" ? plan.worktreePath ?? "" : repoRoot;
       const result = await extractTarSafely(join(stageDir, "ignored.tar"), targetDir, { signal: gitSignal });
-      if (mode === "ff" && result.created.length > 0) {
-        const createdFile = join(stageDir, "created-paths.txt");
-        const writer = await LineWriter.create(createdFile);
-        for (const p of result.created) await writer.writeLine(p);
-        await writer.close();
-        j.createdPathsFile = createdFile;
-      } else if (mode === "create") {
-        // createdRepo cleanup removes the entire new repository root.
-      } else if (mode === "worktree") {
-        // worktree cleanup removes the entire worktree path.
-      } else if (result.created.length > 0) {
-        j.createdPaths.push(...result.created);
+      if (result.created.length > 0) {
+        const manifestPath = join(stageDir, `created-${mode}.ndjson`);
+        await recordCreatedPaths(targetDir, result.created, manifestPath);
+        j.createdManifestPath = manifestPath;
+        saveMoves();
       }
-      saveMoves();
     }
     // Ensure target session directory exists (empty subdirectory edge case).
     if (!pathExists(plan.targetSessionDir)) {
@@ -3780,7 +3785,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
         saveMoves();
         const tarPath = incoming.journal.stageDir ? join(incoming.journal.stageDir, "non-git.tar") : "";
         if (tarPath && existsSync(tarPath)) {
-          await extractTarSafely(tarPath, target, { signal: req.signal });
+          const extracted = await extractTarSafely(tarPath, target, { signal: req.signal });
+          const manifestPath = join(incoming.journal.stageDir!, "created-non-git.ndjson");
+          await recordCreatedPaths(target, extracted.created, manifestPath);
+          incoming.journal.createdManifestPath = manifestPath;
+          saveMoves();
         }
         if (rec) updateMove(rec, { step: "files", progress: 50 });
         return Response.json({ ok: true, targetSessionDir: target });
@@ -4147,6 +4156,252 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return Response.json({ ok: true });
   }
 
+  interface RecordedCreatedEntry {
+    kind: "file" | "symlink" | "dir";
+    path: string;
+    sha256?: string;
+    link?: string;
+  }
+
+  async function recordCreatedPaths(root: string, created: string[], manifestPath: string): Promise<void> {
+    const rootAbs = resolve(root);
+    const writer = await LineWriter.create(manifestPath);
+    try {
+      await writer.writeLine(JSON.stringify({ kind: "meta", root: rootAbs }));
+      for (const abs of created) {
+        const why = (abs === rootAbs ? "" : abs.startsWith(rootAbs + "/") ? abs.slice(rootAbs.length + 1) : null);
+        if (why === null || why === "") continue;
+        let st;
+        try {
+          st = lstatSync(abs);
+        } catch {
+          continue;
+        }
+        if (st.isDirectory()) {
+          await writer.writeLine(JSON.stringify({ kind: "dir", path: why }));
+        } else if (st.isFile()) {
+          await writer.writeLine(JSON.stringify({ kind: "file", path: why, sha256: await hashFile(abs) }));
+        } else if (st.isSymbolicLink()) {
+          await writer.writeLine(JSON.stringify({ kind: "symlink", path: why, link: readlinkSync(abs) }));
+        }
+      }
+    } finally {
+      await writer.close();
+    }
+  }
+
+  async function removeRecordedCreated(manifestPath: string): Promise<void> {
+    let root = "";
+    const entries: RecordedCreatedEntry[] = [];
+    for await (const line of readTextLines(manifestPath)) {
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (obj.kind === "meta" && typeof obj.root === "string") {
+        root = resolve(obj.root);
+        continue;
+      }
+      if (typeof obj.path !== "string" || obj.path.length === 0) continue;
+      const rel = safeRelativePath(obj.path);
+      if (!rel || rel !== obj.path) continue;
+      if (obj.kind === "file" && typeof obj.sha256 === "string") {
+        entries.push({ kind: "file", path: rel, sha256: obj.sha256 });
+      } else if (obj.kind === "symlink" && typeof obj.link === "string") {
+        entries.push({ kind: "symlink", path: rel, link: obj.link });
+      } else if (obj.kind === "dir") {
+        entries.push({ kind: "dir", path: rel });
+      }
+    }
+    if (!root) return;
+    // Files/symlinks first (content-checked), then empty directories deepest.
+    for (const entry of entries) {
+      if (entry.kind === "dir") continue;
+      const abs = resolve(root, entry.path);
+      if (!isInside(root, abs) || abs === root) continue;
+      try {
+        const st = lstatSync(abs);
+        if (entry.kind === "file") {
+          if (!st.isFile() || !entry.sha256) continue;
+          if ((await hashFile(abs)) !== entry.sha256) continue;
+          unlinkSync(abs);
+        } else {
+          if (!st.isSymbolicLink() || readlinkSync(abs) !== (entry.link ?? "")) continue;
+          unlinkSync(abs);
+        }
+      } catch {
+        /* absent or unreadable */
+      }
+    }
+    const dirs = entries
+      .filter((e): e is RecordedCreatedEntry & { kind: "dir" } => e.kind === "dir")
+      .sort((a, b) => b.path.split("/").length - a.path.split("/").length || b.path.localeCompare(a.path));
+    for (const dir of dirs) {
+      const abs = resolve(root, dir.path);
+      if (!isInside(root, abs) || abs === root) continue;
+      try {
+        if (lstatSync(abs).isDirectory()) rmdirSync(abs);
+      } catch {
+        /* absent or non-empty */
+      }
+    }
+  }
+
+  function parseTreeEntries(output: string): Map<string, { mode: string; oid: string }> {
+    const map = new Map<string, { mode: string; oid: string }>();
+    for (const rec of output.split("\0")) {
+      if (!rec) continue;
+      const tab = rec.indexOf("\t");
+      if (tab < 0) continue;
+      const meta = rec.slice(0, tab).split(" ");
+      if (meta.length < 3) continue;
+      map.set(rec.slice(tab + 1), { mode: meta[0]!, oid: meta[2]! });
+    }
+    return map;
+  }
+
+  /** Undo a fast-forward apply without overwriting files the user changed after it. */
+  async function rollbackFf(ff: NonNullable<Journal["ff"]>): Promise<void> {
+    const repoRoot = ff.repoRoot;
+    const diffRes = await gitRun(["diff", "--name-only", "-z", "--no-renames", ff.originalHead, ff.workCommit], {
+      cwd: repoRoot,
+      allowFail: true,
+    });
+    const changed = diffRes.code === 0 ? new TextDecoder().decode(diffRes.stdout).split("\0").filter(Boolean) : [];
+    const origRes = await gitRun(["ls-tree", "-r", "-z", ff.originalHead], { cwd: repoRoot, allowFail: true });
+    const workRes = await gitRun(["ls-tree", "-r", "-z", ff.workCommit], { cwd: repoRoot, allowFail: true });
+    const origTree = origRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(origRes.stdout)) : new Map();
+    const workTree = workRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(workRes.stdout)) : new Map();
+    for (const rel of changed) {
+      const norm = safeRelativePath(rel);
+      if (!norm || norm !== rel) continue;
+      const abs = resolve(repoRoot, norm);
+      if (!isInside(repoRoot, abs) || abs === repoRoot) continue;
+      const expected = workTree.get(norm);
+      const original = origTree.get(norm);
+      let exists = false;
+      let st = null as ReturnType<typeof lstatSync> | null;
+      try {
+        st = lstatSync(abs);
+        exists = true;
+      } catch {
+        exists = false;
+      }
+      // Only revert a path whose current content still equals what the move wrote.
+      if (expected) {
+        if (!exists || !st) continue;
+        if (expected.mode === "120000") {
+          if (!st.isSymbolicLink()) continue;
+          const expectedLink = new TextDecoder().decode(await gitReadBlob(repoRoot, expected.oid));
+          if (readlinkSync(abs) !== expectedLink) continue;
+          unlinkSync(abs);
+        } else {
+          if (!st.isFile()) continue;
+          if ((await hashFile(abs)) !== (await gitBlobSha256(repoRoot, expected.oid))) continue;
+          unlinkSync(abs);
+        }
+      } else if (exists) {
+        // The move deleted this path; only keep it gone if the user did not recreate it.
+        continue;
+      }
+      if (original) {
+        mkdirSync(dirname(abs), { recursive: true, mode: 0o755 });
+        if (original.mode === "120000") {
+          const link = new TextDecoder().decode(await gitReadBlob(repoRoot, original.oid));
+          symlinkSync(link, abs);
+        } else {
+          const mode = original.mode === "100755" ? 0o755 : 0o644;
+          await gitStreamBlobToFile(repoRoot, original.oid, abs, mode);
+        }
+      }
+    }
+    if (ff.originalBranch) {
+      await gitRun(["update-ref", `refs/heads/${ff.originalBranch}`, ff.originalHead], { cwd: repoRoot, allowFail: true });
+      await gitRun(["symbolic-ref", "HEAD", `refs/heads/${ff.originalBranch}`], { cwd: repoRoot, allowFail: true });
+    } else {
+      await gitRun(["update-ref", "--no-deref", "HEAD", ff.originalHead], { cwd: repoRoot, allowFail: true });
+    }
+    await gitRun(["read-tree", ff.originalHead], { cwd: repoRoot, allowFail: true });
+  }
+
+  /** True when a new checkout contains files this move did not create. */
+  async function hasUnexpectedCheckoutFiles(
+    root: string,
+    sourceHead: string | undefined,
+    workCommit: string | undefined,
+    manifestPath: string | undefined,
+    targetSessionDir: string,
+  ): Promise<boolean> {
+    const rootAbs = resolve(root);
+    const expected = new Set<string>();
+    const addTree = async (commit: string | undefined): Promise<void> => {
+      if (!commit || !/^[0-9a-f]{40,64}$/i.test(commit)) return;
+      const r = await gitRun(["ls-tree", "-r", "--name-only", "-z", commit], { cwd: rootAbs, allowFail: true });
+      if (r.code !== 0) return;
+      for (const rel of new TextDecoder().decode(r.stdout).split("\0")) {
+        if (rel) expected.add(rel);
+      }
+    };
+    await addTree(sourceHead);
+    await addTree(workCommit);
+    if (manifestPath && existsSync(manifestPath)) {
+      for await (const line of readTextLines(manifestPath)) {
+        try {
+          const obj = JSON.parse(line) as Record<string, unknown>;
+          if (obj.kind === "meta") continue;
+          if (typeof obj.path === "string") expected.add(obj.path);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    const relTarget = resolve(targetSessionDir).startsWith(rootAbs + "/")
+      ? resolve(targetSessionDir).slice(rootAbs.length + 1)
+      : "";
+    if (relTarget) expected.add(relTarget);
+    const expectedParents = new Set<string>();
+    for (const rel of expected) {
+      const parts = rel.split("/");
+      for (let i = 1; i < parts.length; i++) expectedParents.add(parts.slice(0, i).join("/"));
+    }
+    let unexpected = false;
+    const visit = async (dir: string, relDir: string): Promise<void> => {
+      if (unexpected) return;
+      let list;
+      try {
+        list = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of list) {
+        if (unexpected) return;
+        if (relDir === "" && ent.name === ".git") continue;
+        const rel = relDir === "" ? ent.name : `${relDir}/${ent.name}`;
+        const abs = join(dir, ent.name);
+        let st;
+        try {
+          st = lstatSync(abs);
+        } catch {
+          continue;
+        }
+        if (st.isDirectory() && !st.isSymbolicLink()) {
+          if (!expected.has(rel) && !expectedParents.has(rel)) {
+            unexpected = true;
+            return;
+          }
+          await visit(abs, rel);
+        } else if (!expected.has(rel)) {
+          unexpected = true;
+          return;
+        }
+      }
+    };
+    await visit(rootAbs, "");
+    return unexpected;
+  }
+
   async function cleanupIncoming(incoming: IncomingRecord, error: string | undefined, updateRecord = true): Promise<void> {
     const moveID = incoming.moveID;
     const impBefore = incoming.journal.imported;
@@ -4161,10 +4416,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     const j = incoming.journal;
     if (incoming.plan.fileKind === "non-git" && j.createdRoot) {
+      if (j.createdManifestPath && existsSync(j.createdManifestPath)) {
+        await removeRecordedCreated(j.createdManifestPath).catch(() => undefined);
+      }
       try {
-        rmSync(j.createdRoot, { recursive: true, force: true });
+        // Only removes the directory when it is now empty (user files stay).
+        rmdirSync(j.createdRoot);
       } catch {
-        /* ignore */
+        /* non-empty or already gone */
       }
     }
     if (incoming.plan.fileKind === "git") {
@@ -4177,7 +4436,16 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const attempt = j.worktreeAttempt;
         const repoRoot = attempt?.repoRoot ?? j.worktree?.repoRoot ?? incoming.plan.repoRoot ?? "";
         const wtPath = attempt?.path ?? j.worktree?.path ?? "";
-        if (wtPath) {
+        const leaveWorktree = wtPath
+          ? await hasUnexpectedCheckoutFiles(
+              wtPath,
+              attempt?.sourceHead ?? incoming.plan.sourceHead ?? undefined,
+              attempt?.workCommit,
+              j.createdManifestPath,
+              incoming.plan.targetSessionDir,
+            ).catch(() => true)
+          : false;
+        if (wtPath && !leaveWorktree) {
           if (repoRoot) {
             await gitRun(["worktree", "remove", "--force", wtPath], { cwd: repoRoot, allowFail: true }).catch(() => undefined);
           }
@@ -4187,15 +4455,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
             /* ignore */
           }
         }
-        if (repoRoot) await gitRun(["worktree", "prune"], { cwd: repoRoot, allowFail: true }).catch(() => undefined);
-        if (attempt) {
-          if (attempt.branchCreated && attempt.branch) {
-            await gitRun(["branch", "-D", attempt.branch], { cwd: repoRoot, allowFail: true }).catch(() => undefined);
-          } else if (!attempt.branchCreated && attempt.branch && attempt.branchOldHead) {
-            await gitRun(["update-ref", `refs/heads/${attempt.branch}`, attempt.branchOldHead], {
-              cwd: repoRoot,
-              allowFail: true,
-            }).catch(() => undefined);
+        if (repoRoot && !leaveWorktree) {
+          await gitRun(["worktree", "prune"], { cwd: repoRoot, allowFail: true }).catch(() => undefined);
+          if (attempt) {
+            if (attempt.branchCreated && attempt.branch) {
+              await gitRun(["branch", "-D", attempt.branch], { cwd: repoRoot, allowFail: true }).catch(() => undefined);
+            } else if (!attempt.branchCreated && attempt.branch && attempt.branchOldHead) {
+              await gitRun(["update-ref", `refs/heads/${attempt.branch}`, attempt.branchOldHead], {
+                cwd: repoRoot,
+                allowFail: true,
+              }).catch(() => undefined);
+            }
           }
         }
       }
@@ -4206,35 +4476,35 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }).catch(() => undefined);
       }
       if (j.ff) {
-        await gitRun(["reset", "--hard", j.ff.originalHead], { cwd: j.ff.repoRoot, allowFail: true }).catch(() => undefined);
-        for (const rel of j.ff.addedPaths) {
-          const norm = safeRelativePath(rel);
-          if (!norm) continue;
-          const abs = join(j.ff.repoRoot, norm);
-          if (isInside(j.ff.repoRoot, abs)) {
+        await rollbackFf(j.ff).catch((err) => console.error("[webui] move ff rollback:", err instanceof Error ? err.message : String(err)));
+      }
+      if (j.createdRepo) {
+        const root = j.createdRepo.path;
+        const leaveRepo = await hasUnexpectedCheckoutFiles(
+          root,
+          j.createdRepo.sourceHead,
+          j.createdRepo.workCommit,
+          j.createdManifestPath,
+          incoming.plan.targetSessionDir,
+        ).catch(() => true);
+        if (!leaveRepo) {
+          if (j.createdRepo.preexistedEmpty) {
             try {
-              rmSync(abs, { force: true });
+              for (const name of readdirSync(root)) rmSync(join(root, name), { recursive: true, force: true });
+            } catch {
+              /* ignore */
+            }
+          } else {
+            try {
+              rmSync(root, { recursive: true, force: true });
             } catch {
               /* ignore */
             }
           }
         }
       }
-      if (j.createdRepo) {
-        const root = j.createdRepo.path;
-        if (j.createdRepo.preexistedEmpty) {
-          try {
-            for (const name of readdirSync(root)) rmSync(join(root, name), { recursive: true, force: true });
-          } catch {
-            /* ignore */
-          }
-        } else {
-          try {
-            rmSync(root, { recursive: true, force: true });
-          } catch {
-            /* ignore */
-          }
-        }
+      if (j.createdManifestPath && existsSync(j.createdManifestPath)) {
+        await removeRecordedCreated(j.createdManifestPath).catch(() => undefined);
       }
       if (j.createdPathsFile && existsSync(j.createdPathsFile)) {
         try {
