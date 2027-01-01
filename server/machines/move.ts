@@ -62,6 +62,7 @@ import {
   type TransferReport,
 } from "./moveNotes";
 import {
+  buildGitEnv,
   buildGitSnapshot,
   chooseNewBranchName,
   chooseWorktreePath,
@@ -91,6 +92,7 @@ import {
   inspectSourceGit,
   isShallowRepository,
   listKnownProjectDirs,
+  remoteIdentitiesEqual,
   homeRelativePath,
   type GitSourceInfo,
   type RepoInspection,
@@ -2052,6 +2054,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
               sessionRelInRepo: gitInfo.sessionRelInRepo,
               rootCommit: gitInfo.rootCommit,
               remote: gitInfo.remote,
+              remoteExpanded: gitInfo.remoteExpanded,
               branch: gitInfo.branch,
               head: gitInfo.head,
             }
@@ -2081,7 +2084,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
           const r = c as Record<string, unknown>;
           return typeof r.repoRoot === "string" && typeof r.rootCommit === "string";
         });
-        const matches = candidates.filter((c) => c.rootCommit === gitInfo.rootCommit && c.remote === gitInfo.remote);
+        const matches = candidates.filter(
+          (c) =>
+            c.rootCommit === gitInfo.rootCommit &&
+            remoteIdentitiesEqual(
+              { configured: gitInfo.remote, expanded: gitInfo.remoteExpanded },
+              { configured: c.remote ?? null, expanded: c.remoteExpanded ?? null },
+            ),
+        );
         const exactPath = destHome && gitInfo.repoRelHome !== null ? resolve(destHome, gitInfo.repoRelHome) : null;
         const chosen = matches.find((c) => exactPath !== null && resolve(c.repoRoot) === exactPath) ?? matches[0];
         if (chosen) {
@@ -2815,13 +2825,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
   function gitSync(args: string[], cwd: string): { code: number; stdout: Uint8Array; stderr: string } {
     const res = Bun.spawnSync(["git", "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false", ...args], {
       cwd,
-      env: {
-        ...process.env,
-        GIT_TERMINAL_PROMPT: "0",
-        GIT_OPTIONAL_LOCKS: "0",
-        LC_ALL: "C",
-        GIT_CONFIG_NOSYSTEM: "0",
-      },
+      env: buildGitEnv(),
       stdout: "pipe",
       stderr: "pipe",
     });
