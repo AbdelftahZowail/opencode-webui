@@ -357,41 +357,34 @@ function ownerProvablyDead(rec: { ownerPid?: unknown; ownerStart?: unknown } | n
   const start = rec.ownerStart;
   if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
   if (typeof start !== "string" || start.length === 0) return false;
-  if (process.platform !== "linux") {
-    try {
-      process.kill(pid, 0);
-      return false;
-    } catch {
-      return true;
-    }
+  // A live process that is not ours answers EPERM to signal 0: that still
+  // means the process exists and the owner is not provably dead.
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ESRCH") return true;
+    return false;
   }
-  const now = procStartTime(pid);
-  if (now === null) return true;
+  if (process.platform !== "linux") return false;
+  let stat: string;
+  try {
+    stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    // Disappeared in between = dead; EACCES/EPERM (hidepid) means it exists.
+    return code === "ENOENT" || code === "ESRCH";
+  }
+  const close = stat.lastIndexOf(")");
+  if (close < 0) return false;
+  const parts = stat.slice(close + 2).trim().split(/\s+/);
+  if (parts[0] === "Z" || parts[0] === "X") return true;
+  const now = parts[19] ?? null;
+  if (now === null) return false;
   return now !== start;
 }
 
-/** Only top-level entries a source move temp folder can generate are removed. */
-function isKnownSourceTempEntry(name: string): boolean {
-  if (
-    [
-      "non-git.tar",
-      "ignored.tar",
-      "repo.bundle",
-      "modes.jsonl",
-      "ignored-present.jsonl",
-      "ignored-sent.jsonl",
-      "not-transferred.txt",
-      "sessions.json",
-      "objects",
-      "bundle-repo",
-      "staged.index",
-      "work.index",
-    ].includes(name)
-  ) {
-    return true;
-  }
-  return /^session-\d+\.messages\.json$/.test(name) || name.startsWith("reuse-ignored-");
-}
+const SOURCE_TEMP_MARKER = ".webui-move-id";
 
 type CaptureName = "info" | "messages";
 
@@ -1994,6 +1987,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
     saveMoves();
   }
 
+  function createSourceTempDir(rec: MoveRecord, prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    writeFileSync(join(dir, SOURCE_TEMP_MARKER), `${rec.moveID}\n`, { mode: 0o600 });
+    recordMoveTempDir(rec, dir);
+    return dir;
+  }
+
   function cleanupLocalTemp(active: ActiveMove): void {
     if (active.tempDir) {
       try {
@@ -2068,7 +2068,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     try {
       const st = lstatSync(repoRoot);
       if (!st.isDirectory() || st.isSymbolicLink()) return;
-      rec.originRepo = { path: resolve(repoRoot), dev: st.dev, ino: st.ino, rootCommit };
+      rec.originRepo = { path: resolve(repoRoot), dev: st.dev, ino: st.ino, rootCommit, receivedBy: rec.to };
       saveMoves();
     } catch {
       /* not statable; leave unrecorded */
@@ -2080,8 +2080,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
     sessionID: string,
     repoRoot: string,
     sourceRootCommit: string,
+    fromId: string,
   ): Promise<boolean> {
-    if (!sourceRootCommit) return false;
+    if (!sourceRootCommit || !fromId) return false;
     const abs = resolve(repoRoot);
     const candidates = movesFile.moves
       .filter(
@@ -2089,6 +2090,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           m.sessionID === sessionID &&
           m.role === "source" &&
           !!m.originRepo &&
+          (m.originRepo.receivedBy ?? m.to) === fromId &&
           resolve(m.originRepo.path) === abs &&
           m.originRepo.rootCommit === sourceRootCommit,
       )
@@ -2166,9 +2168,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     remoteNotSent: string[],
   ): Promise<void> {
     const rec = active.record;
-    const tempDir = mkdtempSync(join(tmpdir(), "webui-move-"));
+    const tempDir = createSourceTempDir(rec, "webui-move-");
     active.tempDir = tempDir;
-    recordMoveTempDir(rec, tempDir);
     const trackedKeyLikeSent =
       gitInfo && !encrypted ? await listTrackedKeyLikePaths(gitInfo.repoRoot) : [];
     const reportDir = moveReportDir(rec.moveID);
@@ -2669,9 +2670,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
       // ---- Session step ---------------------------------------------------
       setStep(active, "session", 55);
       setPhase(active, "exporting session");
-      const exportDir = mkdtempSync(join(tmpdir(), "webui-move-export-"));
+      const exportDir = createSourceTempDir(rec, "webui-move-export-");
       active.tempDir = exportDir;
-      recordMoveTempDir(rec, exportDir);
       try {
         const exported = await exportSessionTreeToFiles(rec.sessionID, exportDir, active);
         checkCancel(active);
@@ -2912,7 +2912,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (!inspection) continue;
         const branch = typeof gitBody.branch === "string" ? gitBody.branch : null;
         const branchRef = await inspectBranchRef(root, branch);
-        const recordedOrigin = await verifyRecordedOrigin(sessionID, root, sourceRootCommit);
+        const recordedOrigin = await verifyRecordedOrigin(sessionID, root, sourceRootCommit, fromId);
         candidates.push({ ...inspection, branchRef, ...(recordedOrigin ? { recordedOrigin: true } : {}) });
       }
     }
@@ -3064,7 +3064,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             configured: inspection.remote,
             expanded: inspection.remoteExpanded ?? null,
           });
-        const originProof = sourceRoot.length > 0 && (await verifyRecordedOrigin(sessionID, repoRoot, sourceRoot));
+        const originProof = sourceRoot.length > 0 && (await verifyRecordedOrigin(sessionID, repoRoot, sourceRoot, fromId));
         const ownDeparture = departures[sessionID];
         const departureProof =
           !!ownDeparture &&
@@ -3483,17 +3483,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
     rec.error = rec.error ? `${rec.error}; ${note}` : note;
   }
 
-  function removeKnownSourceTempDir(dir: string): boolean {
-    let names: string[];
+  function removeMarkedSourceTempDir(moveID: string, dir: string): boolean {
     try {
-      names = readdirSync(dir);
-    } catch {
-      return false;
-    }
-    if (!names.every((n) => isKnownSourceTempEntry(n))) return false;
-    try {
-      for (const name of names) rmSync(join(dir, name), { recursive: true, force: true });
-      rmdirSync(dir);
+      const marker = join(dir, SOURCE_TEMP_MARKER);
+      const st = lstatSync(marker);
+      if (!st.isFile() || st.isSymbolicLink()) return false;
+      if (readFileSync(marker, "utf8") !== `${moveID}\n`) return false;
+      rmSync(dir, { recursive: true, force: true });
       return true;
     } catch {
       return false;
@@ -3542,7 +3538,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           delete m.tempDirIdentity;
           touched = true;
         } else if (st.isDirectory() && !st.isSymbolicLink() && st.dev === id.dev && st.ino === id.ino) {
-          if (removeKnownSourceTempDir(id.path)) {
+          if (removeMarkedSourceTempDir(m.moveID, id.path)) {
             delete m.tempDir;
             delete m.tempDirIdentity;
             touched = true;

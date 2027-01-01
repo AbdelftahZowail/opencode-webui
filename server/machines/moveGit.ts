@@ -566,6 +566,12 @@ export async function applyMoveRemotes(repoRoot: string, remotes: MoveRemote[]):
     for (const url of remote.pushUrls ?? []) {
       await gitRun(["config", "--local", "--add", `remote.${remote.name}.pushurl`, url], { cwd: repoRoot });
     }
+    if (remote.urls.length > 0) {
+      await gitRun(
+        ["config", "--local", "--add", `remote.${remote.name}.fetch`, `+refs/heads/*:refs/remotes/${remote.name}/*`],
+        { cwd: repoRoot },
+      );
+    }
   }
 }
 

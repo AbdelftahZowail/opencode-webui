@@ -25,6 +25,8 @@ export interface OriginRepoRecord {
   dev: number;
   ino: number;
   rootCommit: string;
+  /** Machine id that received the session when this original folder was left. */
+  receivedBy?: string;
 }
 
 export interface MoveRecord {
@@ -310,7 +312,13 @@ function validOriginRepo(raw: unknown): OriginRepoRecord | null {
   if (typeof r.dev !== "number" || !Number.isFinite(r.dev)) return null;
   if (typeof r.ino !== "number" || !Number.isFinite(r.ino)) return null;
   if (typeof r.rootCommit !== "string" || r.rootCommit.length === 0) return null;
-  return { path: r.path, dev: r.dev, ino: r.ino, rootCommit: r.rootCommit };
+  return {
+    path: r.path,
+    dev: r.dev,
+    ino: r.ino,
+    rootCommit: r.rootCommit,
+    ...(typeof r.receivedBy === "string" && r.receivedBy.length > 0 ? { receivedBy: r.receivedBy } : {}),
+  };
 }
 
 function validMoveRecord(raw: unknown): MoveRecord | null {
