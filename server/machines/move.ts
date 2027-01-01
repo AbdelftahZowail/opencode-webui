@@ -639,6 +639,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
   const marksFile: MarksFile = loadMarksFile(marksFilePath(deps.sandbox, deps.port));
   const incomingMap = movesFile.incoming as Record<string, IncomingRecord>;
   const activeMoves = new Map<string, ActiveMove>();
+  // A session is reserved synchronously before the first await in startMove so
+  // concurrent moves/bring-backs cannot both pass the active check.
+  const moveReservations = new Map<string, string>();
 
   // Rotate a per-boot agent bearer token in a 0600 state file.
   const agentToken = randomBytes(32).toString("base64url");
@@ -1538,41 +1541,55 @@ export function createMoves(deps: MoveDeps): MovesManager {
       });
     }
     const existingActive = [...activeMoves.values()].find((a) => a.record.sessionID === input.sessionID);
-    if (existingActive) throw new MoveHttpError(409, "a move for this session is already in progress");
-
-    const info = await engineSessionInfo(input.sessionID);
-    if (!info) throw new MoveHttpError(404, `session not found: ${input.sessionID}`);
-
-    const list = deps.machineList();
-    const target = list.machines.find((m) => m.id === input.to);
-    const targetName = target && typeof target.name === "string" ? target.name : input.to;
-    const now = Date.now();
+    const existingReserved = moveReservations.get(input.sessionID);
+    if (existingActive || existingReserved) {
+      throw new MoveHttpError(409, "a move for this session is already in progress", {
+        moveID: existingActive?.record.moveID ?? existingReserved,
+      });
+    }
     const moveID = `mov_${randomBytes(12).toString("base64url")}`;
-    const record: MoveRecord = {
-      moveID,
-      sessionID: input.sessionID,
-      from: self.id,
-      to: input.to,
-      fromName: self.name,
-      toName: targetName,
-      by: input.by,
-      continue: input.continue,
-      ...(input.instruction !== undefined ? { instruction: input.instruction } : {}),
-      step: "waiting",
-      progress: 0,
-      startedAt: now,
-      updatedAt: now,
-      role: "source",
-    };
-    addMoveRecord(record);
-    saveMoves();
-    const active: ActiveMove = { record, abort: new AbortController(), cancelRequested: false };
-    activeMoves.set(moveID, active);
-    emitMove(record);
-    void runSourceMove(active).catch((err) => {
-      console.error("[webui] move runner crashed:", err instanceof Error ? err.message : err);
-    });
-    return { moveID };
+    moveReservations.set(input.sessionID, moveID);
+    let activated = false;
+    try {
+      const info = await engineSessionInfo(input.sessionID);
+      if (!info) throw new MoveHttpError(404, `session not found: ${input.sessionID}`);
+
+      const list = deps.machineList();
+      const target = list.machines.find((m) => m.id === input.to);
+      const targetName = target && typeof target.name === "string" ? target.name : input.to;
+      const now = Date.now();
+      const record: MoveRecord = {
+        moveID,
+        sessionID: input.sessionID,
+        from: self.id,
+        to: input.to,
+        fromName: self.name,
+        toName: targetName,
+        by: input.by,
+        continue: input.continue,
+        ...(input.instruction !== undefined ? { instruction: input.instruction } : {}),
+        step: "waiting",
+        progress: 0,
+        startedAt: now,
+        updatedAt: now,
+        role: "source",
+      };
+      addMoveRecord(record);
+      saveMoves();
+      const active: ActiveMove = { record, abort: new AbortController(), cancelRequested: false };
+      activeMoves.set(moveID, active);
+      activated = true;
+      moveReservations.delete(input.sessionID);
+      emitMove(record);
+      void runSourceMove(active).catch((err) => {
+        console.error("[webui] move runner crashed:", err instanceof Error ? err.message : err);
+      });
+      return { moveID };
+    } finally {
+      if (!activated && moveReservations.get(input.sessionID) === moveID) {
+        moveReservations.delete(input.sessionID);
+      }
+    }
   }
 
   function cleanupLocalTemp(active: ActiveMove): void {

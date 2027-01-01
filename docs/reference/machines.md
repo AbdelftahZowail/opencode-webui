@@ -334,6 +334,10 @@ existing target directory is given a suffixed name instead.
     current turn to end like any normal move (`waiting: true` in the reply). If
     that machine is offline or has an older proxy version, the route returns a
     clear error and changes nothing.
+- A second move or bring-back of the same chat while one is starting or
+  active is refused with `409 { error, moveID }`, where `moveID` is the running
+  move. The chat is reserved before the first await in `startMove` and the
+  reservation is released on every exit.
 - Every non-read session route on a session marked as moved away is rejected
   by the proxy with `409 { error, movedTo }` until reclaimed: prompt, command,
   shell, synthetic, compact, revert stage/commit/clear, generate, background,
