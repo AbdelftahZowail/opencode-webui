@@ -5667,6 +5667,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
         const body = await readJsonBody(req);
         const moveID = typeof body.moveID === "string" ? body.moveID : "";
+        if (path === "/api/webui/move/dest/cleanup") {
+          const incoming = incomingMap[moveID];
+          if (incoming) {
+            if (incoming.fromId !== peer.id) return Response.json({ error: "move belongs to another peer" }, { status: 403 });
+            if (typeof body.fromId === "string" && body.fromId.length > 0 && body.fromId !== peer.id) {
+              return Response.json({ error: "fromId does not match the authenticated peer" }, { status: 403 });
+            }
+          }
+          // Idempotent even when the move never reached plan/preflight.
+          return await handleDestCleanup(req, body);
+        }
         const incoming = incomingMap[moveID];
         if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
         if (incoming.fromId !== peer.id) return Response.json({ error: "move belongs to another peer" }, { status: 403 });
@@ -5678,7 +5689,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (path === "/api/webui/move/dest/mark") return await handleDestMark(req, body);
         if (path === "/api/webui/move/dest/continue") return await handleDestContinue(req, body);
         if (path === "/api/webui/move/dest/finish") return await handleDestFinish(req, body);
-        if (path === "/api/webui/move/dest/cleanup") return await handleDestCleanup(req, body);
         return Response.json({ error: "unknown move route" }, { status: 404 });
       }
 
