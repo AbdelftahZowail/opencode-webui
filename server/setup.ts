@@ -650,18 +650,62 @@ function pidLooksLikeOurs(pid: number): boolean {
   return true;
 }
 
-/** Stop the running server (verified pidfile), if any. */
-export function stopRunning(): boolean {
+export type StopResult = {
+  status: "not-running" | "stopped" | "still-running";
+  pid?: number;
+  removedPidFile?: string;
+  keptPidFile?: string;
+};
+
+function removePidFileIfPresent(): string | undefined {
+  const file = pidFilePath();
+  if (!existsSync(file)) return undefined;
+  try {
+    rmSync(file, { force: true });
+    return file;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Stop the running server (verified pidfile), if any. A pidfile is removed only
+ * once its process is confirmed gone or the file is stale (dead pid / not our
+ * process); a process still alive after SIGTERM keeps its pidfile.
+ */
+export function stopServer(): StopResult {
+  const file = pidFilePath();
   const info = readPidFile();
-  if (!info || !isAlive(info.pid) || !pidLooksLikeOurs(info.pid)) return false;
+  if (!info) {
+    const removed = removePidFileIfPresent();
+    return { status: "not-running", ...(removed ? { removedPidFile: removed } : {}) };
+  }
+  if (!isAlive(info.pid) || !pidLooksLikeOurs(info.pid)) {
+    const removed = removePidFileIfPresent();
+    return { status: "not-running", ...(removed ? { removedPidFile: removed } : {}) };
+  }
   try {
     process.kill(info.pid, "SIGTERM");
   } catch {
-    return false;
+    /* re-checked below: it may have exited just before the signal */
   }
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline && isAlive(info.pid)) Bun.sleepSync(50);
-  return true;
+  if (isAlive(info.pid) && pidLooksLikeOurs(info.pid)) {
+    return { status: "still-running", pid: info.pid, keptPidFile: file };
+  }
+  // Confirmed gone. A newer instance may have claimed the pidfile meanwhile.
+  const current = readPidFile();
+  if (current && current.pid !== info.pid && isAlive(current.pid) && pidLooksLikeOurs(current.pid)) {
+    return { status: "stopped", pid: info.pid };
+  }
+  const removed = removePidFileIfPresent();
+  return { status: "stopped", pid: info.pid, ...(removed ? { removedPidFile: removed } : {}) };
+}
+
+/** Boolean form of stopServer: true when no live server remains. */
+export function stopRunning(): boolean {
+  return stopServer().status !== "still-running";
 }
 
 /**
@@ -801,15 +845,11 @@ export interface UninstallResult {
 export function uninstallSetup(): UninstallResult {
   const removed: string[] = [];
   const problems: string[] = [];
-  stopRunning();
-  const pidFile = pidFilePath();
-  if (existsSync(pidFile)) {
-    try {
-      rmSync(pidFile, { force: true });
-      removed.push(pidFile);
-    } catch (err) {
-      problems.push(errorText(err));
-    }
+  const stop = stopServer();
+  if (stop.status === "still-running") {
+    problems.push(`process ${stop.pid} is still running — kept ${stop.keptPidFile ?? pidFilePath()}`);
+  } else if (stop.removedPidFile) {
+    removed.push(stop.removedPidFile);
   }
   const path = wrapperPath();
   if (path && existsSync(path)) {
@@ -960,7 +1000,11 @@ async function runUpdate(entryUrl: string): Promise<number> {
   const current = readOwnVersion();
   const launch: LaunchCommand = { cmd: parsed.cmd, display: parsed.display };
   const previous = readPidFile()?.pid ?? null;
-  stopRunning();
+  const stop = stopServer();
+  if (stop.status === "still-running") {
+    console.error(`${SERVICE_NAME}: update could not stop process ${stop.pid} — pidfile kept`);
+    return 1;
+  }
   spawnDetached(launch);
   // Never claim a restart we didn't get. The respawned server claims the
   // pidfile on boot, so if a new live pid never appears it died silently —
@@ -1097,13 +1141,27 @@ export async function runSetupCli(action: string | undefined, entryUrl: string, 
       return runUpdate(entryUrl);
     case "status":
       return printStatus();
-    case "stop":
-      console.log(stopRunning() ? `${SERVICE_NAME}: stopped` : `${SERVICE_NAME}: not running`);
+    case "stop": {
+      const stop = stopServer();
+      if (stop.status === "still-running") {
+        console.error(`${SERVICE_NAME}: process ${stop.pid} is still running — pidfile kept`);
+        return 1;
+      }
+      console.log(
+        stop.status === "stopped"
+          ? `${SERVICE_NAME}: stopped`
+          : `${SERVICE_NAME}: not running${stop.removedPidFile ? " (removed stale pidfile)" : ""}`,
+      );
       return 0;
+    }
     case "restart": {
       const launch = readLaunchConfig();
       const previous = readPidFile()?.pid ?? null;
-      stopRunning();
+      const stop = stopServer();
+      if (stop.status === "still-running") {
+        console.error(`${SERVICE_NAME}: could not restart — process ${stop.pid} is still running (pidfile kept)`);
+        return 1;
+      }
       const command: LaunchCommand = launch
         ? { cmd: launch.cmd, display: launch.display }
         : resolveLaunchCommand(entryUrl);
