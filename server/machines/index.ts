@@ -1950,15 +1950,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         method !== "GET" &&
         method !== "HEAD");
     if (moves && movePath) {
-      const moveOpts = { trusted, ...(peer ? { peer } : {}) };
-      const moveHandler = moves.handleAuthedRoute as unknown as (
-        req: Request,
-        url: URL,
-        srv: unknown,
-        arg: unknown,
-        maybeOpts?: unknown,
-      ) => Promise<Response | null>;
-      const moveRes = await moveHandler(req, url, srv, moveOpts, moveOpts);
+      const moveRes = await moves.handleAuthedRoute(req, url, srv, { trusted, ...(peer ? { peer } : {}) });
       if (moveRes !== null) return moveRes;
     }
     if (path === "/api/webui/machines") {

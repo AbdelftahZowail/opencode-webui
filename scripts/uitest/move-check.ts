@@ -1480,21 +1480,6 @@ async function run(): Promise<void> {
       await Promise.race([h.proc.exited.catch(() => undefined), sleep(2000)]);
       proxies.delete(h.name);
     };
-    const restartWithPeerEncryption = async (
-      h: ProxyHandle,
-      peerId: string,
-      encrypted: boolean,
-    ): Promise<ProxyHandle> => {
-      await stopProxy(h.name);
-      const raw = JSON.parse(readFileSync(h.stateFile, "utf8")) as {
-        peers?: Record<string, { encrypted?: boolean }>;
-      };
-      if (!raw.peers?.[peerId]) throw new Error(`peer ${peerId} missing from ${h.stateFile}`);
-      raw.peers[peerId]!.encrypted = encrypted;
-      writeFileSync(h.stateFile, JSON.stringify(raw, null, 2) + "\n", { mode: 0o600 });
-      return restartProxy(h);
-    };
-
     // 5c-1: 3 MB ignored file, outside symlink, empty dir, full tree preserved.
     {
       const sid = "ses_reuse_safe_assets";
@@ -1623,8 +1608,28 @@ async function run(): Promise<void> {
       const bGotEnv = existsSync(join(repoB, ".env")) && readFileSync(join(repoB, ".env"), "utf8") === "ENV=A\n";
       writeFileSync(join(repoB, ".env"), "ENV=B-not-sent-back\n");
       const beforeTree = hashTree(repoA, { excludeGit: true });
-      B = await restartWithPeerEncryption(B, idA, false);
-      const online = await waitOnline();
+      // Route the return through a relay proxy R so A and B reach each other
+      // over a relayed (always unencrypted) link without touching state files.
+      const engR = new FakeMoveEngine("engine-R");
+      enginesList.push(engR);
+      const R = await startProxy("R", freePort(), engR.url);
+      const unpaired = await jsonGet<{ ok?: boolean }>(`${A.base}/api/webui/machines/${idB}`, { method: "DELETE" });
+      if (unpaired.status !== 200) throw new Error(`unpair A-B failed: ${unpaired.status} ${JSON.stringify(unpaired.body)}`);
+      const goneDirect = await pollUntil(async () => {
+        const la = await machines(A.base);
+        const lb = await machines(B.base);
+        return !la.machines.some((m) => m.id === idB && m.via == null) && !lb.machines.some((m) => m.id === idA && m.via == null);
+      }, 10_000, 100);
+      if (!goneDirect) throw new Error("A/B direct pair did not disappear before relay setup");
+      const { inviteId: idR } = await pairProxies(R, A);
+      await pairProxies(R, B);
+      const online = await pollUntil(async () => {
+        const la = await machines(A.base);
+        const lb = await machines(B.base);
+        const aSeesB = la.machines.find((m) => m.id === idB) as Record<string, unknown> | undefined;
+        const bSeesA = lb.machines.find((m) => m.id === idA) as Record<string, unknown> | undefined;
+        return aSeesB?.via === idR && bSeesA?.via === idR && aSeesB?.encrypted === false && bSeesA?.encrypted === false;
+      }, 20_000, 100);
       const back = await moveSession(B.base, sid, idA);
       const loc = String((engA.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
       const afterTree = hashTree(repoA, { excludeGit: true });
@@ -1643,8 +1648,16 @@ async function run(): Promise<void> {
           destNote.includes("encrypted"),
         `step=${back.done?.step} err=${back.done?.error ?? ""} loc=${loc} env=${existsSync(join(repoA, ".env")) ? readFileSync(join(repoA, ".env"), "utf8").trim() : "missing"} diff=${mapDiff(afterTree, beforeTree)}`,
       );
-      B = await restartWithPeerEncryption(B, idA, true);
-      if (!(await waitOnline())) throw new Error("B/A did not reconnect after restoring encryption");
+      // Tear down the relay topology and restore A-B direct pairing.
+      await jsonGet(`${A.base}/api/webui/machines/${idR}`, { method: "DELETE" });
+      await jsonGet(`${B.base}/api/webui/machines/${idR}`, { method: "DELETE" });
+      await stopProxy("R");
+      await pairProxies(A, B);
+      const restored = await waitOnline();
+      const encryptedDirect = (await machines(A.base)).machines.find((m) => m.id === idB) as Record<string, unknown> | undefined;
+      if (!restored || encryptedDirect?.via != null || encryptedDirect?.encrypted !== true) {
+        throw new Error(`A/B did not reconnect encrypted after relay cleanup: ${JSON.stringify(encryptedDirect)}`);
+      }
     }
 
     // 5c-3: nested git repository forces a separate worktree, original intact.
@@ -1990,19 +2003,19 @@ async function run(): Promise<void> {
       estimatedBytes: 10,
       git: null,
     };
-    const planTar = await jsonGet<Record<string, unknown>>(`${B.base}/api/webui/move/dest/plan`, {
+    const planTar = await jsonGet<Record<string, unknown>>(`${A.base}/api/webui/m/${idB}/api/webui/move/dest/plan`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ ...fromPayload, repoChoice: null }),
     });
     const forgedTar = writeTarForge([{ name: "../escaped-from-tar.txt", content: "pwn\n" }]);
-    const upTar = await fetch(`${B.base}/api/webui/move/dest/stage?moveID=mov_forgedtar_1&name=non-git.tar`, {
+    const upTar = await fetch(`${A.base}/api/webui/m/${idB}/api/webui/move/dest/stage?moveID=mov_forgedtar_1&name=non-git.tar`, {
       method: "POST",
       headers: { "content-type": "application/octet-stream" },
       body: forgedTar as unknown as BodyInit,
     });
     await upTar.text();
-    const applyTar = await jsonGet<{ error?: string }>(`${B.base}/api/webui/move/dest/apply-files`, {
+    const applyTar = await jsonGet<{ error?: string }>(`${A.base}/api/webui/m/${idB}/api/webui/move/dest/apply-files`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ moveID: "mov_forgedtar_1", nonGit: true }),
@@ -2042,7 +2055,7 @@ async function run(): Promise<void> {
         head: "a".repeat(40),
       },
     };
-    const planGit = await jsonGet<Record<string, unknown>>(`${B.base}/api/webui/move/dest/plan`, {
+    const planGit = await jsonGet<Record<string, unknown>>(`${A.base}/api/webui/m/${idB}/api/webui/move/dest/plan`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -2050,13 +2063,13 @@ async function run(): Promise<void> {
         repoChoice: { kind: "create", repoRelHome: "work/forgedgit", sessionRelInRepo: "", sourceBranch: "main" },
       }),
     });
-    const upGit = await fetch(`${B.base}/api/webui/move/dest/stage?moveID=mov_forgedgit_1&name=repo.bundle`, {
+    const upGit = await fetch(`${A.base}/api/webui/m/${idB}/api/webui/move/dest/stage?moveID=mov_forgedgit_1&name=repo.bundle`, {
       method: "POST",
       headers: { "content-type": "application/octet-stream" },
       body: new TextEncoder().encode("../../not-a-real-bundle"),
     });
     await upGit.text();
-    const applyGit = await jsonGet<{ error?: string }>(`${B.base}/api/webui/move/dest/apply-files`, {
+    const applyGit = await jsonGet<{ error?: string }>(`${A.base}/api/webui/m/${idB}/api/webui/move/dest/apply-files`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -2220,54 +2233,59 @@ async function run(): Promise<void> {
     );
   }
 
-  // ---- Scenario 10: unencrypted link refuses .env + machine_get_files -----
+  // ---- Scenario 10: relayed (unencrypted) link refuses .env + machine_get_files
   {
-    // Re-classify A's peer B as unencrypted by editing A's state file and restarting A.
-    const raw = JSON.parse(readFileSync(A.stateFile, "utf8")) as { peers: Record<string, { encrypted?: boolean }> };
-    if (raw.peers[idB]) raw.peers[idB]!.encrypted = false;
-    writeFileSync(A.stateFile, JSON.stringify(raw, null, 2) + "\n", { mode: 0o600 });
-    A = await restartProxy(A);
-    const reconnected = await pollUntil(async () => {
-      const a = await machines(A.base);
-      const b = await machines(B.base);
-      return !!a.machines.find((m) => m.id === idB && m.online === true) && !!b.machines.find((m) => m.id === idA && m.online === true);
-    }, 20_000, 100);
-    const listA = await machines(A.base);
-    const bEntry = listA.machines.find((m) => m.id === idB);
-    check("unencrypted fixture: peer B reconnects with encrypted=false on A", reconnected && bEntry?.encrypted === false, JSON.stringify(bEntry));
+    const engC = new FakeMoveEngine("engine-C");
+    enginesList.push(engC);
+    const C = await startProxy("C", freePort(), engC.url);
+    const { joinId: idC } = await pairProxies(A, C);
+    const relayed = await pollUntil(async () => {
+      const lb = await machines(B.base);
+      const lc = await machines(C.base);
+      const bSeesC = lb.machines.find((m) => m.id === idC) as Record<string, unknown> | undefined;
+      const cSeesB = lc.machines.find((m) => m.id === idB) as Record<string, unknown> | undefined;
+      return bSeesC?.via === idA && cSeesB?.via === idA && bSeesC?.encrypted === false && cSeesB?.encrypted === false;
+    }, 15_000, 100);
+    const lb = await machines(B.base);
+    const cEntryOnB = lb.machines.find((m) => m.id === idC);
+    check(
+      "unencrypted fixture: relayed peer C is visible to B via A with encrypted=false",
+      relayed && cEntryOnB?.encrypted === false && cEntryOnB?.via === idA,
+      JSON.stringify(cEntryOnB),
+    );
     const sid = "ses_move_unencrypted";
-    const dirA = join(A.home, "work", "private");
-    mkdirSync(dirA, { recursive: true });
-    writeFileSync(join(dirA, "public.txt"), "public file\n");
-    writeFileSync(join(dirA, ".env"), "TOP_SECRET=1\n");
-    engA.createSession(sid, dirA);
-    const res = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
+    const dirB = join(B.home, "work", "private");
+    mkdirSync(dirB, { recursive: true });
+    writeFileSync(join(dirB, "public.txt"), "public file\n");
+    writeFileSync(join(dirB, ".env"), "TOP_SECRET=1\n");
+    engB.createSession(sid, dirB);
+    const res = await startMove(B.base, { sessionID: sid, to: idC, by: "user" });
     const moveID = String(res.body.moveID ?? "");
-    const done = await waitStep(A.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
-    const loc = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
-    const note = (engA.synthetics.get(sid) ?? []).join("\n");
+    const done = await waitStep(B.base, moveID, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const loc = String((engC.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    const note = (engB.synthetics.get(sid) ?? []).join("\n");
     check(
       "unencrypted link: .env is not sent and is listed as not transferred; normal files still move",
-      done?.step === "done" && readFileSync(join(loc, "public.txt"), "utf8") === "public file\n" && !existsSync(join(loc, ".env")) && note.includes(".env") && note.includes("needs an encrypted link"),
+      done?.step === "done" && loc.startsWith(C.home) && readFileSync(join(loc, "public.txt"), "utf8") === "public file\n" && !existsSync(join(loc, ".env")) && note.includes(".env") && note.includes("needs an encrypted link"),
       `step=${done?.step} err=${done?.error ?? ""} loc=${loc} note=${note.slice(0, 220)}`,
     );
-    // machine_get_files from B (its view of link may say encrypted true, but source A enforces its own link flag)
+    // machine_get_files from C to B over the same relayed (unencrypted) link.
     const mod: { exports: { setup: (api: unknown) => Promise<void> } } = { exports: { setup: async () => undefined } };
     const req = createRequire(import.meta.url);
     new Function("require", "module", "exports", MACHINE_ENGINE_PLUGIN_SOURCE)(req, mod, mod.exports);
     const tools: Array<{ name: string; execute: (args: Record<string, unknown>, ctx: Record<string, unknown>) => Promise<Record<string, unknown>> }> = [];
     await mod.exports.setup({ tool: { transform: async (fn: (t: { add: (tool: unknown) => void }) => void) => fn({ add: (tool: unknown) => tools.push(tool as (typeof tools)[number]) }) } });
     const prevState = process.env.XDG_STATE_HOME;
-    process.env.XDG_STATE_HOME = B.env.XDG_STATE_HOME!;
+    process.env.XDG_STATE_HOME = C.env.XDG_STATE_HOME!;
     const out = await tools
       .find((t) => t.name === "machine_get_files")!
-      .execute({ from: idA, paths: [join(dirA, "public.txt"), join(dirA, ".env")], destination: "fetched-unenc" }, { sessionID: sid });
-    const destDirB = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+      .execute({ from: idB, paths: [join(dirB, "public.txt"), join(dirB, ".env")], destination: "fetched-unenc" }, { sessionID: sid });
+    const destDirC = String((engC.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
     check(
       "machine_get_files over unencrypted link: .env skipped and reported, normal file copied",
       String(out.output ?? "").startsWith("Copied") &&
-        readFileSync(join(destDirB, "fetched-unenc", "public.txt"), "utf8") === "public file\n" &&
-        !existsSync(join(destDirB, "fetched-unenc", ".env")) &&
+        readFileSync(join(destDirC, "fetched-unenc", "public.txt"), "utf8") === "public file\n" &&
+        !existsSync(join(destDirC, "fetched-unenc", ".env")) &&
         String(out.output ?? "").includes(".env") &&
         String(out.output ?? "").includes("encrypted"),
       String(out.output ?? "").slice(0, 220),

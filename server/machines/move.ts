@@ -520,18 +520,13 @@ export interface PeerIdentity {
 }
 
 export interface MoveAuthedOpts {
+  trusted?: boolean;
   peer?: PeerIdentity;
 }
 
 export interface MovesManager {
   handlePublicRoute: (req: Request, url: URL, srv: { requestIP(req: Request): { address: string } | null }) => Promise<Response | null>;
-  handleAuthedRoute: (
-    req: Request,
-    url: URL,
-    srv: unknown,
-    trustedOrOpts: boolean | ({ trusted?: boolean } & MoveAuthedOpts),
-    opts?: MoveAuthedOpts,
-  ) => Promise<Response | null>;
+  handleAuthedRoute: (req: Request, url: URL, srv: unknown, opts: MoveAuthedOpts) => Promise<Response | null>;
 }
 
 export function createMoves(deps: MoveDeps): MovesManager {
@@ -4749,13 +4744,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
     req: Request,
     url: URL,
     _srv: unknown,
-    trustedOrOpts: boolean | ({ trusted?: boolean } & MoveAuthedOpts),
-    opts?: MoveAuthedOpts,
+    opts: MoveAuthedOpts,
   ): Promise<Response | null> {
     const path = url.pathname;
     const method = req.method.toUpperCase();
-    const requestPeer: PeerIdentity | undefined =
-      typeof trustedOrOpts === "boolean" ? opts?.peer : trustedOrOpts?.peer ?? opts?.peer;
+    const requestPeer: PeerIdentity | undefined = opts?.peer;
     const isPeerRoute =
       path.startsWith("/api/webui/move/dest/") || path.startsWith("/api/webui/move/peer/");
     if (isPeerRoute && (!requestPeer || typeof requestPeer.id !== "string" || requestPeer.id.length === 0)) {
