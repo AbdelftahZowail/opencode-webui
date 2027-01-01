@@ -35,6 +35,7 @@ import { isLoopbackHost, readBodyLimited } from "./transport";
 import {
   copyFileIntoHandle,
   copyFileStreaming,
+  createLimitBudget,
   estimateTreeBytes,
   extractTarSafely,
   fsyncDirectoriesSync,
@@ -50,6 +51,7 @@ import {
   syncTreeDurable,
   writeTarFile,
   yieldEventLoop,
+  type MoveFileLimits,
 } from "./moveFiles";
 import { MoveCancelledError, MoveHttpError, MoveRefusalError, isMoveRefusalMessage } from "./moveErrors";
 import {
@@ -1398,6 +1400,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (rec.leftAt) data.leftAt = rec.leftAt;
     if (rec.unfinishedCopy) data.unfinishedCopy = true;
     if (rec.restoreBlock) data.restoreBlock = rec.restoreBlock;
+    if (rec.limits) data.limits = rec.limits;
     deps.emitEvent({ type: "webui.move", data });
   }
 
@@ -2277,12 +2280,35 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
+  function parseMoveLimits(raw: unknown): MoveFileLimits | undefined {
+    if (raw === undefined || raw === null) return undefined;
+    if (typeof raw !== "object" || Array.isArray(raw)) throw new MoveHttpError(400, "limits must be an object");
+    const r = raw as Record<string, unknown>;
+    const out: MoveFileLimits = {};
+    for (const key of ["maxFileBytes", "maxTotalBytes"] as const) {
+      const v = r[key];
+      if (v === undefined || v === null) continue;
+      if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) {
+        throw new MoveHttpError(400, `${key} must be a positive number of bytes`);
+      }
+      out[key] = Math.floor(v);
+    }
+    if (r.excludeImages === true) out.excludeImages = true;
+    else if (r.excludeImages !== undefined && r.excludeImages !== false) {
+      throw new MoveHttpError(400, "excludeImages must be a boolean");
+    }
+    return out.maxFileBytes !== undefined || out.maxTotalBytes !== undefined || out.excludeImages === true
+      ? out
+      : undefined;
+  }
+
   async function startMove(input: {
     sessionID: string;
     to: string;
     continue: boolean;
     instruction?: string;
     by: "user" | "agent";
+    limits?: MoveFileLimits;
   }): Promise<{ moveID: string }> {
     const self = deps.self();
     if (typeof input.sessionID !== "string" || !/^ses/.test(input.sessionID)) {
@@ -2295,6 +2321,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (input.by !== "user" && input.by !== "agent") throw new MoveHttpError(400, "by must be user or agent");
     if (input.instruction !== undefined && typeof input.instruction !== "string") {
       throw new MoveHttpError(400, "instruction must be a string");
+    }
+    if (
+      input.limits !== undefined &&
+      (typeof input.limits !== "object" || input.limits === null || Array.isArray(input.limits))
+    ) {
+      throw new MoveHttpError(400, "limits must be an object");
     }
     const existingMark = marksFile.marks[input.sessionID];
     if (existingMark?.movedTo) {
@@ -2330,6 +2362,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         by: input.by,
         continue: input.continue,
         ...(input.instruction !== undefined ? { instruction: input.instruction } : {}),
+        ...(input.limits ? { limits: input.limits } : {}),
         step: "waiting",
         progress: 0,
         startedAt: now,
@@ -2528,10 +2561,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
     knownShas: string[],
     sourceRemotes: MoveRemote[],
     remoteNotSent: string[],
+    limits: MoveFileLimits | undefined,
   ): Promise<void> {
     const rec = active.record;
     const tempDir = createSourceTempDir(rec, "webui-move-");
     active.tempDir = tempDir;
+    const limitBudget = createLimitBudget(limits);
     const trackedKeyLikeSent =
       gitInfo && !encrypted ? await listTrackedKeyLikePaths(gitInfo.repoRoot) : [];
     const reportDir = moveReportDir(rec.moveID);
@@ -2567,6 +2602,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             encrypted,
             signal: active.abort.signal,
             scanTotalBytes: scanTotal,
+            ...(limits ? { limits, budget: limitBudget } : {}),
             onProgress: (ratio) => {
               latestScanRatio = ratio;
               if (Date.now() - scanStarted >= 2000) pushScanProgress();
@@ -2597,10 +2633,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
         for (const rel of snapshot.excludedEnvPaths ?? []) {
           await onSkipped({ path: rel, reason: "needs an encrypted link" });
         }
+        for (const item of snapshot.excludedLimitPaths ?? []) {
+          await onSkipped(item);
+        }
         let extraEntries = 0;
         const extras = streamGitExtras(gitInfo.repoRoot, encrypted, {
           signal: active.abort.signal,
           onSkipped,
+          ...(limits ? { limits, budget: limitBudget } : {}),
           onRoot: async (rel) => {
             await writeNotSent({ path: rel, kind: "root" });
           },
@@ -2662,7 +2702,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
           {
             signal: active.abort.signal,
             onBytes: (n) => updateBytes(active, Math.min(n, rec.bytesTotal ?? n), "recording departure"),
-            excludePaths: snapshot.excludedEnvPaths ?? [],
+            excludePaths: [
+              ...(snapshot.excludedEnvPaths ?? []),
+              ...(snapshot.excludedLimitPaths ?? []).map((item) => item.path),
+            ],
           },
         );
         checkCancel(active);
@@ -2753,6 +2796,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           root: sourceSessionDir,
           includeEnv: encrypted,
           signal: active.abort.signal,
+          ...(limits ? { limits, budget: limitBudget } : {}),
           onSkipped,
           onBytes: (n) => updateBytes(active, Math.min(n, rec.bytesTotal ?? n), "archiving"),
         });
@@ -3071,7 +3115,18 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
       setStep(active, "files", 20);
       const encrypted = deps.machineEncrypted(rec.to);
-      await runFilesStep(active, gitInfo, sourceSessionDir, sessionRelHome, encrypted, plan, knownShas, sourceRemotes, remoteNotSent);
+      await runFilesStep(
+        active,
+        gitInfo,
+        sourceSessionDir,
+        sessionRelHome,
+        encrypted,
+        plan,
+        knownShas,
+        sourceRemotes,
+        remoteNotSent,
+        rec.limits,
+      );
       targetSessionDir = plan.targetSessionDir;
       checkCancel(active);
 
@@ -9402,7 +9457,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const sessionID = typeof body.sessionID === "string" ? body.sessionID : "";
         const to = typeof body.to === "string" ? body.to : "";
         const instruction = typeof body.instruction === "string" ? body.instruction : undefined;
-        const res = await startMove({ sessionID, to, instruction, by: "agent", continue: true });
+        const limits = parseMoveLimits(body.limits);
+        const res = await startMove({
+          sessionID,
+          to,
+          instruction,
+          by: "agent",
+          continue: true,
+          ...(limits ? { limits } : {}),
+        });
         const rec = findMoveRecord(res.moveID);
         return Response.json({
           output:
@@ -9537,7 +9600,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const by = body.by === "agent" ? "agent" : "user";
         const cont = body.continue === true;
         const instruction = typeof body.instruction === "string" ? body.instruction : undefined;
-        const res = await startMove({ sessionID, to, continue: cont, instruction, by });
+        const limits = parseMoveLimits(body.limits);
+        const res = await startMove({
+          sessionID,
+          to,
+          continue: cont,
+          instruction,
+          by,
+          ...(limits ? { limits } : {}),
+        });
         return Response.json(res);
       }
       if (path === "/api/webui/machines/moves") {
@@ -9561,6 +9632,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             by: m.by,
             continue: m.continue,
             ...(m.instruction !== undefined ? { instruction: m.instruction } : {}),
+            ...(m.limits ? { limits: m.limits } : {}),
             startedAt: m.startedAt,
             updatedAt: m.updatedAt,
             cancelable: isCancelable(m),

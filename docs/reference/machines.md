@@ -511,14 +511,18 @@ lost: before replacement it is kept as its own chat titled
 ### Browser API (cookie auth)
 
 - `POST /api/webui/machines/move`
-  `{ sessionID, to, continue?: boolean, instruction?: string, by?: "user" | "agent" }`
+  `{ sessionID, to, continue?: boolean, instruction?: string, by?: "user" | "agent", limits?: { maxFileBytes?: number, maxTotalBytes?: number, excludeImages?: boolean } }`
   → `{ moveID }`. Starts an async move on the machine that owns the session.
   `by` defaults to `user`; `continue` defaults to `false`. If the session is
   running, the move waits in step `waiting` until its current turn ends.
+  `limits` is optional and off by default: working files above `maxFileBytes`
+  or `maxTotalBytes`, or image files when `excludeImages` is true, stay on the
+  source and appear in the not-sent list. Committed git history is not limited.
+  Limits are kept on the move record for Try again.
 - `GET /api/webui/machines/moves` → `{ moves: [...] }` — recent moves (newest
   first, up to 50) with `moveID`, `sessionID`, `from`, `to`, `fromName`,
   `toName`, `step`, `progress`, `error?`, `by`, `continue`, `instruction?`,
-  `startedAt`, `updatedAt`, `cancelable`, `role?`, and `backupPath?` when a
+  `limits?`, `startedAt`, `updatedAt`, `cancelable`, `role?`, and `backupPath?` when a
   move-back reused a checkout in place (the durable backup directory), and
   `olderCopies` when a changed destination chat was kept as its own chat (each
   entry has `sessionID`, `originalID`, `title`, `location`, and optional
@@ -895,8 +899,21 @@ When the session directory is inside a git repository:
   optional `reason` field: `interrupted` (stopped by a proxy restart),
   `refused` (a deliberate precondition refusal), or `error` (any other
   failure).
-- There are no file-size, total-size, file-count or skipped-directory limits.
-  Ignored directories and files (`node_modules`, `dist`, `.venv`, caches,
+- By default there are no file-size, total-size, file-count or
+  skipped-directory limits. Optional move limits (`maxFileBytes`,
+  `maxTotalBytes`, `excludeImages`) leave matching working files (untracked,
+  modified or ignored regular files and image-named symlinks) on the source,
+  list every one in the not-sent report with its reason, and add it to the
+  ignored-present list so returning moves never delete or overwrite it. A
+  modified tracked file left out by a limit is restored to its HEAD entry in
+  the synthetic work tree so the destination keeps the committed version; a
+  new one is omitted. Committed repository history still travels with the
+  bundle. Files left out stay on the source; the move report, session notice
+  and move card name them. A move with limits can be brought back: the reduced
+  copy lacks those paths, so an in-place return either matches only a checkout
+  without them or falls back to a separate worktree, and the complete original
+  with every left-out file stays untouched. There is no limit for tool-call
+  output in the transcript. Ignored directories and files (`node_modules`, `dist`, `.venv`, caches,
   `.env*`, everything) are sent in full over a link marked encrypted. Untracked
   Sensitive paths — any path component starting with `.env` except the ordinary
   templates `.env.example`, `.env.sample`, `.env.template`, `.env.dist` and
@@ -1082,9 +1099,12 @@ restarts the engine for it. While paired it registers:
   for the model, so many fit on a small machine; builds, tests and browsers
   fill a machine; account limits (Go, Claude) belong to the account, not the
   machine, so moving work does not save them.
-- `session_move { to, instruction? }` — moves the calling session
-  (`context.sessionID`) after its turn ends with `by: "agent"` and
-  `continue: true`; never silently, both sides record it as agent-made.
+- `session_move { to, instruction?, maxFileMB?, maxTotalMB?, leaveOutImages? }`
+  — moves the calling session (`context.sessionID`) after its turn ends with
+  `by: "agent"` and `continue: true`; never silently, both sides record it as
+  agent-made. The optional limits leave large single files, files beyond the
+  total size, or image files on the source (off by default); the move's
+  not-sent list and notice name them.
 - `machine_get_files { from, paths, destination }` — fetches files or
   directories from a paired machine into a NEW path under the calling
   session's directory. Paths on the source are absolute or home-relative;
