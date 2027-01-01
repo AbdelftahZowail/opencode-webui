@@ -6,22 +6,26 @@
 
 import { readBodyLimited } from "../machines/transport";
 import type { PeerIdentity } from "../machines/index";
-import { isSharedItemId } from "./registry";
+import {
+  MAX_SHARED_PEER_BODY_BYTES,
+  isSharedIdShape,
+  isSharedItemId,
+} from "./contract";
 import { SharedItemValidationError } from "./merge";
 import type { SharedItem } from "./store";
 
 export interface SharedSettingsRoutesTarget {
   getSnapshotPayload: () => unknown;
-  seed: (items: Record<string, unknown>, hints: string[]) => unknown;
+  seed: (items: Record<string, unknown>, hints: string[]) => unknown | Promise<unknown>;
   syncNow: (peerId?: string) => Promise<unknown>;
-  review: (peerId: string, decisions: unknown, defaultChoice?: unknown) => unknown;
+  review: (peerId: string, decisions: unknown, defaultChoice?: unknown) => unknown | Promise<unknown>;
   putItem: (id: string, value: unknown, opts: { localOnly?: boolean }) => SharedItem;
   deleteItem: (id: string, opts?: { localOnly?: boolean }) => SharedItem;
   setLocalOnly: (id: string, localOnly: boolean) => SharedItem;
   restoreBackup: (id: string, backupIndex: number) => SharedItem;
   itemView: (item: SharedItem) => Record<string, unknown>;
-  handlePeerSync: (senderId: string, body: unknown) => Response;
-  handlePeerItems: (senderId: string, body: unknown) => Response;
+  handlePeerSync: (senderId: string, body: unknown) => Response | Promise<Response>;
+  handlePeerItems: (senderId: string, body: unknown) => Response | Promise<Response>;
 }
 
 export interface SharedSettingsRoutes {
@@ -55,6 +59,17 @@ async function readJsonLimited(
   }
 }
 
+function errorResponse(err: unknown): Response {
+  if (err instanceof SharedItemValidationError) {
+    return Response.json({ error: err.message }, { status: err.status });
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/too large/i.test(msg)) {
+    return Response.json({ error: "shared settings store too large" }, { status: 413 });
+  }
+  return Response.json({ error: "shared settings error" }, { status: 500 });
+}
+
 export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): SharedSettingsRoutes {
   async function handleRequest(
     req: Request,
@@ -73,22 +88,15 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
         return Response.json({ error: "encrypted link required" }, { status: 403 });
       }
       if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
-      const bodyLimit = await readBodyLimited(req, 512 * 1024);
-      if (!bodyLimit.ok) {
-        return Response.json(
-          { error: bodyLimit.tooLarge ? "request body too large" : "invalid request body" },
-          { status: bodyLimit.tooLarge ? 413 : 400 },
-        );
-      }
-      let parsed: unknown;
+      const body = await readJsonLimited(req, MAX_SHARED_PEER_BODY_BYTES);
+      if (!body.ok) return body.response;
       try {
-        parsed = JSON.parse(bodyLimit.text);
-      } catch {
-        return Response.json({ error: "invalid JSON body" }, { status: 400 });
+        if (path === "/api/webui/shared-settings/peer/sync") return await target.handlePeerSync(peer.id, body.value);
+        if (path === "/api/webui/shared-settings/peer/items") return await target.handlePeerItems(peer.id, body.value);
+        return Response.json({ error: "not found" }, { status: 404 });
+      } catch (err) {
+        return errorResponse(err);
       }
-      if (path === "/api/webui/shared-settings/peer/sync") return target.handlePeerSync(peer.id, parsed);
-      if (path === "/api/webui/shared-settings/peer/items") return target.handlePeerItems(peer.id, parsed);
-      return Response.json({ error: "not found" }, { status: 404 });
     }
 
     // Browser-facing routes are local only.
@@ -99,7 +107,7 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
         return Response.json(target.getSnapshotPayload());
       }
       if (path === "/api/webui/shared-settings/seed" && method === "POST") {
-        const body = await readJsonLimited(req, 512 * 1024);
+        const body = await readJsonLimited(req, MAX_SHARED_PEER_BODY_BYTES);
         if (!body.ok) return body.response;
         const b = body.value && typeof body.value === "object" ? (body.value as Record<string, unknown>) : null;
         const items =
@@ -110,7 +118,7 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
         const hints = Array.isArray(b?.localOnly)
           ? b.localOnly.filter((x): x is string => typeof x === "string")
           : [];
-        return Response.json(target.seed(items, hints));
+        return Response.json(await target.seed(items, hints));
       }
       if (path === "/api/webui/shared-settings/sync" && method === "POST") {
         const body = await readJsonLimited(req, 16 * 1024, true);
@@ -128,7 +136,7 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
         if (!body.ok) return body.response;
         const b = body.value && typeof body.value === "object" ? (body.value as Record<string, unknown>) : null;
         if (!b || typeof b.peerId !== "string") return Response.json({ error: "peerId required" }, { status: 400 });
-        return Response.json(target.review(b.peerId, b.decisions, b.defaultChoice));
+        return Response.json(await target.review(b.peerId, b.decisions, b.defaultChoice));
       }
       const itemMatch = /^\/api\/webui\/shared-settings\/item\/([^/]+)(?:\/(local-only|restore))?$/.exec(path);
       if (itemMatch) {
@@ -138,10 +146,13 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
         } catch {
           return Response.json({ error: "invalid item id" }, { status: 400 });
         }
-        if (!isSharedItemId(id)) return Response.json({ error: "unknown shared setting id" }, { status: 400 });
+        if (!isSharedIdShape(id)) return Response.json({ error: "invalid item id" }, { status: 400 });
         const action = itemMatch[2];
+        if (!isSharedItemId(id) && !(!action && method === "DELETE")) {
+          return Response.json({ error: "unknown shared setting id" }, { status: 400 });
+        }
         if (!action && method === "PUT") {
-          const body = await readJsonLimited(req, 512 * 1024);
+          const body = await readJsonLimited(req, MAX_SHARED_PEER_BODY_BYTES);
           if (!body.ok) return body.response;
           const b = body.value && typeof body.value === "object" ? (body.value as Record<string, unknown>) : null;
           if (!b || !Object.prototype.hasOwnProperty.call(b, "value")) {
@@ -181,14 +192,7 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
         return Response.json({ error: "not found" }, { status: 404 });
       }
     } catch (err) {
-      if (err instanceof SharedItemValidationError) {
-        return Response.json({ error: err.message }, { status: err.status });
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/too large/i.test(msg)) {
-        return Response.json({ error: "shared settings store too large" }, { status: 413 });
-      }
-      return Response.json({ error: "shared settings error" }, { status: 500 });
+      return errorResponse(err);
     }
     return null;
   }

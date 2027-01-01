@@ -1,7 +1,7 @@
 /**
  * Shared-settings merge rules: hybrid wall-clock/Lamport revisions (newest in
  * time wins, future clocks >10 min refused), backups, tombstones, known
- * values, localOnly and first-pairing review application.
+ * values, localOnly, unknown-item rejection and first-pairing review.
  */
 
 import {
@@ -9,9 +9,11 @@ import {
   SHARED_ITEM_V,
   defaultLocalOnlyForItem,
   isJsonValue,
+  isSharedIdShape,
   isSharedItemId,
+  validateSharedItemValue,
   valueBytes,
-} from "./registry";
+} from "./contract";
 import type {
   SharedBackup,
   SharedItem,
@@ -24,6 +26,10 @@ import type {
 export const MAX_CLOCK_AHEAD_MS = 10 * 60 * 1000;
 export const MAX_BACKUPS = 5;
 export const MAX_KNOWN_PER_ITEM = 32;
+
+function hasOwn<T>(obj: Record<string, T>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
 
 export function compareSharedRev(a: SharedRev, b: SharedRev): number {
   if (a.n !== b.n) return a.n - b.n;
@@ -43,7 +49,44 @@ export function revIsFuture(rev: SharedRev, now = Date.now()): boolean {
   return rev.n > now + MAX_CLOCK_AHEAD_MS;
 }
 
+/**
+ * A clock corrected backwards must not keep this machine's own future
+ * revisions: rebase own revisions above the allowed future window to now and
+ * recompute the clock from the remaining (acceptable) revisions.
+ */
+export function rebaseOwnFutureRevisions(state: SharedState, selfId: string, now = Date.now()): boolean {
+  const limit = now + MAX_CLOCK_AHEAD_MS;
+  const targetN = Math.max(1, Math.floor(now));
+  let changed = false;
+  if (state.clock > limit) changed = true;
+  for (const item of Object.values(state.items)) {
+    if (item.rev.by === selfId && item.rev.n > limit) {
+      item.rev = { n: targetN, by: selfId };
+      item.updatedAt = Math.min(item.updatedAt, Math.floor(now));
+      changed = true;
+    }
+    const own = item.known[selfId];
+    if (own && own.rev.by === selfId && own.rev.n > limit) {
+      own.rev = { n: targetN, by: selfId };
+      own.updatedAt = Math.min(own.updatedAt, Math.floor(now));
+      changed = true;
+    }
+  }
+  if (changed) {
+    let maxSeen = 0;
+    for (const item of Object.values(state.items)) {
+      if (item.rev.n <= limit) maxSeen = Math.max(maxSeen, item.rev.n);
+      for (const k of Object.values(item.known)) {
+        if (k.rev.n <= limit) maxSeen = Math.max(maxSeen, k.rev.n);
+      }
+    }
+    state.clock = Math.min(maxSeen, limit);
+  }
+  return changed;
+}
+
 export function nextSharedRev(state: SharedState, selfId: string, now = Date.now()): SharedRev {
+  rebaseOwnFutureRevisions(state, selfId, now);
   const n = Math.max(Math.floor(now), Math.floor(state.clock || 0) + 1);
   state.clock = n;
   return { n, by: selfId };
@@ -64,7 +107,7 @@ function backupOf(item: Pick<SharedItem, "value" | "deleted" | "origin" | "rev" 
   return b;
 }
 
-function pushBackup(item: SharedItem): void {
+export function pushBackup(item: SharedItem): void {
   item.backups = [backupOf(item), ...item.backups].slice(0, MAX_BACKUPS);
 }
 
@@ -74,7 +117,7 @@ function knownOf(item: Pick<SharedItem, "value" | "deleted" | "rev" | "updatedAt
   return k;
 }
 
-function setKnown(item: SharedItem, machineId: string, value: SharedKnown): void {
+export function setKnown(item: SharedItem, machineId: string, value: SharedKnown): void {
   item.known[machineId] = value;
   const keys = Object.keys(item.known);
   if (keys.length > MAX_KNOWN_PER_ITEM) {
@@ -118,175 +161,14 @@ export class SharedItemValidationError extends Error {
   }
 }
 
-function assertValueFits(value: unknown): void {
-  if (!isJsonValue(value)) throw new SharedItemValidationError("value must be JSON", 400);
-  if (valueBytes(value) > MAX_SHARED_ITEM_BYTES) throw new SharedItemValidationError("item value too large", 413);
-}
-
-export function localSetItem(
-  state: SharedState,
-  id: string,
-  value: unknown,
-  selfId: string,
-  now = Date.now(),
-  opts: { localOnly?: boolean } = {},
-): SharedItem {
-  if (!isSharedItemId(id)) throw new SharedItemValidationError("unknown shared setting id", 400);
-  assertValueFits(value);
-  const existing = state.items[id];
-  const rev = nextSharedRev(state, selfId, now);
-  let item: SharedItem;
-  if (existing) {
-    pushBackup(existing);
-    item = existing;
-    item.v = SHARED_ITEM_V;
-    item.rev = rev;
-    item.origin = selfId;
-    item.updatedAt = now;
-    item.deleted = false;
-    item.value = value;
-    if (typeof opts.localOnly === "boolean") item.localOnly = opts.localOnly;
-  } else {
-    item = {
-      v: SHARED_ITEM_V,
-      rev,
-      origin: selfId,
-      updatedAt: now,
-      value,
-      deleted: false,
-      localOnly: typeof opts.localOnly === "boolean" ? opts.localOnly : defaultLocalOnlyForItem(id),
-      backups: [],
-      known: {},
-    };
-    state.items[id] = item;
-  }
-  setKnown(item, selfId, knownOf(item));
-  return item;
-}
-
-export function localDeleteItem(
-  state: SharedState,
-  id: string,
-  selfId: string,
-  now = Date.now(),
-  opts: { localOnly?: boolean } = {},
-): SharedItem {
-  if (!isSharedItemId(id)) throw new SharedItemValidationError("unknown shared setting id", 400);
-  const existing = state.items[id];
-  const rev = nextSharedRev(state, selfId, now);
-  let item: SharedItem;
-  if (existing) {
-    pushBackup(existing);
-    item = existing;
-    item.v = SHARED_ITEM_V;
-    item.rev = rev;
-    item.origin = selfId;
-    item.updatedAt = now;
-    item.deleted = true;
-    delete item.value;
-    if (typeof opts.localOnly === "boolean") item.localOnly = opts.localOnly;
-  } else {
-    item = {
-      v: SHARED_ITEM_V,
-      rev,
-      origin: selfId,
-      updatedAt: now,
-      deleted: true,
-      localOnly: typeof opts.localOnly === "boolean" ? opts.localOnly : defaultLocalOnlyForItem(id),
-      backups: [],
-      known: {},
-    };
-    state.items[id] = item;
-  }
-  setKnown(item, selfId, knownOf(item));
-  return item;
-}
-
-export function localSetLocalOnly(
-  state: SharedState,
-  id: string,
-  localOnly: boolean,
-  selfId: string,
-  now = Date.now(),
-): { item: SharedItem; changed: boolean } {
-  if (!isSharedItemId(id)) throw new SharedItemValidationError("unknown shared setting id", 400);
-  let item = state.items[id];
-  if (!item) {
-    if (!localOnly) {
-      // Nothing to share yet; remember nothing (default stays default).
-      return {
-        item: {
-          v: SHARED_ITEM_V,
-          rev: nextSharedRev(state, selfId, now),
-          origin: selfId,
-          updatedAt: now,
-          deleted: true,
-          localOnly: false,
-          backups: [],
-          known: {},
-        },
-        changed: false,
-      };
-    }
-    const rev = nextSharedRev(state, selfId, now);
-    item = {
-      v: SHARED_ITEM_V,
-      rev,
-      origin: selfId,
-      updatedAt: now,
-      deleted: true,
-      localOnly: true,
-      backups: [],
-      known: {},
-    };
-    state.items[id] = item;
-    return { item, changed: true };
-  }
-  if (item.localOnly === localOnly) return { item, changed: true };
-  item.localOnly = localOnly;
-  if (!localOnly) {
-    // Resuming sync bumps a new revision from the current local value; an
-    // older remote value that is newer can then win normally.
-    const rev = nextSharedRev(state, selfId, now);
-    item.v = SHARED_ITEM_V;
-    item.rev = rev;
-    item.origin = selfId;
-    item.updatedAt = now;
-    setKnown(item, selfId, knownOf(item));
-  }
-  return { item, changed: true };
-}
-
-export function localRestoreBackup(
-  state: SharedState,
-  id: string,
-  backupIndex: number,
-  selfId: string,
-  now = Date.now(),
-): SharedItem {
-  if (!isSharedItemId(id)) throw new SharedItemValidationError("unknown shared setting id", 400);
-  const existing = state.items[id];
-  if (!existing) throw new SharedItemValidationError("unknown shared setting item", 404);
-  if (!Number.isInteger(backupIndex) || backupIndex < 0 || backupIndex >= existing.backups.length) {
-    throw new SharedItemValidationError("invalid backup index", 400);
-  }
-  const backup = existing.backups[backupIndex]!;
-  const rev = nextSharedRev(state, selfId, now);
-  pushBackup(existing);
-  existing.v = SHARED_ITEM_V;
-  existing.rev = rev;
-  existing.origin = selfId;
-  existing.updatedAt = now;
-  existing.deleted = backup.deleted;
-  if (backup.deleted) delete existing.value;
-  else existing.value = backup.value;
-  setKnown(existing, selfId, knownOf(existing));
-  return existing;
+export function isDefaultLocalOnlyForState(state: SharedState, id: string): boolean {
+  return defaultLocalOnlyForItem(id, state.localOnlyHints);
 }
 
 export interface MergeResult {
   changed: string[];
   clockWrong: boolean;
+  unknown: string[];
   ignored: number;
 }
 
@@ -298,15 +180,15 @@ export interface MergeOptions {
 function normalizeIncomingWire(raw: unknown): SharedWireItem | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
-  if (typeof r.id !== "string" || r.id.length === 0 || r.id.length > 200) return null;
-  if (!/^[A-Za-z0-9_.:-]+$/.test(r.id)) return null;
+  if (!isSharedIdShape(r.id)) return null;
   if (!validSharedRev(r.rev)) return null;
   const deleted = r.deleted === true;
-  if (!deleted) {
-    if (!Object.prototype.hasOwnProperty.call(r, "value") || !isJsonValue(r.value)) return null;
-    if (valueBytes(r.value) > MAX_SHARED_ITEM_BYTES) return null;
-  }
   const v = typeof r.v === "number" && Number.isInteger(r.v) && r.v >= 1 ? r.v : 1;
+  if (!deleted) {
+    if (!hasOwn(r, "value") || !isJsonValue(r.value)) return null;
+    if (valueBytes(r.value) > MAX_SHARED_ITEM_BYTES) return null;
+    if (v === SHARED_ITEM_V && isSharedItemId(r.id) && !validateSharedItemValue(r.id, r.value)) return null;
+  }
   const updatedAt = typeof r.updatedAt === "number" && Number.isFinite(r.updatedAt) ? r.updatedAt : 0;
   const origin = typeof r.origin === "string" && r.origin.length > 0 ? r.origin : r.rev.by;
   const out: SharedWireItem = {
@@ -324,12 +206,20 @@ function normalizeIncomingWire(raw: unknown): SharedWireItem | null {
 export function sanitizeIncomingWireItems(
   rawItems: unknown,
   now = Date.now(),
-): { items: SharedWireItem[]; clockWrong: boolean; ignored: number } {
+): { items: SharedWireItem[]; clockWrong: boolean; ignored: number; unknown: string[] } {
   const items: SharedWireItem[] = [];
+  const unknown = new Set<string>();
   let clockWrong = false;
   let ignored = 0;
-  if (!Array.isArray(rawItems)) return { items, clockWrong, ignored };
+  if (!Array.isArray(rawItems)) return { items, clockWrong, ignored, unknown: [] };
   for (const raw of rawItems) {
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const rawId = (raw as Record<string, unknown>).id;
+      if (isSharedIdShape(rawId) && !isSharedItemId(rawId)) {
+        unknown.add(rawId);
+        continue;
+      }
+    }
     const wire = normalizeIncomingWire(raw);
     if (!wire) {
       ignored++;
@@ -342,7 +232,7 @@ export function sanitizeIncomingWireItems(
     }
     items.push(wire);
   }
-  return { items, clockWrong, ignored };
+  return { items, clockWrong, ignored, unknown: [...unknown].sort() };
 }
 
 export function mergeIncomingWireItems(
@@ -352,10 +242,18 @@ export function mergeIncomingWireItems(
   opts: MergeOptions,
 ): MergeResult {
   const now = opts.now ?? Date.now();
-  const result: MergeResult = { changed: [], clockWrong: false, ignored: 0 };
+  const result: MergeResult = { changed: [], clockWrong: false, unknown: [], ignored: 0 };
   if (!Array.isArray(rawItems)) return result;
   const changed = new Set<string>();
+  const unknown = new Set<string>();
   for (const raw of rawItems) {
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const rawId = (raw as Record<string, unknown>).id;
+      if (isSharedIdShape(rawId) && !isSharedItemId(rawId)) {
+        unknown.add(rawId);
+        continue;
+      }
+    }
     const incoming = normalizeIncomingWire(raw);
     if (!incoming) {
       result.ignored++;
@@ -367,8 +265,14 @@ export function mergeIncomingWireItems(
       continue;
     }
     const id = incoming.id;
-    const existing = state.items[id];
+    const existing = hasOwn(state.items, id) ? state.items[id] : undefined;
     if (existing?.localOnly === true) {
+      result.ignored++;
+      continue;
+    }
+    // A default-local-only item is never created shared by a peer; the user
+    // must opt in locally (or explicitly pick this item in first pairing).
+    if (!existing && isDefaultLocalOnlyForState(state, id)) {
       result.ignored++;
       continue;
     }
@@ -396,7 +300,13 @@ export function mergeIncomingWireItems(
       changed.add(id);
       continue;
     }
-    const prevKnown = existing.known[senderId];
+    // An item from a newer schema (v > 1) stays aside: never overwrite it with
+    // an older-schema revision.
+    if (existing.v > SHARED_ITEM_V && incoming.v <= SHARED_ITEM_V) {
+      result.ignored++;
+      continue;
+    }
+    const prevKnown = hasOwn(existing.known, senderId) ? existing.known[senderId] : undefined;
     if (!prevKnown || compareSharedRev(incoming.rev, prevKnown.rev) >= 0) {
       setKnown(existing, senderId, wireKnown);
     }
@@ -413,7 +323,8 @@ export function mergeIncomingWireItems(
       changed.add(id);
     }
   }
-  result.changed = [...changed];
+  result.changed = [...changed].sort();
+  result.unknown = [...unknown].sort();
   return result;
 }
 
@@ -433,7 +344,7 @@ export function applyReviewDecisions(
   opts: ReviewApplyOptions,
 ): { changed: string[]; unknown: string[] } {
   const now = opts.now ?? Date.now();
-  const peer = state.peers[peerId];
+  const peer = hasOwn(state.peers, peerId) ? state.peers[peerId] : undefined;
   if (!peer) throw new SharedItemValidationError("unknown peer", 404);
   const pending = peer.pendingReview?.items ?? [];
   const remoteById = new Map<string, SharedWireItem>();
@@ -443,31 +354,34 @@ export function applyReviewDecisions(
     if (typeof d?.id !== "string" || !["local", "remote", "local-only", "newest"].includes(d.choice)) continue;
     decisionMap.set(d.id, d.choice);
   }
-  // Review covers the peer's snapshot (items on both sides or only on the
-  // peer) plus any explicit per-item decision. Items that exist only here
-  // are not conflicts: they keep their local value and propagate after review.
   const ids = new Set<string>();
   for (const id of remoteById.keys()) {
-    if (state.items[id]?.localOnly) continue;
+    if (hasOwn(state.items, id) && state.items[id]?.localOnly) continue;
     ids.add(id);
   }
   for (const id of decisionMap.keys()) {
-    if (state.items[id]?.localOnly) continue;
+    if (hasOwn(state.items, id) && state.items[id]?.localOnly) continue;
     ids.add(id);
   }
   const changed = new Set<string>();
-  const unknown: string[] = [];
+  const unknown = new Set<string>();
   for (const id of ids) {
     if (!isSharedItemId(id)) {
-      unknown.push(id);
+      unknown.add(id);
       continue;
     }
-    const local = state.items[id];
+    const local = hasOwn(state.items, id) ? state.items[id] : undefined;
     if (local?.localOnly) continue;
     const remote = remoteById.get(id);
+    const explicit = decisionMap.has(id);
+    const defaultLocal = isDefaultLocalOnlyForState(state, id);
+    // A global default choice must not switch on a default-local-only item
+    // that is absent here; only an explicit per-item choice may apply it.
+    if (!local && defaultLocal && !explicit) continue;
     const choice = decisionMap.get(id) ?? opts.defaultChoice ?? "newest";
+    if (!local && defaultLocal && (choice === "local" || choice === "local-only")) continue;
     const ensure = (): SharedItem => {
-      let item = state.items[id];
+      let item = hasOwn(state.items, id) ? state.items[id] : undefined;
       if (!item) {
         item = {
           v: SHARED_ITEM_V,
@@ -484,7 +398,7 @@ export function applyReviewDecisions(
       return item;
     };
     const overwriteFrom = (wire: SharedWireItem | null, bumpLocalRev: boolean): void => {
-      const existed = !!state.items[id];
+      const existed = hasOwn(state.items, id);
       const item = ensure();
       if (existed) pushBackup(item);
       if (bumpLocalRev || !wire) {
@@ -542,7 +456,6 @@ export function applyReviewDecisions(
         setKnown(local, opts.selfId, knownOf(local));
         changed.add(id);
       } else {
-        // Not set here — the local default/unset wins as a tombstone.
         overwriteFrom(null, true);
       }
       continue;
@@ -551,7 +464,6 @@ export function applyReviewDecisions(
       overwriteFrom(remote ?? null, true);
       continue;
     }
-    // newest: rev order is the hybrid-time order; keep the newer side.
     if (remote && (!local || compareSharedRev(remote.rev, local.rev) > 0)) {
       overwriteFrom(remote, false);
     } else if (local) {
@@ -563,7 +475,7 @@ export function applyReviewDecisions(
   peer.reviewed = true;
   delete peer.pendingReview;
   peer.dirty = false;
-  return { changed: [...changed], unknown };
+  return { changed: [...changed].sort(), unknown: [...unknown].sort() };
 }
 
 export function pruneKnownValues(state: SharedState, directPeerIds: Set<string>, selfId: string): void {

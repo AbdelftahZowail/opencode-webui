@@ -2027,6 +2027,7 @@ machines = createMachines({
 sharedSettings = createSharedSettings({
   stateFile: sharedSettingsPath(SANDBOX(), PROXY_PORT),
   selfId: () => machines!.getSelfIdentity().id,
+  selfName: () => machines!.getSelfIdentity().name,
   listDirectPeers: () => machines!.listDirectPeers(),
   getPeerLinkInfo: (peerId) => machines!.getPeerLinkInfo(peerId),
   peerRequest: (peerId, method, path, body) => machines!.peerRequest(peerId, method, path, body),
