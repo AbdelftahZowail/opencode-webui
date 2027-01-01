@@ -720,6 +720,49 @@ and source internals run over `/api/webui/move/dest/*` and
 plugins. The compiled binary runs the same install (and the same pairing,
 remote session and move paths).
 
+## Shared key accounts
+
+`server/accounts.ts` shares key-based provider accounts and the active-account
+switch between paired machines. State is `shared-accounts.json` (`0600`,
+sandbox gets its own `shared-accounts.sandbox-<port>.json`). API keys live only
+in each machine's engine credential store; the proxy reads them transiently
+and never emits keys or fingerprints in logs, events, errors, backups or the
+browser payload (the page sees label and last 4 characters at most). Account
+identity is the integration plus HMAC-SHA256 of the key with the pairing
+secret.
+
+- **Key transfer** — only over a link proven encrypted at request time
+  (`GET`/`POST /api/webui/shared-accounts/peer/{consent,sync}` require encrypted
+  peer links; unencrypted links get nothing). Adding an account shares it by
+  default; before the first exchange after pairing, Settings asks for OK with
+  the account list and a per-account "Only this machine" switch. Nothing is
+  sent until both sides OK. A local browser route (`POST
+  /api/webui/shared-accounts/key`) forwards a key to the engine's
+  `connect/key` and scrubs it from errors.
+- **Switch** — switching the active account travels by default (no "Switch
+  everywhere" button; only a per-switch "Only this machine"). Engine events
+  (`credential.switched`, `credential.updated`, `integration.updated`) feed the
+  sync, so script/terminal switches count; newest wins with backups; applying a
+  remote switch does not send a new revision back; offline machines catch up on
+  return; a machine without that account keeps its own active account and shows
+  a missing-account notice. Renaming travels. Removal asks "Remove here" /
+  "Remove everywhere".
+- **Sign-in accounts** — OAuth/command/external sign-ins are never transferred;
+  Settings › Providers shows on which machine a sign-in is missing.
+- **Hardening** — peer handlers return errors without throwing, caps are
+  checked before memory/engine mutation, reserved ids are rejected, unreadable
+  state is kept as `shared-accounts.json.unreadable-<time>`, and accepted
+  changes propagate to other consented peers with the original revision.
+- **UI anchors** — `data-oc-shared-accounts`,
+  `data-oc-accounts-consent-panel`, `data-oc-accounts-consent`,
+  `data-oc-accounts-consent-share`, `data-oc-accounts-consent-localonly`,
+  `data-oc-accounts-peer`, `data-oc-accounts-missing-switch`,
+  `data-oc-accounts-missing-signin`, `data-oc-accounts-row`,
+  `data-oc-account-row`, `data-oc-account-activate`,
+  `data-oc-account-localonly`, `data-oc-account-remove`,
+  `data-oc-account-remove-here`, `data-oc-account-remove-everywhere`,
+  `data-oc-accounts-switch-localonly`.
+
 ## Extensions
 
 Extension sharing is not implemented here. `GET /api/webui/extensions` through

@@ -127,6 +127,7 @@ export interface MachinesManager {
   getSelfIdentity: () => { id: string; name: string };
   listDirectPeers: () => Array<{ id: string; name: string; online: boolean; encrypted: boolean }>;
   getPeerLinkInfo: (peerId: string) => { known: boolean; online: boolean; encrypted: boolean; name: string };
+  getPeerSecret: (peerId: string) => string | null;
   peerRequest: (peerId: string, method: string, path: string, body?: string) => Promise<Response>;
 }
 
@@ -186,6 +187,12 @@ export function isDeniedOverLink(method: string, path: string): boolean {
   if (
     (path === "/api/webui/shared-settings" || path.startsWith("/api/webui/shared-settings/")) &&
     !path.startsWith("/api/webui/shared-settings/peer/")
+  ) {
+    return true;
+  }
+  if (
+    (path === "/api/webui/shared-accounts" || path.startsWith("/api/webui/shared-accounts/")) &&
+    !path.startsWith("/api/webui/shared-accounts/peer/")
   ) {
     return true;
   }
@@ -2373,6 +2380,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     };
   }
 
+  function getPeerSecret(peerId: string): string | null {
+    return state.peers[peerId]?.secret ?? null;
+  }
+
   async function peerRequest(peerId: string, method: string, path: string, body?: string): Promise<Response> {
     const peer = state.peers[peerId];
     if (!peer) return Response.json({ error: "unknown machine" }, { status: 404 });
@@ -2814,6 +2825,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     getSelfIdentity,
     listDirectPeers,
     getPeerLinkInfo,
+    getPeerSecret,
     peerRequest,
   };
 }

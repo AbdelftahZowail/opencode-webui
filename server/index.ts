@@ -111,6 +111,7 @@ import {
 import { machineStatePath } from "./machines/state";
 import { createSharedSettings, type SharedSettingsManager } from "./sharedSettings/sync";
 import { sharedSettingsPath } from "./sharedSettings/store";
+import { createAccounts, sharedAccountsPath, type AccountsManager } from "./accounts";
 import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager } from "./readState";
 import { createSessionFlags, parseFlagsBody, sessionFlagsPath, type SessionFlagsManager } from "./sessionFlags";
 import { readBodyLimited } from "./machines/transport";
@@ -373,6 +374,7 @@ type EventClient = { enqueue: (chunk: string) => void; close: () => void; localO
 const eventClients = new Set<EventClient>();
 let machines: MachinesManager | null = null;
 let sharedSettings: SharedSettingsManager | null = null;
+let accounts: AccountsManager | null = null;
 let readState: ReadStateManager | null = null;
 let sessionFlags: SessionFlagsManager | null = null;
 
@@ -648,6 +650,13 @@ async function startEventRecorder() {
           let outbound = payload;
           try {
             const parsed = JSON.parse(payload) as RecordedEvent;
+            if (typeof parsed.type === "string" && !parsed.type.startsWith("session.")) {
+              try {
+                accounts?.onEngineEvent(parsed as { type?: unknown; data?: unknown });
+              } catch {
+                /* account sync must never disturb the event stream */
+              }
+            }
             if (typeof parsed.type === "string" && parsed.type.startsWith("session.")) {
               const recorded = recordEvent(parsed);
               if (recorded?.duplicate) return; // deduped engine replay — don't re-send
@@ -1495,6 +1504,10 @@ async function handleRequest(
       const sharedRes = await sharedSettings.handleRequest(req, url, { trusted, ...(peer ? { peer } : {}) });
       if (sharedRes !== null) return sharedRes;
     }
+    if (accounts) {
+      const accountRes = await accounts.handleRequest(req, url, { trusted, ...(peer ? { peer } : {}) });
+      if (accountRes !== null) return accountRes;
+    }
 
     if (method === "GET" && path === "/api/webui/status") {
       try {
@@ -2020,9 +2033,18 @@ machines = createMachines({
     broadcastBrowserLine(JSON.stringify({ ...event, machine: machineId }));
   },
   hasBrowserClients: hasBrowserEventClients,
-  onPeerLink: (peerId) => sharedSettings?.onPeerLink(peerId),
-  onPeerClose: (peerId) => sharedSettings?.onPeerClose(peerId),
-  onPeerRemoved: (peerId) => sharedSettings?.onPeerRemoved(peerId),
+  onPeerLink: (peerId) => {
+    sharedSettings?.onPeerLink(peerId);
+    accounts?.onPeerLink(peerId);
+  },
+  onPeerClose: (peerId) => {
+    sharedSettings?.onPeerClose(peerId);
+    accounts?.onPeerClose(peerId);
+  },
+  onPeerRemoved: (peerId) => {
+    sharedSettings?.onPeerRemoved(peerId);
+    accounts?.onPeerRemoved(peerId);
+  },
 });
 sharedSettings = createSharedSettings({
   stateFile: sharedSettingsPath(SANDBOX(), PROXY_PORT),
@@ -2032,6 +2054,28 @@ sharedSettings = createSharedSettings({
   peerRequest: (peerId, method, path, body) => machines!.peerRequest(peerId, method, path, body),
   emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
 });
+async function accountsEngineRequest(path: string, init: RequestInit = {}): Promise<Response> {
+  const ep = await serviceEndpoint();
+  const headers = new Headers(init.headers);
+  const auth = Service.headers(ep) as Record<string, string>;
+  for (const [k, v] of Object.entries(auth)) headers.set(k, v);
+  return fetch(`${ep.url}${path}`, {
+    ...init,
+    headers,
+    signal: init.signal ?? AbortSignal.timeout(15_000),
+  });
+}
+accounts = createAccounts({
+  stateFile: sharedAccountsPath(SANDBOX(), PROXY_PORT),
+  selfId: () => machines!.getSelfIdentity().id,
+  listDirectPeers: () => machines!.listDirectPeers(),
+  getPeerLinkInfo: (peerId) => machines!.getPeerLinkInfo(peerId),
+  getPeerSecret: (peerId) => machines!.getPeerSecret(peerId),
+  peerRequest: (peerId, method, path, body) => machines!.peerRequest(peerId, method, path, body),
+  engineRequest: accountsEngineRequest,
+  emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
+});
+accounts.initialize();
 readState = createReadState({ stateFile: readStatePath(SANDBOX(), PROXY_PORT) });
 sessionFlags = createSessionFlags({ stateFile: sessionFlagsPath(SANDBOX(), PROXY_PORT) });
 

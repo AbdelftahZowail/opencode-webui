@@ -28,6 +28,7 @@ import { startRuntimeExtensions } from "./lib/runtimeExtensions";
 import { loadCustomThemes } from "./lib/themeFiles";
 import { startAttention } from "./lib/attention";
 import { startSharedSettings } from "./lib/sharedSettings";
+import { startAccounts } from "./lib/accounts";
 
 type AnyProps = Record<string, unknown>;
 
@@ -106,6 +107,7 @@ installExtensionBridge();
 // Settings sharing bridge first: it seeds from localStorage and subscribes to
 // proxy changes; extension schemas that arrive later trigger their own seed.
 startSharedSettings();
+startAccounts();
 startRuntimeExtensions();
 
 startStore();
