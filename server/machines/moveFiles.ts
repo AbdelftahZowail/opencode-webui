@@ -976,8 +976,8 @@ export interface ExtractResult {
 
 export interface ExtractAtomicOptions {
   moveID: string;
-  /** Called durably before each temp file/symlink/dir is created. */
-  beforeTemp: (tempPath: string) => void;
+  /** Called durably before each temp file/symlink is created; linkTarget is set for symlinks. */
+  beforeTemp: (tempPath: string, linkTarget?: string) => void;
   /** Called after an exclusive temp create succeeded, with the created inode. */
   createdTemp?: (tempPath: string, dev: number, ino: number) => void;
   /** Called when a temp attempt is abandoned (never deletes a file). */
@@ -1215,7 +1215,7 @@ export async function extractTarSafely(
           let temp = "";
           for (let attempt = 0; ; attempt++) {
             temp = moveTempPathFor(dest, opts.atomic.moveID);
-            opts.atomic.beforeTemp(temp);
+            opts.atomic.beforeTemp(temp, rawLink);
             try {
               symlinkSync(rawLink, temp);
               break;

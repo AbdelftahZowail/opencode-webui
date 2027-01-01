@@ -391,20 +391,27 @@ from its path-scoped backup
 manifest instead of clearing the checkout, and an interrupted reuse is
 restored from that manifest on the next proxy start; the backup directory
 itself is retained for 7 days. Every file or symlink written into a destination
-checkout (reuse, fast-forward, worktree, non-git, and rollback restores) goes
-through a sibling temp file named with the move id, created exclusively
-(`wx` or `symlink`), recorded in the journal before it is created and again
-with its device+inode after a successful create, fsynced, then renamed into
-place. A name that already exists is never deleted: the helper retries with a
-new random generated name. Only names in the exact generated form
-`.webui-move-tmp-<tag>-<16 hex>.tmp` are treated as move temps (walkers,
-snapshots, git staging and unexpected-file checks); any other name sharing the
-prefix is an ordinary user file and travels. Boot recovery and cleanup remove
-a recorded temp only when it has the exact generated name for that move id, is
-a regular file or symlink, and (when recorded) still matches the recorded
-device+inode; directories are never removed. Rename replaces a symlink target
-itself and never follows it; replacing a hardlinked file breaks the link (other
-links keep the old inode). Destination planning and apply/rollback take one
+checkout (reuse, fast-forward, worktree, and rollback restores) goes through a
+sibling temp file named with the move id, created exclusively (`wx` or
+`symlink`), recorded in the journal before it is created and again with its
+device+inode after a successful create, fsynced, then renamed into place. A
+non-git destination folder is extracted into a sibling generated temp folder
+(path journaled before create, device+inode journaled after mkdir) and renamed
+to the final name only when complete, so a half-filled folder never has the
+final name; boot recovery and cleanup remove that temp folder only when its
+recorded device+inode still matches. A name that already exists is never
+deleted: the helper retries with a new random generated name. Only names in
+the exact generated form `.webui-move-tmp-<tag>-<16 hex>.tmp` are treated as
+move temps (walkers, snapshots, git staging and unexpected-file checks); any
+other name sharing the prefix is an ordinary user file and travels. Boot
+recovery and cleanup remove a recorded temp file only when it has the exact
+generated name for that move id: a regular file with a recorded device+inode
+must match that inode, and without one only an empty regular file is removed
+(the inode is recorded before the first byte is written); a symlink is removed
+only when its target recorded before creation still matches (and its recorded
+inode still matches when present); anything else stays. Rename replaces a
+symlink target itself and never follows it; replacing a hardlinked file breaks
+the link (other links keep the old inode). Destination planning and apply/rollback take one
 in-process lock per real repository common git dir (shared by linked
 worktrees), covering the checkout check, backup, mutation, commit and failure
 rollback; a second move waits (abortably) and re-checks the checkout, falling
