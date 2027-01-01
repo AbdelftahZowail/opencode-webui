@@ -9,6 +9,7 @@ import {
   useMachines,
 } from "../../lib/machines";
 import { encodeQr, qrPath, type QrMatrix } from "../../lib/qr";
+import { fetchMachineLoads } from "../../lib/machineLoad";
 import { registerPoller } from "../../lib/scheduler";
 import { timeAgo } from "../ui";
 import { Button } from "../ui/button";
@@ -41,6 +42,7 @@ export function MachinesSection() {
   const [joinBusy, setJoinBusy] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [joined, setJoined] = useState<{ id: string; name: string } | null>(null);
+  const [loadLines, setLoadLines] = useState<Record<string, string>>({});
 
   useEffect(() => {
     if (self?.name !== undefined) setName(self.name);
@@ -48,6 +50,30 @@ export function MachinesSection() {
 
   const remainingMs = invite ? Math.max(0, invite.expiresAt - now) : 0;
   const expired = !!invite && remainingMs <= 0;
+
+  // Load lines refresh only while this section is open (no global state).
+  useEffect(() => {
+    let cancelled = false;
+    async function refresh() {
+      const report = await fetchMachineLoads();
+      if (cancelled || !report) return;
+      const next: Record<string, string> = {};
+      if (report.self) next[report.self.id] = report.self.line;
+      for (const m of report.machines) next[m.id] = m.line;
+      setLoadLines(next);
+    }
+    void refresh();
+    const stop = registerPoller({
+      name: "machines-load",
+      minInterval: 10_000,
+      intervals: { live: 10_000, idle: 10_000 },
+      run: refresh,
+    });
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, []);
 
   // Countdown tick through the one scheduler (never a component setInterval).
   useEffect(() => {
@@ -221,6 +247,14 @@ export function MachinesSection() {
               {self.home}
             </p>
           )}
+          {loadLines[self.id] && (
+            <p
+              data-oc-machine-load={self.id}
+              className="mt-1 font-mono text-[10px] leading-relaxed text-[var(--text-weaker)]"
+            >
+              {loadLines[self.id]}
+            </p>
+          )}
         </div>
       </section>
 
@@ -311,6 +345,14 @@ export function MachinesSection() {
                       </span>
                     )}
                   </div>
+                  {loadLines[m.id] && (
+                    <p
+                      data-oc-machine-load={m.id}
+                      className="mt-1 font-mono text-[10px] leading-relaxed text-[var(--text-weaker)]"
+                    >
+                      {loadLines[m.id]}
+                    </p>
+                  )}
                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                     {m.via ? (
                       <span className="text-[10px] text-[var(--text-weaker)]">
