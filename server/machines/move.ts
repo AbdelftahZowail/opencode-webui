@@ -780,10 +780,20 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return modes;
   }
 
-  async function loadIgnoredPresentFromStage(stageDir: string, git: Record<string, unknown>): Promise<string[]> {
+  interface NotSentList {
+    /** True only when the source side supplied a complete not-sent list. */
+    complete: boolean;
+    paths: string[];
+  }
+
+  async function loadNotSentFromStage(stageDir: string, git: Record<string, unknown>): Promise<NotSentList> {
     const out: string[] = [];
+    let complete = false;
+    let sawFile = false;
+    let sawMeta = false;
     const file = join(stageDir, "ignored-present.jsonl");
     if (existsSync(file)) {
+      sawFile = true;
       for await (const line of readTextLines(file)) {
         let obj: Record<string, unknown>;
         try {
@@ -791,13 +801,22 @@ export function createMoves(deps: MoveDeps): MovesManager {
         } catch {
           continue;
         }
-        if (typeof obj.path === "string" && obj.path.length > 0) out.push(obj.path);
+        if (obj.kind === "meta") {
+          sawMeta = true;
+          complete = obj.complete === true;
+        } else if (typeof obj.path === "string" && obj.path.length > 0) {
+          out.push(obj.path);
+        }
       }
     }
     if (Array.isArray(git.ignoredPresent)) {
       for (const v of git.ignoredPresent) if (typeof v === "string" && v.length > 0) out.push(v);
+      if (git.ignoredPresent.length > 0) complete = true;
     }
-    return [...new Set(out)];
+    // A legacy file without our meta record is still a list sent by the other
+    // side; a missing file (or hasIgnoredPresent=false) means the list is unknown.
+    if (sawFile && !sawMeta) complete = out.length > 0;
+    return { complete, paths: [...new Set(out)] };
   }
 
   // ---- Local engine helpers -------------------------------------------------
@@ -1325,6 +1344,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         checkCancel(active);
         const ignoredPresentPath = join(tempDir, "ignored-present.jsonl");
         const ipWriter = await LineWriter.create(ignoredPresentPath);
+        await ipWriter.writeLine(JSON.stringify({ kind: "meta", version: 2, complete: true }));
         const ignoredSentPath = join(tempDir, "ignored-sent.txt");
         const isWriter = await LineWriter.create(ignoredSentPath);
         const onSkipped = async (item: { path: string; reason: string }): Promise<void> => {
@@ -1372,7 +1392,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
         checkCancel(active);
         const hasIgnored = extraEntries > 0;
         if (!hasIgnored) rmSync(ignoredTarPath, { force: true });
-        const ignoredPresentCount = ipWriter.count;
         await reportWriter.close();
 
         setPhase(active, "recording departure");
@@ -1404,9 +1423,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         await uploadStage(active, rec.to, rec.moveID, "repo.bundle", snapshot.bundlePath);
         if (depRes.fileCount > 0) await uploadStage(active, rec.to, rec.moveID, "modes.jsonl", depPath);
         if (hasIgnored) await uploadStage(active, rec.to, rec.moveID, "ignored.tar", ignoredTarPath);
-        if (ignoredPresentCount > 0) {
-          await uploadStage(active, rec.to, rec.moveID, "ignored-present.jsonl", ignoredPresentPath);
-        }
+        await uploadStage(active, rec.to, rec.moveID, "ignored-present.jsonl", ignoredPresentPath);
         if (skipAcc.count > 0) await uploadStage(active, rec.to, rec.moveID, "not-transferred.txt", reportPath);
         checkCancel(active);
         setPhase(active, "applying files on destination");
@@ -1420,7 +1437,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             stagedCommit: snapshot.stagedCommit,
             hasIgnored,
             modesFile: "modes.jsonl",
-            hasIgnoredPresent: ignoredPresentCount > 0,
+            hasIgnoredPresent: true,
             hasReport: skipAcc.count > 0,
           },
         });
@@ -2465,7 +2482,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     dep: DepartureRecord,
     workCommit: string,
     stageDir: string,
-    ignoredPresent: string[],
+    notSent: NotSentList,
   ): Promise<ReusePlan> {
     const returning = new Set<string>();
     const work: ReuseWorkItem[] = [];
@@ -2542,15 +2559,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     }
 
-    const isIgnoredPresent = (path: string): boolean =>
-      ignoredPresent.some((p) => p === path || path.startsWith(p + "/"));
+    const isNotSent = (path: string): boolean =>
+      notSent.complete && notSent.paths.some((p) => p === path || path.startsWith(p + "/"));
     const deletions: ReuseDeletionItem[] = [];
-    for (const rec of dep.sentFiles) {
-      const norm = safeRelativePath(rec.path);
-      if (!norm || norm !== rec.path) throw new ReuseConflictError(`unsafe sent path ${rec.path.slice(0, 80)}`);
-      if (returning.has(norm)) continue;
-      if (rec.ignored && isIgnoredPresent(norm)) continue;
-      deletions.push({ path: norm, rec });
+    if (notSent.complete) {
+      for (const rec of dep.sentFiles) {
+        const norm = safeRelativePath(rec.path);
+        if (!norm || norm !== rec.path) throw new ReuseConflictError(`unsafe sent path ${rec.path.slice(0, 80)}`);
+        if (returning.has(norm)) continue;
+        if (isNotSent(norm)) continue;
+        deletions.push({ path: norm, rec });
+      }
     }
 
     const workModes = await loadModesFromStage(stageDir);
@@ -3281,7 +3300,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           if (ref.checkedOut) throw new ReuseConflictError("destination branch is checked out in another worktree");
           branchChange = { branch: sourceBranch, existed: ref.exists, oldHead: ref.head };
         }
-        const ignoredPresent = await loadIgnoredPresentFromStage(stageDir, git);
+        const notSent = await loadNotSentFromStage(stageDir, git);
         const tempRef = await fetchBundleToTempRef(repoRoot, bundlePath, incoming.moveID);
         j.tempRef = { repoRoot, ref: tempRef };
         saveMoves();
@@ -3292,7 +3311,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         ) {
           throw new Error("bundle did not contain the expected source snapshot");
         }
-        const reusePlan = await buildReusePlan(repoRoot, dep, workCommit, stageDir, ignoredPresent);
+        const reusePlan = await buildReusePlan(repoRoot, dep, workCommit, stageDir, notSent);
         tempExtractDir = reusePlan.extractDir;
         await validateReusePlan(repoRoot, dep, reusePlan);
         if (await hasUnsupportedReuseCheckout(repoRoot)) {
