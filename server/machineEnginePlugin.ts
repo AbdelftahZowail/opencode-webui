@@ -1,12 +1,15 @@
 /**
  * Managed OpenCode engine plugin for moving work between paired machines.
  *
- * Registers three tools that reach the LOCAL webui proxy over loopback using
+ * Registers the machine tools (machines_list, session_move, machine_get_files,
+ * machine_notes) that reach the LOCAL webui proxy over loopback using
  * the random bearer token written to a 0600 file in the proxy state directory
  * (see server/machines/moveAgentPlugin.ts -> server/machines/move.ts). The
  * plugin is embedded as source (like shelf/preview) so npm and compiled
  * binaries share one path. The source avoids template literals and `${}`.
  */
+
+import { MACHINE_NOTES_ENGINE_SOURCE } from "./machineNotesEngineSource";
 
 export const MACHINE_ENGINE_PLUGIN_ID = "opencode-webui-machines";
 
@@ -15,7 +18,7 @@ export const MACHINE_ENGINE_PLUGIN_SOURCE = `// opencode-webui machines plugin
 // Managed by opencode-webui — do not edit. (Re)written on every webui boot and
 // removed by \`opencode-webui uninstall\`.
 //
-// Tools: machines_list, session_move, machine_get_files. They call the local
+// Tools: machines_list, session_move, machine_get_files, machine_notes. They call the local
 // proxy over loopback with the bearer token from the webui state directory.
 
 const fs = require("node:fs");
@@ -131,6 +134,8 @@ function outputOf(data) {
   return JSON.stringify(data);
 }
 
+${MACHINE_NOTES_ENGINE_SOURCE}
+
 function addTools(tools) {
     tools.add({
       name: "machines_list",
@@ -239,6 +244,7 @@ function addTools(tools) {
         }
       },
     });
+    addNotesTool(tools);
 }
 
 async function setup(api) {
@@ -249,6 +255,7 @@ async function setup(api) {
   var lastPaired = false;
   var applying = false;
   var pending = false;
+  var notesHintCleanup = await installNotesHint(api);
 
   async function applyPairing(force) {
     if (stopped) return;
@@ -290,10 +297,18 @@ async function setup(api) {
   }
 
   await applyPairing(true);
-  var timer = setInterval(function () { applyPairing(false).catch(function () {}); }, 750);
+  await refreshNotesHint();
+  // One timer for pairing and the dynamic notes hint (reuse the existing one).
+  var timer = setInterval(function () {
+    applyPairing(false).catch(function () {});
+    if (stopped) return;
+    if (!hasPairedMachines()) { NOTES_HINT = ""; return; }
+    void refreshNotesHint();
+  }, 750);
   if (timer && typeof timer.unref === "function") timer.unref();
   return async function cleanup() {
     stopped = true;
+    if (notesHintCleanup) notesHintCleanup();
     if (timer) clearInterval(timer);
     var old = registration;
     registration = null;
@@ -310,6 +325,6 @@ export const MACHINE_ENGINE_PLUGIN_PACKAGE_JSON = `{
   "name": "opencode-webui-machines",
   "private": true,
   "main": "index.js",
-  "description": "Machine tools (machines_list / session_move / machine_get_files) for opencode-webui. Managed by opencode-webui."
+  "description": "Machine tools (machines_list / session_move / machine_get_files / machine_notes) for opencode-webui. Managed by opencode-webui."
 }
 `;
