@@ -874,22 +874,26 @@ to a later change.
 
 ### Targets and props
 
-- `settings.machines` — no props. Settings › Machines section: rename this
-  machine, list paired machines (online, direct/`via` relay, encrypted or not
-  from the server's `encrypted` value, last seen, unpair with confirmation),
-  create an invite (copy + QR + 10-minute countdown) or join with one. Each
-  machine also shows its quiet load line (the same text the agent tool uses),
-  refreshed only while the section is open; no new page. Each self and paired
-  row has a Note toggle that expands the note in place (an unencrypted peer
-  shows “connect encrypted to see notes” instead of its note): the five fixed heading
-  editors, Save with inline conflict display (current Markdown shown to
-  merge), facts (read-only, gathered hourly), the fixed guidance file with
-  “read this first on this machine” and age on a saved copy, the read-only
-  `MACHINES_START..MACHINES_END` takeover offer when no note exists, and the
-  last 10 versions with Restore. After unpairing, the notice follows
-  the server's `notified` value: when false it says the other machine has not
-  confirmed and will be told as soon as it is reachable. It states plainly
-  that a paired machine gets full control.
+- `settings.machines` — no props. Settings › Machines section, reading first:
+  rename this machine, list paired machines (online, direct/`via` relay,
+  encrypted or not from the server's `encrypted` value, last seen, unpair with
+  confirmation), create an invite (copy + QR + 10-minute countdown) or join
+  with one. Per machine the page shows the name, a quiet load line (the load
+  words/numbers only — no machine id and no raw `online=false`/`encrypted=false`
+  flags), then the note as normal text: only fixed headings that have content
+  are shown, the fixed guidance file `/etc/t3os/AGENTS.md` is a “Read … first
+  on this machine” line (content folded, saved-copy age when offline), and
+  facts are one plain line. A note with content has one **Edit** button that
+  opens ONE textarea for the whole Markdown note with the five fixed headings
+  as template (Save/Cancel, inline conflict with the current Markdown to
+  merge); an empty note says so in one sentence and offers **Write a note**
+  (plus the read-only `MACHINES_START..MACHINES_END` takeover when the owner
+  has that block). History is folded in a `<details>` with Restore. No nested
+  boxes in boxes and normal text sizes; an unencrypted peer shows “connect
+  encrypted to see notes”. After unpairing, the notice follows the server's
+  `notified` value: when false it says the other machine has not confirmed and
+  will be told as soon as it is reachable. It states plainly that a paired
+  machine gets full control.
 - `machine.badge` — `machineID: string`. A quiet label with a stable
   chart-token colour, shown on session rows, the conversation header, search
   results and permission/question notices only while at least one machine is
@@ -935,16 +939,17 @@ to a later change.
   `data-oc-invite-text`, `data-oc-invite-expiry`, `data-oc-copy-invite`,
   `data-oc-invite-input`, `data-oc-join-machine`, `data-oc-join-error`,
   `data-oc-join-success`.
-- Settings › Machines notes panel: `data-oc-machine-note` (`= machine id`),
-  `data-oc-machine-note-toggle` (`= id`), `data-oc-machine-note-version`,
-  `data-oc-machine-note-refresh`, `data-oc-machine-note-stale`,
-  `data-oc-machine-note-facts`, `data-oc-machine-note-guidance-list`,
-  `data-oc-machine-note-guidance` (`= path`), `data-oc-machine-note-guidance-none`,
-  `data-oc-machine-note-guidance-stale`, `data-oc-machine-note-offer-agents-md`,
-  `data-oc-machine-note-take-agents-md`, `data-oc-machine-note-conflict`,
-  `data-oc-machine-note-section` (`= heading`), `data-oc-machine-note-save`,
-  `data-oc-machine-note-saved`, `data-oc-machine-note-history`,
-  `data-oc-machine-note-history-empty`,
+- Settings › Machines notes block: `data-oc-machine-note` (`= machine id`),
+  `data-oc-machine-note-locked` (`= id`), `data-oc-machine-note-stale` (`= id`),
+  `data-oc-machine-note-guidance-list`, `data-oc-machine-note-guidance`
+  (`= path`), `data-oc-machine-note-guidance-stale`,
+  `data-oc-machine-note-body`, `data-oc-machine-note-empty`,
+  `data-oc-machine-note-write` (`= id`), `data-oc-machine-note-take-agents-md`,
+  `data-oc-machine-note-edit` (`= id`), `data-oc-machine-note-version`,
+  `data-oc-machine-note-editor` (`= id`), `data-oc-machine-note-markdown`,
+  `data-oc-machine-note-save` (`= id`), `data-oc-machine-note-cancel`,
+  `data-oc-machine-note-saved`, `data-oc-machine-note-conflict`,
+  `data-oc-machine-note-facts`, `data-oc-machine-note-history`,
   `data-oc-machine-note-history-row` (`= version`),
   `data-oc-machine-note-restore` (`= version`).
 - Sidebar/session list: `data-oc-machine-filter`,
