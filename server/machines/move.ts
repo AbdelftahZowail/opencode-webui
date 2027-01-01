@@ -312,6 +312,9 @@ interface ActiveMove {
 type ArchiveEntryLike = { abs: string; name: string };
 const AGENT_DEFAULT_PROMPT = "Briefly say what was in flight, then continue.";
 const MOVE_ID_RE = /^mov_[A-Za-z0-9_-]{8,64}$/;
+const MOVE_STALE_TEMP_MS = 24 * 60 * 60 * 1000;
+/** Exact mkdtemp-generated names used for source-side move temp folders. */
+const MOVE_SOURCE_TEMP_RE = /^(?:webui-move-[A-Za-z0-9]{6}|webui-move-(?:export|history|fp)-[A-Za-z0-9]{6})$/;
 
 type CaptureName = "info" | "messages";
 
@@ -1904,6 +1907,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       } catch {
         /* ignore */
       }
+      if (active.record.tempDir === active.tempDir) delete active.record.tempDir;
       active.tempDir = null;
     }
   }
@@ -1988,6 +1992,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const rec = active.record;
     const tempDir = mkdtempSync(join(tmpdir(), "webui-move-"));
     active.tempDir = tempDir;
+    rec.tempDir = tempDir;
+    saveMoves();
     const trackedKeyLikeSent =
       gitInfo && !encrypted ? await listTrackedKeyLikePaths(gitInfo.repoRoot) : [];
     const reportDir = moveReportDir(rec.moveID);
@@ -2453,6 +2459,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
       setPhase(active, "exporting session");
       const exportDir = mkdtempSync(join(tmpdir(), "webui-move-export-"));
       active.tempDir = exportDir;
+      rec.tempDir = exportDir;
+      saveMoves();
       try {
         const exported = await exportSessionTreeToFiles(rec.sessionID, exportDir, active);
         checkCancel(active);
@@ -3144,6 +3152,82 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (created < cutoff) {
         try {
           rmSync(dir, { recursive: true, force: true });
+        } catch {
+          /* best effort */
+        }
+      }
+    }
+  }
+
+  /** Boot cleanup for exact-named source temp folders and stale destination staging dirs. */
+  function sweepBootLeftovers(): void {
+    const now = Date.now();
+    const activeTempPaths = new Set<string>();
+    for (const active of activeMoves.values()) {
+      if (active.tempDir) activeTempPaths.add(resolve(active.tempDir));
+    }
+    const ownedTempPaths = new Set<string>();
+    for (const m of movesFile.moves) {
+      if (typeof m.tempDir === "string" && m.tempDir.length > 0) ownedTempPaths.add(resolve(m.tempDir));
+    }
+    let tmpRoot = "";
+    try {
+      tmpRoot = resolve(tmpdir());
+    } catch {
+      tmpRoot = "";
+    }
+    if (tmpRoot && existsSync(tmpRoot)) {
+      let names: string[] = [];
+      try {
+        names = readdirSync(tmpRoot);
+      } catch {
+        names = [];
+      }
+      for (const name of names) {
+        if (!MOVE_SOURCE_TEMP_RE.test(name)) continue;
+        const abs = join(tmpRoot, name);
+        if (activeTempPaths.has(abs)) continue;
+        let st;
+        try {
+          st = lstatSync(abs);
+        } catch {
+          continue;
+        }
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        const owned = ownedTempPaths.has(abs);
+        if (!owned && !(st.mtimeMs < now - MOVE_STALE_TEMP_MS)) continue;
+        try {
+          rmSync(abs, { recursive: true, force: true });
+        } catch {
+          /* best effort */
+        }
+      }
+    }
+    const stagingRoot = join(dirname(movesFilePath(deps.sandbox, deps.port)), "move-staging");
+    if (existsSync(stagingRoot)) {
+      let names: string[] = [];
+      try {
+        names = readdirSync(stagingRoot);
+      } catch {
+        names = [];
+      }
+      for (const name of names) {
+        if (!MOVE_ID_RE.test(name)) continue;
+        if (activeMoves.has(name)) continue;
+        const abs = join(stagingRoot, name);
+        let st;
+        try {
+          st = lstatSync(abs);
+        } catch {
+          continue;
+        }
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        const owned =
+          movesFile.moves.some((m) => m.moveID === name) ||
+          Object.prototype.hasOwnProperty.call(incomingMap, name);
+        if (!owned && !(st.mtimeMs < now - MOVE_STALE_TEMP_MS)) continue;
+        try {
+          rmSync(abs, { recursive: true, force: true });
         } catch {
           /* best effort */
         }
@@ -6711,21 +6795,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return null;
   }
 
-  // Boot hygiene: remove staging dirs for incoming moves no longer tracked.
-  try {
-    const stagingRoot = join(dirname(movesFilePath(deps.sandbox, deps.port)), "move-staging");
-    if (existsSync(stagingRoot)) {
-      for (const name of readdirSync(stagingRoot)) {
-        if (!incomingMap[name]) rmSync(join(stagingRoot, name), { recursive: true, force: true });
-      }
-    }
-  } catch {
-    /* best effort */
-  }
-
   // Finish any reuse interrupted by a proxy crash before the server starts
   // answering requests, and prune backups older than the 7-day retention.
   recoverInterruptedReuseAtBoot();
+  // Remove exact-named leftover source temp folders and stale staging dirs
+  // (owned by a move in our state or older than 24 h; never active ones).
+  sweepBootLeftovers();
 
   return { handlePublicRoute, handleAuthedRoute };
 }

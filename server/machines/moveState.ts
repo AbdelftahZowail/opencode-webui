@@ -45,6 +45,8 @@ export interface MoveRecord {
   notTransferredSummary?: string[];
   transferredSummary?: string[];
   olderCopies?: OlderCopyInfo[];
+  /** Internal: active source temp folder recorded for boot cleanup. */
+  tempDir?: string;
 }
 
 export interface SessionStateSnapshot {
@@ -309,6 +311,7 @@ function validMoveRecord(raw: unknown): MoveRecord | null {
     ...(typeof m.notTransferredPath === "string" ? { notTransferredPath: m.notTransferredPath } : {}),
     ...(Array.isArray(m.notTransferredSummary) ? { notTransferredSummary: m.notTransferredSummary.map(String) } : {}),
     ...(Array.isArray(m.transferredSummary) ? { transferredSummary: m.transferredSummary.map(String) } : {}),
+    ...(typeof m.tempDir === "string" && m.tempDir.length > 0 ? { tempDir: m.tempDir } : {}),
     ...(() => {
       if (!Array.isArray(m.olderCopies)) return {};
       const olderCopies: OlderCopyInfo[] = [];
