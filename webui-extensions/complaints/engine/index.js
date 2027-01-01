@@ -14,9 +14,9 @@ const TOOL_NAME = "complain";
 const RESULT_SCHEMA = { type: "object", properties: {}, additionalProperties: true };
 
 const SYSTEM_HINT = [
-  "Use `tools.complain` when a tool, command, skill, doc or the webui is broken, behaves differently than described, or you had to work around it.",
+  "Use the complain tool when a tool, command, skill, doc or the webui is broken, behaves differently than described, or you had to work around it.",
   "Keep working after recording it; do not complain about your own mistakes or a normal failing test of the user's project, and record each problem only once.",
-  'Use `tools.complain` with action:"list" (optional `where`) to read known open problems and their workarounds before retrying.',
+  'Use the complain tool with action:"list" (optional `where`) to read known open problems and their workarounds before retrying.',
 ].join("\n");
 
 function stateBase() {
@@ -133,8 +133,8 @@ async function runComplain(args, context) {
   const detail = typeof (args && args.detail) === "string" ? args.detail.trim().slice(0, 8192) : "";
   const call = trimText(args && args.call, 200);
 
-  if (!what || !where || !workaround) {
-    return output("complain: add needs `what`, `where`, `kind` and `workaround`; not recorded.");
+  if (!what || !where) {
+    return output("complain: add needs `what`, `where` and `kind`; not recorded.");
   }
   if (kind !== "broken" && kind !== "unexpected" && kind !== "hard") {
     return output("complain: `kind` must be broken, unexpected or hard; not recorded.");
@@ -181,7 +181,7 @@ async function setup(api) {
       name: TOOL_NAME,
       description:
         "Note something that got in your way: a tool, command, skill, doc or the webui that was broken, behaved differently than described, or needed a workaround. " +
-        "action:\"add\" (default) needs what (one sentence), where (tool, command, page, file or project), kind (broken|unexpected|hard) and workaround (what you did instead); detail is optional up to 2 KB, and call optionally names a failed call id or tool name this is about. " +
+        "action:\"add\" (default) needs what (one sentence), where (tool, command, page, file or project) and kind (broken|unexpected|hard); workaround (what you did instead, blank when none found), detail (up to 2 KB) and call (a failed call id or tool name) are optional. " +
         "Context (session, project, machine, model, agent, message id, tool-call ids and the last failed call) is added automatically. " +
         "action:\"list\" returns open complaints (optional where filter) so you can see known problems and workarounds first. " +
         "Returns at once; never blocks, never asks the user, never fails your work.",
@@ -192,7 +192,7 @@ async function setup(api) {
           what: { type: "string", description: "One sentence describing the problem." },
           where: { type: "string", description: "Tool, command, page, file or project where it happened (also the list filter)." },
           kind: { type: "string", enum: ["broken", "unexpected", "hard"], description: "What kind of problem it was." },
-          workaround: { type: "string", description: "What you did instead." },
+          workaround: { type: "string", description: "Optional: what you did instead; leave out when none found." },
           detail: { type: "string", description: "Optional details, up to 2 KB." },
           call: { type: "string", description: "Optional id or tool name of the failed call this is about." },
         },

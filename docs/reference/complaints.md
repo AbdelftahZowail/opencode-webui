@@ -19,13 +19,13 @@ restart OpenCode, as with `ask-user` and `status`.
 
 ### Hint (at most three lines)
 
-> Use `tools.complain` when a tool, command, skill, doc or the webui is broken,
+> Use the complain tool when a tool, command, skill, doc or the webui is broken,
 > behaves differently than described, or you had to work around it.
 > Keep working after recording it; do not complain about your own mistakes or
 > a normal failing test of the user's project, and record each problem only
 > once.
-> Use `tools.complain` with action:"list" (optional `where`) to read known open
-> problems and their workarounds before retrying.
+> Use the complain tool with action:"list" (optional `where`) to read known
+> open problems and their workarounds before retrying.
 
 ### Tool `complain`
 
@@ -37,16 +37,19 @@ restart OpenCode, as with `ask-user` and `status`.
 | `what` | add | one sentence describing the problem |
 | `where` | add / list filter | tool, command, page, file or project (list filters open entries by `where` substring) |
 | `kind` | add | `broken` \| `unexpected` \| `hard` |
-| `workaround` | add | what the agent did instead |
+| `workaround` | add, optional | what the agent did instead; blank when none found |
 | `detail` | add, optional | extra context, capped at 2 KB |
 | `call` | add, optional | id or tool name of a failed call this complaint is about |
 
 - Returns immediately as `{ output }` and never fails or blocks the agent's
   work, never asks the user, never throws when the proxy/bridge is down (the
   output says it was not recorded).
-- `action:"list"` returns open complaints (id, kind, where, what, workaround,
+- `action:"list"` reads only this machine's local store (never asks other
+  machines) and returns open complaints (id, kind, where, what, workaround,
   count, last seen, models, sessions) so an agent can see a known problem and
   its workaround before retrying.
+- `workaround` is optional: "none found" is a valid complaint and the worst
+  problems have none. The page shows `None found.` for a blank workaround.
 
 ## What is recorded automatically
 
@@ -72,7 +75,9 @@ page can show which models and chats stumbled over it.
 ### Dedupe, limit, blanking
 
 - **Same problem again** = same `kind`, same normalized `where`, and a similar
-  `what` sentence (normalized Jaccard similarity). It increments `count`,
+  `what` sentence (normalized Jaccard similarity). Normalization lowercases
+  and keeps Unicode letters and numbers (`\p{L}`, `\p{N}`), not only a-z. It
+  increments `count`,
   updates `lastSeenAt`, appends the occurrence and adds/updates the session;
   it does not create a second entry.
 - **Came back**: if a `fixed` entry matches again, it reopens (`status:
@@ -99,8 +104,9 @@ $XDG_STATE_HOME/opencode-webui/complaints/bridge.json  # loopback URL + token, 0
 
 Sandbox instances use `bridge.sandbox.json` and the sandbox machine/moved
 state files, matching the other shipped extensions and machines. The engine
-half talks only to the loopback bridge with a random bearer token (same
-pattern as `ask-user`/`status`).
+half talks only to the loopback bridge with a random bearer token. The
+bridge, atomic 0600 writes, JSON body reading and secret blanking are shared
+with `ask-user` and `status` in `webui-extensions/_shared/serverShared.ts`.
 
 Browser routes (auth-gated, local; remote machines are reached through the
 existing `/api/webui/m/<id>/...` proxy route):
@@ -116,34 +122,45 @@ existing `/api/webui/m/<id>/...` proxy route):
 
 Contributed through the existing `pages` collection as **Complaints**
 (`/ext/complaints`), with an optional quiet `badge` count on its sidebar More
-menu entry (open complaints from connected machines; no pop-up). The page:
+menu entry (open complaints from connected machines; no pop-up). The page is a
+quick list first:
 
-- reads the local machine and every paired machine through
+- each collapsed entry is at most two lines: the sentence (`came back` stays
+  inline when a fixed entry reopened), then
+  `where · model(s) · machine · ×count · 2 h ago` with the exact time on
+  hover. At least 8 entries fit on a desktop screen and 5 on a phone. Arrow
+  keys move the selected entry and Enter opens it; only the one open entry
+  shows the rest;
+- the open entry shows workaround (`None found.` when blank), detail, the last
+  failed call with its error line, then one merged occurrence/chat list (chat,
+  model, time, **Open chat**, and one small **Copy ids** that copies the
+  session/message/call ids). There is no separate Chats list, no nested
+  frames, no uppercase labels and no "Open" badge;
+- the main buttons are **Fix this** (new chat draft via
+  `store.prepareNewChat`, never sent) and **Mark fixed** (or **Reopen** on a
+  closed entry); **Won't fix**, **Report** and **Delete** (confirm inline)
+  live in a small menu. Report hands to the existing `/report` slash command
+  only when clicked, so nothing is ever sent automatically. The note input
+  appears only after **Add note**;
+- a simple status switch defaults to **Open**, with **Fixed** and **Won't fix**
+  beside it. Machine, project and kind filters appear only when there is more
+  than one of that kind; there is no Refresh button — the page refreshes
+  through the scheduler while open;
+- it reads the local machine and every paired machine through
   `/api/webui/m/<id>/api/webui/ext/complaints/list`; there is no copying or
-  second sync. Each machine card shows its name; an offline machine says
-  **offline** and its records are not fetched;
-- filters by **machine**, **project** and **kind**; open entries come first,
-  highest count first;
-- shows kind, `what`, `where`, machine, project, model/chat summary, count,
-  last seen, `came back` if reopened, workaround, detail (plain text), note
-  editor, every occurrence with model/variant/agent/chat and copyable session,
-  message, complain-call and failed-call ids, and every distinct session;
+  second sync. Offline/unreachable machines are named in a
+  **Could not reach:** line and their records are not fetched;
 - **Open chat** selects the chat and highlights/scrolls to that occurrence's
   message id. If the machine's moved mark points to another paired machine, the
   link follows it when that machine is online, otherwise the page says so;
-- **Mark fixed / Won't fix / Reopen / Delete** update the owning machine's
-  store through the same update route (delete asks for a second click inline);
-- **Fix this** puts a prepared fix request into a new chat draft through
-  `store.prepareNewChat` — the draft is open with the text, never sent;
-- **Report** hands the complaint text to the existing `/report` slash command
-  through its contributed command item. `/report` stays the GitHub issue flow;
-  nothing is ever sent to it automatically.
+- status, note and delete updates go to the owning machine's store through the
+  same update route.
 
 ## Choices
 
 - Store lives per machine under XDG state (no central DB, no sync): the
   machines page route is the only aggregation.
-- Similarity uses token-set Jaccard ≥ 0.6 on normalized sentences; exact
-  normalized match always dedupes.
+- Similarity uses token-set Jaccard ≥ 0.6 on normalized sentences (Unicode
+  letters/numbers); exact normalized match always dedupes.
 - The page counts open entries from connected machines for the sidebar badge;
   offline machines are visible but their counts are not guessed.

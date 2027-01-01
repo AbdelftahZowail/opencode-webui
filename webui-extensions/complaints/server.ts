@@ -638,7 +638,7 @@ async function enrichOccurrence(body: Record<string, unknown>, cleaned: { where:
 function normalizeSentence(s: string): string {
   return s
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -780,8 +780,8 @@ async function handleBridgeAdd(body: Record<string, unknown>): Promise<Record<st
   const workaround = cleanText(body.workaround, 2048);
   const kindRaw = cleanText(body.kind, 20).toLowerCase();
   const detail = cleanText(body.detail, MAX_DETAIL_BYTES);
-  if (!what || !where || !workaround) {
-    return { ok: false, message: "complain: add needs `what`, `where`, `kind` and `workaround`; not recorded." };
+  if (!what || !where) {
+    return { ok: false, message: "complain: add needs `what`, `where` and `kind`; not recorded." };
   }
   if (!validKind(kindRaw)) {
     return { ok: false, message: "complain: `kind` must be broken, unexpected or hard; not recorded." };
