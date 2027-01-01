@@ -2813,7 +2813,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
   }
 
   function gitSync(args: string[], cwd: string): { code: number; stdout: Uint8Array; stderr: string } {
-    const res = Bun.spawnSync(["git", "-c", "core.hooksPath=/dev/null", ...args], {
+    const res = Bun.spawnSync(["git", "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false", ...args], {
       cwd,
       env: {
         ...process.env,
@@ -3965,7 +3965,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     signal?: AbortSignal,
   ): Promise<void> {
     const diffRes = await gitRun(
-      ["diff", "--name-only", "-z", "--no-renames", originalHead, workCommit],
+      ["diff-tree", "-r", "--no-commit-id", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", originalHead, workCommit],
       { cwd: repoRoot, allowFail: true },
     );
     if (diffRes.code !== 0) throw new Error("could not compute fast-forward file changes");
@@ -4099,7 +4099,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       const originalHead = inspection.head ?? sourceHead;
       const addedRes = await gitRun(
-        ["diff", "--name-only", "--diff-filter=A", "--no-renames", "-z", sourceHead, workCommit],
+        ["diff-tree", "-r", "--no-commit-id", "--name-only", "--diff-filter=A", "--no-renames", "-z", "--no-ext-diff", "--no-textconv", sourceHead, workCommit],
         { cwd: repoRoot, allowFail: true },
       );
       const addedPaths =
@@ -4112,7 +4112,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const originalModes: Record<string, number> = {};
       const modePaths = new Set<string>(Object.keys(modes));
       const changedRes = await gitRun(
-        ["diff", "--name-only", "--no-renames", "-z", originalHead, workCommit],
+        ["diff-tree", "-r", "--no-commit-id", "--name-only", "--no-renames", "-z", "--no-ext-diff", "--no-textconv", originalHead, workCommit],
         { cwd: repoRoot, allowFail: true },
       );
       if (changedRes.code === 0) {
@@ -5174,10 +5174,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
       symlinkAtomicSync(abs, link, moveID, hooks);
     };
 
-    const diffRes = await gitRun(["diff", "--name-only", "-z", "--no-renames", ff.originalHead, ff.workCommit], {
-      cwd: repoRoot,
-      allowFail: true,
-    });
+    const diffRes = await gitRun(
+      ["diff-tree", "-r", "--no-commit-id", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", ff.originalHead, ff.workCommit],
+      { cwd: repoRoot, allowFail: true },
+    );
     const changed = diffRes.code === 0 ? new TextDecoder().decode(diffRes.stdout).split("\0").filter(Boolean) : [];
     const changedSet = new Set(changed);
     const origRes = await gitRun(["ls-tree", "-r", "-z", ff.originalHead], { cwd: repoRoot, allowFail: true });
