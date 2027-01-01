@@ -487,11 +487,14 @@ When the session directory is inside a git repository:
   the standard fetch refspec), and the same URL parser runs on both sides.
   http(s)/git URLs never carry user info; any query or fragment is dropped
   whole and reported; ssh/scp keep only a plain login user name and never a
-  password part. Local paths and `file://` remotes are not carried and are
-  listed in the not-sent list; anything else that does not parse cleanly is
-  also not carried and reported. The receiving side refuses any URL the same
-  function would change. Remote URLs beginning with `-` or using `ext::`/`fd::`
-  helpers are refused.
+  password part. Remote addresses are an allow-list: only `https://`,
+  `http://`, `ssh://`, `git://` and scp-like `[user@]host:path` with a plain
+  host name (`[A-Za-z0-9.-]`) or a bracketed IPv6 literal are carried.
+  Everything else — local paths, `file://`, other schemes, any `::` outside an
+  IPv6 bracket (remote helpers such as `ext::`/`pwn::`), and scp-like
+  addresses containing `?` or `#` — is not carried and is listed in the
+  not-sent list. The receiving side refuses any URL the same function would
+  change. Remote URLs beginning with `-` are refused outright.
 - Missing commits are sent as a bundle built from a throwaway bare repo
   (objects written to a temporary object directory with the source repo as an
   alternate), so the source's index, HEAD, branches, stash, and object store

@@ -314,7 +314,23 @@ export interface SanitizedRemoteUrl {
 export type SanitizedRemoteResult = SanitizedRemoteUrl | { ok: false; error: string; notCarried?: boolean };
 
 const PLAIN_REMOTE_USER_RE = /^[A-Za-z0-9._-]+$/;
+const PLAIN_REMOTE_HOST_RE = /^[A-Za-z0-9.-]+$/;
 const LOCAL_PATH_START_RE = /^(?:\/|\.\/|\.\.\/|~|\\|[A-Za-z]:[\\/])/;
+/** Carried URL schemes: an allow-list, never a block-list. */
+const CARRIED_REMOTE_SCHEMES = new Set(["https", "http", "ssh", "git"]);
+const IPV6_BRACKET_RE = /^\[[0-9A-Fa-f:.]+\]$/;
+
+/** "::" outside an IPv6 bracket is a git remote helper or odd syntax: never carried. */
+function hasDoubleColonOutsideBrackets(raw: string): boolean {
+  let brackets = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (c === "[") brackets++;
+    else if (c === "]" && brackets > 0) brackets--;
+    else if (brackets === 0 && c === ":" && raw[i + 1] === ":") return true;
+  }
+  return false;
+}
 
 function scpHostPath(raw: string): { host: string; path: string } | null {
   if (raw.startsWith("[")) {
@@ -322,14 +338,14 @@ function scpHostPath(raw: string): { host: string; path: string } | null {
     if (close < 0 || raw[close + 1] !== ":") return null;
     const host = raw.slice(0, close + 1);
     const path = raw.slice(close + 2);
-    if (!/^\[[0-9A-Fa-f:.]+\]$/.test(host) || path.length === 0) return null;
+    if (!IPV6_BRACKET_RE.test(host) || path.length === 0) return null;
     return { host, path };
   }
   const colon = raw.indexOf(":");
   if (colon <= 0) return null;
   const host = raw.slice(0, colon);
   const path = raw.slice(colon + 1);
-  if (!/^[A-Za-z0-9._-]+$/.test(host) || path.length === 0) return null;
+  if (!PLAIN_REMOTE_HOST_RE.test(host) || path.length === 0) return null;
   return { host, path };
 }
 
@@ -346,17 +362,20 @@ export function sanitizeMoveRemoteUrl(raw: string): SanitizedRemoteResult {
   if (raw.trim() !== raw) {
     return { ok: false, error: "remote URL has surrounding whitespace", notCarried: true };
   }
-  const lower = raw.toLowerCase();
   if (raw.startsWith("-")) return { ok: false, error: "remote URL beginning with '-' is refused" };
-  if (lower.startsWith("ext::") || lower.startsWith("fd::")) {
-    return { ok: false, error: "remote URL with ext:: or fd:: helper is refused" };
+  if (hasDoubleColonOutsideBrackets(raw)) {
+    return { ok: false, error: "remote address with '::' outside an IPv6 bracket is not carried", notCarried: true };
   }
 
   const schemeMatch = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(raw);
   if (schemeMatch) {
     const scheme = schemeMatch[1]!.toLowerCase();
-    if (!["http", "https", "git", "ssh"].includes(scheme)) {
+    if (!CARRIED_REMOTE_SCHEMES.has(scheme)) {
       return { ok: false, error: `remote URL scheme ${scheme}:// is not carried`, notCarried: true };
+    }
+    const rest = raw.slice(schemeMatch[0].length);
+    if (!rest || /^[/?#\\]/.test(rest)) {
+      return { ok: false, error: "remote URL has no host", notCarried: true };
     }
     let url: URL;
     try {
@@ -364,7 +383,9 @@ export function sanitizeMoveRemoteUrl(raw: string): SanitizedRemoteResult {
     } catch {
       return { ok: false, error: "remote URL does not parse", notCarried: true };
     }
-    if (!url.hostname) return { ok: false, error: "remote URL has no host", notCarried: true };
+    if (!url.hostname || url.hostname.startsWith(".") || url.hostname.endsWith(".")) {
+      return { ok: false, error: "remote URL has no host", notCarried: true };
+    }
     const notes: string[] = [];
     let credentialsRemoved = false;
     let changed = false;
@@ -432,6 +453,9 @@ export function sanitizeMoveRemoteUrl(raw: string): SanitizedRemoteResult {
 
   if (LOCAL_PATH_START_RE.test(raw) || !raw.includes(":")) {
     return { ok: false, error: "local path or file remote is not carried", notCarried: true };
+  }
+  if (raw.includes("?") || raw.includes("#")) {
+    return { ok: false, error: "scp-like remote address with '?' or '#' is not carried", notCarried: true };
   }
   // scp-like [userinfo@]host:path (host may be a bracketed IPv6 literal).
   let userinfo: string | null = null;

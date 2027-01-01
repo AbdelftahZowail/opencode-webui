@@ -1790,9 +1790,8 @@ async function run(): Promise<void> {
       `fwd=${revFwdDone?.step}/${revFwdDone?.error ?? ""} origin=${a3HasOrigin} back=${revBackDone?.step}/${revBackDone?.error ?? ""} loc=${locB3}`,
     );
 
-    // Refuse remote URLs beginning with "-" or using ext::/fd:: helpers.
+    // Refuse remote URLs beginning with "-"; helper-like addresses are not carried.
     for (const [label, badUrl] of [
-      ["ext", "ext::sh -c echo"],
       ["dash", "-upload-pack=evil"],
     ] as const) {
       const sidBad = `ses_move_bad_remote_${label}`;
@@ -1882,6 +1881,63 @@ async function run(): Promise<void> {
         !sanitizeMoveRemoteUrl("/tmp/x").ok &&
         receiverRefused,
       `step=${done?.step} err=${done?.error ?? ""} cfg=${cfg.replace(/\n/g, " | ").slice(0, 600)} notSent=${notSentText.slice(0, 240)}`,
+    );
+  }
+
+  // ---- Scenario 5b-remote-helper (R13-4): allow-list; helpers never carried
+  {
+    const helper = sanitizeMoveRemoteUrl("pwn::hello");
+    const ext = sanitizeMoveRemoteUrl("ext::sh -c echo");
+    const scpQuery = sanitizeMoveRemoteUrl("git@host:org/repo.git?token=SECRET");
+    const scpFrag = sanitizeMoveRemoteUrl("git@host:org/repo.git#frag");
+    const emptyHost = sanitizeMoveRemoteUrl("https:///path");
+    const okScp = sanitizeMoveRemoteUrl("git@github.com:org/repo.git");
+    const okV6 = sanitizeMoveRemoteUrl("git@[2001:db8::1]:org/repo.git");
+    const okGit = sanitizeMoveRemoteUrl("git://host.example/org/r.git");
+    const okHttp = sanitizeMoveRemoteUrl("http://host.example/org/r.git");
+    let helperIncomingRefused = false;
+    try {
+      parseIncomingRemotes([{ name: "origin", urls: ["pwn::hello"] }]);
+    } catch {
+      helperIncomingRefused = true;
+    }
+    const sid = "ses_move_remote_helper";
+    const repoA = join(A.home, "work", "remote-helper");
+    const repoB = join(B.home, "work", "remote-helper");
+    initRepo(repoA, "https://example.invalid/org/helper.git");
+    runGit(repoA, ["remote", "add", "helper", "pwn::hello"]);
+    runGit(repoA, ["remote", "add", "helperscp", "git@host:org/r.git?token=SECRET"]);
+    writeFileSync(join(repoA, "h.txt"), "helper test\n");
+    commitAll(repoA, "base");
+    engA.createSession(sid, repoA);
+    const res = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
+    const done = await waitStep(A.base, String(res.body.moveID ?? ""), (m) => m.step === "done" || m.step === "failed", 40_000);
+    const cfg = existsSync(join(repoB, ".git/config")) ? readFileSync(join(repoB, ".git/config"), "utf8") : "";
+    const notSentText = [
+      ...(done?.notTransferredSummary ?? []),
+      ...(done?.notTransferredPath && existsSync(done.notTransferredPath)
+        ? readFileSync(done.notTransferredPath, "utf8").split("\n")
+        : []),
+    ].join("\n");
+    check(
+      "remote allow-list: helpers and odd scp forms are never carried into destination config",
+      done?.step === "done" &&
+        !cfg.includes("pwn::") &&
+        !cfg.includes('remote "helper"') &&
+        !cfg.includes("token") &&
+        !/ext::|helperscp|\?/.test(cfg) &&
+        !helper.ok && helper.notCarried === true &&
+        !ext.ok && ext.notCarried === true &&
+        !scpQuery.ok && scpQuery.notCarried === true &&
+        !scpFrag.ok && scpFrag.notCarried === true &&
+        !emptyHost.ok &&
+        okScp.ok && !okScp.changed &&
+        okV6.ok && !okV6.changed &&
+        okGit.ok && okHttp.ok && !okHttp.changed &&
+        helperIncomingRefused &&
+        /helper remote address not carried/.test(notSentText) &&
+        /helperscp remote address not carried/.test(notSentText),
+      `step=${done?.step} err=${done?.error ?? ""} helper=${JSON.stringify(helper)} ext=${JSON.stringify(ext)} scpQ=${JSON.stringify(scpQuery)} empty=${JSON.stringify(emptyHost)} in=${helperIncomingRefused} cfg=${cfg.replace(/\n/g, " | ").slice(0, 400)} ns=${notSentText.slice(0, 200)}`,
     );
   }
 
