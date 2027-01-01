@@ -142,6 +142,7 @@ interface BrowserWsBridge {
   targetId: string;
   path: string;
   headers: Record<string, string>;
+  peer?: PeerIdentity;
   closed: boolean;
   queue: Array<{ kind: "text"; text: string } | { kind: "binary"; data: Uint8Array }>;
   conn?: WsConn;
@@ -404,14 +405,18 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     for (const link of linksByPeer.values()) link.sendControl(msg);
   }
 
-  function linkPeerIdentity(
+  function resolveLinkPeer(
     link: Link,
     incoming: { peerId: string; relayed?: boolean; relayedFrom?: string },
-  ): PeerIdentity {
-    if (incoming.relayed && incoming.relayedFrom && MACHINE_ID_RE.test(incoming.relayedFrom)) {
-      return { id: incoming.relayedFrom, encrypted: false };
+  ): { ok: true; peer: PeerIdentity } | { ok: false; error: string } {
+    if (incoming.relayed === true) {
+      const from = incoming.relayedFrom;
+      if (!from || !MACHINE_ID_RE.test(from) || from === link.peerId || from === state.self.id) {
+        return { ok: false, error: "invalid relayed sender" };
+      }
+      return { ok: true, peer: { id: from, encrypted: false } };
     }
-    return { id: incoming.peerId, encrypted: link.encrypted };
+    return { ok: true, peer: { id: incoming.peerId, encrypted: link.encrypted } };
   }
 
   function resolveMachine(
@@ -1155,6 +1160,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   // ---- Incoming HTTP / WebSocket over a link -------------------------------
 
   function onIncomingHttp(link: Link, incoming: IncomingHttpRequest): void {
+    const identity = resolveLinkPeer(link, incoming);
+    if (!identity.ok) {
+      incoming.respondJson(400, { error: identity.error });
+      return;
+    }
     if (incoming.target && incoming.target !== state.self.id) {
       if (incoming.target === link.peerId) {
         incoming.respondJson(503, { error: "relay loop prevented" });
@@ -1168,13 +1178,12 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       }
       void (async () => {
         try {
-          const originalSender =
-            incoming.relayedFrom && MACHINE_ID_RE.test(incoming.relayedFrom) ? incoming.relayedFrom : incoming.peerId;
           const res = await targetLink.openHttp({
             method: incoming.method,
             path: incoming.path,
             headers: incoming.headers,
-            relayedFrom: originalSender,
+            relayed: true,
+            relayedFrom: identity.peer.id,
             body: incoming.body,
             signal: incoming.signal,
           });
@@ -1188,10 +1197,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       })();
       return;
     }
-    void handleLocalLinkHttp(link, incoming);
+    void handleLocalLinkHttp(incoming, identity.peer);
   }
 
-  async function handleLocalLinkHttp(link: Link, incoming: IncomingHttpRequest): Promise<void> {
+  async function handleLocalLinkHttp(
+    incoming: IncomingHttpRequest,
+    peerIdentity: PeerIdentity,
+  ): Promise<void> {
     if (!server) {
       incoming.respondJson(503, { error: "server not ready" });
       return;
@@ -1211,7 +1223,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         (init as RequestInit & { duplex?: string }).duplex = "half";
       }
       const req = new Request(url, init);
-      const res = await deps.handleRequest(req, server, { trusted: true, peer: linkPeerIdentity(link, incoming) });
+      const res = await deps.handleRequest(req, server, { trusted: true, peer: peerIdentity });
       if (!res) {
         incoming.respondJson(500, { error: "no response" });
         return;
@@ -1230,6 +1242,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function onIncomingWs(link: Link, req: IncomingWsRequest): void {
     const pathname = req.path.split("?")[0] ?? req.path;
+    const identity = resolveLinkPeer(link, req);
+    if (!identity.ok) {
+      req.reject(400, identity.error);
+      return;
+    }
     if (req.target && req.target !== state.self.id) {
       if (req.target === link.peerId) {
         req.reject(503, "relay loop prevented");
@@ -1245,19 +1262,25 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         let inbound: WsConn | null = null;
         let closed = false;
         try {
-          const out = await targetLink.openWs(undefined, req.path, req.headers, {
-            onText: (t) => {
-              if (!closed) inbound?.sendText(t);
+          const out = await targetLink.openWs(
+            undefined,
+            req.path,
+            req.headers,
+            {
+              onText: (t) => {
+                if (!closed) inbound?.sendText(t);
+              },
+              onBinary: (b) => {
+                if (!closed) inbound?.sendBinary(b);
+              },
+              onClose: (c, r) => {
+                if (closed) return;
+                closed = true;
+                inbound?.close(c, r);
+              },
             },
-            onBinary: (b) => {
-              if (!closed) inbound?.sendBinary(b);
-            },
-            onClose: (c, r) => {
-              if (closed) return;
-              closed = true;
-              inbound?.close(c, r);
-            },
-          });
+            { relayed: true, relayedFrom: identity.peer.id },
+          );
           inbound = req.accept({
             onText: (t) => {
               if (!closed) out.sendText(t);
@@ -1475,6 +1498,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         bridge.path,
         bridge.headers,
         handlers,
+        bridge.peer ? { relayed: true, relayedFrom: bridge.peer.id } : undefined,
       );
       if (bridge.closed) {
         conn.close(1000, "");
@@ -1934,7 +1958,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers: responseHeaders });
   }
 
-  function routeMachineWs(req: Request, srv: BunServer, machineId: string, restPath: string): Response | undefined {
+  function routeMachineWs(
+    req: Request,
+    srv: BunServer,
+    machineId: string,
+    restPath: string,
+    peer?: PeerIdentity,
+  ): Response | undefined {
     const target = resolveMachine(machineId);
     if (target.kind === "unknown") return Response.json({ error: `unknown machine: ${machineId}` }, { status: 404 });
     if (target.kind === "offline") return Response.json({ error: `machine ${machineId} is offline`, offline: true }, { status: 503 });
@@ -1946,6 +1976,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         targetId: machineId,
         path: pathWithQuery,
         headers: filterLinkHeaders(req.headers),
+        ...(peer ? { peer } : {}),
       },
     });
     if (!ok) return Response.json({ error: "websocket upgrade failed" }, { status: 400 });
@@ -2067,7 +2098,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       if (!route.id) return Response.json({ error: "unknown machine" }, { status: 404 });
       const upgrade = (req.headers.get("upgrade") ?? "").toLowerCase();
       if (upgrade === "websocket") {
-        return routeMachineWs(req, srv, route.id, route.rest);
+        return routeMachineWs(req, srv, route.id, route.rest, peer);
       }
       return routeMachineHttp(req, url, srv, route.id, route.rest, trusted, peer);
     }
@@ -2125,6 +2156,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       targetId?: string;
       path?: string;
       headers?: Record<string, string>;
+      peer?: { id?: unknown; encrypted?: unknown };
     };
     if (data.kind !== "machine-ws" || typeof data.targetId !== "string" || typeof data.path !== "string") {
       try {
@@ -2134,11 +2166,16 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       }
       return;
     }
+    const peer =
+      data.peer && typeof data.peer.id === "string" && typeof data.peer.encrypted === "boolean"
+        ? { id: data.peer.id, encrypted: data.peer.encrypted }
+        : undefined;
     const bridge: BrowserWsBridge = {
       ws,
       targetId: data.targetId,
       path: data.path,
       headers: data.headers ?? {},
+      ...(peer ? { peer } : {}),
       closed: false,
       queue: [],
     };

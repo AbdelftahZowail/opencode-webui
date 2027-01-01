@@ -136,12 +136,12 @@ Control messages:
 
 | Message | Purpose |
 | --- | --- |
-| `http.req { sid, method, path, headers, target? }` | request head; `target` names a direct peer for one-hop relay |
+| `http.req { sid, method, path, headers, target?, relayed?, from? }` | request head; `target` names a direct peer for one-hop relay; relayed requests carry `relayed: true` and original sender `from` |
 | `http.res { sid, status, statusText, headers }` | response head (headers as `[name, value][]`) |
 | `http.end { sid }` | body end in the sender's direction |
 | `http.cancel { sid }` | abort/cancel in either direction (aborts the other side's fetch/signal) |
 | `flow { sid, bytes }` | body credit (`bytes` a positive integer) |
-| `ws.open { sid, path, headers, target? }`, `ws.open.ok`, `ws.open.err` | WebSocket stream open/ack |
+| `ws.open { sid, path, headers, target?, relayed?, from? }`, `ws.open.ok`, `ws.open.err` | WebSocket stream open/ack (relayed opens carry `relayed: true` and `from`) |
 | `ws.text { sid, data }` | text message |
 | `ws.bin { sid, len }` followed by binary frames | binary message of `len` bytes |
 | `ws.close { sid, code, reason }` | close/echo close |
@@ -177,10 +177,19 @@ The link layer passes an internal request identity in
 `peer?: { id: string; encrypted: boolean }`; it is filled only by the link
 layer from the connection the request arrived on, never from a body, query
 field, or header. For a direct link, `id` is the machine authenticated by the
-link and `encrypted` is that link's repaired transport classification. For a
+link and `encrypted` is that link's authenticated transport bit. For a
 relayed request, `id` is the original sender as stated by the relay and
 `encrypted` is always false (the end-to-end path is not verified). Local
-browser requests have no `peer`.
+browser requests have no `peer`. WebSocket routes carry the same identity
+(including through relay bridges).
+
+Relayed link requests and WebSocket opens are always marked explicitly with
+`relayed: true` and `from: <original sender id>`. A request marked relayed is
+refused when `from` is missing/invalid, equals the relay itself (the
+immediate link peer), or equals the receiving machine. An intermediate older
+build without the explicit marker cannot occur between our builds; an
+untagged request is treated as a direct request from the immediate peer and
+never gets relayed-sender identity.
 
 ## Relay and machine list
 

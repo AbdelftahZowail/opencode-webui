@@ -45,6 +45,8 @@ export interface IncomingWsRequest {
   target?: string;
   /** Machine id authenticated by this link for the incoming stream. */
   peerId: string;
+  /** Explicit marker that this stream was relayed. */
+  relayed?: boolean;
   /** Original sender stated by a relay, if this stream was relayed. */
   relayedFrom?: string;
   accept: (handlers: WsHandlers) => WsConn;
@@ -53,6 +55,8 @@ export interface IncomingWsRequest {
 
 export interface OpenHttpOptions {
   target?: string;
+  /** Explicit relay marker; set automatically when relayedFrom is present. */
+  relayed?: boolean;
   /** Original sender id to state when relaying this request to a direct peer. */
   relayedFrom?: string;
   method: string;
@@ -77,6 +81,8 @@ export interface IncomingHttpRequest {
   target?: string;
   /** Machine id authenticated by this link for the incoming request. */
   peerId: string;
+  /** Explicit marker that this request was relayed. */
+  relayed?: boolean;
   /** Original sender stated by a relay, if this request was relayed. */
   relayedFrom?: string;
   body: ReadableStream<Uint8Array>;
@@ -676,8 +682,11 @@ export class Link {
     }
     const headers = sanitizeHeaderRecord(msg.headers);
     const target = typeof msg.target === "string" && msg.target.length > 0 ? msg.target : undefined;
+    const relayed = msg.relayed === true;
     const relayedFrom =
-      typeof msg.from === "string" && msg.from.length > 0 && msg.from.length <= 64 ? msg.from : undefined;
+      relayed && typeof msg.from === "string" && msg.from.length > 0 && msg.from.length <= 64
+        ? msg.from
+        : undefined;
     if (!this.hasStreamCapacity("peer")) {
       this.sendImmediateError(sid, 503, "stream limit reached");
       return;
@@ -690,6 +699,7 @@ export class Link {
       headers,
       target,
       peerId: this.peerId,
+      ...(relayed ? { relayed: true } : {}),
       ...(relayedFrom ? { relayedFrom } : {}),
       body: stream.recv.stream,
       signal: stream.abort.signal,
@@ -793,6 +803,7 @@ export class Link {
     return new Promise<OpenHttpResult>((resolve, reject) => {
       stream.responseResolve = resolve;
       stream.responseReject = reject;
+      const relayed = opts.relayed === true || (typeof opts.relayedFrom === "string" && opts.relayedFrom.length > 0);
       this.sendControl({
         t: "http.req",
         sid,
@@ -800,7 +811,8 @@ export class Link {
         path: opts.path,
         headers: opts.headers,
         ...(opts.target ? { target: opts.target } : {}),
-        ...(opts.relayedFrom ? { from: opts.relayedFrom } : {}),
+        ...(relayed ? { relayed: true } : {}),
+        ...(relayed && opts.relayedFrom ? { from: opts.relayedFrom } : {}),
       });
       if (opts.signal) {
         const onAbort = () => this.cancelHttpStream(stream, true, "aborted");
@@ -892,13 +904,20 @@ export class Link {
     if (this.opened) this.sendControl({ t: "ws.close", sid: stream.sid, code, reason });
   }
 
-  openWs(target: string | undefined, path: string, headers: Record<string, string>, handlers: WsHandlers): Promise<OpenWsResult> {
+  openWs(
+    target: string | undefined,
+    path: string,
+    headers: Record<string, string>,
+    handlers: WsHandlers,
+    opts?: { relayed?: boolean; relayedFrom?: string },
+  ): Promise<OpenWsResult> {
     if (!this.opened) return Promise.reject(new Error("machine link is closed"));
     const sid = this.allocSid();
     if (sid === null) return Promise.reject(new Error("machine link stream limit reached"));
     const stream = this.makeWsStream(sid, "requester", path, headers, target);
     stream.handlers = handlers;
     this.streams.set(sid, stream);
+    const relayed = opts?.relayed === true || (typeof opts?.relayedFrom === "string" && opts.relayedFrom.length > 0);
     return new Promise<OpenWsResult>((resolve, reject) => {
       stream.openResolve = () => {
         stream.opened = true;
@@ -915,6 +934,8 @@ export class Link {
         path,
         headers,
         ...(target ? { target } : {}),
+        ...(relayed ? { relayed: true } : {}),
+        ...(relayed && opts?.relayedFrom ? { from: opts.relayedFrom } : {}),
       });
     });
   }
@@ -933,6 +954,11 @@ export class Link {
     }
     const headers = sanitizeHeaderRecord(msg.headers);
     const target = typeof msg.target === "string" && msg.target.length > 0 ? msg.target : undefined;
+    const relayed = msg.relayed === true;
+    const relayedFrom =
+      relayed && typeof msg.from === "string" && msg.from.length > 0 && msg.from.length <= 64
+        ? msg.from
+        : undefined;
     const stream = this.makeWsStream(sid, "responder", path, headers, target);
     this.streams.set(sid, stream);
     const req: IncomingWsRequest = {
@@ -940,6 +966,8 @@ export class Link {
       headers,
       target,
       peerId: this.peerId,
+      ...(relayed ? { relayed: true } : {}),
+      ...(relayedFrom ? { relayedFrom } : {}),
       accept: (handlers) => {
         stream.handlers = handlers;
         stream.accepted = true;
