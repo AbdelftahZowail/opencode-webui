@@ -23,6 +23,7 @@ import {
 import {
   MAX_SHARED_ITEM_BYTES,
   defaultLocalOnlyForItem,
+  extEnabledItemId,
   isJsonValue,
   isSharedIdShape,
   isSharedItemId,
@@ -41,6 +42,7 @@ import {
 import type { PeerIdentity } from "../machines/index";
 import { SharedItemValidationError } from "./merge";
 import { createSharedSettingsRoutes } from "./routes";
+import { createFileItems, type FileItemsConfig, type FileItemsManager } from "./fileItems";
 
 export interface SharedPeerLinkInfo {
   known: boolean;
@@ -64,6 +66,8 @@ export interface SharedSettingsDeps {
   getPeerLinkInfo: (peerId: string) => SharedPeerLinkInfo;
   peerRequest: (peerId: string, method: string, path: string, body?: string) => Promise<Response>;
   emitEvent: (event: { type: string; data?: unknown }) => void;
+  /** When present, file items (step 2) are scanned and materialized. */
+  fileConfig?: FileItemsConfig;
 }
 
 export interface SharedReviewDecision {
@@ -80,6 +84,8 @@ export interface SharedSettingsManager {
   onPeerLink: (peerId: string) => void;
   onPeerClose: (peerId: string) => void;
   onPeerRemoved: (peerId: string) => void;
+  /** Record a local extension on/off toggle as the shared `ext.enabled.<id>` item. */
+  recordExtensionEnabled: (extId: string, enabled: boolean) => void;
 }
 
 const PUSH_DEBOUNCE_MS = 100;
@@ -145,6 +151,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   const peerEpochs = new Map<string, number>();
   const peersAsked = new Set<string>();
   let disposed = false;
+  let fileItems: FileItemsManager | null = null;
 
   /** Apply a state change to a draft, save it, and only then replace memory. */
   function commit<T>(mutator: (draft: SharedState) => T): T {
@@ -164,6 +171,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   }
 
   function emitChanged(keys: string[], peerId?: string, review?: boolean): void {
+    if (keys.length > 0 && fileItems) fileItems.onItemsChanged(keys, peerId);
     const data: Record<string, unknown> = { keys };
     if (peerId) data.peerId = peerId;
     if (review !== undefined) data.review = review;
@@ -299,6 +307,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       items: getItemsPayload(),
       peers,
       ...(state.notice ? { notice: state.notice } : {}),
+      ...(fileItems ? { files: fileItems.getStatusPayload() } : {}),
     };
   }
 
@@ -1166,6 +1175,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   // ---- lifecycle ------------------------------------------------------------
 
   function onPeerLink(peerId: string): void {
+    fileItems?.onPeerLink(peerId);
     clearRetry(peerId);
     retryAttempts.delete(peerId);
     const info = deps.getPeerLinkInfo(peerId);
@@ -1212,6 +1222,24 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     return { ok: true };
   }
 
+  // ---- shared file items (step 2) -------------------------------------------
+
+  if (deps.fileConfig) {
+    fileItems = createFileItems({
+      ...deps.fileConfig,
+      stateFile: deps.stateFile,
+      selfId: deps.selfId,
+      selfName: deps.selfName,
+      listDirectPeers: deps.listDirectPeers,
+      getPeerLinkInfo: deps.getPeerLinkInfo,
+      peerRequest: deps.peerRequest,
+      getItems: () => state.items,
+      putItem,
+      deleteItem,
+      notifyRefresh: () => emitChanged([]),
+    });
+  }
+
   // ---- HTTP entrypoint ------------------------------------------------------
 
   const routes = createSharedSettingsRoutes({
@@ -1226,6 +1254,16 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     itemView,
     handlePeerSync,
     handlePeerItems,
+    ...(fileItems
+      ? {
+          handlePeerFile: (senderId: string, url: URL) => fileItems!.handlePeerFile(senderId, url),
+          getFilesStatus: () => fileItems!.getStatusPayload(),
+          scanFiles: () => fileItems!.scanNow(),
+          setFileConfig: (replaceGit: boolean) => fileItems!.setReplaceGit(replaceGit),
+          installFileDeps: (id: string) => fileItems!.installDependencies(id),
+          applyFileItem: (id: string) => fileItems!.applyNow(id),
+        }
+      : {}),
   });
 
   return {
@@ -1233,5 +1271,13 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     onPeerLink,
     onPeerClose,
     onPeerRemoved,
+    recordExtensionEnabled: (extId: string, enabled: boolean) => {
+      try {
+        if (!isSharedItemId(extEnabledItemId(extId))) return;
+        putItem(extEnabledItemId(extId), enabled);
+      } catch (err) {
+        console.error("[webui] could not record extension state:", err instanceof Error ? err.message : err);
+      }
+    },
   };
 }

@@ -29,6 +29,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
   SANDBOX,
+  stateBaseDir,
   guardRequest,
   handleLogin,
   hostnameOf,
@@ -114,7 +115,7 @@ import { sharedSettingsPath } from "./sharedSettings/store";
 import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager } from "./readState";
 import { createSessionFlags, parseFlagsBody, sessionFlagsPath, type SessionFlagsManager } from "./sessionFlags";
 import { readBodyLimited } from "./machines/transport";
-import { xdgStateHome } from "./xdg";
+import { xdgConfigHome, xdgStateHome } from "./xdg";
 import { packageVersion } from "./version";
 
 // `sandbox` argv — one command, every runtime: `bun run sandbox` (repo, the
@@ -1706,6 +1707,7 @@ async function handleRequest(
         }
         const result = setExtensionDisabled(id, body.disabled);
         if (!result.ok) return Response.json({ error: result.error }, { status: 400 });
+        sharedSettings?.recordExtensionEnabled(id, !body.disabled);
         await checkExtensionManifest(true);
         dbg("extension", id, body.disabled ? "paused" : "enabled");
         return Response.json({ ok: true, version: extManifestVersion, reload: result.reload === true });
@@ -2032,6 +2034,18 @@ sharedSettings = createSharedSettings({
   getPeerLinkInfo: (peerId) => machines!.getPeerLinkInfo(peerId),
   peerRequest: (peerId, method, path, body) => machines!.peerRequest(peerId, method, path, body),
   emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
+  fileConfig: {
+    configDir:
+      process.env.WEBUI_OPENCODE_CONFIG_DIR ||
+      (SANDBOX()
+        ? join(stateBaseDir(), "opencode-webui", "sandbox-config")
+        : join(xdgConfigHome(), "opencode")),
+    extensionDir: globalUserExtensionsDir(),
+    applyExtensionEnabled: async (extId, enabled) => {
+      const result = setExtensionDisabled(extId, !enabled);
+      if (result.ok) await checkExtensionManifest(true);
+    },
+  },
 });
 readState = createReadState({ stateFile: readStatePath(SANDBOX(), PROXY_PORT) });
 sessionFlags = createSessionFlags({ stateFile: sessionFlagsPath(SANDBOX(), PROXY_PORT) });

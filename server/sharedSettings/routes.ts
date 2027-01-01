@@ -26,6 +26,12 @@ export interface SharedSettingsRoutesTarget {
   itemView: (item: SharedItem) => Record<string, unknown>;
   handlePeerSync: (senderId: string, body: unknown) => Response | Promise<Response>;
   handlePeerItems: (senderId: string, body: unknown) => Response | Promise<Response>;
+  handlePeerFile?: (senderId: string, url: URL) => Response | Promise<Response>;
+  getFilesStatus?: () => unknown;
+  scanFiles?: () => unknown | Promise<unknown>;
+  setFileConfig?: (replaceGit: boolean) => unknown | Promise<unknown>;
+  installFileDeps?: (id: string) => unknown | Promise<unknown>;
+  applyFileItem?: (id: string) => unknown | Promise<unknown>;
 }
 
 export interface SharedSettingsRoutes {
@@ -67,6 +73,10 @@ function errorResponse(err: unknown): Response {
   if (/too large/i.test(msg)) {
     return Response.json({ error: "shared settings store too large" }, { status: 413 });
   }
+  const status = (err as { status?: unknown } | null)?.status;
+  if (typeof status === "number" && status >= 400 && status < 600) {
+    return Response.json({ error: msg }, { status });
+  }
   return Response.json({ error: "shared settings error" }, { status: 500 });
 }
 
@@ -87,6 +97,15 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
       if (!peer || peer.encrypted !== true || opts.trusted !== true) {
         return Response.json({ error: "encrypted link required" }, { status: 403 });
       }
+      if (path === "/api/webui/shared-settings/peer/file") {
+        if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+        if (!target.handlePeerFile) return Response.json({ error: "not found" }, { status: 404 });
+        try {
+          return await target.handlePeerFile(peer.id, url);
+        } catch (err) {
+          return errorResponse(err);
+        }
+      }
       if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
       const body = await readJsonLimited(req, MAX_SHARED_PEER_BODY_BYTES);
       if (!body.ok) return body.response;
@@ -105,6 +124,43 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
     try {
       if (path === "/api/webui/shared-settings" && method === "GET") {
         return Response.json(target.getSnapshotPayload());
+      }
+      if (path === "/api/webui/shared-settings/files" && method === "GET") {
+        if (!target.getFilesStatus) return Response.json({ error: "not found" }, { status: 404 });
+        return Response.json(target.getFilesStatus());
+      }
+      if (path === "/api/webui/shared-settings/files/scan" && method === "POST") {
+        if (!target.scanFiles) return Response.json({ error: "not found" }, { status: 404 });
+        const files = await target.scanFiles();
+        return Response.json({ ok: true, files });
+      }
+      if (path === "/api/webui/shared-settings/files/config" && method === "POST") {
+        if (!target.setFileConfig) return Response.json({ error: "not found" }, { status: 404 });
+        const body = await readJsonLimited(req, 16 * 1024);
+        if (!body.ok) return body.response;
+        const b = body.value && typeof body.value === "object" ? (body.value as Record<string, unknown>) : null;
+        if (!b || typeof b.replaceGit !== "boolean") {
+          return Response.json({ error: "replaceGit boolean required" }, { status: 400 });
+        }
+        const files = await target.setFileConfig(b.replaceGit);
+        return Response.json({ ok: true, files });
+      }
+      if (path === "/api/webui/shared-settings/files/install" && method === "POST") {
+        if (!target.installFileDeps) return Response.json({ error: "not found" }, { status: 404 });
+        const body = await readJsonLimited(req, 16 * 1024);
+        if (!body.ok) return body.response;
+        const b = body.value && typeof body.value === "object" ? (body.value as Record<string, unknown>) : null;
+        if (!b || typeof b.id !== "string") return Response.json({ error: "id required" }, { status: 400 });
+        return Response.json(await target.installFileDeps(b.id));
+      }
+      if (path === "/api/webui/shared-settings/files/apply" && method === "POST") {
+        if (!target.applyFileItem) return Response.json({ error: "not found" }, { status: 404 });
+        const body = await readJsonLimited(req, 16 * 1024);
+        if (!body.ok) return body.response;
+        const b = body.value && typeof body.value === "object" ? (body.value as Record<string, unknown>) : null;
+        if (!b || typeof b.id !== "string") return Response.json({ error: "id required" }, { status: 400 });
+        await target.applyFileItem(b.id);
+        return Response.json({ ok: true });
       }
       if (path === "/api/webui/shared-settings/seed" && method === "POST") {
         const body = await readJsonLimited(req, MAX_SHARED_PEER_BODY_BYTES);
