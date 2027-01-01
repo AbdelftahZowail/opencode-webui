@@ -16,7 +16,20 @@ import {
   type EngineRpc,
 } from "./engineRpc";
 import { createPeerRpc, type PeerJsonResult } from "./peerRpc";
-import { CONFIG_ACTIONS, ConfirmationLimitError, createConfirmations, type ConfirmationRecord, type ConfirmOutcome } from "./remoteAgentConfirm";
+import {
+  ApprovalLimitError,
+  CONFIG_ACTIONS,
+  UNCLEAR_ERROR,
+  createApprovals,
+  shellToolResult,
+  type ApprovalKind,
+  type ApprovalPublic,
+  type ApprovalRecord,
+  type ApprovalRequestInput,
+  type ApprovalRule,
+  type ConfigAction,
+  type ShellJobRecord,
+} from "./approvals";
 import { createRemoteAgentPeer, type PeerCore } from "./remoteAgentPeer";
 import {
   capResultText,
@@ -32,6 +45,7 @@ import {
   parseModelSpec,
   pruneState,
   saveState,
+  sha256Hex,
   statePathFor,
   type ModelSpec,
   type OutboundRecord,
@@ -52,6 +66,7 @@ export interface RemoteAgentsManager {
   start: () => void;
   sync: () => void;
   replayPendingConfirmation: () => void;
+  gateAgentAction: (path: string, body: Record<string, unknown>, signal?: AbortSignal) => Promise<Response | null>;
   dispose: () => void;
 }
 
@@ -73,7 +88,16 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
   const engine: EngineRpc = createEngineRpc(deps.localRequest);
   const peerRpc = createPeerRpc(deps.peerFetch);
   const marks = createMovedMarksReader(deps.sandbox, deps.port);
-  const confirmations = createConfirmations(deps.stateFile, deps.emitEvent);
+  const approvals = createApprovals({
+    stateFile: deps.stateFile,
+    port: deps.port,
+    self: deps.self,
+    emitEvent: deps.emitEvent,
+    configInvite: deps.configInvite,
+    configJoin: deps.configJoin,
+    configRename: deps.configRename,
+    configUnpair: deps.configUnpair,
+  });
   const peerCore: PeerCore = createRemoteAgentPeer({
     deps,
     engine,
@@ -989,7 +1013,7 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
   // ---- result delivery (caller side) ----------------------------------------
 
   async function deliverSynthetic(
-    rec: OutboundRecord,
+    parentSessionID: string,
     id: string,
     text: string,
     description: string,
@@ -998,13 +1022,13 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     let targetId = deps.self().id;
     for (let hop = 0; hop < 6; hop++) {
       if (targetId === deps.self().id) {
-        const mark = marks.markOf(rec.parentSessionID);
+        const mark = marks.markOf(parentSessionID);
         if (mark?.movedTo && mark.movedTo !== deps.self().id) {
           targetId = mark.movedTo;
           continue;
         }
         const res = await engine.json(
-          "/api/session/" + encodeURIComponent(rec.parentSessionID) + "/synthetic",
+          "/api/session/" + encodeURIComponent(parentSessionID) + "/synthetic",
           jsonInit("POST", { id, text, description, metadata, resume: true }),
         );
         if (res.ok) return { status: "ok", machineId: targetId };
@@ -1031,7 +1055,7 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
       }
       const res = await peerRpc.postJson(targetId, "/api/webui/remote-agent/peer/deliver", {
         callerId: deps.self().id,
-        parentSessionID: rec.parentSessionID,
+        parentSessionID,
         id,
         text,
         description,
@@ -1088,7 +1112,7 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     lines.push("</background-result>");
     const text = lines.join("\n");
     const id = deterministicMsgId("r", deps.self().id, rec.requestId, turn.id);
-    const result = await deliverSynthetic(rec, id, text, rec.description, {
+    const result = await deliverSynthetic(rec.parentSessionID, id, text, rec.description, {
       source: "webui-remote-agent",
       childID: rec.remoteSessionID ?? null,
       requestId: rec.requestId,
@@ -1125,7 +1149,7 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
       "Waiting for " + rec.machineName + " (" + rec.machineId + ") — remote helper " +
       (rec.remoteSessionID ?? rec.description) +
       " is offline; still waiting, not starting another copy.";
-    const result = await deliverSynthetic(rec, id, notice, "Remote helper waiting", {
+    const result = await deliverSynthetic(rec.parentSessionID, id, notice, "Remote helper waiting", {
       source: "webui-remote-agent-offline",
       requestId: rec.requestId,
       machine: rec.machineId,
@@ -1383,7 +1407,8 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     ticking = true;
     return (async () => {
       try {
-        confirmations.prune();
+        approvals.prune();
+        await processShellWatches();
         for (const rec of Object.values(state.outbound)) {
           if (disposed) break;
           if (!needsWork(rec)) continue;
@@ -1402,9 +1427,50 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     })();
   }
 
-  // ---- confirmations (config tools) ----------------------------------------
+  // ---- approvals (config tools, remote shell, gated move/fetch) -------------
 
-  function confirmationSummary(action: string, params: Record<string, string>): string | null {
+  function approvalSelf() {
+    return deps.self();
+  }
+
+  function peerRecordView(rec: ApprovalRecord): Record<string, unknown> {
+    return {
+      ...approvals.publicOf(rec),
+      ...(rec.data ? { data: rec.data } : {}),
+    };
+  }
+
+  function peerApprovalPost(
+    machineId: string,
+    op: string,
+    body: Record<string, unknown>,
+    timeoutMs = 8_000,
+  ): Promise<PeerJsonResult> {
+    return peerRpc.postJson(
+      machineId,
+      "/api/webui/remote-agent/peer/approvals/" + op,
+      { callerId: deps.self().id, ...body },
+      { timeoutMs },
+    );
+  }
+
+  function findMachineRow(selector: string): Record<string, unknown> | null {
+    const raw = selector.trim();
+    if (!raw) return null;
+    const lower = raw.toLowerCase();
+    const row = deps.machineList().machines.find(
+      (m) => String(m.id) === raw || String(m.name ?? "").toLowerCase() === lower,
+    );
+    return row ?? null;
+  }
+
+  function isSelfSelector(selector: string): boolean {
+    const self = deps.self();
+    const raw = selector.trim();
+    return raw === self.id || raw.toLowerCase() === self.name.toLowerCase();
+  }
+
+  function configSummary(action: ConfigAction, params: Record<string, string>): string | null {
     if (action === "machine_invite") return "Create a one-time pairing invite for this machine";
     if (action === "machine_join") {
       const decoded = decodeInvite(params.invite || "");
@@ -1420,95 +1486,158 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     if (action === "machine_unpair") {
       const raw = (params.machine || "").trim();
       if (!raw) return null;
-      const row = deps.machineList().machines.find((m) => String(m.id) === raw || String(m.name ?? "").toLowerCase() === raw.toLowerCase());
+      const row = deps.machineList().machines.find(
+        (m) => String(m.id) === raw || String(m.name ?? "").toLowerCase() === raw.toLowerCase(),
+      );
       const label = row ? String(row.name ?? raw) + " (" + String(row.id) + ")" : raw;
       return "Unpair " + label + " from this machine";
     }
     return null;
   }
 
-  async function confirmationAsk(req: Request): Promise<Response> {
+  function configApprovalInput(
+    action: ConfigAction,
+    params: Record<string, string>,
+    sessionID: string,
+    chatTitle: string,
+    extra: { requestId?: string; chatMachineId?: string; chatMachineName?: string; requesterMachineId?: string; requesterMachineName?: string } = {},
+  ): ApprovalRequestInput {
+    const self = approvalSelf();
+    return {
+      kind: action,
+      summary: configSummary(action, params) || action,
+      params,
+      requesterMachineId: extra.requesterMachineId || self.id,
+      requesterMachineName: extra.requesterMachineName || self.name,
+      sessionID,
+      chatTitle,
+      chatMachineId: extra.chatMachineId || self.id,
+      chatMachineName: extra.chatMachineName || self.name,
+      ...(extra.requestId ? { requestId: extra.requestId } : {}),
+    };
+  }
+
+  function normalizeConfigParams(action: ConfigAction, rawParams: Record<string, unknown>): { ok: true; params: Record<string, string> } | { ok: false; response: Response } {
+    const params: Record<string, string> = {};
+    if (action === "machine_join") {
+      const invite = str(rawParams.invite, 4000);
+      if (!invite) return { ok: false, response: Response.json({ error: "invite is required" }, { status: 400 }) };
+      params.invite = invite;
+    } else if (action === "machine_rename") {
+      const name = typeof rawParams.name === "string" ? rawParams.name.trim() : "";
+      if (!name) return { ok: false, response: Response.json({ error: "name is required" }, { status: 400 }) };
+      if (name.length > 100) return { ok: false, response: Response.json({ error: "name must be 1-100 characters" }, { status: 400 }) };
+      params.name = name;
+    } else if (action === "machine_unpair") {
+      const machine = str(rawParams.machine, 200);
+      if (!machine) return { ok: false, response: Response.json({ error: "machine is required" }, { status: 400 }) };
+      const row = deps.machineList().machines.find(
+        (m) => String(m.id) === machine || String(m.name ?? "").toLowerCase() === machine.toLowerCase(),
+      );
+      if (!row) return { ok: false, response: Response.json({ error: "unknown paired machine: " + machine }, { status: 400 }) };
+      params.machine = String(row.id);
+    }
+    return { ok: true, params };
+  }
+
+  function approvalAskPayload(rec: ApprovalRecord): Record<string, unknown> {
+    const self = approvalSelf();
+    if (rec.status === "pending" || (rec.status === "approved" && rec.executing === true)) {
+      return {
+        ok: true,
+        id: rec.id,
+        status: "pending",
+        summary: rec.summary,
+        machineId: self.id,
+        machineName: self.name,
+        sessionID: rec.sessionID,
+        chatTitle: rec.chatTitle,
+        expiresAt: rec.expiresAt,
+      };
+    }
+    if (rec.status === "denied") {
+      return { ok: false, id: rec.id, status: "denied", error: rec.error || "the user denied the request" };
+    }
+    if (rec.status === "expired") {
+      return { ok: false, id: rec.id, status: "expired", error: "approval request expired after 10 minutes" };
+    }
+    if (rec.status === "unclear") {
+      return { ok: false, id: rec.id, status: "unclear", error: UNCLEAR_ERROR };
+    }
+    if (rec.ok === false) {
+      return { ok: false, id: rec.id, status: "approved", resultOk: false, error: rec.error || "action failed" };
+    }
+    return {
+      ok: true,
+      id: rec.id,
+      status: "approved",
+      resultOk: true,
+      output: rec.output || "Approved.",
+      ...(rec.data !== undefined ? { data: rec.data } : {}),
+    };
+  }
+
+  async function approvalAsk(req: Request): Promise<Response> {
     const parsed = await readJson(req);
     if (!parsed.ok) return parsed.response;
     const body = parsed.body;
     const action = str(body.action, 60);
     const sessionID = str(body.sessionID, 200);
     if (!(CONFIG_ACTIONS as readonly string[]).includes(action)) {
-      return Response.json({ error: "unknown confirmation action" }, { status: 400 });
+      return Response.json({ error: "unknown approval action" }, { status: 400 });
     }
     if (!/^ses/.test(sessionID)) return Response.json({ error: "sessionID is required" }, { status: 400 });
     const rawParams = body.params && typeof body.params === "object" && !Array.isArray(body.params)
       ? (body.params as Record<string, unknown>)
       : {};
-    const params: Record<string, string> = {};
-    if (action === "machine_join") {
-      const invite = str(rawParams.invite, 4000);
-      if (!invite) return Response.json({ error: "invite is required" }, { status: 400 });
-      params.invite = invite;
-    } else if (action === "machine_rename") {
-      const name = typeof rawParams.name === "string" ? rawParams.name.trim() : "";
-      if (!name) return Response.json({ error: "name is required" }, { status: 400 });
-      if (name.length > 100) return Response.json({ error: "name must be 1-100 characters" }, { status: 400 });
-      params.name = name;
-    } else if (action === "machine_unpair") {
-      const machine = str(rawParams.machine, 200);
-      if (!machine) return Response.json({ error: "machine is required" }, { status: 400 });
-      const row = deps.machineList().machines.find((m) =>
-        String(m.id) === machine || String(m.name ?? "").toLowerCase() === machine.toLowerCase());
-      if (!row) return Response.json({ error: "unknown paired machine: " + machine }, { status: 400 });
-      params.machine = String(row.id);
-    }
-    const summary = confirmationSummary(action, params);
-    if (!summary) return Response.json({ error: "invalid confirmation parameters" }, { status: 400 });
+    const norm = normalizeConfigParams(action as ConfigAction, rawParams);
+    if (!norm.ok) return norm.response;
+    const summary = configSummary(action as ConfigAction, norm.params);
+    if (!summary) return Response.json({ error: "invalid approval parameters" }, { status: 400 });
     const info = await engine.sessionInfo(sessionID);
     const chatTitle = info && typeof info.title === "string" ? info.title : "";
-    const self = deps.self();
-    let rec: ConfirmationRecord;
+    const requestId = str(body.requestId, 300) || undefined;
+    const input = configApprovalInput(action as ConfigAction, norm.params, sessionID, chatTitle, { requestId });
     try {
-      rec = confirmations.ask({
-        action: action as ConfirmationRecord["action"],
-        params,
-        summary,
-        machineId: self.id,
-        machineName: self.name,
-        sessionID,
-        chatTitle,
-      });
+      const res = await approvals.request(input);
+      if (res.pending) {
+        return Response.json({
+          ok: true,
+          id: res.record.id,
+          status: "pending",
+          summary: res.record.summary,
+          machineId: deps.self().id,
+          machineName: deps.self().name,
+          sessionID,
+          chatTitle,
+          expiresAt: res.record.expiresAt,
+        });
+      }
+      return Response.json(approvalAskPayload(res.record));
     } catch (err) {
-      if (!(err instanceof ConfirmationLimitError)) throw err;
+      if (!(err instanceof ApprovalLimitError)) throw err;
       return Response.json({ error: err.message, code: err.code }, { status: err.status });
     }
-    return Response.json({
-      ok: true,
-      id: rec.id,
-      status: "pending",
-      summary,
-      machineId: self.id,
-      machineName: self.name,
-      sessionID,
-      chatTitle,
-      expiresAt: rec.expiresAt,
-    });
   }
 
-  function confirmationAgentGet(id: string): Response {
-    const rec = confirmations.get(id);
-    if (!rec) return Response.json({ error: "unknown confirmation" }, { status: 404 });
-    if (rec.status === "pending" || (rec.status === "approved" && rec.executing)) {
+  function approvalAgentGet(id: string): Response {
+    const rec = approvals.get(id);
+    if (!rec) return Response.json({ error: "unknown approval request" }, { status: 404 });
+    if (rec.status === "pending" || (rec.status === "approved" && rec.executing === true)) {
       return Response.json({ ok: true, id: rec.id, status: "pending", expiresAt: rec.expiresAt });
     }
     if (rec.status === "unclear") {
-      return Response.json({ ok: false, id: rec.id, status: "unclear", error: "unclear, please check whether the action was carried out" }, { status: 409 });
+      return Response.json({ ok: false, id: rec.id, status: "unclear", error: UNCLEAR_ERROR }, { status: 409 });
     }
     if (rec.status === "expired") {
       return Response.json(
-        { ok: false, id: rec.id, status: "expired", error: "confirmation expired after 10 minutes" },
+        { ok: false, id: rec.id, status: "expired", error: "approval request expired after 10 minutes" },
         { status: 410 },
       );
     }
     if (rec.status === "denied") {
       return Response.json(
-        { ok: false, id: rec.id, status: "denied", error: "the user denied the request" },
+        { ok: false, id: rec.id, status: "denied", error: rec.error || "the user denied the request" },
         { status: 403 },
       );
     }
@@ -1531,100 +1660,787 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     });
   }
 
-  async function parseResponseJson(res: Response): Promise<Record<string, unknown>> {
-    try {
-      const raw: unknown = await res.json();
-      return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
-    } catch {
-      return {};
+  async function gatherApprovals(): Promise<Record<string, unknown>> {
+    const self = approvalSelf();
+    const pending = approvals.listPending();
+    const recent = approvals.listRecent(30);
+    const rules: Array<ApprovalRule & { decidingMachineId?: string; decidingMachineName?: string }> =
+      approvals.listRules().map((r) => ({
+        ...r,
+        decidingMachineId: self.id,
+        decidingMachineName: self.name,
+      }));
+    const peers = deps.machineList().machines.filter((m) => m.online === true);
+    const remote = await Promise.allSettled(
+      peers.map(async (m) => {
+        const id = String(m.id);
+        const res = await peerApprovalPost(id, "list", {}, 3_000);
+        if (!res.ok || !res.body.ok) return null;
+        const body = res.body;
+        const asArr = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x)) : []);
+        return {
+          pending: asArr(body.pending),
+          recent: asArr(body.recent),
+          rules: asArr(body.rules),
+        };
+      }),
+    );
+    for (const item of remote) {
+      if (item.status !== "fulfilled" || !item.value) continue;
+      pending.push(...(item.value.pending as unknown as ApprovalPublic[]));
+      recent.push(...(item.value.recent as unknown as ApprovalPublic[]));
+      rules.push(...(item.value.rules as unknown as ApprovalRule[]));
     }
+    pending.sort((a, b) => a.createdAt - b.createdAt);
+    recent.sort((a, b) => (b.decidedAt ?? b.createdAt) - (a.decidedAt ?? a.createdAt));
+    rules.sort((a, b) => a.createdAt - b.createdAt);
+    return {
+      self: { id: self.id, name: self.name },
+      mode: approvals.mode(),
+      pending,
+      recent: recent.slice(0, 60),
+      rules,
+    };
   }
 
-  async function executeConfirmation(rec: ConfirmationRecord): Promise<ConfirmOutcome> {
-    const p = rec.params;
-    let res: Response;
-    if (rec.action === "machine_invite") {
-      const url = new URL("http://127.0.0.1:" + deps.port + "/api/webui/machines/invite");
-      const req = new Request(url, { method: "POST" });
-      res = deps.configInvite(req, url);
-    } else if (rec.action === "machine_join") {
-      res = await deps.configJoin(p.invite || "");
-    } else if (rec.action === "machine_rename") {
-      res = await deps.configRename(p.name || "");
-    } else {
-      res = await deps.configUnpair(p.machine || "");
-    }
-    const data = await parseResponseJson(res);
-    if (!res.ok) {
-      return { ok: false, error: str(data.error, 1000) || "HTTP " + res.status };
-    }
-    if (rec.action === "machine_invite") {
-      const expires =
-        typeof data.expiresAt === "number" ? new Date(data.expiresAt).toISOString() : "in 10 minutes";
-      return {
-        ok: true,
-        data,
-        output:
-          "Pairing invite created. Give this invite code to the other machine: " +
-          String(data.invite) +
-          " (expires " +
-          expires +
-          ").",
-      };
-    }
-    if (rec.action === "machine_join") {
-      const machine = data.machine && typeof data.machine === "object" && !Array.isArray(data.machine)
-        ? (data.machine as Record<string, unknown>)
-        : {};
-      const joined = typeof machine.name === "string" && machine.name ? machine.name : p.invite || "the machine";
-      return { ok: true, data, output: "Joined " + joined + ". This machine and " + joined + " are now paired." };
-    }
-    if (rec.action === "machine_rename") {
-      const self = data.self && typeof data.self === "object" && !Array.isArray(data.self)
-        ? (data.self as Record<string, unknown>)
-        : {};
-      const renamed = typeof self.name === "string" && self.name ? self.name : p.name || "";
-      return { ok: true, data, output: "Machine renamed to " + renamed + "." };
-    }
-    const note =
-      data.notified === true
-        ? " The other side confirmed the unpair."
-        : " Local access is removed; the other side will be told when reachable.";
-    return { ok: true, data, output: "Unpaired " + (p.machine || "") + "." + note };
-  }
-
-  async function handleBrowserRoute(req: Request, url: URL): Promise<Response | null> {
+  async function handleApprovalsBrowserRoute(req: Request, url: URL): Promise<Response | null> {
     const path = url.pathname;
-    if (!path.startsWith("/api/webui/remote-agent/confirmations")) return null;
+    if (!path.startsWith("/api/webui/approvals")) return null;
     const method = req.method.toUpperCase();
-    if (path === "/api/webui/remote-agent/confirmations") {
+    if (path === "/api/webui/approvals") {
       if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
-      return Response.json({ confirmations: confirmations.listPending() });
+      return Response.json(await gatherApprovals());
     }
-    const match = /^\/api\/webui\/remote-agent\/confirmations\/([^/]+)$/.exec(path);
-    if (!match) return Response.json({ error: "not found" }, { status: 404 });
-    if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
-    let id: string;
-    try {
-      id = decodeURIComponent(match[1]!);
-    } catch {
-      return Response.json({ error: "invalid confirmation id" }, { status: 400 });
+    if (path === "/api/webui/approvals/mode") {
+      if (method !== "PUT" && method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const parsed = await readJson(req);
+      if (!parsed.ok) return parsed.response;
+      const mode = str(parsed.body.mode, 20);
+      if (mode !== "ask" && mode !== "full") {
+        return Response.json({ error: "mode must be ask or full" }, { status: 400 });
+      }
+      approvals.setMode(mode);
+      return Response.json({ ok: true, mode: approvals.mode() });
     }
+    const decideMatch = /^\/api\/webui\/approvals\/([^/]+)\/decide$/.exec(path);
+    if (decideMatch) {
+      if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+      let id: string;
+      try {
+        id = decodeURIComponent(decideMatch[1]!);
+      } catch {
+        return Response.json({ error: "invalid approval id" }, { status: 400 });
+      }
+      const parsed = await readJson(req);
+      if (!parsed.ok) return parsed.response;
+      const decision = str(parsed.body.decision, 20);
+      if (decision !== "approve" && decision !== "deny" && decision !== "always") {
+        return Response.json({ error: "decision must be approve, deny or always" }, { status: 400 });
+      }
+      const machineId = str(parsed.body.machineId, 200);
+      const self = approvalSelf();
+      if (machineId && machineId !== self.id) {
+        const row = findMachineRow(machineId);
+        if (!row) return Response.json({ error: "unknown machine: " + machineId }, { status: 404 });
+        const targetId = String(row.id);
+        const res = await peerApprovalPost(targetId, "decide", { id, decision }, 15_000);
+        if (!res.ok) return Response.json({ error: res.error || "could not reach " + targetId }, { status: res.status || 502 });
+        return Response.json(res.body, { status: res.status });
+      }
+      const result = await approvals.decide(id, decision);
+      if (!result.ok) return Response.json({ error: result.error }, { status: result.status });
+      const rec = result.record!;
+      return Response.json({
+        ok: true,
+        id: rec.id,
+        status: rec.status,
+        resultOk: rec.ok,
+        ...(rec.error ? { error: rec.error } : {}),
+        record: approvals.publicOf(rec),
+      });
+    }
+    const ruleMatch = /^\/api\/webui\/approvals\/rules\/([^/]+)$/.exec(path);
+    if (ruleMatch) {
+      if (method !== "DELETE") return Response.json({ error: "method not allowed" }, { status: 405 });
+      let ruleId: string;
+      try {
+        ruleId = decodeURIComponent(ruleMatch[1]!);
+      } catch {
+        return Response.json({ error: "invalid rule id" }, { status: 400 });
+      }
+      const machineId = url.searchParams.get("machineId") ?? "";
+      if (machineId && machineId !== approvalSelf().id) {
+        const row = findMachineRow(machineId);
+        if (!row) return Response.json({ error: "unknown machine: " + machineId }, { status: 404 });
+        const res = await peerApprovalPost(String(row.id), "rules/remove", { ruleId }, 8_000);
+        if (!res.ok) return Response.json({ error: res.error || "could not reach " + machineId }, { status: res.status || 502 });
+        return Response.json(res.body, { status: res.status });
+      }
+      return Response.json({ ok: true, removed: approvals.removeRule(ruleId) });
+    }
+    return Response.json({ error: "not found" }, { status: 404 });
+  }
+
+  // ---- remote shell --------------------------------------------------------
+
+  function emitRemotePending(targetId: string, targetName: string, rec: Record<string, unknown>): void {
+    const self = approvalSelf();
+    deps.emitEvent?.({
+      type: "webui.approval.changed",
+      data: {
+        id: String(rec.id || ""),
+        status: "pending",
+        pending: true,
+        machineId: targetId,
+        machineName: targetName,
+        decidingMachineId: targetId,
+        decidingMachineName: targetName,
+        summary: String(rec.summary || ""),
+        kind: String(rec.kind || ""),
+        chatTitle: String(rec.chatTitle || ""),
+        sessionID: String(rec.sessionID || ""),
+        chatMachineId: self.id,
+        chatMachineName: self.name,
+        requesterMachineId: self.id,
+        requesterMachineName: self.name,
+      },
+    });
+  }
+
+  function emitRemoteResolved(targetId: string, targetName: string, rec: Record<string, unknown>): void {
+    const self = approvalSelf();
+    deps.emitEvent?.({
+      type: "webui.approval.changed",
+      data: {
+        id: String(rec.id || ""),
+        status: String(rec.status || ""),
+        pending: false,
+        machineId: targetId,
+        machineName: targetName,
+        decidingMachineId: targetId,
+        decidingMachineName: targetName,
+        summary: String(rec.summary || ""),
+        kind: String(rec.kind || ""),
+        chatTitle: String(rec.chatTitle || ""),
+        sessionID: String(rec.sessionID || ""),
+        chatMachineId: self.id,
+        chatMachineName: self.name,
+      },
+    });
+  }
+
+  function finishShellPeer(
+    peerBody: Record<string, unknown>,
+    targetId: string,
+    targetName: string,
+    sessionID: string,
+    fallbackRequestId: string,
+  ): Response {
+    const recRaw = peerBody.record && typeof peerBody.record === "object" && !Array.isArray(peerBody.record)
+      ? (peerBody.record as Record<string, unknown>)
+      : {};
+    const status = String(recRaw.status || "");
+    if (status === "denied") {
+      return Response.json({ error: recRaw.error || "the user denied the request" }, { status: 403 });
+    }
+    if (status === "expired") {
+      return Response.json({ error: "approval request expired after 10 minutes" }, { status: 410 });
+    }
+    if (status === "unclear") {
+      return Response.json({ error: UNCLEAR_ERROR }, { status: 409 });
+    }
+    if (recRaw.ok === false) {
+      return Response.json({ error: recRaw.error || "the command failed" }, { status: 502 });
+    }
+    const jobRaw = peerBody.job && typeof peerBody.job === "object" && !Array.isArray(peerBody.job)
+      ? (peerBody.job as Record<string, unknown>)
+      : null;
+    if (!jobRaw) return Response.json({ error: "approved command has no job record" }, { status: 502 });
+    const job = jobRaw as unknown as ShellJobRecord;
+    const data = recRaw.data && typeof recRaw.data === "object" && !Array.isArray(recRaw.data)
+      ? (recRaw.data as Record<string, unknown>)
+      : {};
+    const timeoutMoved = data.timeoutMoved === true;
+    const timeoutMovedMs = typeof data.timeoutMs === "number" ? data.timeoutMs : undefined;
+    if (job.status === "running" || job.background === true || timeoutMoved) {
+      approvals.addShellWatch({
+        jobId: job.id,
+        machineId: targetId,
+        machineName: targetName,
+        sessionID,
+        requestId: String(recRaw.requestId || fallbackRequestId),
+        command: String(job.command || ""),
+      });
+      const result = shellToolResult(job, targetName, "running", timeoutMoved ? timeoutMovedMs : undefined);
+      return Response.json(result);
+    }
+    return Response.json(shellToolResult(job, targetName, "final"));
+  }
+
+  async function agentShell(req: Request): Promise<Response> {
     const parsed = await readJson(req);
     if (!parsed.ok) return parsed.response;
-    const decision = str(parsed.body.decision, 20);
-    if (decision !== "approve" && decision !== "deny") {
-      return Response.json({ error: "decision must be approve or deny" }, { status: 400 });
+    const body = parsed.body;
+    const sessionID = str(body.sessionID, 200);
+    const requestId = str(body.requestId, 300);
+    const machine = str(body.machine, 200);
+    const command = typeof body.command === "string" ? body.command : "";
+    const workdir = typeof body.workdir === "string" ? body.workdir.trim().slice(0, 2000) : "";
+    const timeoutRaw = body.timeout;
+    const timeout = typeof timeoutRaw === "number" && Number.isFinite(timeoutRaw) && timeoutRaw >= 0 ? Math.floor(timeoutRaw) : 0;
+    const background = body.background === true;
+    if (!/^ses/.test(sessionID)) return Response.json({ error: "sessionID is required" }, { status: 400 });
+    if (!requestId) return Response.json({ error: "requestId is required" }, { status: 400 });
+    if (!machine) return Response.json({ error: "machine is required" }, { status: 400 });
+    if (!command.trim()) return Response.json({ error: "command is required" }, { status: 400 });
+    if (command.length > 200 * 1024) return Response.json({ error: "command is too long" }, { status: 413 });
+    const self = approvalSelf();
+    if (isSelfSelector(machine)) return Response.json({ ok: true, local: true });
+    const row = findMachineRow(machine);
+    if (!row) return Response.json({ error: "unknown paired machine: " + machine }, { status: 404 });
+    const targetId = String(row.id);
+    const targetName = String(row.name ?? row.id);
+    if (row.online !== true) {
+      return Response.json({ error: "machine " + targetName + " is offline", offline: true }, { status: 503 });
     }
-    const result = await confirmations.decide(id, decision, executeConfirmation);
-    if (!result.ok) return Response.json({ error: result.error }, { status: result.status });
-    return Response.json({
-      ok: true,
-      id: result.record.id,
-      status: result.record.status,
-      resultOk: result.record.ok,
-      ...(result.record.error ? { error: result.record.error } : {}),
+    if (row.via) {
+      return Response.json({ error: "commands run only over a direct link to " + targetName }, { status: 409 });
+    }
+    if (row.encrypted !== true) {
+      return Response.json({ error: "connect encrypted to run commands on " + targetName }, { status: 403 });
+    }
+    const info = await engine.sessionInfo(sessionID);
+    const chatTitle = info && typeof info.title === "string" ? info.title : "";
+    let cancelled = false;
+    const onAbort = (): void => {
+      if (cancelled) return;
+      cancelled = true;
+      void peerApprovalPost(targetId, "cancel", { requestId }, 5_000).catch(() => undefined);
+    };
+    req.signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      const payload = {
+        kind: "shell" satisfies ApprovalKind,
+        requestId,
+        sessionID,
+        chatTitle,
+        chatMachineId: self.id,
+        chatMachineName: self.name,
+        requesterMachineName: self.name,
+        command,
+        ...(workdir ? { workdir } : {}),
+        timeout,
+        background,
+      };
+      const res = await peerApprovalPost(targetId, "request", payload, 630_000);
+      if (res.offline || res.transport) {
+        return Response.json(
+          {
+            error:
+              "outcome unknown: the command was sent to " + targetName + " but the connection failed (" + res.error +
+              "); it was not retried",
+            unknown: true,
+          },
+          { status: 503 },
+        );
+      }
+      if (!res.ok) return Response.json({ error: res.error || "HTTP " + res.status }, { status: res.status || 502 });
+      if (res.body.status !== "pending") {
+        const rec = res.body.record && typeof res.body.record === "object" ? (res.body.record as Record<string, unknown>) : {};
+        if (rec.id) emitRemoteResolved(targetId, targetName, rec);
+        return finishShellPeer(res.body, targetId, targetName, sessionID, requestId);
+      }
+      const rec = res.body.record && typeof res.body.record === "object" ? (res.body.record as Record<string, unknown>) : {};
+      const id = String(res.body.id || rec.id || "");
+      const expiresAt = typeof rec.expiresAt === "number" ? rec.expiresAt : Date.now() + 10 * 60 * 1000;
+      emitRemotePending(targetId, targetName, rec);
+      let lastRunning = false;
+      for (;;) {
+        if (cancelled || req.signal.aborted) return Response.json({ error: "command request cancelled" }, { status: 499 });
+        await sleep(500);
+        if (cancelled || req.signal.aborted) return Response.json({ error: "command request cancelled" }, { status: 499 });
+        const st = await peerApprovalPost(targetId, "status", { id }, 10_000);
+        if (st.offline || st.transport) {
+          if (!lastRunning && Date.now() < expiresAt) {
+            await sleep(1000);
+            continue;
+          }
+          return Response.json(
+            {
+              error:
+                lastRunning
+                  ? "outcome unknown: the connection to " + targetName +
+                    " failed while the command was running; it was not retried"
+                  : "approval status unknown: the connection to " + targetName + " failed; the command was not retried",
+              unknown: true,
+            },
+            { status: 503 },
+          );
+        }
+        if (!st.ok) {
+          if (st.status === 404) {
+            return Response.json(
+              {
+                error: lastRunning
+                  ? "outcome unknown: the approval request was lost on " + targetName + " while running; it was not retried"
+                  : "approval request was lost on " + targetName + "; the command was not retried",
+                unknown: true,
+              },
+              { status: 404 },
+            );
+          }
+          return Response.json({ error: st.error || "HTTP " + st.status }, { status: st.status || 502 });
+        }
+        const cur = st.body.record && typeof st.body.record === "object" ? (st.body.record as Record<string, unknown>) : {};
+        const curStatus = String(cur.status || "");
+        if (curStatus === "approved" && cur.executing === true) {
+          lastRunning = true;
+          continue;
+        }
+        if (curStatus === "pending") continue;
+        emitRemoteResolved(targetId, targetName, cur);
+        return finishShellPeer(st.body, targetId, targetName, sessionID, requestId);
+      }
+    } finally {
+      req.signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async function gateAgentAction(
+    path: string,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Response | null> {
+    const kind: ApprovalKind | null = path.endsWith("/session-move")
+      ? "move_chat"
+      : path.endsWith("/get-files")
+        ? "fetch_files"
+        : null;
+    if (!kind) return null;
+    const sessionID = str(body.sessionID, 200);
+    if (!/^ses/.test(sessionID)) return null;
+    const self = approvalSelf();
+    const selector = kind === "move_chat" ? str(body.to, 200) : str(body.from, 200);
+    if (!selector) return null;
+    if (isSelfSelector(selector)) return null;
+    const row = findMachineRow(selector);
+    if (!row) return null;
+    if (row.online !== true) return null;
+    const targetId = String(row.id);
+    const targetName = String(row.name ?? row.id);
+    const info = await engine.sessionInfo(sessionID);
+    const chatTitle = info && typeof info.title === "string" ? info.title : "";
+    const requestId = str(body.requestId, 300) ||
+      sha256Hex(sessionID + "|" + kind + "|" + JSON.stringify(body)).slice(0, 48);
+    const payload: Record<string, unknown> = {
+      kind,
+      requestId,
+      sessionID,
+      chatTitle,
+      chatMachineId: self.id,
+      chatMachineName: self.name,
+      requesterMachineName: self.name,
+    };
+    if (kind === "move_chat") {
+      const instruction = typeof body.instruction === "string" ? body.instruction.slice(0, 4000) : "";
+      if (instruction) payload.instruction = instruction;
+      payload.to = targetId;
+    } else {
+      const paths = Array.isArray(body.paths) ? body.paths.filter((p): p is string => typeof p === "string").slice(0, 200) : [];
+      const destination = typeof body.destination === "string" ? body.destination.slice(0, 2000) : "";
+      payload.paths = paths;
+      payload.destination = destination;
+    }
+    let cancelled = false;
+    const onAbort = (): void => {
+      if (cancelled) return;
+      cancelled = true;
+      void peerApprovalPost(targetId, "cancel", { requestId }, 5_000).catch(() => undefined);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const res = await peerApprovalPost(targetId, "request", payload, 30_000);
+      if (res.offline || res.transport) {
+        return Response.json(
+          { error: "approval outcome unknown: " + targetName + " could not be reached; the action was not carried out" },
+          { status: 503 },
+        );
+      }
+      if (!res.ok) return Response.json({ error: res.error || "HTTP " + res.status }, { status: res.status || 502 });
+      if (res.body.status !== "pending") {
+        const rec = res.body.record && typeof res.body.record === "object" ? (res.body.record as Record<string, unknown>) : {};
+        if (rec.id) emitRemoteResolved(targetId, targetName, rec);
+        if (String(rec.status) === "approved" && rec.ok !== false) return null;
+        return Response.json(
+          { error: String(res.body.error || rec.error || "approval failed") },
+          { status: String(rec.status) === "denied" ? 403 : String(rec.status) === "expired" ? 410 : 409 },
+        );
+      }
+      const rec = res.body.record && typeof res.body.record === "object" ? (res.body.record as Record<string, unknown>) : {};
+      const id = String(res.body.id || rec.id || "");
+      emitRemotePending(targetId, targetName, rec);
+      for (;;) {
+        if (cancelled || signal?.aborted) {
+          void peerApprovalPost(targetId, "cancel", { id }, 5_000).catch(() => undefined);
+          return Response.json({ error: "approval request cancelled" }, { status: 409 });
+        }
+        await sleep(500);
+        if (cancelled || signal?.aborted) {
+          void peerApprovalPost(targetId, "cancel", { id }, 5_000).catch(() => undefined);
+          return Response.json({ error: "approval request cancelled" }, { status: 409 });
+        }
+        const st = await peerApprovalPost(targetId, "status", { id }, 10_000);
+        if (st.offline || st.transport) {
+          return Response.json(
+            { error: "approval outcome unknown: " + targetName + " could not be reached; the action was not carried out" },
+            { status: 503 },
+          );
+        }
+        if (!st.ok) {
+          if (st.status === 404) {
+            return Response.json(
+              { error: "approval outcome unknown: the request was lost on " + targetName + "; the action was not carried out" },
+              { status: 404 },
+            );
+          }
+          return Response.json({ error: st.error || "HTTP " + st.status }, { status: st.status || 502 });
+        }
+        const cur = st.body.record && typeof st.body.record === "object" ? (st.body.record as Record<string, unknown>) : {};
+        const curStatus = String(cur.status || "");
+        if (curStatus === "pending" || (curStatus === "approved" && cur.executing === true)) continue;
+        emitRemoteResolved(targetId, targetName, cur);
+        if (curStatus === "approved" && cur.ok !== false) return null;
+        if (curStatus === "denied") return Response.json({ error: cur.error || "the user denied the request" }, { status: 403 });
+        if (curStatus === "expired") return Response.json({ error: "approval request expired after 10 minutes" }, { status: 410 });
+        if (curStatus === "unclear") return Response.json({ error: UNCLEAR_ERROR }, { status: 409 });
+        return Response.json({ error: cur.error || "approval failed" }, { status: 502 });
+      }
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  // ---- shell watch notifications (background commands) ---------------------
+
+  async function deliverShellWatchResult(watch: ReturnType<typeof approvals.listShellWatches>[number], job: ShellJobRecord): Promise<boolean> {
+    const stateText = job.status === "completed" ? "completed" : "error";
+    const header =
+      '<background-result kind="shell" sessionID="' + escapeAttr(watch.sessionID) + '" shellID="' + escapeAttr(job.id) +
+      '" state="' + stateText + '">';
+    const lines = [
+      header,
+      "Machine: " + watch.machineName + " (" + watch.machineId + ")",
+      "Command: " + watch.command,
+      "Exit code: " + (job.exitCode === null ? "unknown" : String(job.exitCode)),
+    ];
+    if (job.killed) lines.push("Stopped: " + job.killed);
+    if (job.output) lines.push(capResultText(job.output, watch.machineName, watch.sessionID));
+    else if (job.status === "completed") lines.push("(no output)");
+    else lines.push("The command failed" + (job.exitCode !== null ? " with exit code " + job.exitCode : "") + ".");
+    if (job.truncated && job.fullOutputPath) lines.push("Full output: " + job.fullOutputPath + " on " + watch.machineName);
+    lines.push("</background-result>");
+    const id = deterministicMsgId("rsh", deps.self().id, watch.requestId || watch.id, job.id);
+    const result = await deliverSynthetic(watch.sessionID, id, lines.join("\n"), "Remote command finished", {
+      source: "webui-remote-shell",
+      jobId: job.id,
+      shellID: job.id,
+      machine: watch.machineId,
+      machineName: watch.machineName,
+      state: job.status,
+      exitCode: job.exitCode,
     });
+    return result.status !== "retry";
+  }
+
+  async function deliverShellWatchUnknown(watch: ReturnType<typeof approvals.listShellWatches>[number]): Promise<boolean> {
+    const text =
+      '<background-result kind="shell" sessionID="' + escapeAttr(watch.sessionID) + '" shellID="' + escapeAttr(watch.jobId) +
+      '" state="error">\n' +
+      "Machine: " + watch.machineName + " (" + watch.machineId + ")\n" +
+      "Command: " + watch.command + "\n" +
+      "Outcome unknown: the connection to " + watch.machineName +
+      " failed before the command finished. It was not retried and may or may not have completed.\n" +
+      "</background-result>";
+    const id = deterministicMsgId("rsh_u", deps.self().id, watch.requestId || watch.id, watch.jobId);
+    const result = await deliverSynthetic(watch.sessionID, id, text, "Remote command outcome unknown", {
+      source: "webui-remote-shell-unknown",
+      jobId: watch.jobId,
+      machine: watch.machineId,
+      machineName: watch.machineName,
+      state: "unknown",
+    });
+    return result.status !== "retry";
+  }
+
+  async function processShellWatches(): Promise<void> {
+    for (const watch of approvals.listShellWatches()) {
+      if (disposed) return;
+      try {
+        const res = await peerApprovalPost(watch.machineId, "shell-status", { jobId: watch.jobId }, 8_000);
+        if (res.ok && res.body.ok && res.body.job && typeof res.body.job === "object") {
+          const job = res.body.job as unknown as ShellJobRecord;
+          if (job.status === "running") continue;
+          if (await deliverShellWatchResult(watch, job)) {
+            approvals.updateShellWatch(watch.id, { status: "delivered", deliveredAt: Date.now() });
+          }
+        } else if (res.status === 404 || res.offline || res.transport || !res.ok) {
+          if (await deliverShellWatchUnknown(watch)) {
+            approvals.updateShellWatch(watch.id, { status: "unknown", deliveredAt: Date.now() });
+          }
+        }
+      } catch (err) {
+        console.warn("[webui] remote shell watch error:", err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  // ---- peer approval routes ------------------------------------------------
+
+  function peerCaller(peerId: string, body: Record<string, unknown>): string | null {
+    const callerId = str(body.callerId, 200);
+    return callerId && callerId === peerId ? callerId : null;
+  }
+
+  function peerCallerName(callerId: string, body: Record<string, unknown>): string {
+    const row = deps.machineList().machines.find((m) => String(m.id) === callerId);
+    if (row && typeof row.name === "string" && row.name) return row.name;
+    return str(body.requesterMachineName, 200) || callerId;
+  }
+
+  async function peerApprovalsRequest(
+    peer: { id: string; encrypted: boolean },
+    body: Record<string, unknown>,
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
+    const callerId = peerCaller(peer.id, body);
+    if (!callerId) return { status: 403, body: { error: "caller does not match authenticated peer" } };
+    const self = approvalSelf();
+    const kind = str(body.kind, 40);
+    if (kind !== "shell" && kind !== "fetch_files" && kind !== "move_chat") {
+      return { status: 400, body: { error: "unsupported approval kind" } };
+    }
+    const requestId = str(body.requestId, 300);
+    const sessionID = str(body.sessionID, 200);
+    const chatTitle = str(body.chatTitle, 300);
+    const chatMachineId = str(body.chatMachineId, 200) || callerId;
+    if (!requestId) return { status: 400, body: { error: "requestId is required" } };
+    if (!/^ses/.test(sessionID)) return { status: 400, body: { error: "sessionID is required" } };
+    if (chatMachineId !== callerId) return { status: 403, body: { error: "chat machine does not match authenticated peer" } };
+    const chatMachineName = str(body.chatMachineName, 200) || peerCallerName(callerId, body);
+    const requesterMachineName = str(body.requesterMachineName, 200) || peerCallerName(callerId, body);
+    const input: ApprovalRequestInput = {
+      kind: kind as ApprovalKind,
+      summary: "",
+      requesterMachineId: callerId,
+      requesterMachineName,
+      sessionID,
+      chatTitle,
+      chatMachineId: callerId,
+      chatMachineName,
+      requestId,
+    };
+    if (kind === "shell") {
+      if (peer.encrypted !== true) {
+        return { status: 403, body: { error: "connect encrypted to run commands on " + self.name } };
+      }
+      const command = typeof body.command === "string" ? body.command : "";
+      if (!command.trim()) return { status: 400, body: { error: "command is required" } };
+      if (command.length > 200 * 1024) return { status: 413, body: { error: "command is too long" } };
+      const workdir = typeof body.workdir === "string" ? body.workdir.trim().slice(0, 2000) : "";
+      const timeout = typeof body.timeout === "number" && Number.isFinite(body.timeout) && body.timeout >= 0
+        ? Math.floor(body.timeout)
+        : 0;
+      const background = body.background === true;
+      input.summary = "Run a shell command on " + self.name;
+      input.detail = "Working directory: " + (workdir || self.home);
+      input.command = command;
+      if (workdir) input.workdir = workdir;
+      input.params = { background: background ? "1" : "0", timeout: String(timeout) };
+    } else if (kind === "fetch_files") {
+      const paths = Array.isArray(body.paths)
+        ? body.paths.filter((p): p is string => typeof p === "string" && p.length > 0).slice(0, 200)
+        : [];
+      if (paths.length === 0) return { status: 400, body: { error: "paths are required" } };
+      const destination = str(body.destination, 2000);
+      if (!destination) return { status: 400, body: { error: "destination is required" } };
+      input.summary = "Fetch " + paths.length + " path(s) from " + self.name;
+      input.detail = "Into " + destination;
+      input.paths = paths;
+      input.destination = destination;
+      input.params = { from: self.id };
+    } else {
+      const instruction = typeof body.instruction === "string" ? body.instruction.slice(0, 4000) : "";
+      input.summary = 'Move chat "' + (chatTitle || sessionID) + '" to ' + self.name;
+      if (instruction) {
+        input.instruction = instruction;
+        input.detail = instruction;
+      }
+      input.params = { to: self.id };
+    }
+    try {
+      const res = await approvals.request(input);
+      const rec = res.record;
+      if (res.pending) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            status: "pending",
+            id: rec.id,
+            summary: rec.summary,
+            expiresAt: rec.expiresAt,
+            record: peerRecordView(rec),
+          },
+        };
+      }
+      const job = rec.kind === "shell" && rec.data && typeof rec.data.jobId === "string"
+        ? approvals.getJob(String(rec.data.jobId))
+        : null;
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          status: rec.status,
+          resultOk: rec.ok !== false,
+          output: rec.output || "",
+          ...(rec.error ? { error: rec.error } : {}),
+          record: peerRecordView(rec),
+          ...(job ? { job } : {}),
+        },
+      };
+    } catch (err) {
+      if (err instanceof ApprovalLimitError) {
+        return { status: err.status, body: { error: err.message, code: err.code } };
+      }
+      throw err;
+    }
+  }
+
+  async function peerApprovalsStatus(
+    peer: { id: string; encrypted: boolean },
+    body: Record<string, unknown>,
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
+    const callerId = peerCaller(peer.id, body);
+    if (!callerId) return { status: 403, body: { error: "caller does not match authenticated peer" } };
+    const id = str(body.id, 200);
+    const rec = approvals.get(id);
+    if (!rec) return { status: 404, body: { error: "unknown approval request" } };
+    if (rec.requesterMachineId !== callerId && rec.chatMachineId !== callerId) {
+      return { status: 403, body: { error: "approval belongs to another machine" } };
+    }
+    const job = rec.kind === "shell" && rec.data && typeof rec.data.jobId === "string"
+      ? approvals.getJob(String(rec.data.jobId))
+      : null;
+    return {
+      status: 200,
+      body: { ok: true, record: peerRecordView(rec), ...(job ? { job } : {}) },
+    };
+  }
+
+  function peerApprovalsList(
+    peer: { id: string; encrypted: boolean },
+    body: Record<string, unknown>,
+  ): { status: number; body: Record<string, unknown> } {
+    const callerId = peerCaller(peer.id, body);
+    if (!callerId) return { status: 403, body: { error: "caller does not match authenticated peer" } };
+    const pending = approvals.listPending().filter((r) => r.chatMachineId === callerId);
+    const recent = approvals.listRecent(30).filter(
+      (r) => r.chatMachineId === callerId || r.requesterMachineId === callerId,
+    );
+    const rules = approvals.listRules()
+      .filter((r) => r.machineId === callerId)
+      .map((r) => ({
+        ...r,
+        decidingMachineId: deps.self().id,
+        decidingMachineName: deps.self().name,
+      }));
+    return { status: 200, body: { ok: true, pending, recent, rules } };
+  }
+
+  async function peerApprovalsDecide(
+    peer: { id: string; encrypted: boolean },
+    body: Record<string, unknown>,
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
+    const callerId = peerCaller(peer.id, body);
+    if (!callerId) return { status: 403, body: { error: "caller does not match authenticated peer" } };
+    const id = str(body.id, 200);
+    const decision = str(body.decision, 20);
+    if (decision !== "approve" && decision !== "deny" && decision !== "always") {
+      return { status: 400, body: { error: "decision must be approve, deny or always" } };
+    }
+    const rec = approvals.get(id);
+    if (!rec) return { status: 404, body: { error: "unknown approval request" } };
+    if (rec.requesterMachineId !== callerId && rec.chatMachineId !== callerId) {
+      return { status: 403, body: { error: "approval belongs to another machine" } };
+    }
+    const result = await approvals.decide(id, decision);
+    if (!result.ok) return { status: result.status, body: { error: result.error } };
+    const out = result.record!;
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        id: out.id,
+        status: out.status,
+        resultOk: out.ok,
+        ...(out.error ? { error: out.error } : {}),
+        record: approvals.publicOf(out),
+      },
+    };
+  }
+
+  function peerApprovalsRulesRemove(
+    peer: { id: string; encrypted: boolean },
+    body: Record<string, unknown>,
+  ): { status: number; body: Record<string, unknown> } {
+    const callerId = peerCaller(peer.id, body);
+    if (!callerId) return { status: 403, body: { error: "caller does not match authenticated peer" } };
+    const ruleId = str(body.ruleId, 200);
+    const rule = approvals.listRules().find((r) => r.id === ruleId);
+    if (!rule) return { status: 404, body: { error: "unknown approval rule" } };
+    if (rule.machineId !== callerId) return { status: 403, body: { error: "rule belongs to another machine" } };
+    return { status: 200, body: { ok: true, removed: approvals.removeRule(ruleId) } };
+  }
+
+  function peerApprovalsShellStatus(
+    peer: { id: string; encrypted: boolean },
+    body: Record<string, unknown>,
+  ): { status: number; body: Record<string, unknown> } {
+    const callerId = peerCaller(peer.id, body);
+    if (!callerId) return { status: 403, body: { error: "caller does not match authenticated peer" } };
+    const jobId = str(body.jobId, 200);
+    const job = approvals.getJob(jobId);
+    if (!job) return { status: 404, body: { error: "unknown shell job" } };
+    if (job.requesterMachineId !== callerId) return { status: 403, body: { error: "shell job belongs to another machine" } };
+    return { status: 200, body: { ok: true, job } };
+  }
+
+  function peerApprovalsCancel(
+    peer: { id: string; encrypted: boolean },
+    body: Record<string, unknown>,
+  ): { status: number; body: Record<string, unknown> } {
+    const callerId = peerCaller(peer.id, body);
+    if (!callerId) return { status: 403, body: { error: "caller does not match authenticated peer" } };
+    const id = str(body.id, 200);
+    const jobId = str(body.jobId, 200);
+    const requestId = str(body.requestId, 300);
+    if (id) {
+      const rec = approvals.get(id);
+      if (rec && rec.requesterMachineId !== callerId && rec.chatMachineId !== callerId) {
+        return { status: 403, body: { error: "approval belongs to another machine" } };
+      }
+    }
+    if (jobId) {
+      const job = approvals.getJob(jobId);
+      if (job && job.requesterMachineId !== callerId) {
+        return { status: 403, body: { error: "shell job belongs to another machine" } };
+      }
+    }
+    const cancelled = approvals.cancel({
+      ...(id ? { id } : {}),
+      ...(jobId ? { jobId } : {}),
+      ...(requestId ? { requestId } : {}),
+    });
+    return { status: 200, body: { ok: true, cancelled } };
   }
 
   // ---- routing --------------------------------------------------------------
@@ -1647,20 +2463,24 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     if (path === "/api/webui/remote-agent/agent/status") return agentStatus(req, url);
     if (path === "/api/webui/remote-agent/agent/read") return agentRead(req, url);
     if (path === "/api/webui/remote-agent/agent/lookup") return agentLookup(req, url);
-    if (path === "/api/webui/remote-agent/agent/confirm/ask") {
+    if (path === "/api/webui/remote-agent/agent/approval/ask") {
       if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
-      return confirmationAsk(req);
+      return approvalAsk(req);
     }
-    const confirmMatch = /^\/api\/webui\/remote-agent\/agent\/confirm\/([^/]+)$/.exec(path);
-    if (confirmMatch) {
+    const approvalMatch = /^\/api\/webui\/remote-agent\/agent\/approval\/([^/]+)$/.exec(path);
+    if (approvalMatch) {
       if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
       let id: string;
       try {
-        id = decodeURIComponent(confirmMatch[1]!);
+        id = decodeURIComponent(approvalMatch[1]!);
       } catch {
-        return Response.json({ error: "invalid confirmation id" }, { status: 400 });
+        return Response.json({ error: "invalid approval id" }, { status: 400 });
       }
-      return confirmationAgentGet(id);
+      return approvalAgentGet(id);
+    }
+    if (path === "/api/webui/remote-agent/agent/shell") {
+      if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+      return agentShell(req);
     }
     if (path === "/api/webui/remote-agent/agent/reservations/release") {
       if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
@@ -1694,17 +2514,35 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     else if (path === "/api/webui/remote-agent/peer/stop") result = await peerCore.stop(peer.id, body);
     else if (path === "/api/webui/remote-agent/peer/status") result = await peerCore.status(peer.id, body);
     else if (path === "/api/webui/remote-agent/peer/deliver") result = await peerCore.deliver(peer.id, body);
+    else if (path === "/api/webui/remote-agent/peer/approvals/request") result = await peerApprovalsRequest(peer, body);
+    else if (path === "/api/webui/remote-agent/peer/approvals/status") result = await peerApprovalsStatus(peer, body);
+    else if (path === "/api/webui/remote-agent/peer/approvals/list") result = peerApprovalsList(peer, body);
+    else if (path === "/api/webui/remote-agent/peer/approvals/decide") result = await peerApprovalsDecide(peer, body);
+    else if (path === "/api/webui/remote-agent/peer/approvals/rules/remove") result = peerApprovalsRulesRemove(peer, body);
+    else if (path === "/api/webui/remote-agent/peer/approvals/shell-status") result = peerApprovalsShellStatus(peer, body);
+    else if (path === "/api/webui/remote-agent/peer/approvals/cancel") result = peerApprovalsCancel(peer, body);
     if (!result) return Response.json({ error: "not found" }, { status: 404 });
     return Response.json(result.body, { status: result.status });
   }
 
-  async function notifyUnclearConfirmations(): Promise<void> {
-    for (const rec of confirmations.listUnclear()) {
-      if (!rec.sessionID) continue;
-      const text = "Confirmation unclear, please check: \"" + rec.summary + "\" was interrupted by a restart; it was not run again and will not be retried.";
+  async function handleBrowserRoute(req: Request, url: URL): Promise<Response | null> {
+    if (url.pathname.startsWith("/api/webui/approvals")) {
+      return handleApprovalsBrowserRoute(req, url);
+    }
+    return null;
+  }
+
+  async function notifyUnclearApprovals(): Promise<void> {
+    for (const rec of approvals.listRecent(200)) {
+      if (rec.status !== "unclear" || !rec.sessionID) continue;
+      const text = "Approval unclear, please check: \"" + rec.summary +
+        "\" was interrupted by a restart; it was not run again and will not be retried.";
       await engine.json("/api/session/" + encodeURIComponent(rec.sessionID) + "/synthetic", jsonInit("POST", {
-        id: deterministicMsgId("u", deps.self().id, rec.id), text, description: "Confirmation unclear",
-        metadata: { source: "webui-remote-confirmation", id: rec.id }, resume: true,
+        id: deterministicMsgId("u", deps.self().id, rec.id),
+        text,
+        description: "Approval unclear",
+        metadata: { source: "webui-remote-approval", id: rec.id },
+        resume: true,
       }));
     }
   }
@@ -1729,13 +2567,25 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
       const rec = state.inbound[key];
       if (rec) inboundBySession.set(rec.sessionID, key);
     }
-    void notifyUnclearConfirmations();
+    void notifyUnclearApprovals();
     sync();
   }
 
   function replayPendingConfirmation(): void {
-    const pending = confirmations.listPending();
-    if (pending.length > 0) deps.emitEvent?.({ type: "remote.confirmation", data: { id: pending[0]!.id, status: "pending", replay: true } });
+    const pending = approvals.listPending();
+    const self = approvalSelf();
+    deps.emitEvent?.({
+      type: "webui.approval.changed",
+      data: {
+        id: pending[0]?.id ?? "",
+        status: "pending",
+        pending: pending.length > 0,
+        replay: true,
+        machineId: self.id,
+        machineName: self.name,
+        summary: pending[0]?.summary ?? "",
+      },
+    });
   }
 
   function dispose(): void {
@@ -1744,5 +2594,14 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     timer = null;
   }
 
-  return { handleAgentRoute, handlePeerRoute, handleBrowserRoute, start, sync, replayPendingConfirmation, dispose };
+  return {
+    handleAgentRoute,
+    handlePeerRoute,
+    handleBrowserRoute,
+    gateAgentAction,
+    start,
+    sync,
+    replayPendingConfirmation,
+    dispose,
+  };
 }

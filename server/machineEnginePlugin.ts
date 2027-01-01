@@ -2,7 +2,8 @@
  * Managed OpenCode engine plugin for moving work between paired machines.
  *
  * Registers the machine tools (machines_list, session_move, machine_get_files,
- * machine_notes) that reach the LOCAL webui proxy over loopback using
+ * machine_notes) and extends the built-in subagent and shell tools with a
+ * paired-machine option, reaching the LOCAL webui proxy over loopback using
  * the random bearer token written to a 0600 file in the proxy state directory
  * (see server/machines/moveAgentPlugin.ts -> server/machines/move.ts). The
  * plugin is embedded as source (like shelf/preview) so npm and compiled
@@ -18,8 +19,9 @@ export const MACHINE_ENGINE_PLUGIN_SOURCE = `// opencode-webui machines plugin
 // Managed by opencode-webui — do not edit. (Re)written on every webui boot and
 // removed by \`opencode-webui uninstall\`.
 //
-// Tools: machines_list, session_move, machine_get_files, machine_notes. They call the local
-// proxy over loopback with the bearer token from the webui state directory.
+// Tools: machines_list, session_move, machine_get_files, machine_notes; the built-in subagent and
+// shell tools gain machine options. They call the local proxy over loopback with the bearer
+// token from the webui state directory.
 
 const fs = require("node:fs");
 const os = require("node:os");
@@ -160,14 +162,14 @@ function uniqueCallId(context) {
 var CONFIG_TOOL_DEFS = [
   {
     name: "machine_invite",
-    description: "Create a one-time pairing invite for this machine so another paired-machine setup can join it. Requires the user's confirmation in the webui; never changes the webui password or security settings.",
+    description: "Create a one-time pairing invite for this machine so another paired-machine setup can join it. Runs immediately in Full autonomy mode; otherwise requires the user's approval in the webui. Never changes the webui password or security settings.",
     properties: {},
     required: [],
     build: function () { return { params: {} }; },
   },
   {
     name: "machine_join",
-    description: "Join another paired machine using its pairing invite code. Requires the user's confirmation in the webui; never changes the webui password or security settings.",
+    description: "Join another paired machine using its pairing invite code. Runs immediately in Full autonomy mode; otherwise requires the user's approval in the webui. Never changes the webui password or security settings.",
     properties: { invite: { type: "string", description: "Invite code from the other machine's machine_invite tool." } },
     required: ["invite"],
     build: function (args) {
@@ -177,7 +179,7 @@ var CONFIG_TOOL_DEFS = [
   },
   {
     name: "machine_rename",
-    description: "Rename this machine in the paired-machines list. Requires the user's confirmation in the webui; never changes the webui password or security settings.",
+    description: "Rename this machine in the paired-machines list. Runs immediately in Full autonomy mode; otherwise requires the user's approval in the webui. Never changes the webui password or security settings.",
     properties: { name: { type: "string", description: "New machine name (1-100 characters)." } },
     required: ["name"],
     build: function (args) {
@@ -189,7 +191,7 @@ var CONFIG_TOOL_DEFS = [
   },
   {
     name: "machine_unpair",
-    description: "Unpair a paired machine by id or name. Requires the user's confirmation in the webui; never changes the webui password or security settings.",
+    description: "Unpair a paired machine by id or name. Runs immediately in Full autonomy mode; otherwise requires the user's approval in the webui. Never changes the webui password or security settings.",
     properties: { machine: { type: "string", description: "Machine id or name to unpair." } },
     required: ["machine"],
     build: function (args) {
@@ -220,32 +222,35 @@ function addConfigTools(tools) {
             if (!sessionID) return { output: "Error: this action needs an open chat session for user confirmation" };
             var asked = await call(
               "POST",
-              "/api/webui/remote-agent/agent/confirm/ask",
+              "/api/webui/remote-agent/agent/approval/ask",
               { action: def.name, sessionID: sessionID, params: built.params },
               context && context.signal,
             );
+            var outcome = asked;
             var id = String(asked && asked.id ? asked.id : "");
-            if (!id) throw new Error("confirmation request was not created");
-            var outcome = null;
-            for (;;) {
-              outcome = await call(
-                "GET",
-                "/api/webui/remote-agent/agent/confirm/" + encodeURIComponent(id),
-                undefined,
-                context && context.signal,
-              );
-              if (!outcome || outcome.status !== "pending") break;
-              await new Promise(function (res) { setTimeout(res, 700); });
+            if (outcome && outcome.status === "pending") {
+              if (!id) throw new Error("approval request was not created");
+              for (;;) {
+                outcome = await call(
+                  "GET",
+                  "/api/webui/remote-agent/agent/approval/" + encodeURIComponent(id),
+                  undefined,
+                  context && context.signal,
+                );
+                if (!outcome || outcome.status !== "pending") break;
+                await new Promise(function (res) { setTimeout(res, 700); });
+              }
             }
             if (outcome.status === "approved") {
               if (outcome.resultOk === false || outcome.ok === false) {
-                return { output: "Error: " + String(outcome.error || "the action failed after confirmation") };
+                return { output: "Error: " + String(outcome.error || "the action failed after approval") };
               }
               return { output: String(outcome.output || "Approved.") };
             }
-            if (outcome.status === "denied") return { output: "Error: the user denied the request" };
-            if (outcome.status === "expired") return { output: "Error: confirmation expired after 10 minutes" };
-            return { output: "Error: confirmation " + String(outcome.status || "failed") };
+            if (outcome.status === "denied") return { output: "Error: " + String(outcome.error || "the user denied the request") };
+            if (outcome.status === "expired") return { output: "Error: approval expired after 10 minutes" };
+            if (outcome.status === "unclear") return { output: "Error: " + String(outcome.error || "unclear, please check whether the action was carried out") };
+            return { output: "Error: approval " + String(outcome.status || "failed") };
           } catch (err) {
             return { output: "Error: " + String(err && err.message ? err.message : err) };
           }
@@ -362,13 +367,76 @@ function addSubagentMachine(tools) {
   }
 }
 
+function addShellMachine(tools) {
+  try {
+    var S = require("effect/Schema");
+    tools.update("shell", function (tool) {
+      if (!tool || !tool.input || !tool.input.fields) {
+        throw new Error("shell input schema is not an object schema");
+      }
+      var fields = {};
+      var names = Object.keys(tool.input.fields);
+      for (var i = 0; i < names.length; i++) fields[names[i]] = tool.input.fields[names[i]];
+      fields.machine = S.optional(S.String).annotate({
+        description: "Paired machine id or name from machines_list. Omit to run locally on this machine. Remote commands run only over an encrypted link, and workdir is a path on that machine.",
+      });
+      tool.input = S.Struct(fields);
+      tool.description = String(tool.description || "") +
+        "\\n\\nRemote: set machine (paired machine id or name from machines_list) to run this command on that machine over an encrypted link; workdir is the working directory on that machine. Without machine the command runs locally exactly as before.";
+      var originalExecute = tool.execute;
+      tool.execute = async function (input, context) {
+        var machine = input && typeof input.machine === "string" ? input.machine.trim() : "";
+        if (!machine) {
+          if (input && Object.prototype.hasOwnProperty.call(input, "machine")) {
+            var clean = {};
+            for (var key in input) {
+              if (Object.prototype.hasOwnProperty.call(input, key) && key !== "machine") clean[key] = input[key];
+            }
+            return originalExecute(clean, context);
+          }
+          return originalExecute(input, context);
+        }
+        var args = input || {};
+        var contextSession = context && (context.sessionID || context.sessionId) ? String(context.sessionID || context.sessionId) : "";
+        if (!contextSession) throw new Error("remote shell needs an open chat session");
+        var requestId = contextSession + ":" + uniqueCallId(context);
+        var payload = {
+          sessionID: contextSession,
+          requestId: requestId,
+          machine: machine,
+          command: args.command,
+          background: args.background === true,
+        };
+        if (args.workdir !== undefined) payload.workdir = args.workdir;
+        if (args.timeout !== undefined) payload.timeout = args.timeout;
+        var data = await call(
+          "POST",
+          "/api/webui/remote-agent/agent/shell",
+          payload,
+          context && context.signal,
+        );
+        if (data && data.local) {
+          var raw = {};
+          for (var k in args) {
+            if (Object.prototype.hasOwnProperty.call(args, k) && k !== "machine") raw[k] = args[k];
+          }
+          return originalExecute(raw, context);
+        }
+        return data;
+      };
+    });
+  } catch (err) {
+    console.warn("[opencode-webui-machines] could not add the remote machine option to shell:", err && err.message ? err.message : err);
+  }
+}
+
 ${MACHINE_NOTES_ENGINE_SOURCE}
 
 function addTools(tools) {
     tools.add({
       name: "machines_list",
       description:
-        "List this machine and its paired webui machines with their ids, online state, encryption flag, relay path, home directory and current load (cores, CPU, free memory, running chats and subagents). Use the ids as 'to' for session_move and 'from' for machine_get_files. Optional 'for' (build, agent, browser or files) sorts machines for that work with a one-sentence reason and leaves a short reservation. Agents mostly wait for the model, so many agents fit on a small machine; builds, tests and browsers are what fills a machine. Account limits (Go, Claude) belong to the account, not the machine: moving work does not save them.",
+        "List this machine and its paired webui machines with their ids, online state, encryption flag, relay path, home directory and current load (cores, CPU, free memory, running chats and subagents). Use the ids as 'to' for session_move and 'from' for machine_get_files, and as 'machine' for the shell and subagent tools. Optional 'for' (build, agent, browser or files) sorts machines for that work with a one-sentence reason and leaves a short reservation. Agents mostly wait for the model, so many agents fit on a small machine; builds, tests and browsers are what fills a machine. Account limits (Go, Claude) belong to the account, not the machine: moving work does not save them.",
       input: {
         type: "object",
         properties: {
@@ -425,10 +493,16 @@ function addTools(tools) {
               );
             } catch (releaseErr) {}
           }
+          var contextSession = context && (context.sessionID || context.sessionId) ? String(context.sessionID || context.sessionId) : "";
           var data = await call(
             "POST",
             "/api/webui/move/agent/session-move",
-            { sessionID: context && context.sessionID, to: args && args.to, instruction: args && args.instruction },
+            {
+              sessionID: context && context.sessionID,
+              to: args && args.to,
+              instruction: args && args.instruction,
+              requestId: contextSession + ":" + uniqueCallId(context),
+            },
             context && context.signal,
           );
           return { output: outputOf(data) };
@@ -455,6 +529,7 @@ function addTools(tools) {
       output: OUTPUT_SCHEMA,
       execute: async function (args, context) {
         try {
+          var contextSession = context && (context.sessionID || context.sessionId) ? String(context.sessionID || context.sessionId) : "";
           var data = await call(
             "POST",
             "/api/webui/move/agent/get-files",
@@ -463,6 +538,7 @@ function addTools(tools) {
               from: args && args.from,
               paths: args && args.paths,
               destination: args && args.destination,
+              requestId: contextSession + ":" + uniqueCallId(context),
             },
             context && context.signal,
           );
@@ -491,6 +567,7 @@ async function setup(api) {
     if (paired) {
       addTools(tools);
       addSubagentMachine(tools);
+      addShellMachine(tools);
     }
     builtSignature = "b" + (paired ? "p" : "-");
     void refreshNotesHint();
@@ -577,6 +654,6 @@ export const MACHINE_ENGINE_PLUGIN_PACKAGE_JSON = `{
   "name": "opencode-webui-machines",
   "private": true,
   "main": "index.js",
-  "description": "Machine tools (machines_list / session_move / machine_get_files / machine_notes) for opencode-webui. Managed by opencode-webui."
+  "description": "Machine tools (machines_list / session_move / machine_get_files / machine_notes) and paired-machine subagent/shell options for opencode-webui. Managed by opencode-webui."
 }
 `;

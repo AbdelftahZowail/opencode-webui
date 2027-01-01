@@ -1,4 +1,4 @@
-import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import { ArrowLeft, Blocks, Bell, ChevronLeft, ChevronRight, Info, Network, Palette, Puzzle, ShieldCheck, Smartphone, Terminal, XIcon } from "lucide-react";
 import { api } from "../../api/client";
@@ -26,6 +26,7 @@ import {
   subscribeExtensionDiagnostics,
 } from "../../lib/extensionDiagnostics";
 import { AccessSection } from "./AccessSection";
+import { ApprovalsNotifier, ApprovalsSection } from "./ApprovalsSection";
 import { AppSection } from "./AppSection";
 import { AppearanceSidebarSection } from "./AppearanceSidebarSection";
 import { NotificationsSection } from "./NotificationsSection";
@@ -154,9 +155,16 @@ export function SettingsDialog() {
     if (!valid.has(tab)) setTab("extensions");
   }, [valid, tab]);
 
+  const openApprovals = useCallback(() => {
+    setTab("security");
+    setOpen(true);
+  }, []);
+
   return (
-    <Dialog
-      open={open}
+    <>
+      <ApprovalsNotifier onOpenApprovals={openApprovals} />
+      <Dialog
+        open={open}
       onOpenChange={(o) => {
         setOpen(o);
         if (!o) {
@@ -196,6 +204,7 @@ export function SettingsDialog() {
               </TabsContent>
               <TabsContent value="security">
                 <div className="space-y-4">
+                  <ApprovalsSection />
                   <PermissionSection />
                   <AccessSection />
                 </div>
@@ -231,7 +240,8 @@ export function SettingsDialog() {
           </DialogClose>
         </DialogPrimitive.Content>
       </DialogPortal>
-    </Dialog>
+      </Dialog>
+    </>
   );
 }
 

@@ -11,7 +11,6 @@ import type { FormField, QuestionAnswer } from "../api/types";
 import {
   cancelPendingRequest,
   pendingRequests,
-  replyConfirmation,
   replyForm,
   replyPermission,
   replyQuestion,
@@ -27,6 +26,7 @@ import { log } from "../lib/log";
 import { getPrefs, subscribePrefs } from "../prefs";
 import { Target } from "../extensions/registry";
 import { machineOfSession, useMachines } from "../lib/machines";
+import { openSettings } from "./settings/SettingsDialog";
 import "./machines/MachineBadge";
 // Side-effect: register the `form.review` target rendered below.
 import "./FormReview";
@@ -74,7 +74,7 @@ const KIND_META = {
   permission: { icon: ShieldAlertIcon, label: "Permission required", hint: "esc rejects" },
   question: { icon: CircleHelpIcon, label: "Question", hint: "esc rejects" },
   form: { icon: ClipboardListIcon, label: "Form", hint: "esc cancels" },
-  confirmation: { icon: ShieldAlertIcon, label: "Confirmation required", hint: "esc denies" },
+  confirmation: { icon: ShieldAlertIcon, label: "Approval needed", hint: "open approvals" },
 } as const;
 
 const insetBox =
@@ -114,6 +114,7 @@ function RequestPanel({ item, behind }: { item: PendingRequest; behind: number }
   // any other global binding stay idle. A dialog stacked ABOVE the panel
   // (settings, help…) gets Esc first.
   useEffect(() => {
+    if (item.kind === "confirmation") return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (document.querySelector('[role="dialog"]')) return;
@@ -218,15 +219,27 @@ function RequestPanel({ item, behind }: { item: PendingRequest; behind: number }
             {showFullscreen ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
           </button>
         )}
-        <button
-          type="button"
-          onClick={() => cancelPendingRequest(item)}
-          title={meta.hint}
-          className="flex shrink-0 cursor-pointer items-center gap-1 font-mono text-xs text-[color:var(--text-weaker)] hover:text-[color:var(--text-weak)]"
-        >
-          {meta.hint.replace("esc ", "")}
-          <XIcon className="size-3.5" />
-        </button>
+        {item.kind === "confirmation" ? (
+          <button
+            type="button"
+            data-oc-confirmation-open-approvals
+            onClick={() => openSettings("security")}
+            title="Open Settings › Security › Approvals"
+            className="flex shrink-0 cursor-pointer items-center gap-1 font-mono text-xs text-[color:var(--text-interactive-base)] hover:text-[color:var(--text-strong)]"
+          >
+            open approvals
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => cancelPendingRequest(item)}
+            title={meta.hint}
+            className="flex shrink-0 cursor-pointer items-center gap-1 font-mono text-xs text-[color:var(--text-weaker)] hover:text-[color:var(--text-weak)]"
+          >
+            {meta.hint.replace("esc ", "")}
+            <XIcon className="size-3.5" />
+          </button>
+        )}
       </div>
     </div>
   );
@@ -283,13 +296,6 @@ function RequestPanel({ item, behind }: { item: PendingRequest; behind: number }
 // ---- bodies --------------------------------------------------------------
 
 function ConfirmationBody({ req }: { req: QueuedConfirmation }) {
-  const [failed, setFailed] = useState(false);
-  const answer = (decision: "approve" | "deny") => {
-    setFailed(false);
-    void replyConfirmation(req.id, decision).then((ok) => {
-      if (!ok) setFailed(true);
-    });
-  };
   const minutes = Math.max(1, Math.round((req.expiresAt - Date.now()) / 60_000));
   return (
     <>
@@ -303,27 +309,19 @@ function ConfirmationBody({ req }: { req: QueuedConfirmation }) {
           <span className="font-mono">{req.sessionID}</span>
         </div>
         <div className="text-[var(--text-weaker)]">
-          Expires in about {minutes} min. Auto-accept and autopilot never answer this.
+          The agent is waiting. Approve or deny in Settings › Security › Approvals (expires in about {minutes} min).
+          Auto-accept and autopilot never answer this.
         </div>
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="font-sans text-xs text-[color:var(--text-weak)]">
-          {failed ? (
-            <span className="text-[color:var(--surface-critical-strong)]">
-              confirmation failed — request still open, try again
-            </span>
-          ) : (
-            "Waiting for your confirmation"
-          )}
-        </span>
-        <div className="flex gap-1.5">
-          <Button variant="destructive" size="sm" data-oc-confirmation-deny onClick={() => answer("deny")}>
-            Deny
-          </Button>
-          <Button size="sm" data-oc-confirmation-approve onClick={() => answer("approve")}>
-            Confirm
-          </Button>
-        </div>
+        <span className="font-sans text-xs text-[color:var(--text-weak)]">Waiting for your approval</span>
+        <Button
+          size="sm"
+          data-oc-confirmation-open
+          onClick={() => openSettings("security")}
+        >
+          Open approvals
+        </Button>
       </div>
     </>
   );
