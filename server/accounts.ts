@@ -1,18 +1,16 @@
 /**
  * Shared key accounts + active-account switching on top of the shared store.
- *
  * An account id is derived from the key itself (integrationID + sha256 prefix),
  * so the same key is always the same account on every machine. The shared store
  * owns account metadata (`account.<uid>`), active switches
  * (`accountactive.<integrationID>` -> uid), only-this-machine and tombstones.
- * This module only handles consent, encrypted HMAC key transfer, engine
- * credentials (hashed from the engine list, never stored as bindings), pending
- * deletions, replacement, switches/notices and sign-in reporting.
+ * This module handles consent, encrypted HMAC key transfer, engine credentials
+ * (hashed from the engine list), pending deletions, replacement and notices.
  */
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import type { PeerIdentity } from "./machines/index";
 import type { SharedSettingsManager } from "./sharedSettings/sync";
-import type { SharedItem } from "./sharedSettings/store";
+import type { SharedItem, SharedState } from "./sharedSettings/store";
 import { createAccountsRoutes } from "./accountsRoutes";
 import { accountUid, isShareableKeyString } from "./accountId";
 import { MAX_SHARED_PEER_BODY_BYTES, isNeverHereMarker } from "./sharedSettings/contract";
@@ -45,6 +43,7 @@ export const ACCOUNTS_MAX_SIGNINS = 128;
 export const ACCOUNTS_MAX_PEER_BODY_BYTES = MAX_SHARED_PEER_BODY_BYTES;
 const MAX_LABEL = 120; const MAX_KEY_CHARS = 16384; const MAX_WARNINGS = 8; const MAX_NOTICES = 8;
 const KEY_BATCH_BYTES = 300 * 1024; const LOCAL_CACHE_KEY = "accounts"; const SNAPSHOT_REFRESH_MIN_MS = 250;
+const LIMIT_WARNING = `Account limit reached (${ACCOUNT_LIMIT}); extra keys were not added.`;
 
 export interface EngineCredential {
   id: string; integrationID: string; label: string; active: boolean;
@@ -54,6 +53,7 @@ interface EngineIntegration { id: string; name?: string; methods?: Array<{ type?
 export interface AccountsDirectPeer { id: string; name: string; online: boolean; encrypted: boolean }
 export interface AccountsDeps {
   selfId: () => string;
+  selfName?: () => string;
   listDirectPeers: () => AccountsDirectPeer[];
   getPeerLinkInfo: (peerId: string) => { known: boolean; online: boolean; encrypted: boolean; name: string };
   getPeerSecret: (peerId: string) => string | null;
@@ -109,10 +109,13 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
   let retryRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let initialized = false;
   let lastRefreshStartedAt = 0;
-  const suppressedSwitchCreds = new Map<string, ReturnType<typeof setTimeout>>();
-  const deletedIntegrationUntil = new Map<string, number>();
+  const ourActiveCred = new Map<string, string>();
+  const openKeyRequests = new Map<string, Set<string>>();
+  const missingRequests = new Map<string, { inFlight: boolean; asked: Set<string>; dirty: boolean }>();
   const keyExchangeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let local: AccountsLocal = normalizeAccountsLocal(shared.getLocal<unknown>(LOCAL_CACHE_KEY), ACCOUNTS_MAX_PEERS, ACCOUNTS_MAX_SIGNINS);
+  shared.registerBeforeCommit?.(prepareIncomingCommit);
+  shared.registerIncomingFilter?.(filterIncomingAccounts);
 
   // Engine credentials live in memory only (keys never persisted).
   let creds: EngineCredential[] = [];
@@ -160,52 +163,26 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
   }
   function emitChanged(): void { deps.emitEvent({ type: "webui.accounts.changed", data: {} }); }
   function enqueueWork<T>(fn: () => Promise<T>): Promise<T> {
-    const run = workChain.then(fn, fn);
-    workChain = run.then(() => undefined, () => undefined);
-    return run;
+    const run = workChain.then(fn, fn); workChain = run.then(() => undefined, () => undefined); return run;
   }
-  function storePut(id: string, value: unknown, opts?: { localOnly?: boolean }): SharedItem {
-    internalMutation++;
-    try { return shared.putItem(id, value, opts); } finally { internalMutation--; }
-  }
-  function storeDelete(id: string, opts?: { localOnly?: boolean }): SharedItem {
-    internalMutation++;
-    try { return shared.deleteItem(id, opts); } finally { internalMutation--; }
-  }
-  function storeSetLocalOnly(id: string, localOnly: boolean): SharedItem {
-    internalMutation++;
-    try { return shared.setLocalOnly(id, localOnly); } finally { internalMutation--; }
-  }
+  const storeMutate = <T>(fn: () => T): T => { internalMutation++; try { return fn(); } finally { internalMutation--; } };
+  const storePut = (id: string, value: unknown, opts?: { localOnly?: boolean }): SharedItem => storeMutate(() => shared.putItem(id, value, opts));
+  const storeDelete = (id: string, opts?: { localOnly?: boolean }): SharedItem => storeMutate(() => shared.deleteItem(id, opts));
+  const storeSetLocalOnly = (id: string, localOnly: boolean): SharedItem => storeMutate(() => shared.setLocalOnly(id, localOnly));
   function isApplyingRemote(): boolean { return applyingRemote > 0; }
   function peerSecret(peerId: string): string | null {
-    const secret = deps.getPeerSecret(peerId);
-    return typeof secret === "string" && secret.length > 0 ? secret : null;
+    const secret = deps.getPeerSecret(peerId); return typeof secret === "string" && secret.length > 0 ? secret : null;
   }
-  function peerDigest(peerId: string): string {
-    const secret = peerSecret(peerId);
-    return secret ? secretDigest(secret) : "";
-  }
-  const localAgreed = (peerId: string): boolean => {
-    const d = peerDigest(peerId);
-    return !!d && local.accountsAgreed[peerId] === d;
-  };
-  const peerAgreed = (peerId: string): boolean => {
-    const d = peerDigest(peerId);
-    return !!d && local.peerAgreed[peerId] === d;
-  };
+  function peerDigest(peerId: string): string { const secret = peerSecret(peerId); return secret ? secretDigest(secret) : ""; }
+  const localAgreed = (peerId: string): boolean => { const d = peerDigest(peerId); return !!d && local.accountsAgreed[peerId] === d; };
+  const peerAgreed = (peerId: string): boolean => { const d = peerDigest(peerId); return !!d && local.peerAgreed[peerId] === d; };
   const bothAgreed = (peerId: string): boolean => localAgreed(peerId) && peerAgreed(peerId);
   function allowSharedAccountItemsFrom(peerId: string): boolean { return bothAgreed(peerId); }
   function originAllowed(item: SharedItem): boolean {
-    const origin = item.origin;
-    return !origin || origin === selfId() || bothAgreed(origin);
+    const origin = item.origin; return !origin || origin === selfId() || bothAgreed(origin);
   }
-  function suppressSwitchOnce(credId: string | null): void {
-    if (!credId) return;
-    const prev = suppressedSwitchCreds.get(credId);
-    if (prev) clearTimeout(prev);
-    const timer = setTimeout(() => suppressedSwitchCreds.delete(credId), 10_000);
-    timer.unref?.();
-    suppressedSwitchCreds.set(credId, timer);
+  function integrationOfCred(credId: string): string | undefined {
+    return uidInfo.get(uidByCredId.get(credId) ?? "")?.integrationID ?? creds.find((c) => c.id === credId)?.integrationID;
   }
 
   // ---- engine access --------------------------------------------------------
@@ -244,11 +221,9 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
   }
   function keyCredentialValue(cred: EngineCredential): { type: "key"; key: string; metadata?: unknown; configuration?: unknown } | null {
     if (!isShareableKeyValue(cred.value)) return null;
-    return {
-      type: "key", key: cred.value.key,
+    return { type: "key", key: cred.value.key,
       ...(cred.value.metadata !== undefined ? { metadata: cred.value.metadata } : {}),
-      ...(cred.value.configuration !== undefined ? { configuration: cred.value.configuration } : {}),
-    };
+      ...(cred.value.configuration !== undefined ? { configuration: cred.value.configuration } : {}) };
   }
   function collectSignins(integrations: EngineIntegration[], list: EngineCredential[]): SigninInfo[] {
     const out: SigninInfo[] = [];
@@ -259,26 +234,26 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     return out;
   }
   async function patchEngineLabel(credId: string, label: string): Promise<boolean> {
-    const res = await engineJson(`/api/credential/${encodeURIComponent(credId)}`, {
-      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ label }),
-    });
+    const res = await engineJson(`/api/credential/${encodeURIComponent(credId)}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ label }) });
     return res.ok;
   }
   async function patchLabelSilent(credId: string, label: string): Promise<void> {
-    applyingRemote++;
-    try { await patchEngineLabel(credId, label); } finally { applyingRemote--; }
+    applyingRemote++; try { await patchEngineLabel(credId, label); } finally { applyingRemote--; }
   }
-  async function deleteEngineCred(credId: string): Promise<boolean> {
-    const integrationID = uidInfo.get(uidByCredId.get(credId) ?? "")?.integrationID ?? creds.find((c) => c.id === credId)?.integrationID;
-    if (integrationID) deletedIntegrationUntil.set(integrationID, Date.now() + 2000);
+  async function deleteCredRaw(credId: string): Promise<{ ok: boolean; status: number }> {
     applyingRemote++;
-    try { const r = await engineJson(`/api/credential/${encodeURIComponent(credId)}`, { method: "DELETE" }); return r.ok || r.status === 404; }
-    finally { applyingRemote--; }
+    try { const r = await engineJson(`/api/credential/${encodeURIComponent(credId)}`, { method: "DELETE" }); return { ok: r.ok || r.status === 404, status: r.status }; } finally { applyingRemote--; }
   }
+  async function deleteEngineCred(credId: string): Promise<boolean> { return (await deleteCredRaw(credId)).ok; }
   async function activateEngineCred(credId: string): Promise<boolean> {
+    const integrationID = integrationOfCred(credId);
     applyingRemote++;
-    try { const res = await engineJson(`/api/credential/${encodeURIComponent(credId)}/activate`, { method: "POST" }); return res.ok || res.status === 204; }
-    finally { applyingRemote--; }
+    try {
+      const res = await engineJson(`/api/credential/${encodeURIComponent(credId)}/activate`, { method: "POST" });
+      const ok = res.ok || res.status === 204;
+      if (ok && integrationID) ourActiveCred.set(integrationID, credId);
+      return ok;
+    } finally { applyingRemote--; }
   }
   async function createEngineCred(meta: AccountMetaValue, value: Record<string, unknown>, label = meta.label): Promise<EngineCredential | null> {
     const payload = {
@@ -292,9 +267,10 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     };
     const created = await engineJson("/api/credential", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
     if (!created.ok || !isObject(created.body) || !isObject(created.body.data) || typeof created.body.data.id !== "string") return null;
+    const active = created.body.data.active === true;
+    if (active) ourActiveCred.set(meta.integrationID, created.body.data.id);
     return {
-      id: created.body.data.id, integrationID: meta.integrationID, label,
-      active: created.body.data.active === true,
+      id: created.body.data.id, integrationID: meta.integrationID, label, active,
       value: { type: "key", key: value.key as string, ...(value.metadata !== undefined ? { metadata: value.metadata } : {}), ...(value.configuration !== undefined ? { configuration: value.configuration } : {}) },
     };
   }
@@ -310,8 +286,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
   function backupMeta(item: SharedItem): AccountMetaValue | null {
     for (const b of item.backups) {
       if (b.deleted) continue;
-      const m = normalizeMeta(b.value);
-      if (m && m.integrationID) return m;
+      const m = normalizeMeta(b.value); if (m && m.integrationID) return m;
     }
     return null;
   }
@@ -338,33 +313,91 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
   }
   function originName(id: string): string {
     if (id === selfId()) return "this machine";
-    const peer = shared.getPeer(id);
-    if (peer?.name) return peer.name;
-    const direct = deps.listDirectPeers().find((p) => p.id === id);
-    if (direct?.name) return direct.name;
+    const peer = shared.getPeer(id); if (peer?.name) return peer.name;
+    const direct = deps.listDirectPeers().find((p) => p.id === id); if (direct?.name) return direct.name;
     return id.length > 14 ? `${id.slice(0, 12)}…` : id;
   }
   function addSwitchNotice(notice: AccountSwitchNotice): void {
-    const rest = local.switchNotices.filter(
-      (n) => n.integrationID !== notice.integrationID || n.targetUid !== notice.targetUid || n.originPeerId !== notice.originPeerId || n.previousUid !== notice.previousUid,
-    );
-    local.switchNotices = [...rest, notice].slice(-MAX_NOTICES);
-    writeLocal();
+    const rest = local.switchNotices.filter((n) => n.integrationID !== notice.integrationID || n.targetUid !== notice.targetUid || n.originPeerId !== notice.originPeerId || n.previousUid !== notice.previousUid);
+    local.switchNotices = [...rest, notice].slice(-MAX_NOTICES); writeLocal();
   }
-  function addPendingDelete(uid: string, credentialID?: string, integrationID?: string): boolean {
-    if (local.pendingDeletes.some((p) => p.uid === uid && (credentialID === undefined || p.credentialID === credentialID))) return false;
-    local.pendingDeletes.push({
-      ...(credentialID ? { credentialID } : {}),
-      uid,
-      ...(integrationID ? { integrationID } : {}),
-      at: Date.now(),
-    });
+  function heldCredIdsForUid(uid: string): string[] {
+    const ids = new Set<string>(local.heldCreds[uid] ?? []);
+    const info = uidInfo.get(uid);
+    if (info) for (const c of info.credentials) ids.add(c.id);
+    return [...ids].sort();
+  }
+  function addPendingDelete(uid: string, credentialIDs: string[], integrationID?: string): boolean {
+    const ids = [...new Set(credentialIDs.filter((id) => typeof id === "string" && id.length > 0))];
+    if (ids.length === 0) return false;
+    const existing = local.pendingDeletes.find((p) => p.uid === uid);
+    if (existing) {
+      let changed = false;
+      for (const id of ids) if (!existing.credentialIDs.includes(id)) { existing.credentialIDs.push(id); changed = true; }
+      if (integrationID && !existing.integrationID) { existing.integrationID = integrationID; changed = true; }
+      return changed;
+    }
+    local.pendingDeletes.push({ uid, credentialIDs: ids, ...(integrationID ? { integrationID } : {}), at: Date.now() });
     return true;
   }
   function markRemoved(uid: string): boolean {
     if (hasOwn(local.removed, uid)) return false;
-    local.removed[uid] = Date.now();
-    return true;
+    local.removed[uid] = Date.now(); return true;
+  }
+  function prepareIncomingCommit(draft: SharedState, info: { keys: string[]; peerId?: string }): void {
+    if (!info.peerId) return;
+    let changed = false;
+    for (const key of info.keys) {
+      const parsed = parseAccountItemId(key);
+      if (!parsed) continue;
+      const item = draft.items[key];
+      if (!item || !item.deleted || isNeverHereMarker(item)) continue;
+      const uid = parsed.uid;
+      if (local.pendingDeletes.some((p) => p.uid === uid)) continue;
+      const prev = backupMeta(item);
+      const removalAt = item.updatedAt || item.rev.n;
+      if (prev && prev.createdAt > removalAt) continue;
+      const ids = heldCredIdsForUid(uid);
+      if (addPendingDelete(uid, ids, prev?.integrationID)) changed = true;
+    }
+    if (changed) draft.local[LOCAL_CACHE_KEY] = structuredClone(local);
+  }
+  function filterIncomingAccounts(_senderId: string, rawItems: unknown): unknown {
+    if (!Array.isArray(rawItems)) return rawItems;
+    let count = shared.listItems().filter(({ id, item }) => { const p = parseAccountItemId(id); return !!p && isLiveAccount(item); }).length;
+    const out: unknown[] = [];
+    const seen = new Set<string>();
+    let clipped = false;
+    for (const raw of rawItems) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) { out.push(raw); continue; }
+      const r = raw as Record<string, unknown>;
+      const id = typeof r.id === "string" ? r.id : "";
+      const parsed = parseAccountItemId(id);
+      const deleted = r.deleted === true;
+      if (!parsed || deleted || seen.has(id) || shared.getItem(id)) { if (parsed) seen.add(id); out.push(raw); continue; }
+      if (count >= ACCOUNT_LIMIT) { clipped = true; continue; }
+      count++;
+      seen.add(id);
+      out.push(raw);
+    }
+    if (clipped) {
+      if (!local.warnings.includes(LIMIT_WARNING)) {
+        local.warnings = [...local.warnings, LIMIT_WARNING].slice(-MAX_WARNINGS);
+      }
+      setTimeout(() => { try { writeLocal(); emitChanged(); } catch { /* best effort */ } }, 0);
+    }
+    return out;
+  }
+  function restoreStored(uid: string, integrationID: string, label: string, key: string, createdAt: number, tombRev?: { n: number; by: string }, shareable = true): void {
+    local.pendingDeletes = local.pendingDeletes.filter((p) => p.uid !== uid);
+    if (hasOwn(local.removed, uid)) delete local.removed[uid];
+    writeLocal();
+    const meta: AccountMetaValue = {
+      integrationID, label: (label.trim() || `${integrationID} key`).slice(0, MAX_LABEL),
+      suffix: keySuffix(key), createdAt,
+      ...(tombRev ? { restoredAfter: { n: tombRev.n, by: tombRev.by } } : {}),
+    };
+    storePut(accountItemId(uid), meta, { localOnly: !shareable });
   }
 
   // ---- reconciliation over the engine + shared store -------------------------
@@ -378,52 +411,48 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     let sharedChanged = false;
     const warnings: string[] = [];
 
-    // 1. Retry pending deletions (by uid, deleting every credential for the key)
-    // and drop entries once the engine no longer has that id.
+    // 1. Pending deletions delete ONLY the credential ids captured when the
+    // tombstone arrived or Remove was clicked. An entry ends only after a 404 or
+    // a successful DELETE followed by a non-empty list lacking that id.
     if (local.pendingDeletes.length > 0) {
-      const pendingUids = new Set(local.pendingDeletes.map((p) => p.uid));
-      let attempted = false;
-      for (const uid of pendingUids) {
-        const info = uidInfo.get(uid);
-        if (!info) continue;
-        for (const c of info.credentials) {
-          if (await deleteEngineCred(c.id)) attempted = true;
+      let pendingChanged = false;
+      const deleteOk = new Set<string>();
+      for (const p of local.pendingDeletes) {
+        const keep: string[] = [];
+        for (const cid of p.credentialIDs) {
+          const res = await deleteCredRaw(cid);
+          if (res.status === 404) { pendingChanged = true; continue; }
+          if (res.ok) deleteOk.add(cid);
+          keep.push(cid);
+        }
+        if (keep.length !== p.credentialIDs.length) { p.credentialIDs = keep; pendingChanged = true; }
+      }
+      if (deleteOk.size > 0) {
+        const fresh = await listCredentials();
+        if (fresh) {
+          list = fresh;
+          if (fresh.length > 0) {
+            const present = new Set(fresh.map((c) => c.id));
+            for (const p of local.pendingDeletes) {
+              const keep = p.credentialIDs.filter((id) => !deleteOk.has(id) || present.has(id));
+              if (keep.length !== p.credentialIDs.length) { p.credentialIDs = keep; pendingChanged = true; }
+            }
+          }
         }
       }
-      if (attempted) {
-        const fresh = await listCredentials();
-        if (fresh) list = fresh;
-      }
-      const left = local.pendingDeletes.filter((p) => uidInfo.has(p.uid));
-      if (left.length !== local.pendingDeletes.length) {
-        local.pendingDeletes = left;
-        localChanged = true;
-      }
+      if (pendingChanged) localChanged = true;
+      local.pendingDeletes = local.pendingDeletes.filter((p) => p.credentialIDs.length > 0);
     }
-    const pendingUids = new Set(local.pendingDeletes.map((p) => p.uid));
     const heldNow = [...uidInfo.keys()].sort();
     if (JSON.stringify(heldNow) !== JSON.stringify(local.heldIds)) { local.heldIds = heldNow; localChanged = true; }
+    const heldCredsNow: Record<string, string[]> = {};
+    for (const uid of heldNow) heldCredsNow[uid] = [...new Set((uidInfo.get(uid)?.credentials ?? []).map((c) => c.id))].sort();
+    if (JSON.stringify(heldCredsNow) !== JSON.stringify(local.heldCreds)) { local.heldCreds = heldCredsNow; localChanged = true; }
     const currHeld = new Set(heldNow);
     const stronglyShrunken = prevHeld.size > 0 && (currHeld.size === 0 || (prevHeld.size >= 2 && currHeld.size * 2 <= prevHeld.size));
 
-    // 2. Tombstoned ids: a credential still present is deleted only when our
-    // pending deletion is unfinished; otherwise a person added that key in the
-    // TUI after removal, so it becomes live again. Tombstones are never dropped.
-    for (const [uid, info] of [...uidInfo]) {
-      const item = shared.getItem(accountItemId(uid));
-      if (!item || !item.deleted || isNeverHereMarker(item)) continue;
-      if (pendingUids.has(uid)) continue;
-      const prev = backupMeta(item);
-      const meta: AccountMetaValue = {
-        integrationID: info.integrationID,
-        label: (info.credentials[0]?.label.trim() || prev?.label || `${info.integrationID} key`).slice(0, MAX_LABEL),
-        suffix: keySuffix(info.key),
-        createdAt: prev?.createdAt ?? Date.now(),
-      };
-      const localOnly = item.localOnly || !info.shareable;
-      storePut(accountItemId(uid), meta, localOnly ? { localOnly: true } : undefined);
-      sharedChanged = true;
-    }
+    // 2. Removed accounts are never made live by reconcile or engine keys;
+    // leftover engine keys are shown as rows for Add back / Delete here.
 
     // 3. Replacement only across two readings: this machine held the old key
     // at the last successful reading, it vanished now, and exactly one new
@@ -494,10 +523,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
       // the shared store; never mint a newer local revision over them.
       if (item && !isNeverHereMarker(item)) continue;
       const liveCount = shared.listItems().filter(({ id, item: it }) => { const p = parseAccountItemId(id); return !!p && isLiveAccount(it); }).length;
-      if (liveCount >= ACCOUNT_LIMIT) {
-        addWarning(`Account limit reached (${ACCOUNT_LIMIT}); extra keys were not added.`);
-        break;
-      }
+      if (liveCount >= ACCOUNT_LIMIT) { addWarning(LIMIT_WARNING); break; }
       const meta: AccountMetaValue = metaFromCred(info.credentials[0]!);
       storePut(accountItemId(uid), meta, info.shareable ? undefined : { localOnly: true });
       sharedChanged = true;
@@ -517,12 +543,6 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
 
     // 6. Ensure an active switch exists for the engine's active account.
     live = liveAccounts();
-    for (const [uid, entry] of live) {
-      if (!uidInfo.has(uid) || !hasOwn(local.removed, uid)) continue;
-      delete local.removed[uid];
-      localChanged = true;
-      if (entry.item.localOnly) { storeSetLocalOnly(accountItemId(uid), false); sharedChanged = true; }
-    }
     for (const [integrationID, uid] of activeUidByIntegration) {
       if (!uid || !live.has(uid)) continue;
       const id = activeItemId(integrationID);
@@ -675,6 +695,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     if (localAgreed(senderId)) {
       void shared.syncNow(senderId).catch(() => undefined);
       scheduleKeyExchange(senderId);
+      if (bothAgreed(senderId)) void requestMissingKeys(senderId).catch(() => undefined);
     }
     return Response.json({ ok: true, agreed: localAgreed(senderId) });
   }
@@ -695,6 +716,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     void shared.syncNow(peerId).catch(() => undefined);
     void announceAgree(peerId).catch(() => undefined);
     scheduleKeyExchange(peerId);
+    if (bothAgreed(peerId)) void requestMissingKeys(peerId).catch(() => undefined);
     return Response.json({ ok: true });
   }
   async function sendKeys(peerId: string, requestedUid?: string): Promise<void> {
@@ -780,15 +802,20 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     const received: string[] = [];
     let retry = false;
     const keys = Array.isArray(body.keys) ? body.keys : [];
+    const openForSender = openKeyRequests.get(senderId);
     for (const entry of keys) {
       if (!isObject(entry)) continue;
       const itemID = typeof entry.itemID === "string" ? entry.itemID : "";
       const parsed = parseAccountItemId(itemID);
       if (!parsed) continue;
       const item = shared.getItem(itemID);
-      if (!item || !isLiveAccount(item) || !originAllowed(item)) continue;
-      if (item.localOnly && entry.requested !== true) continue;
-      const meta = normalizeMeta(item.value);
+      if (!item || isNeverHereMarker(item)) continue;
+      const isTomb = item.deleted;
+      if (!isTomb && !originAllowed(item)) continue;
+      const open = entry.requested === true && !!openForSender?.has(parsed.uid);
+      if (!isTomb && item.localOnly && !open) continue;
+      if (isTomb && !open) continue;
+      const meta = isTomb ? backupMeta(item) : normalizeMeta(item.value);
       if (!meta || !meta.integrationID || meta.integrationID !== entry.integrationID) continue;
       const value = isObject(entry.value) ? entry.value : null;
       if (!value || !isShareableKeyValue(value) || value.key.length > MAX_KEY_CHARS) continue;
@@ -796,13 +823,24 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
       if (accountUid(meta.integrationID, value.key) !== parsed.uid) continue;
       if (!validFingerprint(entry.fingerprint)) continue;
       if (fingerprint(secret, meta.integrationID, value.key).toLowerCase() !== entry.fingerprint.toLowerCase()) continue;
+      const removedHere = !isTomb && item.localOnly && typeof local.removed[parsed.uid] === "number";
       const existing = uidInfo.get(parsed.uid);
-      if (existing) { received.push(parsed.uid); continue; }
+      if (existing) {
+        if (open && (isTomb || removedHere)) {
+          restoreStored(parsed.uid, meta.integrationID, meta.label, existing.key, meta.createdAt, isTomb ? item.rev : undefined, existing.shareable);
+          openForSender?.delete(parsed.uid);
+        }
+        received.push(parsed.uid);
+        continue;
+      }
       const created = await createEngineCred(meta, value);
       if (!created) { retry = true; continue; }
-      suppressSwitchOnce(created.id);
       list.push(created);
       rememberCredentials(list);
+      if (open && (isTomb || removedHere)) {
+        restoreStored(parsed.uid, meta.integrationID, meta.label, String(value.key), meta.createdAt, isTomb ? item.rev : undefined, isShareableKeyString(String(value.key)));
+      }
+      if (open) openForSender?.delete(parsed.uid);
       received.push(parsed.uid);
     }
     if (received.length > 0) {
@@ -833,35 +871,67 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     if (!info.known) return Response.json({ error: "unknown machine" }, { status: 404 });
     if (!info.online) return Response.json({ error: "machine unavailable" }, { status: 503 });
     if (!info.encrypted) return Response.json({ error: "encrypted link required" }, { status: 403 });
+    const open = openKeyRequests.get(peerId) ?? new Set<string>();
+    openKeyRequests.set(peerId, open);
+    open.add(uid);
     let res: Response;
     try {
       res = await deps.peerRequest(peerId, "POST", "/api/webui/shared-accounts/peer/request-keys", JSON.stringify({ v: 1, uid }));
-    } catch { return Response.json({ error: "machine unavailable" }, { status: 503 }); }
+    } catch { open.delete(uid); return Response.json({ error: "machine unavailable" }, { status: 503 }); }
     const text = await res.text().catch(() => "");
     let parsed: unknown = null;
     try { parsed = text ? JSON.parse(text) : null; } catch { parsed = null; }
     if (!res.ok) {
+      open.delete(uid);
       const error = isObject(parsed) && typeof parsed.error === "string" ? parsed.error : res.status === 404 ? "that key is not on this machine" : "machine unavailable";
       return Response.json({ error }, { status: res.status });
     }
     emitChanged();
     return Response.json({ ok: true, uid, requested: peerId });
   }
+  async function requestMissingKeys(peerId?: string): Promise<void> {
+    const peers = peerId ? [peerId] : deps.listDirectPeers().map((p) => p.id);
+    for (const pid of peers) {
+      if (!bothAgreed(pid)) continue;
+      const link = deps.getPeerLinkInfo(pid);
+      if (!link.known || !link.online || !link.encrypted) continue;
+      let st = missingRequests.get(pid);
+      if (!st) { st = { inFlight: false, asked: new Set(), dirty: false }; missingRequests.set(pid, st); }
+      if (st.inFlight) { st.dirty = true; continue; }
+      st.inFlight = true;
+      try {
+        do {
+          st.dirty = false;
+          const list = await listCredentials();
+          if (!list) break;
+          const pendingUids = new Set(local.pendingDeletes.map((p) => p.uid));
+          const missing: string[] = [];
+          for (const [uid, entry] of liveAccounts()) {
+            if (uidInfo.has(uid) || entry.item.localOnly || typeof local.removed[uid] === "number" || pendingUids.has(uid) || st.asked.has(uid)) continue;
+            missing.push(uid);
+          }
+          for (const uid of missing) {
+            if (st.asked.has(uid) || !bothAgreed(pid)) continue;
+            st.asked.add(uid);
+            try {
+              const res = await deps.peerRequest(pid, "POST", "/api/webui/shared-accounts/peer/request-keys", JSON.stringify({ v: 1, uid }));
+              await res.text().catch(() => undefined);
+            } catch { st.asked.delete(uid); }
+          }
+        } while (st.dirty);
+      } finally { st.inFlight = false; }
+    }
+  }
 
   // ---- engine / shared change hooks -----------------------------------------
-  async function handleEngineSwitch(integrationID: string, credentialID: string | null): Promise<void> {
-    if (credentialID && suppressedSwitchCreds.has(credentialID)) {
-      const timer = suppressedSwitchCreds.get(credentialID);
-      if (timer) clearTimeout(timer);
-      suppressedSwitchCreds.delete(credentialID);
-      return;
-    }
-    const suppressedUntil = deletedIntegrationUntil.get(integrationID);
-    if (suppressedUntil) { if (Date.now() < suppressedUntil) return; deletedIntegrationUntil.delete(integrationID); }
-    if (isApplyingRemote() || !credentialID) return;
+  async function handleEngineSwitch(integrationID: string, _credentialID: string | null): Promise<void> {
+    if (isApplyingRemote()) return;
     const list = await listCredentials();
     if (!list) return;
-    const uid = uidByCredId.get(credentialID);
+    const activeCred = list.find((c) => c.integrationID === integrationID && c.active);
+    if (!activeCred) return;
+    if (ourActiveCred.get(integrationID) === activeCred.id) return;
+    const uid = uidByCredId.get(activeCred.id);
     if (!uid) return;
     const item = shared.getItem(accountItemId(uid));
     if (!item || !isLiveAccount(item) || !originAllowed(item)) return;
@@ -871,6 +941,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     // An engine auto-switch after the shared active account's key vanished
     // (replacement/removal) must not overwrite the shared switch target.
     if (curUid && curUid !== uid && !uidInfo.has(curUid)) return;
+    ourActiveCred.set(integrationID, activeCred.id);
     if (curUid !== uid) {
       storePut(id, { account: uid } satisfies AccountActiveValue, item.localOnly ? { localOnly: true } : undefined);
       emitChanged();
@@ -894,38 +965,34 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
       emitChanged();
     }).catch(() => undefined);
   }
-  function noteIncomingTombstones(keys: string[]): void {
-    let changed = false;
-    for (const id of keys) {
-      const parsed = parseAccountItemId(id);
-      if (!parsed) continue;
-      const item = shared.getItem(id);
-      if (!item || !item.deleted || isNeverHereMarker(item)) continue;
-      if (item.origin === selfId()) continue;
-      const info = uidInfo.get(parsed.uid);
-      if (info) {
-        for (const c of info.credentials) if (addPendingDelete(parsed.uid, c.id, c.integrationID)) changed = true;
-      } else if (addPendingDelete(parsed.uid)) changed = true;
-    }
-    if (changed) writeLocal();
-  }
   function onSharedChange(detail: { keys: string[]; peerId?: string; review?: boolean }): void {
     if (internalMutation > 0 || !hasPeers()) return;
-    noteIncomingTombstones(detail.keys);
     const accountKey = detail.keys.some((id) => isAccountItemId(id));
-    if (accountKey || detail.review || detail.keys.length === 0) void enqueueWork(() => syncFromShared()).catch(() => undefined);
+    const liveAccountArrived = detail.keys.some((id) => {
+      const p = parseAccountItemId(id);
+      return !!p && isLiveAccount(shared.getItem(id));
+    });
+    if (accountKey || detail.review || detail.keys.length === 0) {
+      void enqueueWork(async () => {
+        await syncFromShared();
+        if (liveAccountArrived) await requestMissingKeys(detail.peerId);
+      }).catch(() => undefined);
+    }
     if (accountKey || detail.review || detail.peerId) scheduleKeyExchange(detail.peerId);
   }
   function onPeerLink(peerId: string): void {
+    missingRequests.delete(peerId);
     if (localAgreed(peerId)) void announceAgree(peerId).catch(() => undefined);
     if (bothAgreed(peerId)) scheduleKeyExchange(peerId);
     if (hasPeers()) {
       void requestRefresh("init");
-      void enqueueWork(() => syncFromShared()).catch(() => undefined);
+      void enqueueWork(async () => { await syncFromShared(); await requestMissingKeys(peerId); }).catch(() => undefined);
     }
   }
   function onPeerClose(_peerId: string): void { emitChanged(); }
   function onPeerRemoved(peerId: string): void {
+    missingRequests.delete(peerId);
+    openKeyRequests.delete(peerId);
     let changed = false;
     for (const map of [local.peerSignins, local.accountsAgreed, local.peerAgreed] as Array<Record<string, unknown>>) {
       if (hasOwn(map, peerId)) { delete map[peerId]; changed = true; }
@@ -971,13 +1038,14 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
   async function removeHere(uid: string): Promise<Response> {
     const item = shared.getItem(accountItemId(uid));
     if (!item || !isLiveAccount(item)) return Response.json({ error: "unknown account" }, { status: 404 });
+    const meta = normalizeMeta(item.value);
+    const ids = new Set(heldCredIdsForUid(uid));
     await listCredentials();
     const info = uidInfo.get(uid);
-    if (info) for (const c of info.credentials) if (addPendingDelete(uid, c.id, c.integrationID)) { /* persisted */ }
-    if (!info || info.credentials.length === 0) addPendingDelete(uid);
+    if (info) for (const c of info.credentials) ids.add(c.id);
+    addPendingDelete(uid, [...ids], meta?.integrationID);
     markRemoved(uid);
     writeLocal();
-    if (info) for (const c of info.credentials) await deleteEngineCred(c.id);
     storeSetLocalOnly(accountItemId(uid), true);
     const ok = await reconcileEngine("shared");
     if (ok) initialized = true;
@@ -985,17 +1053,46 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     return Response.json({ ok: true });
   }
   async function removeEverywhere(uid: string, meta: AccountMetaValue): Promise<Response> {
+    const ids = new Set(heldCredIdsForUid(uid));
     await listCredentials();
     const info = uidInfo.get(uid);
-    if (info) for (const c of info.credentials) addPendingDelete(uid, c.id, c.integrationID);
-    if (!info || info.credentials.length === 0) addPendingDelete(uid);
+    if (info) for (const c of info.credentials) ids.add(c.id);
+    addPendingDelete(uid, [...ids], meta.integrationID);
     markRemoved(uid);
     writeLocal();
-    if (info) for (const c of info.credentials) await deleteEngineCred(c.id);
     const activeId = activeItemId(meta.integrationID);
     const sw = shared.getItem(activeId);
     if (sw && !sw.deleted && normalizeActive(sw.value)?.account === uid) storeDelete(activeId);
     storeDelete(accountItemId(uid), { localOnly: false }); // remove everywhere is always a shared tombstone
+    const ok = await reconcileEngine("shared");
+    if (ok) initialized = true;
+    emitChanged();
+    return Response.json({ ok: true });
+  }
+  async function restoreAccount(uid: string, labelOverride?: string | null): Promise<boolean> {
+    const item = shared.getItem(accountItemId(uid));
+    if (!item) return false;
+    const isTomb = item.deleted && !isNeverHereMarker(item);
+    const removedHere = isLiveAccount(item) && item.localOnly && hasOwn(local.removed, uid);
+    if (!isTomb && !removedHere) return false;
+    const list = await listCredentials();
+    if (!list) return false;
+    const info = uidInfo.get(uid);
+    if (!info) return false;
+    const prev = isTomb ? backupMeta(item) : normalizeMeta(item.value);
+    const label = (labelOverride || info.credentials[0]?.label.trim() || prev?.label || `${info.integrationID} key`).slice(0, MAX_LABEL);
+    restoreStored(uid, info.integrationID, label, info.key, prev?.createdAt ?? Date.now(), isTomb ? item.rev : undefined, info.shareable);
+    if (await reconcileEngine("shared")) initialized = true;
+    scheduleKeyExchange();
+    emitChanged();
+    return true;
+  }
+  async function deleteHere(uid: string): Promise<Response> {
+    const ids = new Set(heldCredIdsForUid(uid));
+    await listCredentials();
+    const info = uidInfo.get(uid);
+    if (info) for (const c of info.credentials) ids.add(c.id);
+    if (ids.size > 0) { addPendingDelete(uid, [...ids]); writeLocal(); }
     const ok = await reconcileEngine("shared");
     if (ok) initialized = true;
     emitChanged();
@@ -1016,7 +1113,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     addApplying: (delta) => { applyingRemote += delta; },
     scrubSecrets, receiveKeys, handlePeerAgree, agreeRoute,
     handlePeerKeyRequest, requestPeerKey, activateUid,
-    removeHere, removeEverywhere,
+    removeHere, removeEverywhere, restoreAccount, deleteHere,
     getUidInfo: (uid) => uidInfo.get(uid),
     hasKeyForUid: (uid) => cacheLoaded && uidInfo.has(uid),
     cacheLoaded: () => cacheLoaded,

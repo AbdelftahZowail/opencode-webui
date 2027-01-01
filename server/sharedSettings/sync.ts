@@ -122,6 +122,8 @@ export interface SharedSettingsManager {
   syncNow: (peerId?: string) => Promise<{ ok: true }>;
   /** Record a local extension on/off toggle as the shared `ext.enabled.<id>` item. */
   recordExtensionEnabled: (extId: string, enabled: boolean) => void;
+  registerBeforeCommit: (fn: (draft: SharedState, info: { keys: string[]; peerId?: string }) => void) => void;
+  registerIncomingFilter: (fn: (senderId: string, rawItems: unknown) => unknown) => void;
 }
 
 const PUSH_DEBOUNCE_MS = 100;
@@ -197,6 +199,16 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   let disposed = false;
   let fileItems: FileItemsManager | null = null;
   let engineItems: EngineSettingsManager | null = null;
+  const beforeCommitFns: Array<(draft: SharedState, info: { keys: string[]; peerId?: string }) => void> = [];
+  const incomingFilterFns: Array<(senderId: string, rawItems: unknown) => unknown> = [];
+  function runBeforeCommit(draft: SharedState, info: { keys: string[]; peerId?: string }): void {
+    for (const fn of beforeCommitFns) { try { fn(draft, info); } catch { /* keep store healthy */ } }
+  }
+  function filterIncoming(senderId: string, rawItems: unknown): unknown {
+    let out = rawItems;
+    for (const fn of incomingFilterFns) { try { out = fn(senderId, out) ?? out; } catch { /* keep raw items */ } }
+    return out;
+  }
 
   /** Apply a state change to a draft, save it, and only then replace memory. */
   function commit<T>(mutator: (draft: SharedState) => T): T {
@@ -768,12 +780,14 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
         decisions.push({ id: r.id, choice });
       }
     }
-    const result = commit((draft) =>
-      applyReviewDecisions(draft, peerId, decisions, {
+    const result = commit((draft) => {
+      const applied = applyReviewDecisions(draft, peerId, decisions, {
         selfId: deps.selfId(),
         ...(defaultChoice ? { defaultChoice } : {}),
-      }),
-    );
+      });
+      runBeforeCommit(draft, { keys: applied.changed, peerId });
+      return applied;
+    });
     emitChanged(result.changed, peerId, true);
     if (result.changed.length > 0) schedulePush(result.changed);
     fileItems?.retryPending();
@@ -784,16 +798,20 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
 
   // ---- peer exchange --------------------------------------------------------
 
-  function sendSnapshot(rec: SharedPeerRecord): { v: 1; items: SharedWireItem[]; reviewed: boolean } {
-    return { v: 1, items: nonLocalOnlyWireItems(state), reviewed: rec.reviewed };
+  function sendSnapshot(peerId: string, rec: SharedPeerRecord): { v: 1; items: SharedWireItem[]; reviewed: boolean } {
+    const items = nonLocalOnlyWireItems(state).filter((w) => deps.peerItemAllowed?.(peerId, w.id) ?? true);
+    return { v: 1, items, reviewed: rec.reviewed };
   }
 
-  function snapshotsIdenticalDraft(draft: SharedState, remoteItems: SharedWireItem[]): boolean {
+  function snapshotsIdenticalDraft(draft: SharedState, remoteItems: SharedWireItem[], peerId: string): boolean {
     // First-pairing review is skipped only for truly equal sets (both ways),
     // and file items are never approved on the user's behalf.
     if (fileItems?.hasLocalUnits()) return false;
     const localShared = new Map<string, SharedWireItem>();
-    for (const w of nonLocalOnlyWireItems(draft)) localShared.set(w.id, w);
+    for (const w of nonLocalOnlyWireItems(draft)) {
+      if (!(deps.peerItemAllowed?.(peerId, w.id) ?? true)) continue;
+      localShared.set(w.id, w);
+    }
     const remoteIds = new Set<string>();
     for (const remote of remoteItems) {
       if (hasOwn(draft.items, remote.id) && draft.items[remote.id]?.localOnly === true) continue;
@@ -826,12 +844,15 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   }
 
   function allowedPeerItems(senderId: string, rawItems: unknown): unknown {
-    if (!Array.isArray(rawItems) || !deps.peerItemAllowed) return rawItems;
-    return rawItems.filter((raw) => {
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return true;
-      const id = (raw as Record<string, unknown>).id;
-      return typeof id !== "string" || deps.peerItemAllowed!(senderId, id);
-    });
+    let out = rawItems;
+    if (Array.isArray(rawItems) && deps.peerItemAllowed) {
+      out = rawItems.filter((raw) => {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return true;
+        const id = (raw as Record<string, unknown>).id;
+        return typeof id !== "string" || deps.peerItemAllowed!(senderId, id);
+      });
+    }
+    return filterIncoming(senderId, out);
   }
 
   function receiveSnapshot(
@@ -853,13 +874,14 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       let reviewed = rec.reviewed;
       if (!rec.reviewed) {
         rec.pendingReview = { items: sanitized.items, receivedAt: now };
-        if (!clockWrong && snapshotsIdenticalDraft(draft, sanitized.items)) {
+        if (!clockWrong && snapshotsIdenticalDraft(draft, sanitized.items, senderId)) {
           rec.reviewed = true;
           delete rec.pendingReview;
           const merged = mergeIncomingWireItems(draft, senderId, sanitized.items, {
             selfId: deps.selfId(),
             now,
           });
+          runBeforeCommit(draft, { keys: merged.changed, peerId: senderId });
           if (merged.clockWrong) clockWrong = true;
           changed = merged.changed;
           rec.status = clockWrong ? clockStatusFor(draft, senderId, senderName, now) : "ok";
@@ -876,6 +898,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
           selfId: deps.selfId(),
           now,
         });
+        runBeforeCommit(draft, { keys: merged.changed, peerId: senderId });
         if (merged.clockWrong) clockWrong = true;
         changed = merged.changed;
         rec.status = clockWrong ? clockStatusFor(draft, senderId, senderName, now) : "ok";
@@ -928,7 +951,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
         peerId,
         "POST",
         "/api/webui/shared-settings/peer/sync",
-        JSON.stringify(sendSnapshot(recForSnapshot)),
+        JSON.stringify(sendSnapshot(peerId, recForSnapshot)),
       );
     } catch {
       if (isStalePeer(peerId, epoch)) return false;
@@ -1047,7 +1070,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       const rec = state.peers[senderId];
       if (!rec) return Response.json({ error: "unknown peer" }, { status: 404 });
       engineItems?.refresh();
-      const snapshot = sendSnapshot(rec);
+      const snapshot = sendSnapshot(senderId, rec);
       return Response.json({
         ...snapshot,
         unknown: result.unknown,
@@ -1103,6 +1126,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
           selfId: deps.selfId(),
           now: Date.now(),
         });
+        runBeforeCommit(draft, { keys: merged.changed, peerId: senderId });
         if (merged.clockWrong) {
           rec.status = clockStatusFor(draft, senderId, senderName, Date.now());
         } else if (!isClockStatus(rec.status)) {
@@ -1212,6 +1236,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     for (const id of ids) {
       const item = hasOwn(state.items, id) ? state.items[id] : undefined;
       if (!item || item.localOnly) continue;
+      if (!(deps.peerItemAllowed?.(peerId, id) ?? true)) continue;
       if (peerAlreadyKnown(item, peerId)) continue;
       wire.push(wireItem(item, id));
     }
@@ -1523,6 +1548,8 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     getLocal,
     setLocal,
     syncNow,
+    registerBeforeCommit: (fn) => { beforeCommitFns.push(fn); },
+    registerIncomingFilter: (fn) => { incomingFilterFns.push(fn); },
     recordExtensionEnabled: (extId: string, enabled: boolean) => {
       try {
         if (!isSharedItemId(extEnabledItemId(extId))) return;

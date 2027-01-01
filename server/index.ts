@@ -2123,6 +2123,7 @@ async function accountsEngineRequest(path: string, init: RequestInit = {}): Prom
 }
 accounts = createAccounts({
   selfId: () => machines!.getSelfIdentity().id,
+  selfName: () => machines!.getSelfIdentity().name,
   listDirectPeers: () => machines!.listDirectPeers(),
   getPeerLinkInfo: (peerId) => machines!.getPeerLinkInfo(peerId),
   getPeerSecret: (peerId) => machines!.getPeerSecret(peerId),

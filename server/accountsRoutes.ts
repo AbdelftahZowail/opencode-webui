@@ -6,20 +6,10 @@ import { readJsonLimited } from "./sharedSettings/routes";
 import { MAX_SHARED_PEER_BODY_BYTES, isNeverHereMarker } from "./sharedSettings/contract";
 import { accountUid } from "./accountId";
 import {
-  ACCOUNT_LIMIT,
-  accountItemId,
-  activeItemId,
-  isShareableKeyValue,
-  normalizeAccountActiveValue as normalizeActive,
-  normalizeAccountMetaValue as normalizeMeta,
-  parseAccountItemId,
-  parseActiveItemId,
-  safeAccountId,
-  safeAccountLabel,
-  safeUid,
-  type AccountActiveValue,
-  type AccountMetaValue,
-  type AccountsLocal,
+  ACCOUNT_LIMIT, accountItemId, activeItemId, isShareableKeyValue,
+  normalizeAccountActiveValue as normalizeActive, normalizeAccountMetaValue as normalizeMeta,
+  parseAccountItemId, parseActiveItemId, safeAccountId, safeAccountLabel, safeUid,
+  type AccountActiveValue, type AccountMetaValue, type AccountsLocal,
 } from "./accountsContract";
 import type { AccountsDeps, EngineCredential, UidInfo } from "./accounts";
 
@@ -27,35 +17,22 @@ export interface AccountsRoutesContext {
   deps: AccountsDeps; shared: SharedSettingsManager; selfId: () => string; local: AccountsLocal;
   isChecking: () => boolean; isEngineReady: () => boolean; setEngineReady: (v: boolean) => void;
   maybeRefreshFromSnapshot: () => Promise<void> | null;
-  originAllowed: (item: SharedItem) => boolean; originName: (id: string) => string;
-  peerConsent: (peerId: string) => { local: boolean; peer: boolean };
-  listCredentials: () => Promise<EngineCredential[] | null>;
-  enqueueWork: <T>(fn: () => Promise<T>) => Promise<T>;
-  reconcileEngine: (mode: "init" | "engine" | "shared") => Promise<boolean>;
-  applySwitches: () => Promise<void>;
-  scheduleKeyExchange: (peerId?: string, delay?: number) => void;
-  emitChanged: () => void; writeLocal: () => void;
-  storePut: (id: string, value: unknown, opts?: { localOnly?: boolean }) => SharedItem;
-  storeDelete: (id: string, opts?: { localOnly?: boolean }) => SharedItem;
-  storeSetLocalOnly: (id: string, localOnly: boolean) => SharedItem;
-  addPendingDelete: (uid: string, credentialID?: string, integrationID?: string) => boolean;
-  markRemoved: (uid: string) => boolean;
-  deleteEngineCred: (credId: string) => Promise<boolean>;
-  activateEngineCred: (credId: string) => Promise<boolean>;
-  patchEngineLabel: (credId: string, label: string) => Promise<boolean>;
-  addApplying: (delta: number) => void;
-  scrubSecrets: (text: string, secrets: string[]) => string;
-  receiveKeys: (senderId: string, body: unknown) => Promise<Response>;
-  handlePeerAgree: (senderId: string, body: unknown) => Promise<Response>;
-  agreeRoute: (req: Request) => Promise<Response>;
-  handlePeerKeyRequest: (senderId: string, body: unknown) => Promise<Response>;
-  requestPeerKey: (uid: string, peerId: string) => Promise<Response>;
+  originAllowed: (item: SharedItem) => boolean; originName: (id: string) => string; peerConsent: (peerId: string) => { local: boolean; peer: boolean };
+  listCredentials: () => Promise<EngineCredential[] | null>; enqueueWork: <T>(fn: () => Promise<T>) => Promise<T>;
+  reconcileEngine: (mode: "init" | "engine" | "shared") => Promise<boolean>; applySwitches: () => Promise<void>;
+  scheduleKeyExchange: (peerId?: string, delay?: number) => void; emitChanged: () => void; writeLocal: () => void;
+  storePut: (id: string, value: unknown, opts?: { localOnly?: boolean }) => SharedItem; storeDelete: (id: string, opts?: { localOnly?: boolean }) => SharedItem;
+  storeSetLocalOnly: (id: string, localOnly: boolean) => SharedItem; addPendingDelete: (uid: string, credentialIDs: string[], integrationID?: string) => boolean;
+  markRemoved: (uid: string) => boolean; restoreAccount: (uid: string, labelOverride?: string | null) => Promise<boolean>;
+  deleteHere: (uid: string) => Promise<Response>; deleteEngineCred: (credId: string) => Promise<boolean>;
+  activateEngineCred: (credId: string) => Promise<boolean>; patchEngineLabel: (credId: string, label: string) => Promise<boolean>;
+  addApplying: (delta: number) => void; scrubSecrets: (text: string, secrets: string[]) => string;
+  receiveKeys: (senderId: string, body: unknown) => Promise<Response>; handlePeerAgree: (senderId: string, body: unknown) => Promise<Response>;
+  agreeRoute: (req: Request) => Promise<Response>; handlePeerKeyRequest: (senderId: string, body: unknown) => Promise<Response>;
+  requestPeerKey: (uid: string, peerId: string) => Promise<Response>; removeHere: (uid: string) => Promise<Response>;
+  removeEverywhere: (uid: string, meta: AccountMetaValue) => Promise<Response>; getUidInfo: (uid: string) => UidInfo | undefined;
+  hasKeyForUid: (uid: string) => boolean; cacheLoaded: () => boolean; getActiveUid: (integrationID: string) => string | null;
   activateUid: (uid: string) => Promise<{ ok: true } | { ok: false; status: number; error: string }>;
-  removeHere: (uid: string) => Promise<Response>;
-  removeEverywhere: (uid: string, meta: AccountMetaValue) => Promise<Response>;
-  getUidInfo: (uid: string) => UidInfo | undefined;
-  hasKeyForUid: (uid: string) => boolean; cacheLoaded: () => boolean;
-  getActiveUid: (integrationID: string) => string | null;
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -69,38 +46,33 @@ export function createAccountsRoutes(ctx: AccountsRoutesContext): {
 
   function accountView(uid: string, item: SharedItem, meta: AccountMetaValue, isActive: boolean): Record<string, unknown> {
     const keyMissing = ctx.cacheLoaded() && !ctx.hasKeyForUid(uid);
-    return {
-      uid, integrationID: meta.integrationID, label: meta.label, suffix: meta.suffix ?? "",
-      localOnly: item.localOnly, active: isActive && !keyMissing, keyMissing,
-      createdAt: meta.createdAt, rev: { ...item.rev },
-      origin: item.origin, originName: item.origin === selfId() ? null : ctx.originName(item.origin),
-      updatedAt: item.updatedAt,
-    };
+    return { uid, integrationID: meta.integrationID, label: meta.label, suffix: meta.suffix ?? "",
+      localOnly: item.localOnly, active: isActive && !keyMissing, keyMissing, createdAt: meta.createdAt, rev: { ...item.rev },
+      origin: item.origin, originName: item.origin === selfId() ? null : ctx.originName(item.origin), updatedAt: item.updatedAt };
   }
   function switchView(integrationID: string, item: SharedItem, live: Map<string, { item: SharedItem; meta: AccountMetaValue }>): Record<string, unknown> {
     const rawUid = normalizeActive(item.value)?.account ?? null;
     const targetEntry = rawUid ? live.get(rawUid) : undefined;
     const keyMissing = !!(rawUid && ctx.cacheLoaded() && !ctx.hasKeyForUid(rawUid));
-    const missing = !!(rawUid && (!targetEntry || keyMissing));
-    return {
-      integrationID, targetUid: rawUid, targetLabel: targetEntry?.meta.label ?? null, targetSuffix: targetEntry?.meta.suffix ?? null,
-      localOnly: item.localOnly, deleted: false, missing, keyMissing,
-      origin: item.origin, originName: item.origin === selfId() ? null : ctx.originName(item.origin),
-      rev: { ...item.rev }, updatedAt: item.updatedAt,
-    };
+    return { integrationID, targetUid: rawUid, targetLabel: targetEntry?.meta.label ?? null, targetSuffix: targetEntry?.meta.suffix ?? null,
+      localOnly: item.localOnly, deleted: false, missing: !!(rawUid && (!targetEntry || keyMissing)), keyMissing,
+      origin: item.origin, originName: item.origin === selfId() ? null : ctx.originName(item.origin), rev: { ...item.rev }, updatedAt: item.updatedAt };
   }
   async function getSnapshotPayload(): Promise<Record<string, unknown>> {
     const pending = ctx.maybeRefreshFromSnapshot();
     if (pending) await Promise.race([pending.catch(() => undefined), new Promise<void>((resolve) => setTimeout(resolve, 100))]);
     const live = new Map<string, { item: SharedItem; meta: AccountMetaValue }>();
+    const removedHereLive = new Set<string>();
     for (const { id, item } of shared.listItems()) {
       const parsed = parseAccountItemId(id);
       if (!parsed || !isLive(item) || !ctx.originAllowed(item)) continue;
       const meta = normalizeMeta(item.value);
       if (meta && meta.integrationID) live.set(parsed.uid, { item, meta });
+      if (item.localOnly && typeof local.removed[parsed.uid] === "number") removedHereLive.add(parsed.uid);
     }
     const accounts: Array<Record<string, unknown>> = [];
     for (const [uid, entry] of live) {
+      if (removedHereLive.has(uid) && ctx.hasKeyForUid(uid)) continue;
       accounts.push(accountView(uid, entry.item, entry.meta, ctx.getActiveUid(entry.meta.integrationID) === uid));
     }
     accounts.sort((a, b) => String(a.integrationID).localeCompare(String(b.integrationID)) || String(a.label).localeCompare(String(b.label)) || String(a.uid).localeCompare(String(b.uid)));
@@ -112,20 +84,30 @@ export function createAccountsRoutes(ctx: AccountsRoutesContext): {
       switches[parsed.integrationID] = switchView(parsed.integrationID, item, live);
     }
     const removedAccounts: Array<Record<string, unknown>> = [];
+    const leftoverKeys: Array<Record<string, unknown>> = [];
+    const machine = deps.selfName?.() ?? "this machine";
     for (const { id, item } of shared.listItems()) {
       const parsed = parseAccountItemId(id);
       if (!parsed || isNeverHereMarker(item) || !ctx.originAllowed(item)) continue;
+      const uid = parsed.uid;
       const isTombstone = item.deleted;
-      const isRemovedHere = !item.deleted && item.localOnly && typeof local.removed[parsed.uid] === "number";
+      const isRemovedHere = !item.deleted && item.localOnly && typeof local.removed[uid] === "number";
       if (!isTombstone && !isRemovedHere) continue;
       let meta = !item.deleted ? normalizeMeta(item.value) : null;
       if (!meta) {
         for (const b of item.backups) { if (b.deleted) continue; const m = normalizeMeta(b.value); if (m && m.integrationID) { meta = m; break; } }
       }
       if (!meta) continue;
-      removedAccounts.push({
-        uid: parsed.uid, integrationID: meta.integrationID, label: meta.label, suffix: meta.suffix ?? "",
-        removedAt: local.removed[parsed.uid] ?? item.updatedAt,
+      const removedAt = local.removed[uid] ?? item.updatedAt;
+      removedAccounts.push({ uid, integrationID: meta.integrationID, label: meta.label, suffix: meta.suffix ?? "", removedAt });
+      const info = ctx.getUidInfo(uid);
+      if (!info || !ctx.hasKeyForUid(uid)) continue;
+      const pending = new Set<string>();
+      for (const p of local.pendingDeletes) if (p.uid === uid) for (const cid of p.credentialIDs) pending.add(cid);
+      if (info.credentials.every((c) => pending.has(c.id))) continue;
+      leftoverKeys.push({
+        uid, integrationID: meta.integrationID, label: meta.label, suffix: meta.suffix ?? "",
+        removedAt, removedHere: isRemovedHere, machine,
       });
     }
     const peers = deps.listDirectPeers().map((p) => {
@@ -141,7 +123,7 @@ export function createAccountsRoutes(ctx: AccountsRoutesContext): {
     });
     return {
       selfId: selfId(), accounts, switches, peers, signins: local.localSignins, checking: ctx.isChecking(),
-      engineReady: ctx.isEngineReady(), warnings: [...local.warnings], switchNotices: [...local.switchNotices], removedAccounts,
+      engineReady: ctx.isEngineReady(), warnings: [...local.warnings], switchNotices: [...local.switchNotices], removedAccounts, leftoverKeys,
     };
   }
   async function connectKeyRoute(req: Request): Promise<Response> {
@@ -155,6 +137,9 @@ export function createAccountsRoutes(ctx: AccountsRoutesContext): {
     if (!key) return Response.json({ error: "key required" }, { status: 400 });
     if (key.length > 16384) return Response.json({ error: "key is too long" }, { status: 400 });
     const uid = accountUid(integrationID, key);
+    const before = shared.getItem(accountItemId(uid));
+    const wasTomb = !!before && before.deleted && !isNeverHereMarker(before);
+    const wasRemovedHere = !!before && isLive(before) && before.localOnly && typeof local.removed[uid] === "number";
     const existing = await ctx.listCredentials();
     const current = shared.getItem(accountItemId(uid));
     if (!isLive(current)) {
@@ -162,7 +147,7 @@ export function createAccountsRoutes(ctx: AccountsRoutesContext): {
       if (liveCount >= ACCOUNT_LIMIT) return Response.json({ error: `You can have at most ${ACCOUNT_LIMIT} key accounts.` }, { status: 400 });
     }
     const same = existing?.find((c) => c.integrationID === integrationID && isShareableKeyValue(c.value) && c.value.key === key);
-    if (same && isLive(current)) {
+    if (same && isLive(current) && !wasRemovedHere) {
       const meta = normalizeMeta(current.value)!;
       return Response.json({ ok: true, existing: true, account: accountView(uid, current, meta, ctx.getActiveUid(integrationID) === uid) });
     }
@@ -194,7 +179,10 @@ export function createAccountsRoutes(ctx: AccountsRoutesContext): {
     }
     await ctx.enqueueWork(async () => {
       if (await ctx.reconcileEngine("engine")) ctx.setEngineReady(true);
-      if (await ctx.reconcileEngine("shared")) ctx.setEngineReady(true);
+      if (wasTomb || wasRemovedHere) {
+        await ctx.restoreAccount(uid, label);
+        if (await ctx.reconcileEngine("shared")) ctx.setEngineReady(true);
+      } else if (await ctx.reconcileEngine("shared")) ctx.setEngineReady(true);
       await ctx.applySwitches();
     });
     ctx.scheduleKeyExchange();
@@ -211,12 +199,12 @@ export function createAccountsRoutes(ctx: AccountsRoutesContext): {
     if (!uid) return Response.json({ error: "unknown account" }, { status: 404 });
     const itemId = accountItemId(uid);
     const item = shared.getItem(itemId);
-    const meta = item && isLive(item) ? normalizeMeta(item.value) : null;
-    if (!item || !isLive(item) || !meta || !meta.integrationID) return Response.json({ error: "unknown account" }, { status: 404 });
-    if (action === "activate" && req.method === "POST") {
-      const res = await ctx.activateUid(uid);
-      return res.ok ? Response.json({ ok: true }) : Response.json({ error: res.error }, { status: res.status });
+    if (!item || isNeverHereMarker(item)) return Response.json({ error: "unknown account" }, { status: 404 });
+    if (action === "add-back" && req.method === "POST") {
+      const ok = await ctx.restoreAccount(uid);
+      return ok ? Response.json({ ok: true }) : Response.json({ error: "key is not on this machine" }, { status: 409 });
     }
+    if (action === "delete-here" && req.method === "POST") return await ctx.deleteHere(uid);
     if (action === "get-key" && req.method === "POST") {
       const body = await readJsonLimited(req, 16 * 1024, true);
       if (!body.ok) return body.response;
@@ -228,6 +216,12 @@ export function createAccountsRoutes(ctx: AccountsRoutesContext): {
       }
       if (!peerId) return Response.json({ error: "accounts are not shared with that machine" }, { status: 409 });
       return ctx.requestPeerKey(uid, peerId);
+    }
+    const meta = isLive(item) ? normalizeMeta(item.value) : null;
+    if (!isLive(item) || !meta || !meta.integrationID) return Response.json({ error: "unknown account" }, { status: 404 });
+    if (action === "activate" && req.method === "POST") {
+      const res = await ctx.activateUid(uid);
+      return res.ok ? Response.json({ ok: true }) : Response.json({ error: res.error }, { status: res.status });
     }
     if (action === "relabel" && req.method === "POST") {
       const body = await readJsonLimited(req, 16 * 1024, true);
@@ -241,7 +235,7 @@ export function createAccountsRoutes(ctx: AccountsRoutesContext): {
           if (!(await ctx.patchEngineLabel(c.id, label))) return Response.json({ error: "rename failed" }, { status: 502 });
         }
       } finally { ctx.addApplying(-1); }
-      ctx.storePut(itemId, { integrationID: meta.integrationID, label, suffix: meta.suffix ?? "", createdAt: meta.createdAt });
+      ctx.storePut(itemId, { ...meta, label });
       ctx.emitChanged();
       return Response.json({ ok: true });
     }
@@ -349,7 +343,7 @@ export function createAccountsRoutes(ctx: AccountsRoutesContext): {
         if (!integrationID) return Response.json({ error: "integrationID required" }, { status: 400 });
         return switchLocalOnlyRoute(body.value, integrationID);
       }
-      const accMatch = /^\/api\/webui\/shared-accounts\/account\/([^/]+)\/(activate|relabel|local-only|remove|get-key)$/.exec(path);
+      const accMatch = /^\/api\/webui\/shared-accounts\/account\/([^/]+)\/(activate|relabel|local-only|remove|get-key|add-back|delete-here)$/.exec(path);
       if (accMatch) {
         if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
         let uid: string;
