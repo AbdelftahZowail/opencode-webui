@@ -6,3 +6,11 @@
 
 /** Open the global session/message search panel. */
 export const OPEN_SEARCH_EVENT = "webui:open-search";
+
+/** Ask the focused chat's `/btw` card a side question about a text selection. */
+export const ASK_ASIDE_EVENT = "webui:ask-aside";
+
+export interface AskAsideDetail {
+  sessionID: string;
+  text: string;
+}

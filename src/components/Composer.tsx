@@ -3,6 +3,7 @@ import { Archive, ClipboardPaste, ListTree, Paperclip, Pencil, Send, Square, Ter
 import { api } from "../api/client";
 import { getMachines, getSelf, machineOfSession, newSessionMachine, setNewSessionMachine, type Machine } from "../lib/machines";
 import { machineMentionToken, withMachineMentions } from "../lib/machineMentions";
+import { quoteLines } from "../lib/composerQuote";
 import type { PromptFile, PtyInfo, ShellInfo } from "../api/client";
 import type { AgentInfo, CommandInfo, FileAttachment, ModelInfo, SkillInfo, UserMessage } from "../api/types";
 import {
@@ -67,7 +68,7 @@ import { recordModelUsed, resolveNewSessionModel } from "../lib/modelMemory";
 import { notify } from "../lib/notify";
 import { copyText } from "./markdown/clipboard";
 import { lastAssistantResponseText } from "../lib/grouping";
-import { OPEN_SEARCH_EVENT } from "../lib/uiEvents";
+import { ASK_ASIDE_EVENT, OPEN_SEARCH_EVENT, type AskAsideDetail } from "../lib/uiEvents";
 import { reloadEngineConfig } from "../lib/engineActions";
 import { openSettings } from "./settings/SettingsDialog";
 import { hasCoarsePointer } from "../lib/platform";
@@ -372,6 +373,7 @@ export function Composer({
   const pasteUndoRef = useRef<PasteUndoEntry[]>([]);
   const [btw, setBtw] = useState<BtwState | null>(null);
   const btwSeqRef = useRef(0);
+  const askBtwRef = useRef<(question: string) => void>(() => {});
   const models = useCatalog(modelsCat, EMPTY_MODELS, { eager: true });
   const agents = useCatalog(agentsCat, EMPTY_AGENTS, { eager: true });
   const running = useStore((s) => s.running[sessionID] ?? false);
@@ -703,6 +705,18 @@ export function Composer({
     btwSeqRef.current += 1;
     setBtw(null);
   }
+
+  askBtwRef.current = askBtw;
+  useEffect(() => {
+    const onAskAside = (event: Event) => {
+      const detail = (event as CustomEvent<AskAsideDetail>).detail;
+      if (!detail || detail.sessionID !== sessionID || !detail.text) return;
+      const quoted = quoteLines(detail.text);
+      if (quoted) askBtwRef.current(quoted);
+    };
+    window.addEventListener(ASK_ASIDE_EVENT, onAskAside);
+    return () => window.removeEventListener(ASK_ASIDE_EVENT, onAskAside);
+  }, [sessionID]);
 
   function openStats() {
     window.history.pushState({}, "", "/stats");
