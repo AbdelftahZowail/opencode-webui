@@ -138,6 +138,7 @@ interface Journal {
     originalBranch: string | null;
     workCommit: string;
     addedPaths: string[];
+    originalModes?: Record<string, number>;
   };
   reuse?: {
     repoRoot: string;
@@ -3435,7 +3436,23 @@ export function createMoves(deps: MoveDeps): MovesManager {
               .split("\0")
               .filter(Boolean)
           : [];
-      j.ff = { repoRoot, originalHead, originalBranch: inspection.branch, workCommit, addedPaths };
+      const originalModes: Record<string, number> = {};
+      const changedRes = await gitRun(
+        ["diff", "--name-only", "--no-renames", "-z", originalHead, workCommit],
+        { cwd: repoRoot, allowFail: true },
+      );
+      if (changedRes.code === 0) {
+        for (const rel of new TextDecoder().decode(changedRes.stdout).split("\0")) {
+          if (!rel) continue;
+          try {
+            const st = lstatSync(join(repoRoot, rel));
+            if (st.isFile()) originalModes[rel] = st.mode & 0o7777;
+          } catch {
+            /* absent */
+          }
+        }
+      }
+      j.ff = { repoRoot, originalHead, originalBranch: inspection.branch, workCommit, addedPaths, originalModes };
       saveMoves();
       await gitRun(["merge", "--ff-only", sourceHead], { cwd: repoRoot, timeoutMs: 120_000 });
       await deleteTempRef(repoRoot, tempRef);
@@ -4386,7 +4403,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
           const link = new TextDecoder().decode(await gitReadBlob(repoRoot, original.oid));
           symlinkSync(link, abs);
         } else {
-          const mode = original.mode === "100755" ? 0o755 : 0o644;
+          const mode =
+            typeof ff.originalModes?.[norm] === "number"
+              ? ff.originalModes[norm]!
+              : original.mode === "100755"
+                ? 0o755
+                : 0o644;
           await gitStreamBlobToFile(repoRoot, original.oid, abs, mode);
         }
       }
