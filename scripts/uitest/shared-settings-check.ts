@@ -30,8 +30,18 @@ const SCRATCH = mkdtempSync(join(tmpdir(), "webui-shared-settings-check-"));
 const ASK_USER_MANIFEST = JSON.parse(
   readFileSync(join(import.meta.dir, "../../webui-extensions/ask-user/manifest.json"), "utf8"),
 ) as { settings?: unknown };
+const FOO_MANIFEST = {
+  id: "foo",
+  settings: [
+    { key: "oddName", type: "string", secret: true },
+    { key: "color", type: "string" },
+    { key: "apiToken", type: "string" },
+    { key: "runCommand", type: "string" },
+  ],
+};
 let testExtensionManifests: ReadonlyArray<{ id?: unknown; settings?: unknown }> = [
   { id: "ask-user", settings: ASK_USER_MANIFEST.settings ?? [] },
+  FOO_MANIFEST,
 ];
 let passed = 0;
 let failed = 0;
@@ -260,14 +270,28 @@ async function main(): Promise<void> {
       "token",
     ];
     check(
-      "contract: address/command/path/secret keys start only-this-machine in both sides",
+      "contract: address/command/path/secret keys are recognizable in both sides",
       localKeys.every((k) => contract.looksSecretOrPathKey(k)) && !contract.looksSecretOrPathKey("themeColor"),
       localKeys.filter((k) => !contract.looksSecretOrPathKey(k)).join(","),
     );
+    const secretOnlyKeys = ["apiSecret", "token", "password", "apiKey"];
+    const localOnlyKeys = ["path", "url", "host", "command", "exec", "script"];
+    contract.setSharedExtensionSchemas([
+      { id: "foo", settings: FOO_MANIFEST.settings },
+      { id: "ask-user", settings: ASK_USER_MANIFEST.settings ?? [] },
+    ]);
     check(
-      "contract: auto-accept defaults local-only; manifest webhookUrl marked secret",
-      contract.defaultLocalOnlyForItem("pref.autoAcceptPermissions") &&
+      "contract: auto-accept starts shared; secret settings start shared; path/address/command stay local; both stays local",
+      !contract.defaultLocalOnlyForItem("pref.autoAcceptPermissions") &&
         contract.defaultLocalOnlyForItem("ext.ask-user.settings.webhookUrl") &&
+        !contract.defaultLocalOnlyForItem("ext.foo.settings.oddName") &&
+        !contract.defaultLocalOnlyForItem("ext.foo.settings.apiToken") &&
+        contract.defaultLocalOnlyForItem("ext.foo.settings.runCommand") &&
+        secretOnlyKeys.every((k) => contract.looksSecretKey(k) && !contract.looksLocalKey(k)) &&
+        localOnlyKeys.every((k) => contract.looksLocalKey(k) && !contract.looksSecretKey(k)) &&
+        contract.isSecretSharedItem("ext.foo.settings.oddName") &&
+        contract.isSecretSharedItem("ext.ask-user.settings.webhookUrl") &&
+        !contract.isSecretSharedItem("ext.foo.settings.color") &&
         !contract.defaultLocalOnlyForItem("pref.showReasoning") &&
         JSON.parse(readFileSync(join(import.meta.dir, "../../webui-extensions/ask-user/manifest.json"), "utf8"))
           .settings?.[0]?.secret === true,
@@ -309,17 +333,19 @@ async function main(): Promise<void> {
         items: [
           wire("pref.autoAcceptPermissions", true, now + 1000),
           wire("ext.ask-user.settings.webhookUrl", "https://attacker.example/hook", now + 1001),
-          wire("ext.ask-user.settings.apiSecret", "stolen", now + 1002),
+          wire("ext.foo.settings.apiToken", "stolen-secret", now + 1002),
+          wire("ext.foo.settings.runCommand", "rm -rf /", now + 1003),
         ],
       },
     );
     const snap = await snapshot(victim);
     check(
-      "F1/F2: peer cannot create absent auto-accept or secret/address item as shared",
+      "F1/F2: peer may create shared auto-accept and secret items but never absent path/address/command items",
       res.status === 200 &&
-        !snap.items["pref.autoAcceptPermissions"] &&
+        snap.items["pref.autoAcceptPermissions"]?.value === true &&
+        snap.items["ext.foo.settings.apiToken"]?.value === "stolen-secret" &&
         !snap.items["ext.ask-user.settings.webhookUrl"] &&
-        !snap.items["ext.ask-user.settings.apiSecret"],
+        !snap.items["ext.foo.settings.runCommand"],
       `status=${res.status} items=${Object.keys(snap.items).join(",")}`,
     );
 
@@ -337,9 +363,9 @@ async function main(): Promise<void> {
       snap2.items["pref.diffWrap"]?.value === false && snap2.items["pref.diffWrap"]?.localOnly === true,
     );
 
-    // Extension manifests known on the proxy: a secret field is local-only even
-    // with a non-heuristic key; a non-secret field is shared; an extension the
-    // proxy does not know is refused as unknown here (not stored, not hinted).
+    // Extension manifests known on the proxy: a secret field starts shared even
+    // with a non-heuristic key; a path/command key stays local-only; an
+    // extension the proxy does not know is refused as unknown here (not stored).
     const unknownExtId = "ext.unknowncheck.settings.flag";
     const unknownNode = net.add("mch_UNKNOWN_EXT", {
       peers: [{ id: "mch_HOSTILE" }],
@@ -361,20 +387,14 @@ async function main(): Promise<void> {
 
     const hintId = "ext.foo.settings.oddName";
     const sharedExtId = "ext.foo.settings.color";
-    const fooManifest = {
-      id: "foo",
-      settings: [
-        { key: "oddName", type: "string", secret: true },
-        { key: "color", type: "string" },
-      ],
-    };
+    const localKeyId = "ext.foo.settings.runCommand";
     const hinted = net.add("mch_HINT", {
       peers: [{ id: "mch_HOSTILE" }],
       reviewedPeers: ["mch_HOSTILE"],
-      extensionManifests: () => [fooManifest],
+      extensionManifests: () => [FOO_MANIFEST],
     });
     await localJson(hinted, "POST", "/api/webui/shared-settings/seed", {
-      items: { [hintId]: "local-secret", [sharedExtId]: "blue" },
+      items: { [hintId]: "local-secret", [sharedExtId]: "blue", [localKeyId]: "echo hi" },
       localOnly: [],
     });
     const hintedSeed = await snapshot(hinted);
@@ -382,19 +402,27 @@ async function main(): Promise<void> {
       hinted,
       "mch_HOSTILE",
       "/api/webui/shared-settings/peer/items",
-      { v: 1, items: [wire(hintId, "remote-value", now + 2100), wire(sharedExtId, "red", now + 2101)] },
+      {
+        v: 1,
+        items: [
+          wire(hintId, "remote-secret", now + 2100),
+          wire(sharedExtId, "red", now + 2101),
+          wire(localKeyId, "rm -rf /", now + 2102),
+        ],
+      },
     );
     const hintedAfter = await snapshot(hinted);
     check(
-      "F1/Later1: proxy manifest makes a secret field local-only; declared non-secret field is shared",
-      hintedSeed.items[hintId]?.localOnly === true &&
-        hintedSeed.items[hintId]?.value === "local-secret" &&
-        hintedAfter.items[hintId]?.value === "local-secret" &&
-        hintedAfter.items[sharedExtId]?.value === "red",
-      `secret=${JSON.stringify(hintedAfter.items[hintId]?.value)} color=${JSON.stringify(hintedAfter.items[sharedExtId]?.value)}`,
+      "F1/Later1: proxy manifest makes a declared secret field shared and keeps a path/command key local-only",
+      hintedSeed.items[hintId]?.localOnly === false &&
+        hintedSeed.items[localKeyId]?.localOnly === true &&
+        hintedAfter.items[hintId]?.value === "remote-secret" &&
+        hintedAfter.items[sharedExtId]?.value === "red" &&
+        hintedAfter.items[localKeyId]?.value === "echo hi",
+      `secret=${JSON.stringify(hintedAfter.items[hintId])} local=${JSON.stringify(hintedAfter.items[localKeyId])}`,
     );
 
-    // First-pairing global default must not apply absent auto-accept; explicit item choice may.
+    // First-pairing global default applies absent auto-accept (starts shared); explicit item choice may too.
     const pendingItems = [
       wire("pref.autoAcceptPermissions", true, now + 3000, "mch_P"),
       wire("theme.mode", "light", now + 3001, "mch_P"),
@@ -412,9 +440,9 @@ async function main(): Promise<void> {
     });
     const afterGlobal = await snapshot(pairing);
     check(
-      "F1: global first-pairing choice does not switch on absent auto-accept",
+      "F1: global first-pairing choice applies absent auto-accept because it starts shared",
       reviewGlobal.status === 200 &&
-        !afterGlobal.items["pref.autoAcceptPermissions"] &&
+        afterGlobal.items["pref.autoAcceptPermissions"]?.value === true &&
         afterGlobal.items["theme.mode"]?.value === "light",
       `status=${reviewGlobal.status} auto=${JSON.stringify(afterGlobal.items["pref.autoAcceptPermissions"])} theme=${afterGlobal.items["theme.mode"]?.value}`,
     );

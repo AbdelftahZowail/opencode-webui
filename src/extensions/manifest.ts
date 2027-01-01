@@ -48,7 +48,7 @@ export interface SettingField {
   options?: string[];
   /** string only */
   placeholder?: string;
-  /** secret: starts as "only this machine" when settings are shared. */
+  /** secret: shared over encrypted links, but shown only as dots in shared lists. */
   secret?: boolean;
 }
 

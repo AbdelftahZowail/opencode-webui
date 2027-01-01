@@ -669,15 +669,36 @@ function keyTokens(key: string): string[] {
     .filter(Boolean);
 }
 
-/** True when an extension setting key looks like a secret, path or address/command. */
-export function looksSecretOrPathKey(key: string): boolean {
+/** True when an extension setting key looks like a secret name. */
+export function looksSecretKey(key: string): boolean {
   const k = key.trim();
   if (!k) return false;
   if (SECRET_SUBSTR_RE.test(k)) return true;
-  for (const token of keyTokens(k)) {
-    if (SECRET_WORDS.has(token) || LOCAL_WORDS.has(token)) return true;
-  }
-  return false;
+  return keyTokens(k).some((token) => SECRET_WORDS.has(token));
+}
+
+/** True when an extension setting key looks like a path, address or command. */
+export function looksLocalKey(key: string): boolean {
+  const k = key.trim();
+  if (!k) return false;
+  return keyTokens(k).some((token) => LOCAL_WORDS.has(token));
+}
+
+/** True when an extension setting key looks like a secret, path or address/command. */
+export function looksSecretOrPathKey(key: string): boolean {
+  return looksSecretKey(key) || looksLocalKey(key);
+}
+
+/**
+ * True when an extension setting is secret (manifest `secret: true` or a
+ * secret-looking key). Secret values are shared over encrypted links but
+ * never shown readable in compare/review lists, history, notices or events.
+ */
+export function isSecretSharedItem(id: string): boolean {
+  const ext = parseExtItemId(id);
+  if (!ext) return false;
+  if (looksSecretKey(ext.key)) return true;
+  return extensionSchemas.get(ext.extId)?.get(ext.key)?.secret === true;
 }
 
 function valueIsJson(value: unknown): boolean {
@@ -761,13 +782,11 @@ export function defaultLocalOnlyForItem(
   hints?: readonly string[] | Record<string, true>,
 ): boolean {
   if (hasLocalOnlyHint(id, hints)) return true;
-  if (id === "pref.autoAcceptPermissions") return true;
+  // Path/address/command names always stay local; secret settings (manifest
+  // `secret: true` or secret-looking name) start shared. A name that is both
+  // stays local. pref.autoAcceptPermissions starts shared too.
   const ext = parseExtItemId(id);
-  if (ext) {
-    if (looksSecretOrPathKey(ext.key)) return true;
-    const fields = extensionSchemas.get(ext.extId);
-    return fields?.get(ext.key)?.secret === true;
-  }
+  if (ext) return looksLocalKey(ext.key);
   const registered = parsedPrefixType(id);
   if (registered) return registered.type.defaultLocalOnly === true;
   return false;

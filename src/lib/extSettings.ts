@@ -18,12 +18,12 @@ import {
   extSharedItemId,
   getSharedSettings,
   isApplyingSharedRemote,
-  looksSecretOrPathKey,
   notifySharedExtensionSchema,
   parseExtSharedItemId,
   registerSharedAdapter,
   registerSharedExtensionSchema,
   setSharedItem,
+  sharedItemStartsLocalOnly,
   validateSharedItemValue,
   type SharedApplyStatus,
   type SharedItemView,
@@ -116,7 +116,7 @@ export function setExtensionSetting(id: string, key: string, value: unknown): vo
   if (!parseExtSharedItemId(itemId) || !validateSharedItemValue(itemId, storedValue)) return;
   const existing = getSharedSettings().items[itemId];
   if (!existing) {
-    const startsLocalOnly = field.secret === true || looksSecretOrPathKey(key);
+    const startsLocalOnly = sharedItemStartsLocalOnly(itemId);
     void setSharedItem(itemId, storedValue, startsLocalOnly ? { localOnly: true } : undefined);
   } else {
     void setSharedItem(itemId, storedValue);
@@ -221,7 +221,7 @@ registerSharedAdapter({
     const hints: string[] = [];
     for (const [extId, schema] of schemas) {
       for (const field of schema) {
-        if (field.secret === true || looksSecretOrPathKey(field.key)) {
+        if (sharedItemStartsLocalOnly(extSharedItemId(extId, field.key))) {
           hints.push(extSharedItemId(extId, field.key));
         }
       }
