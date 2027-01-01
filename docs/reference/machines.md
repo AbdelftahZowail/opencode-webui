@@ -902,7 +902,13 @@ before memory changes and an over-limit peer write answers 413.
   pending review until chosen; while pending, newer arrivals refresh the
   pending snapshot. Applying a peer's value re-reads the latest snapshot, so
   a stale review cannot revert a newer peer value. Overwrites keep backups
-  (restorable per item).
+  (restorable per item). The choice is skipped only when both sides hold the
+  same set of items (equal both ways); file items are never approved on the
+  user's behalf. Choosing "this machine's" for an item that is absent or
+  deleted here means "only there": it leaves a local-only never-here marker
+  (revision 0) and never creates or sends a tombstone. A deletion is never
+  deduced from absence; only an explicit delete (uninstall here) or a folder
+  that disappeared here and the user then confirms creates a tombstone.
 - **Propagation and clocks** — an accepted newer value is passed on to the
   other paired encrypted machines with its original revision, never back to
   the source and never when already known, so chains and triangles converge
@@ -929,31 +935,58 @@ before memory changes and an over-limit peer write answers 413.
 Each folder (extension, skill, plugin) or single command/theme file is one
 item in the same store: `extfile.<kind>.<name>` with a manifest of file hashes
 and sizes. The bytes travel as a validated tar over the encrypted machine link
-(`GET /api/webui/shared-settings/peer/file`), received into a sibling staging
-folder, verified file-by-file and only then renamed into place. The previous
-unit is kept in the last 5 backups and restorable through the normal backup
-button. Never sent: `node_modules`, `.git`, build output, extension
-config/state files, `.env*`, key files, symlinks and files over 20 MB (they are
-listed as "not sent"). Generated (`opencode-webui*`, `managed: true`) and npm
-plugin folders are never shared as files.
+(`GET /api/webui/shared-settings/peer/file`), received into the webui state
+folder (never the config folder), verified file-by-file and only then moved
+into place through one temp name beside the target that is swept at start.
+Files and backups live in the state folder; cross-filesystem moves copy to
+that one temp name and rename. The previous unit is kept in the last 5
+backups and restorable through the normal backup button (hash and manifest
+hashing are the same canonical form everywhere). A replaced folder keeps this
+machine's own never-shared paths (`config.json`, `.env`, `node_modules`, …).
+Never sent: `node_modules`, `.git`, build output, extension config/state
+files, `.env*`, key files, symlinks and files over 20 MB (they are listed as
+"not sent"; one shared exclusion list with machine moves). Generated
+(`opencode-webui*`, `managed: true`) and npm plugin folders are never shared
+as files.
 
+- **Only whole, quiet folders**: a folder whose `manifest.json` is unreadable
+  is left alone and not published; a folder is published only after two equal
+  looks at least 5 s apart with no change in the last 5 s. A folder that
+  disappeared here is listed as "gone here" (`files.gone`,
+  `POST /api/webui/shared-settings/files/gone` with `removeEverywhere`): the
+  user answers "Only here" (default, local-only) or "Remove everywhere"
+  (tombstone). Nothing happens without an answer.
+- **No pairing, no work**: without a paired encrypted machine there is no
+  scan, no watcher, no timer and no files state written. With one, roots and
+  folders are watched (`fs.watch`) with a slow look every 5 minutes; Git
+  state is cached until the repository index or ignore rules change, and
+  tracked files are read in one `git ls-files` call.
 - **Git sync stays untouched**: `sync.sh` is not edited. In a Git checkout with
-  a remote, or for any tracked path, the feature starts in compare mode: it
-  shows differences but writes nothing for tracked paths. Host-only (ignored)
-  paths start as "only this machine". Settings › Machines › Shared files has
-  the one switch **"Share through the WebUI instead of Git"** (off by
-  default); switching it on lets the WebUI write tracked paths with backups.
+  a remote, or for tracked paths, the feature starts in compare mode: it
+  shows differences and writes nothing at all into the config folder (one
+  guard, `writeConfig`: no folder write, no extension on/off manifest edit,
+  no dependency install). Host-only (ignored) paths start as "only this
+  machine". Settings › Machines › Shared files has the one switch **"Share
+  through the WebUI instead of Git"** (off by default); switching it on lets
+  the WebUI write with backups. Extension on/off writes only when the value
+  really changes.
+- **File content only after the first choice on both sides**: a peer can
+  fetch `/peer/file` only while reviewed here and only if it reviewed this
+  machine; the receiver checks every file against the manifest (also for an
+  empty manifest, so an archive with unlisted files is refused).
 - **Dependencies and requirements**: a folder with `package.json`
   dependencies shows "needs: bun install" and installs only after the user
-  clicks Install; nothing runs automatically. Missing platform/program
-  requirements (`requires.platforms`/`platforms`, `requires.programs`/`bins`)
-  are shown as "missing here" and the extension stays switched off there.
-  Engine plugins show "active after the next restart of OpenCode"; the proxy
-  never restarts the engine by itself.
+  clicks Install (nothing in compare mode); nothing runs automatically.
+  Missing platform/program requirements (`requires.platforms`/`platforms`,
+  `requires.programs`/`bins`) are shown as "missing here" and the extension
+  stays switched off there; a plugin that needs a missing program is not
+  placed in `plugins/` and waits, shown as "needs …". Engine plugins show
+  "active after the next restart of OpenCode"; the proxy never restarts the
+  engine by itself.
 - **Enabled state separately**: extension on/off is the boolean item
-  `ext.enabled.<id>` (seeded from `manifest.json` `disabled`), so the folder
-  can be present while paused on one machine; the extension manifest hash
-  ignores `disabled`.
+  `ext.enabled.<manifest id>` (seeded from `manifest.json` `disabled`), so the
+  folder can be present while paused on one machine; the extension manifest
+  hash ignores `disabled`.
 
 UI: Settings › Machines holds the shared-settings table (all known items,
 including unknown local items with Remove), peer status/review, backups and
@@ -965,7 +998,9 @@ Anchors: `data-oc-shared-settings`, `data-oc-shared-peer`,
 `data-oc-shared-table-toggle`, `data-oc-shared-remove`, `data-oc-shared-diff`,
 `data-oc-shared-use-remote`, `data-oc-shared-review`,
 `data-oc-shared-review-item`, `data-oc-shared-review-apply`,
-`data-oc-shared-backups`, `data-oc-shared-restore`, `data-oc-shared-sync-now`.
+`data-oc-shared-backups`, `data-oc-shared-restore`, `data-oc-shared-sync-now`,
+`data-oc-shared-files`, `data-oc-shared-files-gone`,
+`data-oc-shared-files-gone-here`, `data-oc-shared-files-gone-all`.
 
 ## Extensions
 

@@ -20,6 +20,7 @@ import { subscribeEvents } from "./eventBus";
 import {
   SHARED_ITEM_V,
   defaultLocalOnlyForItem,
+  isNeverHereMarker,
   parseExtFileItemId,
   validateSharedItemValue,
   type SharedFileItemStatus,
@@ -112,6 +113,7 @@ export {
   extEnabledItemId,
   extFileItemId,
   extSharedItemId,
+  isNeverHereMarker,
   isSharedItemId,
   looksSecretOrPathKey,
   parseExtEnabledItemId,
@@ -318,6 +320,8 @@ function applyItemsToAdapters(
   try {
     for (const [id, item] of Object.entries(items)) {
       if (filter && !filter(id)) continue;
+      // A never-here marker (rev 0, deleted, local-only) is not a deletion.
+      if (isNeverHereMarker(item)) continue;
       if ((item.v ?? SHARED_ITEM_V) > SHARED_ITEM_V) {
         compat[id] = "newer-version";
         continue;
@@ -543,6 +547,7 @@ function normalizeFilesStatus(raw: unknown): SharedFilesStatus | undefined {
     gitRepo: typeof r.gitRepo === "string" ? r.gitRepo : null,
     gitRemote: r.gitRemote === true,
     compareMode: r.compareMode === true,
+    gone: Array.isArray(r.gone) ? (r.gone as unknown[]).filter((x): x is string => typeof x === "string" && !!entries[x]) : [],
     entries,
   };
 }
@@ -920,6 +925,24 @@ export function installSharedFileDependencies(
     .catch((err) => {
       setError(errorText(err));
       return { ok: false, error: errorText(err) };
+    });
+}
+
+export function resolveSharedGoneFiles(removeEverywhere: boolean): Promise<SharedFilesStatus | null> {
+  if (!started) return Promise.resolve(null);
+  return request<{ ok: boolean; files?: unknown }>(
+    "/api/webui/shared-settings/files/gone",
+    jsonInit("POST", { removeEverywhere }),
+  )
+    .then(async (res) => {
+      const files = normalizeFilesStatus(res.files) ?? snapshot.files ?? null;
+      if (files) setSnapshot({ ...snapshot, files });
+      await refreshSharedSettings();
+      return files;
+    })
+    .catch((err) => {
+      setError(errorText(err));
+      return null;
     });
 }
 

@@ -32,6 +32,7 @@ export interface SharedSettingsRoutesTarget {
   setFileConfig?: (replaceGit: boolean) => unknown | Promise<unknown>;
   installFileDeps?: (id: string) => unknown | Promise<unknown>;
   applyFileItem?: (id: string) => unknown | Promise<unknown>;
+  resolveGoneFiles?: (removeEverywhere: boolean) => unknown | Promise<unknown>;
 }
 
 export interface SharedSettingsRoutes {
@@ -161,6 +162,17 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
         if (!b || typeof b.id !== "string") return Response.json({ error: "id required" }, { status: 400 });
         await target.applyFileItem(b.id);
         return Response.json({ ok: true });
+      }
+      if (path === "/api/webui/shared-settings/files/gone" && method === "POST") {
+        if (!target.resolveGoneFiles) return Response.json({ error: "not found" }, { status: 404 });
+        const body = await readJsonLimited(req, 16 * 1024);
+        if (!body.ok) return body.response;
+        const b = body.value && typeof body.value === "object" ? (body.value as Record<string, unknown>) : null;
+        if (!b || typeof b.removeEverywhere !== "boolean") {
+          return Response.json({ error: "removeEverywhere boolean required" }, { status: 400 });
+        }
+        const files = await target.resolveGoneFiles(b.removeEverywhere);
+        return Response.json({ ok: true, files });
       }
       if (path === "/api/webui/shared-settings/seed" && method === "POST") {
         const body = await readJsonLimited(req, MAX_SHARED_PEER_BODY_BYTES);
