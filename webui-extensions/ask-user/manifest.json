@@ -7,6 +7,7 @@
     {
       "key": "webhookUrl",
       "type": "string",
+      "secret": true,
       "title": "Webhook URL",
       "description": "Optional HTTPS (or loopback HTTP) URL to notify when a request is opened. Payload: title, kind, session title, link.",
       "placeholder": "https://example.invalid/hook"

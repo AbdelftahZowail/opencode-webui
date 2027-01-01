@@ -63,11 +63,12 @@ extension code is not sandboxed (same model as host plugins).
 > + `data-oc-*` stamping, core self-registration, and the `ui-extensions/` →
 > `webui-extensions/` rename are landed (`docs/reference/extension-system-spec.md` §11).
 > The **roadmap seams are landed too** (`docs/plans/extensions.md` items 1–9,
-> `EXT_API_VERSION` 3): prop-transforming wraps, the activation context +
+> `EXT_API_VERSION` 4): prop-transforming wraps, the activation context +
 > disposal, scheduler access, the event bus, the curated store facade,
 > declared settings, thin slots, manifest `requires` diagnostics, peer
-> composition, and the code-block renderer seam (R14). The contract below is
-> what that work converged on — write to it.
+> composition, the code-block renderer seam (R14), and additive facade actions
+> `setHighlightMessage` / `prepareNewChat` (v4, used by Complaints). The
+> contract below is what that work converged on — write to it.
 
 ## Choosing a stratum (framing rule)
 
@@ -274,6 +275,8 @@ explicitly unsupported, as `advanced.store`):
   `pendingRequests()`, `isDraftSession(id)`, `sessionHref(id)`
 - **act:** `sendPrompt`, `sendPromptTo(id, text, {delivery?})`,
   `selectSession`, `navigateFocused`, `newSession`, `materializeDraft`,
+  `setHighlightMessage(sessionID, messageID, query?)`, `prepareNewChat(text)`
+  (opens a free draft with the prepared text in the composer, never sends),
   `replyPermission`, `replyForm`, `replyQuestion`, `rejectQuestion`,
   `interrupt`, `switchAgent`, `switchModel`, `renameSession`,
   `compactSession`, `undoSession`, `redoSession`, `activateSkill`
@@ -305,10 +308,24 @@ export function activate(ctx) {
 }
 ```
 
-Schema subset per field: `{ key, type, title, description?, default? }` where
-`type` is `boolean | number (min/max/step) | string (placeholder) | enum
+Schema subset per field: `{ key, type, title, description?, default?, secret? }`
+where `type` is `boolean | number (min/max/step) | string (placeholder) | enum
 (options: string[])`. That covers the common toggle/threshold/format option
-with no bespoke settings component or storage.
+with no bespoke settings component or storage. `"secret": true` marks a field
+that starts as "Only this machine" when shared settings sync runs (alongside
+keys that look like secrets, paths, addresses or commands), so a paired
+machine cannot change it; the proxy reads the manifest too and refuses
+settings for an extension whose manifest it does not know. `ask-user`'s
+`webhookUrl` is marked this way.
+
+When an extension folder is shared between the user's paired machines, its
+`manifest.json` `disabled` flag travels as the separate `ext.enabled.<id>`
+setting, while `config.json`, state files, `.env*` and key files stay on the
+machine. A manifest may also declare `requires.platforms` (or top-level
+`platforms`) and `requires.programs` (or `bins`) so a machine missing the
+platform or program keeps it visible and switched off instead of running it.
+Folders with `package.json` dependencies show "needs: bun install" and install
+only when the user clicks it.
 
 **`requires`** — declare the references you depend on
 (`api` version, `targets`, `slots`, `services`). Core checks them every
@@ -399,7 +416,9 @@ not a new kind. Current ids: `palette` (command palette; item
 `slash` (Composer `/name`; item `{ name, description?, aliases?, run }` —
 UI-only, local `run(args, { sessionID })`; engine commands come from
 `GET /api/command` + `GET /api/skill` and win name clashes), `pages`
-(item `{ title, description?, render }`, routed at `/ext/{id}`),
+(item `{ title, description?, badge?, render }`, routed at `/ext/{id}`;
+optional numeric `badge` is a quiet count beside the page's sidebar More-menu
+entry — re-register the same id to update it),
 `settings` (item `{ title, description?, render }`, section in
 Settings › Extensions), `markdown.codeBlock` (item `{ languages, render }`,
 a fenced-code renderer keyed by info-string — see **Code-block renderers**),
@@ -418,9 +437,13 @@ register({
   kind: "contribute",
   id: "my-page",
   collection: "pages",
-  item: { title: "Uptime", render: () => <Uptime /> },
+  item: { title: "Uptime", badge: 3, render: () => <Uptime /> },
 });
 ```
+
+`badge` is optional and quiet: when it is a positive number the sidebar More
+menu shows it as a plain muted count beside the page entry (no pop-up).
+Re-register the same id with a new `badge` when the count changes.
 
 ### Code-block renderers (`markdown.codeBlock`)
 
@@ -577,7 +600,7 @@ extensions break silently on every redesign.
 | `data-oc-diff-viewer` + `data-oc-diff-source` + `data-oc-diff-file` + `data-oc-diff-open` | The turn-scoped DiffViewer root, its source switcher buttons, its file-tree rows, and the FileExplorer "Review" trigger |
 | `data-oc-worktree-panel` + `data-oc-worktree-row` + `data-oc-worktree-confirm` | WorktreePanel root, one per worktree, the inline remove confirm |
 | `data-oc-workspace-worktrees` | The WorkspacePicker dropdown section that hosts `worktree.panel` |
-| `data-oc-machine-badge` (`= machineID`) + `data-oc-machine-name` + `data-oc-machine-offline` / `data-oc-machines-section` + `data-oc-machine-self` + `data-oc-machine-self-name` + `data-oc-machine-self-id` + `data-oc-machine-self-save` + `data-oc-machine-list` + `data-oc-machines-empty` + `data-oc-machine-row` (`= id`) + `data-oc-machine-status` + `data-oc-machine-online` + `data-oc-machine-via` + `data-oc-machine-encrypted` + `data-oc-machine-lastseen` + `data-oc-machine-unpair` + `data-oc-machine-unpair-confirm` + `data-oc-machine-unpair-cancel` + `data-oc-machine-unpair-notice` + `data-oc-machine-add` + `data-oc-create-invite` + `data-oc-invite` + `data-oc-invite-qr` + `data-oc-invite-text` + `data-oc-invite-expiry` + `data-oc-copy-invite` + `data-oc-invite-input` + `data-oc-join-machine` + `data-oc-join-error` + `data-oc-join-success` | Machine badge label/name/offline marker, and Settings › Machines section, self identity, paired list, invite and join controls |
+| `data-oc-machine-badge` (`= machineID`) + `data-oc-machine-name` + `data-oc-machine-offline` / `data-oc-machines-section` + `data-oc-machine-self` + `data-oc-machine-self-name` + `data-oc-machine-self-id` + `data-oc-machine-self-save` + `data-oc-machine-list` + `data-oc-machines-empty` + `data-oc-machine-row` (`= id`) + `data-oc-machine-load` (`= id`) + `data-oc-machine-status` + `data-oc-machine-online` + `data-oc-machine-via` + `data-oc-machine-encrypted` + `data-oc-machine-lastseen` + `data-oc-machine-unpair` + `data-oc-machine-unpair-confirm` + `data-oc-machine-unpair-cancel` + `data-oc-machine-unpair-notice` + `data-oc-machine-add` + `data-oc-create-invite` + `data-oc-invite` + `data-oc-invite-qr` + `data-oc-invite-text` + `data-oc-invite-expiry` + `data-oc-copy-invite` + `data-oc-invite-input` + `data-oc-join-machine` + `data-oc-join-error` + `data-oc-join-success` + `data-oc-machine-note` (`= id`) + `data-oc-machine-note-locked` (`= id`) + `data-oc-machine-note-stale` (`= id`) + `data-oc-machine-note-guidance-list` + `data-oc-machine-note-guidance` (`= path`) + `data-oc-machine-note-guidance-stale` + `data-oc-machine-note-body` + `data-oc-machine-note-empty` + `data-oc-machine-note-write` (`= id`) + `data-oc-machine-note-take-agents-md` + `data-oc-machine-note-edit` (`= id`) + `data-oc-machine-note-version` + `data-oc-machine-note-editor` (`= id`) + `data-oc-machine-note-markdown` + `data-oc-machine-note-save` (`= id`) + `data-oc-machine-note-cancel` + `data-oc-machine-note-saved` + `data-oc-machine-note-conflict` + `data-oc-machine-note-facts` + `data-oc-machine-note-history` + `data-oc-machine-note-history-row` (`= version`) + `data-oc-machine-note-restore` (`= version`) | Machine badge label/name/offline marker, and Settings › Machines section, self identity, paired list, invite and join controls, and the per-machine note reading/editor block (facts, fixed guidance, folded history/restore) |
 | `data-oc-machine-filter` + `data-oc-machine-filter-select` + `data-oc-machine-filter-option` (`= id`) + `data-oc-session-machine` (`= id`) + `data-oc-session-offline` + `data-oc-new-session-machine` (`= id \| self`) + `data-oc-new-session-no-folders` + `data-oc-workspace-machine` (`= id`) | Sidebar machine filter and options, per-session machine/offline markers, new-session machine choices, workspace machine marker |
 | `data-oc-machine-offline` + `data-oc-machine-offline-line` + `data-oc-composer-input[disabled]` + `data-oc-composer-send[disabled]` | Offline-session composer container/line and disabled input/send controls |
 | `data-oc-move-menu` + `data-oc-move-to` (`= target machine id`) + `data-oc-move-dialog` + `data-oc-move-target` + `data-oc-move-continue` + `data-oc-move-instruction` + `data-oc-move-start` + `data-oc-move-error` + `data-oc-move-notices` + `data-oc-move-card` + `data-oc-move-progress` (`= moveID`) + `data-oc-move-step` + `data-oc-move-phase` + `data-oc-move-cancel` (`= moveID`) + `data-oc-move-summary` + `data-oc-move-show-list` + `data-oc-move-collapse` + `data-oc-move-dismiss-all` + `data-oc-move-outcome` (`= moveID`) + `data-oc-move-outcome-step` + `data-oc-move-outcome-title` + `data-oc-move-outcome-error` + `data-oc-move-details` + `data-oc-move-try-again` (`= moveID`) + `data-oc-move-outcome-stayed` + `data-oc-move-outcome-older-copy` + `data-oc-move-older-copy` (`= older copy session id`) + `data-oc-move-agent-notice` (`= moveID`) + `data-oc-move-notice-dismiss` (`= moveID`) + `data-oc-move-notice-open` (`= moveID`) + `data-oc-move-phone-line` + `data-oc-move-sheet` + `data-oc-move-live` + `data-oc-moved-banner` + `data-oc-moved-from-banner` + `data-oc-moved-warning` + `data-oc-move-open-there` + `data-oc-move-take-back` | Session move menu/dialog, move progress and result card/phone sheet, moved-away/from banner and its open/take-back controls |

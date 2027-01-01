@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { Switch } from "../ui/switch";
 import { SectionHeader } from "./shared";
 import { getPrefs, setPref, subscribePrefs } from "../../prefs";
+import { useSharedItem } from "../../lib/sharedSettings";
+import { SharedItemControls } from "./SharedSettingsSection";
 
 /**
  * Settings › Security — how agent permission requests are shown (parity R12).
@@ -19,7 +21,17 @@ import { getPrefs, setPref, subscribePrefs } from "../../prefs";
  */
 export function PermissionSection() {
   const [fullscreen, setFullscreen] = useState(() => getPrefs().permissionFullscreen);
-  useEffect(() => subscribePrefs(() => setFullscreen(getPrefs().permissionFullscreen)), []);
+  const [autoAccept, setAutoAccept] = useState(() => getPrefs().autoAcceptPermissions);
+  const autoAcceptItem = useSharedItem("pref.autoAcceptPermissions");
+  useEffect(
+    () =>
+      subscribePrefs(() => {
+        setFullscreen(getPrefs().permissionFullscreen);
+        setAutoAccept(getPrefs().autoAcceptPermissions);
+      }),
+    [],
+  );
+  const autoAcceptShared = autoAcceptItem?.localOnly === false;
 
   return (
     <div data-oc-permission-settings className="space-y-4">
@@ -30,6 +42,7 @@ export function PermissionSection() {
           <p className="mt-0.5 text-[11px] text-[var(--text-weaker)]">
             Show permission requests in a full-screen overlay by default (ctrl+f on a request toggles it).
           </p>
+          <SharedItemControls itemId="pref.permissionFullscreen" />
         </div>
         <Switch
           checked={fullscreen}
@@ -37,6 +50,25 @@ export function PermissionSection() {
           onCheckedChange={(checked) => setPref("permissionFullscreen", checked)}
         />
       </div>
+      {autoAccept && (
+        <div
+          data-oc-auto-accept-on
+          data-oc-auto-accept-shared={autoAcceptShared ? "true" : "false"}
+          className={`space-y-1 rounded-md border px-2.5 py-2 text-[11px] ${
+            autoAcceptShared
+              ? "border-[var(--surface-critical-base)] bg-[var(--surface-critical-weak)] text-[var(--surface-critical-strong)]"
+              : "border-[var(--surface-warning-base)] bg-[var(--surface-warning-weak)] text-[var(--surface-warning-strong)]"
+          }`}
+        >
+          <div className="text-[12px] font-medium">Auto-accept permissions is ON</div>
+          <p>
+            {autoAcceptShared
+              ? "Shared with paired machines — they visibly show auto-accept as on and accept permission requests too."
+              : "Only this machine — paired machines do not auto-accept permissions."}
+          </p>
+          <SharedItemControls itemId="pref.autoAcceptPermissions" />
+        </div>
+      )}
     </div>
   );
 }

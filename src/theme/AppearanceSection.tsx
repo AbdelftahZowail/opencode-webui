@@ -5,10 +5,15 @@ import { Button } from "../components/ui/button";
 import { Switch } from "../components/ui/switch";
 import { setTabsEnabled, useStore } from "../store";
 import { loadCustomThemes } from "../lib/themeFiles";
+import { SharedItemControls } from "../components/settings/SharedSettingsSection";
+import { SharedFileItemLine } from "../components/settings/SharedFileItems";
+import { extFileItemId, useSharedFiles } from "../lib/sharedSettings";
 import {
   activeScheme,
+  getRequestedThemeId,
   getTheme,
   getThemeMode,
+  isThemeInstalled,
   listAllThemes,
   resolveScheme,
   selectTheme,
@@ -49,6 +54,12 @@ export function AppearanceSection() {
   const [customCount, setCustomCount] = useState(0);
   const [loadingCustom, setLoadingCustom] = useState(false);
   const [customError, setCustomError] = useState<string | null>(null);
+  const sharedFiles = useSharedFiles();
+  const sharedThemeSig = Object.values(sharedFiles?.entries ?? {})
+    .filter((entry) => entry.kind === "theme")
+    .map((entry) => `${entry.id}:${entry.itemHash ?? ""}:${entry.localHash ?? ""}`)
+    .sort()
+    .join("|");
 
   useEffect(
     () =>
@@ -75,15 +86,17 @@ export function AppearanceSection() {
     }
   }
 
-  // Load custom themes on first open (they may already be loaded by the
-  // boot-time call; reloading is cheap and reconciles the count).
+  // Load custom themes on first open and when a shared theme file changes.
   useEffect(() => {
     void refreshCustom();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [sharedThemeSig]);
 
   const scheme = activeScheme();
   const system = resolveScheme("system");
+  const requestedTheme = getRequestedThemeId();
+  const missingTheme =
+    requestedTheme && !isThemeInstalled(requestedTheme) ? requestedTheme : null;
 
   function pickMode(next: ThemeMode): void {
     setMode(setThemeMode(next));
@@ -93,6 +106,8 @@ export function AppearanceSection() {
     selectTheme(id);
     setCurrentId(id);
   }
+
+  const shownThemeFiles = new Set<string>();
 
   return (
     <div data-oc-appearance-section className="space-y-4">
@@ -146,6 +161,7 @@ export function AppearanceSection() {
             })}
           </div>
         </div>
+        <SharedItemControls itemId="theme.mode" />
       </section>
 
       <section className="space-y-2 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] p-3">
@@ -179,6 +195,16 @@ export function AppearanceSection() {
           </Button>
         </div>
 
+        {missingTheme && (
+          <p
+            data-oc-theme-missing
+            className="rounded-md border border-[var(--surface-warning-base)] bg-[var(--surface-warning-weak)] px-2.5 py-1.5 text-[11px] text-[var(--surface-warning-strong)]"
+          >
+            Theme “{missingTheme}” is not installed here — showing the default dark theme.
+          </p>
+        )}
+        <SharedItemControls itemId="theme.id" />
+
         {customError && (
           <p className="whitespace-pre-wrap rounded-md border border-[var(--surface-warning-base)] bg-[var(--surface-warning-weak)] px-2.5 py-1.5 text-[11px] text-[var(--surface-warning-strong)]">
             {customError}
@@ -186,15 +212,29 @@ export function AppearanceSection() {
         )}
 
         <div className="space-y-1.5">
-          {themes.map((theme) => (
-            <ThemeRow
-              key={theme.id}
-              theme={theme}
-              mode={mode}
-              selected={theme.id === currentId}
-              onSelect={() => pickTheme(theme.id)}
-            />
-          ))}
+          {themes.map((theme) => {
+            const fileBase = theme.id.startsWith("custom:")
+              ? theme.id.slice("custom:".length).split("/")[0] ?? null
+              : null;
+            const showFileLine = fileBase !== null && !shownThemeFiles.has(fileBase);
+            if (showFileLine && fileBase) shownThemeFiles.add(fileBase);
+            return (
+              <div key={theme.id} data-oc-theme-row={theme.id}>
+                <ThemeRow
+                  theme={theme}
+                  mode={mode}
+                  selected={theme.id === currentId}
+                  onSelect={() => pickTheme(theme.id)}
+                />
+                {showFileLine && fileBase && (
+                  <SharedFileItemLine
+                    itemId={extFileItemId("theme", fileBase)}
+                    className="px-1 pt-0.5"
+                  />
+                )}
+              </div>
+            );
+          })}
         </div>
 
         <p className="text-[11px] text-[var(--text-weaker)]">

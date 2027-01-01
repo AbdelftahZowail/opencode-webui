@@ -93,7 +93,7 @@ is usually already running at that port — a shelf tools plugin
 (\`opencode-webui-shelf/\`) exposing the \`shelf_share\`/\`shelf_list\`/\`shelf_remove\`
 tools, a preview hint plugin (\`opencode-webui-preview/\`) that teaches the
 model the \`~~~\` live-fence syntax, and a machines plugin
-(\`opencode-webui-machines/\`) for moving work between paired machines (silent
+(\`opencode-webui-machines/\`) for moving work and shared notes between paired machines (silent
 until a machine is paired). Check before starting another (a second run reports "already running" and
 exits 0). Manage it with \`opencode-webui update|status|stop|restart|uninstall\`;
 \`WEBUI_NO_SETUP=1\` skips setup for a one-off run.

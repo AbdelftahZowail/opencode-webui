@@ -29,6 +29,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
   SANDBOX,
+  stateBaseDir,
   guardRequest,
   handleLogin,
   hostnameOf,
@@ -109,10 +110,12 @@ import {
   type PeerIdentity,
 } from "./machines/index";
 import { machineStatePath } from "./machines/state";
+import { createSharedSettings, type SharedSettingsManager } from "./sharedSettings/sync";
+import { sharedSettingsPath } from "./sharedSettings/store";
 import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager } from "./readState";
 import { createSessionFlags, parseFlagsBody, sessionFlagsPath, type SessionFlagsManager } from "./sessionFlags";
 import { readBodyLimited } from "./machines/transport";
-import { xdgStateHome } from "./xdg";
+import { xdgConfigHome, xdgStateHome } from "./xdg";
 import { packageVersion } from "./version";
 
 // `sandbox` argv — one command, every runtime: `bun run sandbox` (repo, the
@@ -370,6 +373,7 @@ const recorderSeenIds = new Set<string>();
 type EventClient = { enqueue: (chunk: string) => void; close: () => void; localOnly: boolean };
 const eventClients = new Set<EventClient>();
 let machines: MachinesManager | null = null;
+let sharedSettings: SharedSettingsManager | null = null;
 let readState: ReadStateManager | null = null;
 let sessionFlags: SessionFlagsManager | null = null;
 
@@ -1488,6 +1492,10 @@ async function handleRequest(
       const machineRes = await machines.handleAuthedRoute(req, url, bunServer, { trusted, peer });
       if (machineRes !== null) return machineRes;
     }
+    if (sharedSettings) {
+      const sharedRes = await sharedSettings.handleRequest(req, url, { trusted, ...(peer ? { peer } : {}) });
+      if (sharedRes !== null) return sharedRes;
+    }
 
     if (method === "GET" && path === "/api/webui/status") {
       try {
@@ -1699,6 +1707,7 @@ async function handleRequest(
         }
         const result = setExtensionDisabled(id, body.disabled);
         if (!result.ok) return Response.json({ error: result.error }, { status: 400 });
+        sharedSettings?.recordExtensionEnabled(id, !body.disabled);
         await checkExtensionManifest(true);
         dbg("extension", id, body.disabled ? "paused" : "enabled");
         return Response.json({ ok: true, version: extManifestVersion, reload: result.reload === true });
@@ -2013,6 +2022,31 @@ machines = createMachines({
     broadcastBrowserLine(JSON.stringify({ ...event, machine: machineId }));
   },
   hasBrowserClients: hasBrowserEventClients,
+  onPeerLink: (peerId) => sharedSettings?.onPeerLink(peerId),
+  onPeerClose: (peerId) => sharedSettings?.onPeerClose(peerId),
+  onPeerRemoved: (peerId) => sharedSettings?.onPeerRemoved(peerId),
+});
+sharedSettings = createSharedSettings({
+  stateFile: sharedSettingsPath(SANDBOX(), PROXY_PORT),
+  selfId: () => machines!.getSelfIdentity().id,
+  selfName: () => machines!.getSelfIdentity().name,
+  listDirectPeers: () => machines!.listDirectPeers(),
+  getPeerLinkInfo: (peerId) => machines!.getPeerLinkInfo(peerId),
+  peerRequest: (peerId, method, path, body) => machines!.peerRequest(peerId, method, path, body),
+  emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
+  fileConfig: {
+    configDir:
+      process.env.WEBUI_OPENCODE_CONFIG_DIR ||
+      (SANDBOX()
+        ? join(stateBaseDir(), "opencode-webui", "sandbox-config")
+        : join(xdgConfigHome(), "opencode")),
+    extensionDir: globalUserExtensionsDir(),
+    applyExtensionEnabled: async (extId, enabled) => {
+      const result = setExtensionDisabled(extId, !enabled);
+      if (result.ok) await checkExtensionManifest(true);
+    },
+  },
+  extensionManifests: () => discoverUserUIEntries(),
 });
 readState = createReadState({ stateFile: readStatePath(SANDBOX(), PROXY_PORT) });
 sessionFlags = createSessionFlags({ stateFile: sessionFlagsPath(SANDBOX(), PROXY_PORT) });

@@ -11,7 +11,9 @@
 
 import type { Server, ServerWebSocket } from "bun";
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
+import { dirname, join } from "node:path";
 import {
   SANDBOX,
   clearAuthFailures,
@@ -23,7 +25,23 @@ import {
   recordAuthFailure,
 } from "../auth";
 import { INVITE_TTL_MS, PROTOCOL_VERSION, REVOCATION_TTL_MS } from "./constants";
+import {
+  cachedLoadEnvelope,
+  createLoadSampler,
+  formatMachineLine,
+  parseLoadPurpose,
+  rankMachines,
+  sanitizeLoadSnapshot,
+  sanitizeReservations,
+  RESERVATION_TTL_MS,
+  type LoadEnvelope,
+  type LoadPurpose,
+  type LoadReservation,
+  type MachineLoadSnapshot,
+  type RankCandidate,
+} from "./load";
 import { createMoves, type MovesManager } from "./move";
+import { createNotesManager, remoteChangedBy, type NotesManager } from "./notes";
 import {
   Link,
   type IncomingHttpRequest,
@@ -48,6 +66,7 @@ import {
   filterLinkHeaders,
   filterResponseHeaders,
   hashInviteCode,
+  isLoopbackHost,
   linkProof,
   proofEquals,
   readBodyLimited,
@@ -61,6 +80,8 @@ type BunWs = ServerWebSocket<Record<string, unknown>>;
 export interface PeerIdentity {
   id: string;
   encrypted: boolean;
+  /** Separate fact: every hop of this request is an encrypted trusted link (notes only). */
+  everyHopEncrypted?: boolean;
 }
 
 export interface AuthedRouteOpts {
@@ -85,6 +106,9 @@ export interface MachinesDeps {
   emitEvent: (event: { type: string; data?: unknown }) => void;
   forwardRemoteEvent: (machineId: string, event: Record<string, unknown>) => void;
   hasBrowserClients: () => boolean;
+  onPeerLink?: (peerId: string) => void;
+  onPeerClose?: (peerId: string) => void;
+  onPeerRemoved?: (peerId: string) => void;
 }
 
 export interface MachinesManager {
@@ -103,6 +127,10 @@ export interface MachinesManager {
   onMachineWsClose: (ws: BunWs) => void;
   onBrowserClientsChanged: () => void;
   setServer: (server: BunServer) => void;
+  getSelfIdentity: () => { id: string; name: string };
+  listDirectPeers: () => Array<{ id: string; name: string; online: boolean; encrypted: boolean }>;
+  getPeerLinkInfo: (peerId: string) => { known: boolean; online: boolean; encrypted: boolean; name: string };
+  peerRequest: (peerId: string, method: string, path: string, body?: string) => Promise<Response>;
 }
 
 interface InviteEntry {
@@ -136,6 +164,8 @@ interface RelayedPeer {
   id: string;
   name: string;
   online: boolean;
+  /** The relay's own link to this machine is encrypted. */
+  encrypted: boolean;
 }
 
 interface BrowserWsBridge {
@@ -158,6 +188,12 @@ export function isDeniedOverLink(method: string, path: string): boolean {
   if (path === "/api/webui/update" && m === "POST") return true;
   if (path === "/api/webui/telemetry" && m === "PUT") return true;
   if (path === "/api/webui/machines" || path.startsWith("/api/webui/machines/")) return true;
+  if (
+    (path === "/api/webui/shared-settings" || path.startsWith("/api/webui/shared-settings/")) &&
+    !path.startsWith("/api/webui/shared-settings/peer/")
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -298,6 +334,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   const revocationLoops = new Set<string>();
   const pendingUnpairAcks = new Map<Link, () => void>();
   const remoteSubs = new Map<string, { controller: AbortController; link: Link; target?: string }>();
+  const peerLoads = new Map<string, { load: MachineLoadSnapshot; receivedAt: number }>();
+  const localReservations = new Map<string, LoadReservation>();
+  const peerReservations = new Map<string, LoadReservation[]>();
+  const sessionParents = new Map<string, string | null>();
   const browserWs = new Map<object, BrowserWsBridge>();
   let server: BunServer | null = null;
   let disposed = false;
@@ -345,15 +385,17 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     return changed;
   }
 
-  function relayedMachines(): Map<string, RelayedPeer & { via: string }> {
-    const out = new Map<string, RelayedPeer & { via: string }>();
+  function relayedMachines(): Map<string, RelayedPeer & { via: string; everyHopEncrypted: boolean }> {
+    const out = new Map<string, RelayedPeer & { via: string; everyHopEncrypted: boolean }>();
     for (const [via, map] of relayedVia) {
-      if (!linksByPeer.has(via)) continue;
+      const viaLink = linksByPeer.get(via);
+      if (!viaLink) continue;
       for (const [id, p] of map) {
         if (id === state.self.id || state.peers[id]) continue;
+        const entry = { ...p, via, everyHopEncrypted: viaLink.encrypted === true && p.encrypted === true };
         const prev = out.get(id);
-        if (!prev) out.set(id, { ...p, via });
-        else if (p.online && !prev.online) out.set(id, { ...p, via });
+        if (!prev) out.set(id, entry);
+        else if (p.online && !prev.online) out.set(id, entry);
       }
     }
     return out;
@@ -369,6 +411,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         online,
         via: null,
         encrypted: peer.encrypted,
+        everyHopEncrypted: linksByPeer.get(peer.id)?.encrypted === true,
         version: peer.version,
         platform: peer.platform,
         home: peer.home,
@@ -382,6 +425,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         online: p.online,
         via: p.via,
         encrypted: false,
+        everyHopEncrypted: p.everyHopEncrypted,
         version: null,
         platform: null,
         home: null,
@@ -392,11 +436,54 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     return { self: selfInfo(), machines };
   }
 
+  const notes: NotesManager = createNotesManager({
+    stateFile: deps.stateFile,
+    home: deps.selfInfo.home,
+    self: () => ({ id: state.self.id, name: state.self.name }),
+    machines: () => {
+      const list = listPayload();
+      const viaName = (via: unknown): string => {
+        if (typeof via !== "string" || !via) return "";
+        return state.peers[via]?.name ?? via;
+      };
+      return [
+        { id: state.self.id, name: state.self.name, online: true, self: true, encrypted: true, everyHopEncrypted: true, via: null, viaName: "" },
+        ...list.machines.map((m) => ({
+          id: String(m.id),
+          name: String(m.name ?? m.id),
+          online: m.online === true,
+          self: false,
+          encrypted: m.encrypted === true,
+          everyHopEncrypted: m.everyHopEncrypted === true,
+          via: typeof m.via === "string" ? m.via : null,
+          viaName: viaName(m.via),
+        })),
+      ];
+    },
+    peerFetch: (machineId, path, init) => peerFetch(machineId, path, init),
+    onLocalChange: () => {
+      const msg = noteControlMessage();
+      for (const link of linksByPeer.values()) {
+        if (link.encrypted === true) link.sendControl(msg);
+      }
+    },
+  });
+  notes.prunePeers(Object.keys(state.peers));
+
+  function noteControlMessage(): Record<string, unknown> {
+    return { t: "note", from: state.self.id, ...notes.snapshotForPeer() };
+  }
+
+  function sendNoteToLink(link: Link): void {
+    if (link.encrypted !== true) return;
+    link.sendControl(noteControlMessage());
+  }
+
   function broadcastPeersToAll(): void {
     for (const link of linksByPeer.values()) {
       const list = Object.values(state.peers)
         .filter((p) => p.id !== link.peerId)
-        .map((p) => ({ id: p.id, name: p.name, online: linksByPeer.has(p.id) }));
+        .map((p) => ({ id: p.id, name: p.name, online: linksByPeer.has(p.id), encrypted: linksByPeer.get(p.id)?.encrypted === true }));
       link.sendControl({ t: "peers", list });
     }
   }
@@ -415,16 +502,23 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function resolveLinkPeer(
     link: Link,
-    incoming: { peerId: string; relayed?: boolean; relayedFrom?: string },
+    incoming: { peerId: string; relayed?: boolean; relayedFrom?: string; everyHopEncrypted?: boolean },
   ): { ok: true; peer: PeerIdentity } | { ok: false; error: string } {
     if (incoming.relayed === true) {
       const from = incoming.relayedFrom;
       if (!from || !MACHINE_ID_RE.test(from) || from === link.peerId || from === state.self.id) {
         return { ok: false, error: "invalid relayed sender" };
       }
-      return { ok: true, peer: { id: from, encrypted: false } };
+      return {
+        ok: true,
+        peer: {
+          id: from,
+          encrypted: false,
+          everyHopEncrypted: link.encrypted === true && incoming.everyHopEncrypted === true,
+        },
+      };
     }
-    return { ok: true, peer: { id: incoming.peerId, encrypted: link.encrypted } };
+    return { ok: true, peer: { id: incoming.peerId, encrypted: link.encrypted, everyHopEncrypted: link.encrypted === true } };
   }
 
   function resolveMachine(
@@ -487,6 +581,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
+    if (peer) deps.onPeerLink?.(peerId);
+    sendLoadToLink(link);
+    sendReservationsToLink(link);
+    sendNoteToLink(link);
     return link;
   }
 
@@ -502,6 +600,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
+    deps.onPeerClose?.(link.peerId);
   }
 
   function onAppControl(link: Link, msg: Record<string, unknown>): void {
@@ -524,6 +623,25 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       return;
     }
     if (linksByPeer.get(link.peerId) !== link) return;
+    if (t === "load.request") {
+      sendLoadToLink(link);
+      return;
+    }
+    if (t === "load") {
+      const snapshot = sanitizeLoadSnapshot(msg.load);
+      if (!snapshot) return;
+      peerLoads.set(link.peerId, { load: snapshot, receivedAt: Date.now() });
+      return;
+    }
+    if (t === "reservations") {
+      peerReservations.set(link.peerId, sanitizeReservations(msg.list, Date.now()));
+      return;
+    }
+    if (t === "note") {
+      if (link.encrypted !== true) return;
+      notes.onPeerControl(link.peerId, msg);
+      return;
+    }
     if (t === "peers") {
       if (!Array.isArray(msg.list)) return;
       const next = new Map<string, RelayedPeer>();
@@ -534,7 +652,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         if (typeof p.name !== "string" || p.name.trim().length === 0) continue;
         if (p.id === state.self.id || p.id === link.peerId || state.peers[p.id]) continue;
         if (next.has(p.id)) continue;
-        next.set(p.id, { id: p.id, name: p.name.slice(0, 100), online: p.online === true });
+        next.set(p.id, { id: p.id, name: p.name.slice(0, 100), online: p.online === true, encrypted: p.encrypted === true });
       }
       const prev = relayedVia.get(link.peerId);
       const nextJson = JSON.stringify([...next.values()].sort((a, b) => a.id.localeCompare(b.id)));
@@ -579,9 +697,14 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     if (changed) save();
     relayedVia.delete(peerId);
+    peerLoads.delete(peerId);
+    peerReservations.delete(peerId);
+    notes.prunePeers(Object.keys(state.peers));
+    if (dropLocalReservationsForMachine(peerId)) broadcastReservations();
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
+    deps.onPeerRemoved?.(peerId);
   }
 
   function waitForUnpairAck(link: Link, timeoutMs: number): Promise<boolean> {
@@ -626,9 +749,14 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     save();
     relayedVia.delete(peerId);
+    peerLoads.delete(peerId);
+    peerReservations.delete(peerId);
+    notes.prunePeers(Object.keys(state.peers));
+    if (dropLocalReservationsForMachine(peerId)) broadcastReservations();
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
+    deps.onPeerRemoved?.(peerId);
     if (!tell) {
       if (link) link.close(4002, "unpaired");
       return { removed: true, notified: false };
@@ -1231,12 +1359,17 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       }
       void (async () => {
         try {
+          const everyHopEncrypted =
+            link.encrypted === true &&
+            targetLink.encrypted === true &&
+            (incoming.relayed !== true || incoming.everyHopEncrypted === true);
           const res = await targetLink.openHttp({
             method: incoming.method,
             path: incoming.path,
             headers: incoming.headers,
             relayed: true,
             relayedFrom: identity.peer.id,
+            ...(everyHopEncrypted ? { everyHopEncrypted: true } : {}),
             body: incoming.body,
             signal: incoming.signal,
           });
@@ -1941,8 +2074,431 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     );
   }
 
+  async function readRunningChats(): Promise<{ chats: number; subagents: number } | null> {
+    if (!server) return null;
+    try {
+      const res = await localRequest("/api/session/active", { signal: AbortSignal.timeout(1800) });
+      if (!res.ok) return null;
+      const body = (await res.json()) as unknown;
+      const root = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+      const dataRaw = root.data;
+      const map =
+        dataRaw && typeof dataRaw === "object" && !Array.isArray(dataRaw)
+          ? (dataRaw as Record<string, unknown>)
+          : root;
+      const ids = Object.keys(map).filter((id) => /^ses/.test(id));
+      if (ids.length === 0) return { chats: 0, subagents: 0 };
+      for (const id of ids) {
+        if (sessionParents.has(id)) continue;
+        try {
+          const infoRes = await localRequest(`/api/session/${encodeURIComponent(id)}`, {
+            signal: AbortSignal.timeout(1800),
+          });
+          if (!infoRes.ok) return null;
+          const infoBody = (await infoRes.json()) as unknown;
+          const infoRoot =
+            infoBody && typeof infoBody === "object" && !Array.isArray(infoBody)
+              ? (infoBody as Record<string, unknown>)
+              : {};
+          const info =
+            infoRoot.data && typeof infoRoot.data === "object" && !Array.isArray(infoRoot.data)
+              ? (infoRoot.data as Record<string, unknown>)
+              : infoRoot;
+          sessionParents.set(id, typeof info.parentID === "string" && info.parentID.length > 0 ? info.parentID : null);
+        } catch {
+          return null;
+        }
+      }
+      let chats = 0;
+      let subagents = 0;
+      for (const id of ids) {
+        if (sessionParents.get(id)) subagents++;
+        else chats++;
+      }
+      if (sessionParents.size > 2000) {
+        const active = new Set(ids);
+        for (const id of [...sessionParents.keys()]) {
+          if (!active.has(id)) sessionParents.delete(id);
+        }
+      }
+      return { chats, subagents };
+    } catch {
+      return null;
+    }
+  }
+
+  const loadSampler = createLoadSampler({
+    home: deps.selfInfo.home,
+    activeChats: readRunningChats,
+    isPaired: () => Object.keys(state.peers).length > 0,
+    onSample: (snapshot) => {
+      for (const link of linksByPeer.values()) link.sendControl({ t: "load", load: snapshot });
+    },
+  });
+
+  function sendLoadToLink(link: Link): void {
+    void loadSampler
+      .getLocalLoad(true)
+      .then((snapshot) => {
+        if (linksByPeer.get(link.peerId) !== link) return;
+        link.sendControl({ t: "load", load: snapshot });
+      })
+      .catch(() => undefined);
+  }
+
+  function pruneReservations(now = Date.now()): void {
+    let localChanged = false;
+    for (const [id, r] of localReservations) {
+      if (r.expiresAt <= now) {
+        localReservations.delete(id);
+        localChanged = true;
+      }
+    }
+    for (const [peer, list] of peerReservations) {
+      const next = list.filter((r) => r.expiresAt > now);
+      if (next.length !== list.length) peerReservations.set(peer, next);
+    }
+    if (localChanged && !disposed) broadcastReservations();
+  }
+
+  function allActiveReservations(now = Date.now()): LoadReservation[] {
+    pruneReservations(now);
+    const map = new Map<string, LoadReservation>();
+    for (const r of localReservations.values()) if (r.expiresAt > now) map.set(r.id, r);
+    for (const list of peerReservations.values()) {
+      for (const r of list) if (r.expiresAt > now) map.set(r.id, r);
+    }
+    return [...map.values()];
+  }
+
+  function dropLocalReservationsForMachine(machineId: string): boolean {
+    let changed = false;
+    for (const [id, r] of localReservations) {
+      if (r.machine === machineId) {
+        localReservations.delete(id);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function broadcastReservations(): void {
+    if (disposed) return;
+    const list = allActiveReservations();
+    for (const link of linksByPeer.values()) link.sendControl({ t: "reservations", list });
+  }
+
+  function sendReservationsToLink(link: Link): void {
+    link.sendControl({ t: "reservations", list: allActiveReservations() });
+  }
+
+  function releaseLocalReservations(by: string): number {
+    let released = 0;
+    for (const [id, r] of localReservations) {
+      if (r.by === by) {
+        localReservations.delete(id);
+        released++;
+      }
+    }
+    if (released > 0) broadcastReservations();
+    return released;
+  }
+
+  function selfLoadReport(selfSnap: MachineLoadSnapshot, now: number): {
+    id: string;
+    name: string;
+    online: true;
+    self: true;
+    encrypted: true;
+    load: MachineLoadSnapshot;
+    ageMs: number;
+    stale: boolean;
+    unknown: boolean;
+    reservationCount: number;
+    line: string;
+  } {
+    const ageMs = Math.max(0, now - selfSnap.at);
+    const stale = ageMs > 30_000;
+    const base = {
+      id: state.self.id,
+      name: state.self.name,
+      online: true as const,
+      self: true as const,
+      encrypted: true as const,
+      load: selfSnap,
+      ageMs,
+      stale,
+      unknown: false,
+      reservationCount: 0,
+    };
+    return { ...base, line: formatMachineLine(base) };
+  }
+
+  async function loadReport(purpose: LoadPurpose | null): Promise<Record<string, unknown>> {
+    const now = Date.now();
+    loadSampler.touch();
+    for (const link of linksByPeer.values()) link.sendControl({ t: "load.request" });
+    const selfSnap = await loadSampler.getLocalLoad(true);
+    const list = listPayload();
+    const active = allActiveReservations(now);
+    const reserved = (machineId: string): number => active.filter((r) => r.machine === machineId).length;
+    const selfBase = selfLoadReport(selfSnap, now);
+    const selfLineInput = { ...selfBase, reservationCount: reserved(state.self.id) };
+    const self = {
+      ...selfInfo(),
+      ...selfLineInput,
+      line: formatMachineLine(selfLineInput),
+    };
+    const machines = list.machines.map((m) => {
+      const id = String(m.id);
+      const online = m.online === true;
+      const env: LoadEnvelope = cachedLoadEnvelope(peerLoads.get(id) ?? null, online, now);
+      const lineInput = {
+        id,
+        name: String(m.name ?? id),
+        online,
+        self: false,
+        encrypted: m.encrypted === true,
+        load: env.load,
+        ageMs: env.ageMs,
+        stale: env.stale,
+        unknown: env.unknown,
+        reservationCount: reserved(id),
+      };
+      return { ...m, ...lineInput, line: formatMachineLine(lineInput) };
+    });
+    return { self, machines, at: now, for: purpose };
+  }
+
+  function linkIsSlow(machineId: string, via: unknown): boolean {
+    if (machineId === state.self.id) return false;
+    if (typeof via === "string" && via.length > 0) return true;
+    const link = linksByPeer.get(machineId);
+    const latency = link?.latencyMs ?? null;
+    return latency !== null && latency > 120;
+  }
+
+  function moveAgentBridgeFile(): string {
+    const sandbox = deps.stateFile.includes("machines.sandbox-");
+    return join(dirname(deps.stateFile), sandbox ? `move-agent.sandbox-${deps.port}.json` : "move-agent.json");
+  }
+
+  function verifyAgentRequest(req: Request, srv: BunServer): Response | null {
+    const addr = srv.requestIP(req)?.address ?? "";
+    if (!addr || !isLoopbackHost(addr)) {
+      return Response.json({ error: "agent endpoints are loopback-only" }, { status: 403 });
+    }
+    const auth = req.headers.get("authorization") ?? "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    let expected = "";
+    try {
+      const parsed = JSON.parse(readFileSync(moveAgentBridgeFile(), "utf8")) as { token?: unknown };
+      if (typeof parsed?.token === "string") expected = parsed.token;
+    } catch {
+      /* bridge not ready */
+    }
+    if (!token || !expected) return Response.json({ error: "invalid agent token" }, { status: 403 });
+    const a = Buffer.from(token, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      return Response.json({ error: "invalid agent token" }, { status: 403 });
+    }
+    return null;
+  }
+
+  async function agentMachinesReport(purpose: LoadPurpose | null, by: string): Promise<Record<string, unknown>> {
+    const report = (await loadReport(purpose)) as {
+      self: Record<string, unknown>;
+      machines: Array<Record<string, unknown>>;
+      at: number;
+    };
+    const selfRaw = report.self;
+    const peersRaw = report.machines;
+    const asCandidate = (m: Record<string, unknown>): RankCandidate => ({
+      id: String(m.id),
+      name: String(m.name ?? m.id),
+      online: m.online === true,
+      self: m.self === true,
+      encrypted: m.encrypted === true,
+      load: (m.load ?? null) as MachineLoadSnapshot | null,
+      ageMs: typeof m.ageMs === "number" ? m.ageMs : null,
+      stale: m.stale === true,
+      unknown: m.unknown === true,
+      reservationCount: typeof m.reservationCount === "number" ? m.reservationCount : 0,
+      hasProject: m.self === true,
+      linkSlow: linkIsSlow(String(m.id), m.via),
+    });
+
+    notes.refreshRelayed();
+    const relayName = (via: unknown): string => (typeof via === "string" && via ? state.peers[via]?.name ?? via : "");
+    const appendNoteSummary = (line: string, id: string, encrypted: boolean, everyHopEncrypted: boolean, via: unknown): string => {
+      if (!encrypted && !everyHopEncrypted) return `${line}; notes: connect encrypted to see notes`;
+      const relayed = !encrypted && everyHopEncrypted;
+      const viaName = relayed ? relayName(via) : "";
+      if (relayed && !notes.hasPeerCopy(id)) return `${line}; notes: not loaded yet${viaName ? ` (via ${viaName})` : ""}`;
+      const sum = notes.summaryFor(id);
+      const suffix = relayed && viaName ? ` (via ${viaName})` : "";
+      return `${line}; Good for: ${sum.goodFor || "—"}; Do not: ${sum.doNot || "—"}${suffix}`;
+    };
+    const decorateSummary = (m: Record<string, unknown>): Record<string, unknown> => {
+      const id = String(m.id);
+      const encrypted = m.self === true || m.encrypted === true;
+      const everyHopEncrypted = encrypted || m.everyHopEncrypted === true;
+      const sum = encrypted || everyHopEncrypted ? notes.summaryFor(id) : { goodFor: "", doNot: "" };
+      return {
+        ...m,
+        line: appendNoteSummary(String(m.line ?? ""), id, encrypted, everyHopEncrypted, m.via),
+        goodFor: sum.goodFor,
+        doNot: sum.doNot,
+      };
+    };
+    if (!purpose) {
+      const selfOut = decorateSummary(selfRaw);
+      const peersOut = peersRaw.map(decorateSummary);
+      const lines = [
+        String(selfOut.line ?? ""),
+        ...peersOut.map((m) => String(m.line ?? "")),
+        "",
+        "Agents mostly wait for the model, so many agents fit on a small machine; builds, tests and browsers are what fills a machine. Account limits (Go, Claude) belong to the account, not the machine: moving work does not save them.",
+      ];
+      return {
+        output: lines.join("\n"),
+        self: selfOut,
+        machines: peersOut,
+        for: null,
+      };
+    }
+
+    const ranked = rankMachines([asCandidate(selfRaw), ...peersRaw.map(asCandidate)], { for: purpose });
+    let reservation: LoadReservation | null = null;
+    if (ranked.recommended) {
+      const now = Date.now();
+      const created: LoadReservation = {
+        id: "rsv_" + randomBytes(9).toString("base64url"),
+        machine: ranked.recommended,
+        by: by.slice(0, 160) || "agent",
+        purpose,
+        createdAt: now,
+        expiresAt: now + RESERVATION_TTL_MS,
+      };
+      localReservations.set(created.id, created);
+      if (localReservations.size > 200) {
+        const oldest = [...localReservations.values()].sort((a, b) => a.createdAt - b.createdAt)[0];
+        if (oldest) localReservations.delete(oldest.id);
+      }
+      reservation = created;
+      broadcastReservations();
+    }
+    const byId = new Map(ranked.ordered.map((r) => [r.id, r]));
+    const enriched = (m: Record<string, unknown>) => {
+      const r = byId.get(String(m.id));
+      if (!r) return m;
+      const count = r.reservationCount ?? 0;
+      const countWithNew = reservation && reservation.machine === r.id ? count + 1 : count;
+      const lineInput = { ...r, reservationCount: countWithNew };
+      return {
+        ...m,
+        line: formatMachineLine(lineInput),
+        reason: r.reason,
+        recommended: r.id === ranked.recommended,
+        reservationCount: countWithNew,
+      };
+    };
+    const self = decorateSummary(enriched(selfRaw));
+    const peers = peersRaw.map((m) => decorateSummary(enriched(m)));
+    const peerById = new Map(peers.map((m) => [String(m.id), m]));
+    const orderedPeers = ranked.ordered.filter((r) => !r.self).map((r) => peerById.get(r.id)).filter(Boolean);
+    const lines: string[] = [];
+    if (ranked.summary) lines.push(ranked.summary);
+    const chosen = ranked.ordered.find((r) => r.id === ranked.recommended);
+    for (const r of ranked.ordered) {
+      const count = r.reservationCount ?? 0;
+      const countWithNew = reservation && reservation.machine === r.id ? count + 1 : count;
+      const row = peerById.get(r.id);
+      const directEncrypted = r.self === true || r.encrypted === true;
+      const everyHopEncrypted = directEncrypted || row?.everyHopEncrypted === true;
+      lines.push(appendNoteSummary(formatMachineLine({ ...r, reservationCount: countWithNew }), r.id, directEncrypted, everyHopEncrypted, row?.via));
+    }
+    if (reservation && chosen) {
+      lines.push(`Reserved ${chosen.name} (${reservation.machine}) for ${purpose} for 3 minutes.`);
+    }
+    lines.push(
+      "",
+      "Agents mostly wait for the model, so many agents fit on a small machine; builds, tests and browsers are what fills a machine. Account limits (Go, Claude) belong to the account, not the machine: moving work does not save them.",
+    );
+    return {
+      output: lines.join("\n"),
+      self,
+      machines: orderedPeers,
+      for: purpose,
+      recommended: ranked.recommended,
+      summary: ranked.summary,
+      ...(reservation ? { reservation } : {}),
+    };
+  }
+
   function machineEncrypted(machineId: string): boolean {
     return linksByPeer.get(machineId)?.encrypted === true;
+  }
+
+  function getSelfIdentity(): { id: string; name: string } {
+    return { id: state.self.id, name: state.self.name };
+  }
+
+  function listDirectPeers(): Array<{ id: string; name: string; online: boolean; encrypted: boolean }> {
+    const out = Object.values(state.peers).map((peer) => {
+      const link = linksByPeer.get(peer.id);
+      return {
+        id: peer.id,
+        name: peer.name,
+        online: !!link,
+        encrypted: link?.encrypted === true,
+      };
+    });
+    out.sort((a, b) => a.id.localeCompare(b.id));
+    return out;
+  }
+
+  function getPeerLinkInfo(peerId: string): { known: boolean; online: boolean; encrypted: boolean; name: string } {
+    const peer = state.peers[peerId];
+    if (!peer) return { known: false, online: false, encrypted: false, name: "" };
+    const link = linksByPeer.get(peerId);
+    // Transport classification is read from the live connection, never from
+    // the stored pairing record.
+    return {
+      known: true,
+      online: !!link,
+      encrypted: link?.encrypted === true,
+      name: peer.name,
+    };
+  }
+
+  async function peerRequest(peerId: string, method: string, path: string, body?: string): Promise<Response> {
+    const peer = state.peers[peerId];
+    if (!peer) return Response.json({ error: "unknown machine" }, { status: 404 });
+    const link = linksByPeer.get(peerId);
+    if (!link) return Response.json({ error: "machine offline", offline: true }, { status: 503 });
+    if (link.encrypted !== true) {
+      return Response.json({ error: "encrypted link required" }, { status: 403 });
+    }
+    const verb = method.toUpperCase();
+    const hasBody = verb !== "GET" && verb !== "HEAD" && body != null;
+    try {
+      const res = await link.openHttp({
+        method: verb,
+        path,
+        headers: { "content-type": "application/json" },
+        body: hasBody ? requestBodyStream(body) : null,
+      });
+      const responseHeaders = new Headers();
+      for (const [k, v] of res.headers) responseHeaders.append(k, v);
+      return new Response(res.body, { status: res.status, statusText: res.statusText, headers: responseHeaders });
+    } catch (err) {
+      return Response.json(
+        { error: err instanceof Error ? err.message : "machine unreachable", offline: true },
+        { status: 503 },
+      );
+    }
   }
 
   // ---- Since self-loop + machine requests ---------------------------------
@@ -2060,6 +2616,121 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   // ---- Public + authed route entrypoints -----------------------------------
 
   async function handlePublicRoute(req: Request, url: URL, srv: BunServer): Promise<Response | undefined | null> {
+    if (url.pathname === "/api/webui/move/agent/machines") {
+      const denied = verifyAgentRequest(req, srv);
+      if (denied) return denied;
+      if (req.method.toUpperCase() !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const rawFor = url.searchParams.get("for");
+      let purpose: LoadPurpose | null = null;
+      if (rawFor !== null && rawFor.length > 0) {
+        purpose = parseLoadPurpose(rawFor);
+        if (!purpose) return Response.json({ error: "for must be build, agent, browser or files" }, { status: 400 });
+      }
+      const rawBy = url.searchParams.get("session") ?? url.searchParams.get("sessionID") ?? "";
+      const by = /^ses/.test(rawBy) ? rawBy.slice(0, 160) : "agent";
+      return Response.json(await agentMachinesReport(purpose, by));
+    }
+    if (url.pathname === "/api/webui/move/agent/reservations/release") {
+      const denied = verifyAgentRequest(req, srv);
+      if (denied) return denied;
+      if (req.method.toUpperCase() !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const body = await readBodyLimited(req, 4 * 1024);
+      let sessionID = "";
+      if (body.ok) {
+        try {
+          const parsed = JSON.parse(body.text) as { sessionID?: unknown };
+          if (typeof parsed?.sessionID === "string") sessionID = parsed.sessionID;
+        } catch {
+          /* empty body */
+        }
+      }
+      if (!/^ses/.test(sessionID)) return Response.json({ error: "sessionID is required" }, { status: 400 });
+      const released = releaseLocalReservations(sessionID.slice(0, 160));
+      return Response.json({ ok: true, released });
+    }
+    if (url.pathname === "/api/webui/move/agent/notes/hint") {
+      const denied = verifyAgentRequest(req, srv);
+      if (denied) return denied;
+      if (req.method.toUpperCase() !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const text = notes.hintText();
+      return Response.json({ output: text, text });
+    }
+    if (url.pathname === "/api/webui/move/agent/notes") {
+      const denied = verifyAgentRequest(req, srv);
+      if (denied) return denied;
+      const method = req.method.toUpperCase();
+      if (method === "GET") {
+        const machine = (url.searchParams.get("machine") ?? "").trim();
+        const out = await notes.agentRead(machine || null);
+        return Response.json({ output: out.output, views: out.views });
+      }
+      if (method === "POST") {
+        const rawBody = await readBodyLimited(req, 64 * 1024);
+        if (!rawBody.ok) {
+          return Response.json({ error: rawBody.tooLarge ? "note body too large" : "invalid body" }, { status: rawBody.tooLarge ? 413 : 400 });
+        }
+        let parsed: Record<string, unknown> = {};
+        try {
+          const raw: unknown = JSON.parse(rawBody.text || "{}");
+          if (raw && typeof raw === "object" && !Array.isArray(raw)) parsed = raw as Record<string, unknown>;
+        } catch {
+          return Response.json({ error: "JSON body required" }, { status: 400 });
+        }
+        const action = typeof parsed.action === "string" ? parsed.action : "";
+        const machine = typeof parsed.machine === "string" ? parsed.machine : "";
+        if (action === "read") {
+          const out = await notes.agentRead(machine || null);
+          return Response.json({ output: out.output, views: out.views });
+        }
+        const sessionID = typeof parsed.sessionID === "string" ? parsed.sessionID : "";
+        const by = /^ses/.test(sessionID) ? sessionID : "agent";
+        const input = {
+          machine,
+          section: typeof parsed.section === "string" ? parsed.section : undefined,
+          text: typeof parsed.text === "string" ? parsed.text : undefined,
+          sections: parsed.sections && typeof parsed.sections === "object" && !Array.isArray(parsed.sections)
+            ? (parsed.sections as Record<string, string>)
+            : undefined,
+          baseVersion: typeof parsed.baseVersion === "number" ? parsed.baseVersion : -1,
+          by,
+        };
+        if (parsed.op === "restore") {
+          const version = typeof parsed.version === "number" ? parsed.version : -1;
+          const res = await notes.restoreMachine(machine || state.self.id, version, input.baseVersion, by);
+          if (res.status === 200) {
+            const note = res.body.note as { version?: number } | undefined;
+            return Response.json({
+              ...res.body,
+              output: `Restored note version ${version} on ${machine || state.self.id} as new version ${note?.version ?? "?"}.`,
+            });
+          }
+          let body = res.body;
+          if (res.status === 409) {
+            const msg = `${String(body.error ?? "version conflict")}\nCurrent note text:\n${String(body.currentMarkdown ?? "")}`;
+            body = { ...body, error: msg };
+          }
+          return Response.json(body, { status: res.status });
+        }
+        const res = await notes.agentWrite(input);
+        if (res.status === 200) {
+          const note = res.body.note as { version?: number; updatedBy?: string } | undefined;
+          const markdown = typeof res.body.markdown === "string" ? res.body.markdown : "";
+          return Response.json({
+            ...res.body,
+            output:
+              `Saved section "${input.section ?? "(sections)"}" on ${machine || state.self.id} as version ${note?.version ?? "?"} (changed by ${note?.updatedBy ?? by}).\n` +
+              markdown,
+          });
+        }
+        let body = res.body;
+        if (res.status === 409) {
+          const msg = `${String(body.error ?? "version conflict")}\nCurrent note text:\n${String(body.currentMarkdown ?? "")}`;
+          body = { ...body, error: msg };
+        }
+        return Response.json(body, { status: res.status });
+      }
+      return Response.json({ error: "method not allowed" }, { status: 405 });
+    }
     if (moves && url.pathname.startsWith("/api/webui/move/agent/")) {
       const moveRes = await moves.handlePublicRoute(req, url, srv);
       if (moveRes !== null) return moveRes;
@@ -2089,6 +2760,73 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     const peer = opts.peer;
     const path = url.pathname;
     const method = req.method.toUpperCase();
+    if (path === "/api/webui/move/notes/owner") {
+      if (!peer || typeof peer.id !== "string" || peer.id.length === 0) {
+        return Response.json({ error: "peer identity is required" }, { status: 403 });
+      }
+      if (peer.encrypted !== true && peer.everyHopEncrypted !== true) {
+        return Response.json({ error: "connect encrypted to see notes", encrypted: false }, { status: 403 });
+      }
+      if (method === "GET") {
+        return Response.json(await notes.ownerPayload());
+      }
+      if (peer.encrypted !== true) {
+        return Response.json(
+          { error: "editing a note over a relay is refused; edit it on the machine itself or connect directly", relayed: true },
+          { status: 403 },
+        );
+      }
+      if (method === "POST") {
+        const rawBody = await readBodyLimited(req, 64 * 1024);
+        if (!rawBody.ok) {
+          return Response.json({ error: rawBody.tooLarge ? "note body too large" : "invalid body" }, { status: rawBody.tooLarge ? 413 : 400 });
+        }
+        let parsed: Record<string, unknown> = {};
+        try {
+          const raw: unknown = JSON.parse(rawBody.text || "{}");
+          if (raw && typeof raw === "object" && !Array.isArray(raw)) parsed = raw as Record<string, unknown>;
+        } catch {
+          return Response.json({ error: "JSON body required" }, { status: 400 });
+        }
+        const peerName = state.peers[peer.id]?.name ?? peer.id;
+        const by = remoteChangedBy(peerName, parsed.by);
+        if (parsed.op === "restore") {
+          const version = typeof parsed.version === "number" ? parsed.version : -1;
+          const baseVersion = typeof parsed.baseVersion === "number" ? parsed.baseVersion : -1;
+          const res = notes.restoreSelf(version, baseVersion, by);
+          if (res.ok) {
+            return Response.json({ ok: true, note: res.note, markdown: res.markdown, facts: notes.facts() });
+          }
+          return Response.json(
+            {
+              error: res.error,
+              ...(res.conflict ? { conflict: true, current: res.current, currentMarkdown: res.currentMarkdown } : {}),
+            },
+            { status: res.status },
+          );
+        }
+        const res = notes.updateSelf({
+          section: typeof parsed.section === "string" ? parsed.section : undefined,
+          text: typeof parsed.text === "string" ? parsed.text : undefined,
+          sections: parsed.sections && typeof parsed.sections === "object" && !Array.isArray(parsed.sections)
+            ? (parsed.sections as Record<string, string>)
+            : undefined,
+          baseVersion: typeof parsed.baseVersion === "number" ? parsed.baseVersion : -1,
+          by,
+        });
+        if (res.ok) {
+          return Response.json({ ok: true, note: res.note, markdown: res.markdown, facts: notes.facts() });
+        }
+        return Response.json(
+          {
+            error: res.error,
+            ...(res.conflict ? { conflict: true, current: res.current, currentMarkdown: res.currentMarkdown } : {}),
+          },
+          { status: res.status },
+        );
+      }
+      return Response.json({ error: "method not allowed" }, { status: 405 });
+    }
     const movePath =
       path.startsWith("/api/webui/move/") ||
       path === "/api/webui/machines/move" ||
@@ -2104,7 +2842,82 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     if (path === "/api/webui/machines") {
       if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      loadSampler.touch();
       return Response.json(listPayload());
+    }
+    if (path === "/api/webui/machines/load") {
+      if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const rawFor = url.searchParams.get("for");
+      let purpose: LoadPurpose | null = null;
+      if (rawFor !== null && rawFor.length > 0) {
+        purpose = parseLoadPurpose(rawFor);
+        if (!purpose) {
+          return Response.json({ error: "for must be build, agent, browser or files" }, { status: 400 });
+        }
+      }
+      return Response.json(await loadReport(purpose));
+    }
+    if (path === "/api/webui/machines/notes") {
+      if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const views = await notes.read(null);
+      const self = views[0] ?? (await notes.read(state.self.id))[0];
+      return Response.json({ self, machines: views.slice(1), at: Date.now() });
+    }
+    const noteRoute = /^\/api\/webui\/machines\/notes\/([^/]+)(\/restore)?$/.exec(path);
+    if (noteRoute) {
+      let machineId: string;
+      try {
+        machineId = decodeURIComponent(noteRoute[1]!);
+      } catch {
+        return Response.json({ error: "invalid machine id" }, { status: 400 });
+      }
+      const restore = noteRoute[2] === "/restore";
+      if (!restore && method === "GET") {
+        const view = (await notes.read(machineId))[0];
+        if (!view) return Response.json({ error: `unknown machine: ${machineId}` }, { status: 404 });
+        return Response.json(view);
+      }
+      if (!restore && (method === "PUT" || method === "POST")) {
+        const rawBody = await readBodyLimited(req, 64 * 1024);
+        if (!rawBody.ok) {
+          return Response.json({ error: rawBody.tooLarge ? "note body too large" : "invalid body" }, { status: rawBody.tooLarge ? 413 : 400 });
+        }
+        let parsed: Record<string, unknown> = {};
+        try {
+          const raw: unknown = JSON.parse(rawBody.text || "{}");
+          if (raw && typeof raw === "object" && !Array.isArray(raw)) parsed = raw as Record<string, unknown>;
+        } catch {
+          return Response.json({ error: "JSON body required" }, { status: 400 });
+        }
+        const res = await notes.updateMachine(machineId, {
+          section: typeof parsed.section === "string" ? parsed.section : undefined,
+          text: typeof parsed.text === "string" ? parsed.text : undefined,
+          sections: parsed.sections && typeof parsed.sections === "object" && !Array.isArray(parsed.sections)
+            ? (parsed.sections as Record<string, string>)
+            : undefined,
+          baseVersion: typeof parsed.baseVersion === "number" ? parsed.baseVersion : -1,
+          by: "you",
+        });
+        return Response.json(res.body, { status: res.status });
+      }
+      if (restore && method === "POST") {
+        const rawBody = await readBodyLimited(req, 16 * 1024);
+        if (!rawBody.ok) {
+          return Response.json({ error: rawBody.tooLarge ? "body too large" : "invalid body" }, { status: rawBody.tooLarge ? 413 : 400 });
+        }
+        let parsed: Record<string, unknown> = {};
+        try {
+          const raw: unknown = JSON.parse(rawBody.text || "{}");
+          if (raw && typeof raw === "object" && !Array.isArray(raw)) parsed = raw as Record<string, unknown>;
+        } catch {
+          return Response.json({ error: "JSON body required" }, { status: 400 });
+        }
+        const version = typeof parsed.version === "number" ? parsed.version : -1;
+        const baseVersion = typeof parsed.baseVersion === "number" ? parsed.baseVersion : -1;
+        const res = await notes.restoreMachine(machineId, version, baseVersion, "you");
+        return Response.json(res.body, { status: res.status });
+      }
+      return Response.json({ error: "method not allowed" }, { status: 405 });
     }
     if (path === "/api/webui/machines/invite") {
       if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
@@ -2205,7 +3018,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       targetId?: string;
       path?: string;
       headers?: Record<string, string>;
-      peer?: { id?: unknown; encrypted?: unknown };
+      peer?: { id?: unknown; encrypted?: unknown; everyHopEncrypted?: unknown };
     };
     if (data.kind !== "machine-ws" || typeof data.targetId !== "string" || typeof data.path !== "string") {
       try {
@@ -2217,7 +3030,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     const peer =
       data.peer && typeof data.peer.id === "string" && typeof data.peer.encrypted === "boolean"
-        ? { id: data.peer.id, encrypted: data.peer.encrypted }
+        ? { id: data.peer.id, encrypted: data.peer.encrypted, everyHopEncrypted: data.peer.everyHopEncrypted === true }
         : undefined;
     const bridge: BrowserWsBridge = {
       ws,
@@ -2289,6 +3102,16 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   pruneExpiredRevocations();
   const revocationPruner = setInterval(() => pruneExpiredRevocations(), 60 * 60 * 1000);
   revocationPruner.unref?.();
+  // Owner compares guidance file mtime+size+inode every 10 minutes and pushes
+  // changed text to connected machines (reads also compare on every read).
+  const guidanceTicker = setInterval(() => {
+    try {
+      notes.tickGuidance();
+    } catch {
+      /* best effort */
+    }
+  }, 10 * 60 * 1000);
+  guidanceTicker.unref?.();
 
   // Initial announcements/state snapshot (no event until a real change).
   lastMachinesJSON = JSON.stringify(listPayload());
@@ -2310,5 +3133,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     onMachineWsClose,
     onBrowserClientsChanged,
     setServer,
+    getSelfIdentity,
+    listDirectPeers,
+    getPeerLinkInfo,
+    peerRequest,
   };
 }

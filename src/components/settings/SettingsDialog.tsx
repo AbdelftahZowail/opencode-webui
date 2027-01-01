@@ -18,6 +18,9 @@ import {
   setExtensionSetting,
   subscribeExtensionSettings,
 } from "../../lib/extSettings";
+import { extFileItemId, extSharedItemId } from "../../lib/sharedSettings";
+import { SharedItemControls } from "./SharedSettingsSection";
+import { SharedFileItemLine } from "./SharedFileItems";
 import {
   getExtensionDiagnostics,
   subscribeExtensionDiagnostics,
@@ -346,12 +349,27 @@ function DeclaredSettingsFields({ id, rawSchema }: { id: string; rawSchema: unkn
   return (
     <div className="space-y-2">
       {schema.map((field) => (
-        <div key={field.key} className="flex items-start justify-between gap-3">
+        <div
+          key={field.key}
+          data-oc-ext-setting={field.key}
+          className="flex items-start justify-between gap-3"
+        >
           <div className="min-w-0">
-            <div className="text-[12px] text-[var(--text-strong)]">{field.title}</div>
+            <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-strong)]">
+              {field.title}
+              {field.secret && (
+                <span
+                  data-oc-ext-secret
+                  className="rounded-sm bg-[var(--surface-raised-strong)] px-1 py-px text-[10px] text-[var(--text-weak)]"
+                >
+                  secret
+                </span>
+              )}
+            </div>
             {field.description && (
               <p className="mt-0.5 text-[11px] text-[var(--text-base)]">{field.description}</p>
             )}
+            <SharedItemControls itemId={extSharedItemId(id, field.key)} />
           </div>
           <div className="shrink-0">
             <SettingFieldControl id={id} field={field} value={values[field.key]} />
@@ -532,8 +550,9 @@ function ExtensionsSection({ openExtensionID }: { openExtensionID?: string | nul
                     key={item.id}
                     data-oc-ext-index-row
                     data-oc-ext-id={item.id}
-                    className="group relative flex items-center gap-5 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] pr-3 transition-colors hover:border-[var(--border-hover)] hover:bg-[var(--surface-raised-base-hover)]"
+                    className="group relative rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] transition-colors hover:border-[var(--border-hover)] hover:bg-[var(--surface-raised-base-hover)]"
                   >
+                    <div className="flex items-center gap-5 pr-3">
                     <button
                       type="button"
                       data-oc-ext-open
@@ -586,6 +605,13 @@ function ExtensionsSection({ openExtensionID }: { openExtensionID?: string | nul
                         onCheckedChange={(checked) => void toggle(item, checked)}
                       />
                     </div>
+                    </div>
+                    {canToggle && (
+                      <SharedFileItemLine
+                        itemId={extFileItemId("extension", item.id)}
+                        className="border-t border-[var(--border-weak-base)] px-3 py-1.5"
+                      />
+                    )}
                   </div>
                 );
               })}
@@ -707,6 +733,12 @@ function ExtensionDetail({
               )}
             </div>
           </div>
+
+          {item.source?.startsWith("webui-extensions:") && (
+            <div className="rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-3 py-2">
+              <SharedFileItemLine itemId={extFileItemId("extension", item.id)} />
+            </div>
+          )}
 
           <section data-oc-ext-contract className="space-y-1.5 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] p-3">
             <h4 className="text-[12px] font-medium text-[var(--text-strong)]">Contract</h4>

@@ -10,6 +10,10 @@ import { closeSync, fsyncSync, lstatSync, openSync, readdirSync, readlinkSync, r
 import { lstat, mkdir, open, readdir, readlink } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { isMoveTempName, moveTempPathFor, removeOwnedTempSync } from "./moveAtomic";
+import { isKeyLikePath, isSensitivePath } from "../sharedSettings/contract";
+
+export { isKeyLikePath, isSensitivePath };
+
 
 function isExistsError(err: unknown): boolean {
   return (err as NodeJS.ErrnoException | null)?.code === "EEXIST";
@@ -55,42 +59,6 @@ export interface ArchiveEntry {
   name: string;
 }
 
-const SENSITIVE_ENV_TEMPLATES = new Set([
-  ".env.example",
-  ".env.sample",
-  ".env.template",
-  ".env.dist",
-  ".env.defaults",
-]);
-
-/**
- * Any path component starting with `.env` is sensitive, except the ordinary
- * template names above. Used everywhere: git trees, untracked files, the
- * non-git walker, machine_get_files and bundle-history checks.
- */
-export function isKeyLikePath(path: string): boolean {
-  const base = path.replace(/\\/g, "/").split("/").pop() ?? "";
-  if (!base) return false;
-  const lower = base.toLowerCase();
-  if (lower.endsWith(".pub")) return false;
-  if (/^id_(rsa|dsa|ecdsa|ed25519)/.test(lower)) return true;
-  if (/\.(pem|key|p12|pfx|keystore|jks)$/.test(lower)) return true;
-  return (
-    lower === "credentials.json" ||
-    lower === ".netrc" ||
-    lower === ".npmrc" ||
-    lower === ".pypirc" ||
-    lower === ".git-credentials"
-  );
-}
-
-export function isSensitivePath(path: string): boolean {
-  for (const part of path.replace(/\\/g, "/").split("/")) {
-    if (!part || part === "." || part === "..") continue;
-    if (part.startsWith(".env") && !SENSITIVE_ENV_TEMPLATES.has(part)) return true;
-  }
-  return false;
-}
 
 /** Yield to the event loop so large walks/hashes never starve the proxy. */
 export async function yieldEventLoop(): Promise<void> {

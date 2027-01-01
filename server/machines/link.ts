@@ -59,6 +59,8 @@ export interface OpenHttpOptions {
   relayed?: boolean;
   /** Original sender id to state when relaying this request to a direct peer. */
   relayedFrom?: string;
+  /** Relay assertion that every hop of this relayed request is encrypted. */
+  everyHopEncrypted?: boolean;
   method: string;
   path: string;
   headers: Record<string, string>;
@@ -85,6 +87,8 @@ export interface IncomingHttpRequest {
   relayed?: boolean;
   /** Original sender stated by a relay, if this request was relayed. */
   relayedFrom?: string;
+  /** Relay assertion that every hop of this relayed request is encrypted. */
+  everyHopEncrypted?: boolean;
   body: ReadableStream<Uint8Array>;
   signal: AbortSignal;
   respond: (status: number, statusText: string, headers: Array<[string, string]>, body?: ReadableStream<Uint8Array> | null) => void;
@@ -256,6 +260,8 @@ export class Link {
   private keepalive: ReturnType<typeof setInterval> | null = null;
   private lastRxAt = Date.now();
   private lastPingAt = Date.now();
+  private pingSentAt = 0;
+  private rttMs: number | null = null;
   private readonly closedPromise: Promise<void>;
   private resolveClosed!: () => void;
 
@@ -284,11 +290,18 @@ export class Link {
     return this.streams.size;
   }
 
+  /** Latest ping round-trip estimate, null until the first pong arrives. */
+  get latencyMs(): number | null {
+    return this.rttMs;
+  }
+
   start(): void {
     if (this.opened) return;
     this.opened = true;
     this.lastRxAt = Date.now();
     this.lastPingAt = this.lastRxAt;
+    this.pingSentAt = this.lastPingAt;
+    this.sendControl({ t: "ping" });
     this.keepalive = setInterval(() => {
       if (!this.opened) return;
       const now = Date.now();
@@ -299,6 +312,7 @@ export class Link {
       }
       if (now - this.lastPingAt >= PING_INTERVAL_MS) {
         this.lastPingAt = now;
+        this.pingSentAt = now;
         this.sendControl({ t: "ping" });
       }
     }, 5_000);
@@ -438,7 +452,14 @@ export class Link {
       this.sendControl({ t: "pong" });
       return;
     }
-    if (t === "pong") return;
+    if (t === "pong") {
+      if (this.pingSentAt > 0) {
+        const sample = Math.max(0, Date.now() - this.pingSentAt);
+        this.rttMs = this.rttMs === null ? sample : Math.round(this.rttMs * 0.7 + sample * 0.3);
+        this.pingSentAt = 0;
+      }
+      return;
+    }
     if (t === "flow") {
       const bytes = msg.bytes;
       if (typeof bytes !== "number" || !Number.isInteger(bytes) || bytes <= 0) return;
@@ -687,6 +708,7 @@ export class Link {
       relayed && typeof msg.from === "string" && msg.from.length > 0 && msg.from.length <= 64
         ? msg.from
         : undefined;
+    const everyHopEncrypted = relayed && msg.everyHopEncrypted === true;
     if (!this.hasStreamCapacity("peer")) {
       this.sendImmediateError(sid, 503, "stream limit reached");
       return;
@@ -701,6 +723,7 @@ export class Link {
       peerId: this.peerId,
       ...(relayed ? { relayed: true } : {}),
       ...(relayedFrom ? { relayedFrom } : {}),
+      ...(everyHopEncrypted ? { everyHopEncrypted: true } : {}),
       body: stream.recv.stream,
       signal: stream.abort.signal,
       respond: (status, statusText, responseHeaders, body) => {
@@ -813,6 +836,7 @@ export class Link {
         ...(opts.target ? { target: opts.target } : {}),
         ...(relayed ? { relayed: true } : {}),
         ...(relayed && opts.relayedFrom ? { from: opts.relayedFrom } : {}),
+        ...(relayed && opts.everyHopEncrypted === true ? { everyHopEncrypted: true } : {}),
       });
       if (opts.signal) {
         const onAbort = () => this.cancelHttpStream(stream, true, "aborted");

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, Copy, QrCode as QrIcon, RefreshCw, ShieldCheck, X } from "lucide-react";
+import { Check, Copy, Pencil, QrCode as QrIcon, RefreshCw, Save, ShieldCheck, Undo2, X } from "lucide-react";
 import { autoRegister } from "../../extensions/registry";
 import {
   createInvite,
@@ -9,10 +9,18 @@ import {
   useMachines,
 } from "../../lib/machines";
 import { encodeQr, qrPath, type QrMatrix } from "../../lib/qr";
+import {
+  fetchMachineLoads,
+  fetchMachineNote,
+  restoreMachineNote,
+  saveMachineNote,
+  type MachineNoteView,
+} from "../../lib/machineLoad";
 import { registerPoller } from "../../lib/scheduler";
 import { timeAgo } from "../ui";
 import { Button } from "../ui/button";
 import { ErrorNote, SectionHeader, inputCls } from "../settings/shared";
+import { SharedSettingsSection } from "../settings/SharedSettingsSection";
 
 /**
  * Settings › Machines — pair this webui with other webui proxies.
@@ -40,6 +48,7 @@ export function MachinesSection() {
   const [joinBusy, setJoinBusy] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [joined, setJoined] = useState<{ id: string; name: string } | null>(null);
+  const [loadLines, setLoadLines] = useState<Record<string, string>>({});
 
   useEffect(() => {
     if (self?.name !== undefined) setName(self.name);
@@ -47,6 +56,30 @@ export function MachinesSection() {
 
   const remainingMs = invite ? Math.max(0, invite.expiresAt - now) : 0;
   const expired = !!invite && remainingMs <= 0;
+
+  // Load lines refresh only while this section is open (no global state).
+  useEffect(() => {
+    let cancelled = false;
+    async function refresh() {
+      const report = await fetchMachineLoads();
+      if (cancelled || !report) return;
+      const next: Record<string, string> = {};
+      if (report.self) next[report.self.id] = quietLoadLine(report.self.line);
+      for (const m of report.machines) next[m.id] = quietLoadLine(m.line);
+      setLoadLines(next);
+    }
+    void refresh();
+    const stop = registerPoller({
+      name: "machines-load",
+      minInterval: 10_000,
+      intervals: { live: 10_000, idle: 10_000 },
+      run: refresh,
+    });
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, []);
 
   // Countdown tick through the one scheduler (never a component setInterval).
   useEffect(() => {
@@ -210,16 +243,13 @@ export function MachinesSection() {
             </Button>
           </div>
           {nameError && <div className="mt-2"><ErrorNote message={nameError} /></div>}
-          <p className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-[var(--text-weaker)]">
-            <span data-oc-machine-self-id>{self.id}</span>
-            {self.version && <span>v{self.version}</span>}
-            {self.platform && <span>{self.platform}</span>}
-          </p>
-          {self.home && (
-            <p className="mt-0.5 truncate font-mono text-[10px] text-[var(--text-weaker)]" title={self.home}>
-              {self.home}
+          <span data-oc-machine-self-id className="sr-only">{self.id}</span>
+          {loadLines[self.id] && (
+            <p data-oc-machine-load={self.id} className="mt-1.5 text-[13px] leading-relaxed text-[var(--text-weak)]">
+              {loadLines[self.id]}
             </p>
           )}
+          <MachineNoteBlock machineId={self.id} />
         </div>
       </section>
 
@@ -266,12 +296,12 @@ export function MachinesSection() {
                         m.online ? "bg-[var(--surface-success-strong)]" : "bg-[var(--text-weaker)]"
                       }`}
                     />
-                    <span className="min-w-0 truncate text-[13px] font-medium text-[var(--text-strong)]" data-oc-machine-name={m.name}>
+                    <span className="min-w-0 truncate text-sm font-medium text-[var(--text-strong)]" data-oc-machine-name={m.name}>
                       {m.name}
                     </span>
                     <span
                       data-oc-machine-status={m.online ? "online" : "offline"}
-                      className={`rounded-sm px-1 py-px font-mono text-[9px] uppercase tracking-wide ${
+                      className={`rounded-sm px-1 py-px font-mono text-[10px] uppercase tracking-wide ${
                         m.online
                           ? "bg-[var(--surface-success-weak)] text-[var(--surface-success-strong)]"
                           : "bg-[var(--surface-base)] text-[var(--text-weaker)]"
@@ -280,44 +310,43 @@ export function MachinesSection() {
                       {m.online ? "online" : "offline"}
                     </span>
                     {viaName ? (
-                      <span className="text-[11px] text-[var(--text-weak)]" data-oc-machine-via>
+                      <span className="text-xs text-[var(--text-weak)]" data-oc-machine-via>
                         via {viaName}
                       </span>
                     ) : (
-                      <span className="text-[11px] text-[var(--text-weaker)]" data-oc-machine-via>
+                      <span className="text-xs text-[var(--text-weaker)]" data-oc-machine-via>
                         direct
                       </span>
                     )}
                     <span
                       data-oc-machine-encrypted={m.encrypted ? "true" : "false"}
-                      className={`text-[11px] ${
+                      className={`text-xs ${
                         m.encrypted ? "text-[var(--text-weak)]" : "text-[var(--surface-warning-strong)]"
                       }`}
                     >
                       {m.encrypted ? "encrypted" : "not encrypted"}
                     </span>
-                    <span className="ml-auto whitespace-nowrap text-[10px] text-[var(--text-weaker)]" data-oc-machine-lastseen>
+                    <span className="ml-auto whitespace-nowrap text-xs text-[var(--text-weaker)]" data-oc-machine-lastseen>
                       {m.lastSeen ? `last seen ${timeAgo(m.lastSeen)}` : "never seen"}
                     </span>
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10px] text-[var(--text-weaker)]">
-                    <span>{m.id}</span>
-                    {m.version && <span>v{m.version}</span>}
-                    {m.platform && <span>{m.platform}</span>}
-                    {m.home && (
-                      <span className="min-w-0 truncate" title={m.home}>
-                        {m.home}
-                      </span>
-                    )}
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  {loadLines[m.id] && (
+                    <p
+                      data-oc-machine-load={m.id}
+                      className="mt-1.5 text-[13px] leading-relaxed text-[var(--text-weak)]"
+                    >
+                      {loadLines[m.id]}
+                    </p>
+                  )}
+                  <MachineNoteBlock machineId={m.id} />
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
                     {m.via ? (
-                      <span className="text-[10px] text-[var(--text-weaker)]">
+                      <span className="text-xs text-[var(--text-weaker)]">
                         Relayed machine — unpair it at the machine it is directly paired with.
                       </span>
                     ) : confirming ? (
                       <>
-                        <span className="text-[11px] text-[var(--text-weak)]">
+                        <span className="text-[13px] text-[var(--text-weak)]">
                           Unpair {m.name}? It loses access here and you lose access to it.
                         </span>
                         <Button
@@ -359,6 +388,8 @@ export function MachinesSection() {
           </div>
         )}
       </section>
+
+      <SharedSettingsSection />
 
       <section data-oc-machine-add className="space-y-3">
         <h4 className="text-[12px] font-medium text-[var(--text-strong)]">Add a machine</h4>
@@ -457,6 +488,453 @@ export function MachinesSection() {
           )}
         </div>
       </section>
+    </div>
+  );
+}
+
+
+const NOTE_HEADINGS = ["What it is", "Available here", "Good for", "Do not", "Notes"] as const;
+
+function quietLoadLine(line: string): string {
+  const idx = line.indexOf(": ");
+  return idx >= 0 ? line.slice(idx + 2) : line;
+}
+
+function formatBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return "?";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let v = Math.max(0, bytes);
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v < 10 && i > 0 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
+}
+
+function factsLine(view: MachineNoteView): string {
+  const f = view.facts;
+  if (!f) return "Facts: not available yet.";
+  const parts: string[] = [];
+  if (f.os || f.platform) parts.push(f.os || f.platform);
+  if (f.cores !== null) parts.push(`${f.cores} cores`);
+  if (f.memTotalBytes !== null) {
+    parts.push(`${formatBytes(f.memFreeBytes)} of ${formatBytes(f.memTotalBytes)} memory free`);
+  }
+  if (f.diskFreeBytes !== null) {
+    parts.push(`${formatBytes(f.diskFreeBytes)} of ${formatBytes(f.diskTotalBytes)} disk free`);
+  }
+  parts.push(`tools: ${f.tools.length > 0 ? f.tools.join(", ") : "none found in PATH"}`);
+  return `Facts: ${parts.join(" · ")}${view.factsStale ? " (saved)" : ""}`;
+}
+
+function markdownFromSections(sections: Record<string, string>): string {
+  return NOTE_HEADINGS.map((h) => `## ${h}\n${(sections[h] ?? "").trim()}`).join("\n\n") + "\n";
+}
+
+function parseNoteMarkdown(md: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const h of NOTE_HEADINGS) out[h] = "";
+  let current: string | null = null;
+  const pending: string[] = [];
+  for (const line of md.split(/\r?\n/)) {
+    const m = /^#{1,6}\s+(.+?)\s*$/.exec(line);
+    if (m) {
+      const title = m[1]!.trim().toLowerCase();
+      const match = NOTE_HEADINGS.find((h) => h.toLowerCase() === title);
+      if (match) {
+        current = match;
+        continue;
+      }
+    }
+    if (current) out[current] = out[current] ? out[current] + "\n" + line : line;
+    else pending.push(line);
+  }
+  const loose = pending.join("\n").trim();
+  if (loose) out.Notes = [(out.Notes ?? "").trim(), loose].filter(Boolean).join("\n\n");
+  for (const h of NOTE_HEADINGS) out[h] = (out[h] ?? "").trim();
+  return out;
+}
+
+function mergeAgentsMdBlock(block: string, draft: Record<string, string>): Record<string, string> {
+  const out = { ...draft };
+  let current: string | null = null;
+  const raw: Record<string, string> = {};
+  for (const line of block.split(/\r?\n/)) {
+    const m = /^#{1,6}\s+(.+?)\s*$/.exec(line);
+    if (m) {
+      const title = m[1]!.trim().toLowerCase();
+      const match = NOTE_HEADINGS.find((h) => h.toLowerCase() === title);
+      if (match) {
+        current = match;
+        raw[current] = raw[current] ?? "";
+        continue;
+      }
+    }
+    const target = current ?? "Notes";
+    raw[target] = (raw[target] ? raw[target] + "\n" : "") + line;
+  }
+  for (const [key, val] of Object.entries(raw)) {
+    const text = val.trim();
+    if (!text) continue;
+    out[key] = [out[key]?.trim(), text].filter(Boolean).join("\n\n");
+  }
+  return out;
+}
+
+function NoteConflict({ conflict }: { conflict: { message: string; currentMarkdown?: string } }) {
+  return (
+    <div
+      data-oc-machine-note-conflict
+      role="alert"
+      className="space-y-1 border-l-2 border-[var(--surface-critical-base)] pl-2 text-[13px] text-[var(--surface-critical-strong)]"
+    >
+      <div>{conflict.message}</div>
+      {conflict.currentMarkdown && (
+        <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-[var(--text-base)]">
+          {conflict.currentMarkdown}
+        </pre>
+      )}
+      <div>Merge your text with the current version above, then Save again.</div>
+    </div>
+  );
+}
+
+function MachineNoteBlock({ machineId }: { machineId: string }) {
+  const [view, setView] = useState<MachineNoteView | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<{ message: string; currentMarkdown?: string } | null>(null);
+
+  async function refreshView() {
+    const next = await fetchMachineNote(machineId);
+    setView(next);
+    return next;
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    fetchMachineNote(machineId)
+      .then((next) => {
+        if (!cancelled) setView(next);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [machineId]);
+
+  function startEdit(takeOver: boolean) {
+    if (!view) return;
+    setError(null);
+    setSavedMsg(null);
+    setConflict(null);
+    if (takeOver && view.agentsMdBlock) {
+      const merged = mergeAgentsMdBlock(view.agentsMdBlock, view.sections);
+      setDraft(markdownFromSections(merged));
+      setSavedMsg("AGENTS.md text placed in the editor; save to keep one copy. The original file was read only.");
+    } else {
+      setDraft(view.markdown || markdownFromSections(view.sections));
+    }
+    setEditing(true);
+  }
+
+  function cancelEdit() {
+    setEditing(false);
+    setConflict(null);
+    setError(null);
+    setSavedMsg(null);
+  }
+
+  async function save() {
+    if (!view || saving) return;
+    setSaving(true);
+    setError(null);
+    setSavedMsg(null);
+    setConflict(null);
+    try {
+      const res = await saveMachineNote(machineId, {
+        sections: parseNoteMarkdown(draft),
+        baseVersion: view.version,
+      });
+      if (res.status === 200) {
+        const nextView = res.body.view as MachineNoteView | undefined;
+        if (nextView) setView(nextView);
+        else await refreshView();
+        setEditing(false);
+        setSavedMsg("Saved");
+      } else {
+        const msg = typeof res.body.error === "string" ? res.body.error : `HTTP ${res.status}`;
+        if (res.status === 409) {
+          const currentMarkdown =
+            typeof res.body.currentMarkdown === "string" ? res.body.currentMarkdown : undefined;
+          const current = res.body.current as Partial<MachineNoteView> | undefined;
+          if (current && view) {
+            setView({
+              ...view,
+              version: typeof current.version === "number" ? current.version : view.version,
+              sections: current.sections ?? view.sections,
+              markdown: typeof currentMarkdown === "string" ? currentMarkdown : view.markdown,
+              updatedAt: current.updatedAt ?? view.updatedAt,
+              updatedBy: current.updatedBy ?? view.updatedBy,
+              history: current.history ?? view.history,
+              exists: current.exists ?? view.exists,
+            });
+          }
+          setConflict({ message: msg, currentMarkdown });
+        } else {
+          setError(msg);
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function restore(version: number) {
+    if (!view || saving) return;
+    setSaving(true);
+    setError(null);
+    setSavedMsg(null);
+    setConflict(null);
+    try {
+      const res = await restoreMachineNote(machineId, version, view.version);
+      if (res.status === 200) {
+        const nextView = res.body.view as MachineNoteView | undefined;
+        if (nextView) setView(nextView);
+        else await refreshView();
+        setSavedMsg(`Restored version ${version}`);
+      } else {
+        const msg = typeof res.body.error === "string" ? res.body.error : `HTTP ${res.status}`;
+        if (res.status === 409) {
+          setConflict({
+            message: msg,
+            currentMarkdown:
+              typeof res.body.currentMarkdown === "string" ? res.body.currentMarkdown : undefined,
+          });
+          void refreshView().catch(() => {});
+        } else {
+          setError(msg);
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (loading && !view) {
+    return (
+      <p data-oc-machine-note={machineId} className="mt-3 text-[13px] text-[var(--text-weaker)]">
+        Loading note…
+      </p>
+    );
+  }
+  if (!view) {
+    return (
+      <div data-oc-machine-note={machineId} className="mt-3">
+        {error ? <ErrorNote message={error} /> : <p className="text-sm text-[var(--text-weaker)]">No note data.</p>}
+      </div>
+    );
+  }
+  if (!view.encrypted && !view.everyHopEncrypted) {
+    return (
+      <p data-oc-machine-note={machineId} data-oc-machine-note-locked={machineId} className="mt-3 text-sm text-[var(--text-weak)]">
+        {view.unavailable ?? "connect encrypted to see notes"}
+      </p>
+    );
+  }
+  const relayed = !view.encrypted && view.everyHopEncrypted === true && !!view.via;
+
+  const presentGuidance = view.guidance.filter((g) => g.exists);
+  const headings = NOTE_HEADINGS.filter((h) => (view.sections[h] ?? "").trim().length > 0);
+  const hasContent = view.exists && headings.length > 0;
+
+  return (
+    <div data-oc-machine-note={machineId} className="mt-3 min-w-0 space-y-2 text-sm text-[var(--text-base)]">
+      {relayed && view.via && (
+        <p data-oc-machine-note-via={view.via.id} className="text-xs text-[var(--text-weak)]">
+          via {view.via.name}: relayed over an encrypted chain; read-only here (edits over a relay are refused).
+        </p>
+      )}
+      {view.stale && (
+        <p data-oc-machine-note-stale={machineId} className="text-xs text-[var(--surface-warning-strong)]">
+          {view.ageMs === null
+            ? "No saved copy yet — the machine is offline."
+            : `Saved copy from ${Math.max(0, Math.round(view.ageMs / 1000))} s ago${view.online ? " (not refreshed)" : " (machine offline)"}.`}
+        </p>
+      )}
+
+      {presentGuidance.length > 0 && (
+        <div data-oc-machine-note-guidance-list>
+          {presentGuidance.map((g) => (
+            <details key={g.path} data-oc-machine-note-guidance={g.path}>
+              <summary className="cursor-pointer text-[13px] font-medium text-[var(--text-strong)]">
+                Read {g.path} first on this machine
+                {!view.guidanceFresh && (
+                  <span data-oc-machine-note-guidance-stale className="ml-1 font-normal text-[var(--text-weak)]">
+                    (saved copy
+                    {view.guidanceAgeMs !== null && view.guidanceAgeMs !== undefined
+                      ? `, ${Math.max(0, Math.round(view.guidanceAgeMs / 1000))} s old`
+                      : ""}
+                    )
+                  </span>
+                )}
+              </summary>
+              <pre className="mt-1 whitespace-pre-wrap break-words font-sans text-sm leading-relaxed text-[var(--text-base)]">
+                {g.content ?? ""}
+              </pre>
+            </details>
+          ))}
+        </div>
+      )}
+
+      {editing ? (
+        <div data-oc-machine-note-editor={machineId} className="space-y-2">
+          <textarea
+            data-oc-machine-note-markdown
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            rows={14}
+            spellCheck={false}
+            aria-label="Machine note Markdown"
+            className="w-full resize-y rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-2 font-mono text-[13px] leading-relaxed text-[var(--text-strong)] outline-none focus:border-[var(--border-selected)]"
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <Button data-oc-machine-note-save={machineId} size="sm" disabled={saving} onClick={() => void save()}>
+              {saving ? <RefreshCw className="animate-spin" /> : <Save />}
+              {saving ? "Saving…" : "Save"}
+            </Button>
+            <Button data-oc-machine-note-cancel size="sm" variant="ghost" disabled={saving} onClick={cancelEdit}>
+              Cancel
+            </Button>
+            {savedMsg && (
+              <span data-oc-machine-note-saved role="status" className="text-xs text-[var(--surface-success-strong)]">
+                {savedMsg}
+              </span>
+            )}
+            {error && <span className="min-w-0 text-xs text-[var(--surface-critical-strong)]">{error}</span>}
+            <span className="ml-auto text-xs text-[var(--text-weaker)]">Fixed headings · max 8 KB</span>
+          </div>
+          {conflict && <NoteConflict conflict={conflict} />}
+        </div>
+      ) : hasContent ? (
+        <>
+          <div data-oc-machine-note-body className="space-y-2">
+            {headings.map((heading) => (
+              <section key={heading}>
+                <h5 className="text-[13px] font-medium text-[var(--text-strong)]">{heading}</h5>
+                <p className="whitespace-pre-wrap text-sm leading-relaxed text-[var(--text-base)]">
+                  {view.sections[heading]}
+                </p>
+              </section>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {!relayed && (
+              <Button
+                data-oc-machine-note-edit={machineId}
+                size="sm"
+                variant="outline"
+                onClick={() => startEdit(false)}
+              >
+                <Pencil /> Edit
+              </Button>
+            )}
+            {view.updatedBy && (
+              <span data-oc-machine-note-version={view.version} className="text-xs text-[var(--text-weak)]">
+                changed by {view.updatedBy}
+                {view.restoredFrom !== undefined ? ` · restored from v${view.restoredFrom}` : ""}
+                {view.updatedAt ? ` · ${timeAgo(view.updatedAt)}` : ""}
+              </span>
+            )}
+            {savedMsg && (
+              <span data-oc-machine-note-saved role="status" className="text-xs text-[var(--surface-success-strong)]">
+                {savedMsg}
+              </span>
+            )}
+            {error && <span className="min-w-0 text-xs text-[var(--surface-critical-strong)]">{error}</span>}
+          </div>
+          {conflict && <NoteConflict conflict={conflict} />}
+        </>
+      ) : (
+        <>
+          <div data-oc-machine-note-empty className="space-y-1.5">
+            <p className="text-sm text-[var(--text-base)]">No note yet — write what this machine is for and what not to do.</p>
+            <div className="flex flex-wrap items-center gap-2">
+              {!relayed && (
+                <Button data-oc-machine-note-write={machineId} size="sm" onClick={() => startEdit(false)}>
+                  <Pencil /> Write a note
+                </Button>
+              )}
+              {view.owner && view.agentsMdBlock && (
+                <Button
+                  data-oc-machine-note-take-agents-md
+                  size="sm"
+                  variant="outline"
+                  onClick={() => startEdit(true)}
+                >
+                  Take over AGENTS.md text
+                </Button>
+              )}
+            </div>
+            {savedMsg && (
+              <span data-oc-machine-note-saved role="status" className="text-xs text-[var(--surface-success-strong)]">
+                {savedMsg}
+              </span>
+            )}
+            {error && <span className="min-w-0 text-xs text-[var(--surface-critical-strong)]">{error}</span>}
+          </div>
+          {conflict && <NoteConflict conflict={conflict} />}
+        </>
+      )}
+
+      <p data-oc-machine-note-facts className="text-[13px] leading-relaxed text-[var(--text-weak)]">
+        {factsLine(view)}
+      </p>
+
+      {view.history.length > 0 && !editing && (
+        <details data-oc-machine-note-history className="text-[13px]">
+          <summary className="cursor-pointer text-[var(--text-weak)]">History ({view.history.length})</summary>
+          <div className="mt-1 space-y-1">
+            {view.history.map((entry) => (
+              <div
+                key={entry.version}
+                data-oc-machine-note-history-row={entry.version}
+                className="flex flex-wrap items-center gap-x-2 gap-y-1"
+              >
+                <span className="text-[13px] text-[var(--text-weak)]">
+                  v{entry.version} · {entry.changedBy} · {timeAgo(entry.changedAt)}
+                  {entry.restoredFrom !== undefined ? ` · restored from v${entry.restoredFrom}` : ""}
+                </span>
+                <Button
+                  data-oc-machine-note-restore={entry.version}
+                  variant="ghost"
+                  size="xs"
+                  disabled={saving || relayed}
+                  onClick={() => void restore(entry.version)}
+                >
+                  <Undo2 /> Restore
+                </Button>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
     </div>
   );
 }
