@@ -454,6 +454,9 @@ export function sanitizeMoveRemoteUrl(raw: string): SanitizedRemoteResult {
   if (LOCAL_PATH_START_RE.test(raw) || !raw.includes(":")) {
     return { ok: false, error: "local path or file remote is not carried", notCarried: true };
   }
+  if (/^[A-Za-z]:/.test(raw)) {
+    return { ok: false, error: "Windows drive path (or one-letter host) is not carried", notCarried: true };
+  }
   if (raw.includes("?") || raw.includes("#")) {
     return { ok: false, error: "scp-like remote address with '?' or '#' is not carried", notCarried: true };
   }
@@ -471,6 +474,9 @@ export function sanitizeMoveRemoteUrl(raw: string): SanitizedRemoteResult {
   }
   const hostPath = scpHostPath(rest);
   if (!hostPath) return { ok: false, error: "remote address does not parse as host:path", notCarried: true };
+  if (!hostPath.host.startsWith("[") && hostPath.host.length === 1) {
+    return { ok: false, error: "one-letter host is a Windows drive path, not carried", notCarried: true };
+  }
   if (userinfo === null) return { ok: true, url: raw, credentialsRemoved: false, changed: false };
   let decoded: string;
   try {

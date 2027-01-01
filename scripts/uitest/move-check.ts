@@ -1944,6 +1944,8 @@ async function run(): Promise<void> {
     const okV6 = sanitizeMoveRemoteUrl("git@[2001:db8::1]:org/repo.git");
     const okGit = sanitizeMoveRemoteUrl("git://host.example/org/r.git");
     const okHttp = sanitizeMoveRemoteUrl("http://host.example/org/r.git");
+    const winDrive = sanitizeMoveRemoteUrl("C:repo.git");
+    const winDriveUser = sanitizeMoveRemoteUrl("git@C:repo.git");
     let helperIncomingRefused = false;
     try {
       parseIncomingRemotes([{ name: "origin", urls: ["pwn::hello"] }]);
@@ -1956,6 +1958,7 @@ async function run(): Promise<void> {
     initRepo(repoA, "https://example.invalid/org/helper.git");
     runGit(repoA, ["remote", "add", "helper", "pwn::hello"]);
     runGit(repoA, ["remote", "add", "helperscp", "git@host:org/r.git?token=SECRET"]);
+    runGit(repoA, ["remote", "add", "windrive", "C:repo.git"]);
     writeFileSync(join(repoA, "h.txt"), "helper test\n");
     commitAll(repoA, "base");
     engA.createSession(sid, repoA);
@@ -1974,7 +1977,9 @@ async function run(): Promise<void> {
         !cfg.includes("pwn::") &&
         !cfg.includes('remote "helper"') &&
         !cfg.includes("token") &&
-        !/ext::|helperscp|\?/.test(cfg) &&
+        !/ext::|helperscp|\?|windrive|C:repo/.test(cfg) &&
+        !winDrive.ok && winDrive.notCarried === true &&
+        !winDriveUser.ok && winDriveUser.notCarried === true &&
         !helper.ok && helper.notCarried === true &&
         !ext.ok && ext.notCarried === true &&
         !scpQuery.ok && scpQuery.notCarried === true &&
@@ -1985,7 +1990,8 @@ async function run(): Promise<void> {
         okGit.ok && okHttp.ok && !okHttp.changed &&
         helperIncomingRefused &&
         /helper remote address not carried/.test(notSentText) &&
-        /helperscp remote address not carried/.test(notSentText),
+        /helperscp remote address not carried/.test(notSentText) &&
+        /windrive remote address not carried/.test(notSentText),
       `step=${done?.step} err=${done?.error ?? ""} helper=${JSON.stringify(helper)} ext=${JSON.stringify(ext)} scpQ=${JSON.stringify(scpQuery)} empty=${JSON.stringify(emptyHost)} in=${helperIncomingRefused} cfg=${cfg.replace(/\n/g, " | ").slice(0, 400)} ns=${notSentText.slice(0, 200)}`,
     );
   }

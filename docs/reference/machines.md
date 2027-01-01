@@ -672,10 +672,10 @@ When the session directory is inside a git repository:
   password part. Remote addresses are an allow-list: only `https://`,
   `http://`, `ssh://`, `git://` and scp-like `[user@]host:path` with a plain
   host name (`[A-Za-z0-9.-]`) or a bracketed IPv6 literal are carried.
-  Everything else — local paths, `file://`, other schemes, any `::` outside an
-  IPv6 bracket (remote helpers such as `ext::`/`pwn::`), and scp-like
-  addresses containing `?` or `#` — is not carried and is listed in the
-  not-sent list. The receiving side refuses any URL the same function would
+  Everything else — local and Windows drive paths (`C:repo.git`; a one-letter
+  host is a drive), `file://`, other schemes, any `::` outside an IPv6 bracket
+  (remote helpers such as `ext::`/`pwn::`), and scp-like addresses containing
+  `?` or `#` — is not carried and is listed in the not-sent list. The receiving side refuses any URL the same function would
   change. Remote URLs beginning with `-` are refused outright.
 - Missing commits are sent as a bundle built from a throwaway bare repo
   (objects written to a temporary object directory with the source repo as an
