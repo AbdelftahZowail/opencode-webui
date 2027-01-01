@@ -297,7 +297,7 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
 }
 
 // ---------------------------------------------------------------------------
-// machines plugin source — silent until a machine is paired, then three tools
+// machines plugin source — connection tools with the bridge, paired tools once paired
 // ---------------------------------------------------------------------------
 {
   let parses = true;
@@ -357,8 +357,13 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
     );
 
     writeFileSync(stateFile, JSON.stringify({ self: { id: "mch_AAAAAAAAAAAAAAAAAAAAAAAAAA", name: "self" }, peers: {} }));
-    const silent = await runSetup(mod);
-    check("machines: silent (no tools) when nothing is paired", silent.length === 0, `tools=${silent.map((t) => t.name).join(",")}`);
+    const unpaired = await runSetup(mod);
+    const unpairedNames = unpaired.map((t) => t.name).sort().join(",");
+    check(
+      "machines: exposes the connection tools but no paired-only tools when nothing is paired",
+      unpairedNames === "machine_invite,machine_join,machine_rename,machine_unpair",
+      unpairedNames || "(none)",
+    );
 
     writeFileSync(
       stateFile,
@@ -370,8 +375,8 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
     const paired = await runSetup(load());
     const names = paired.map((t) => t.name).sort().join(",");
     check(
-      "machines: registers the three tools once a machine is paired",
-      names === "machine_get_files,machines_list,session_move",
+      "machines: adds machines_list, session_move and machine_get_files once a machine is paired",
+      names === "machine_get_files,machine_invite,machine_join,machine_rename,machine_unpair,machines_list,session_move",
       names || "(none)",
     );
   });

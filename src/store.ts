@@ -1220,6 +1220,25 @@ function applyMergedSessions(): void {
     chosen.push(winner.row);
     machineEntries.push([id, winner.key === "" ? null : winner.key]);
   }
+  // A remote helper lives on another engine and cannot carry a foreign
+  // parentID there; its metadata names the parent chat. Show it under that
+  // parent when the parent is in this merged list (otherwise keep it a root
+  // on the helper's own machine).
+  for (let i = 0; i < chosen.length; i++) {
+    const row = chosen[i]!;
+    if (row.parentID) continue;
+    const meta = row.metadata as Record<string, unknown> | undefined;
+    const ra =
+      meta && typeof meta === "object" && !Array.isArray(meta)
+        ? (meta.webuiRemoteAgent as Record<string, unknown> | undefined)
+        : undefined;
+    const parentSessionID =
+      ra && typeof ra === "object" && !Array.isArray(ra) && typeof ra.parentSessionID === "string"
+        ? ra.parentSessionID
+        : "";
+    if (!parentSessionID || parentSessionID === row.id || !grouped.has(parentSessionID)) continue;
+    chosen[i] = { ...row, parentID: parentSessionID };
+  }
   const prevCurrentMachine = state.currentSessionID ? machineOfSession(state.currentSessionID) : null;
   setSessionMachineMap(machineEntries);
   const sessions = chosen.sort((a, b) => b.time.updated - a.time.updated);

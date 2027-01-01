@@ -661,13 +661,17 @@ the supplied instruction, or `Briefly say what was in flight, then continue.`
 (`opencode-webui-machines`), installed by first-run setup under
 `<config>/opencode/plugins/opencode-webui-machines/` alongside the lifecycle,
 shelf and preview plugins (and embedded in compiled binaries the same way).
-It watches `<state>/opencode-webui/machines.json` and registers its tools once
-at least one machine is paired; when the last pair is removed they vanish again
-without an engine restart (the plugin re-registers its tool transform). A
-missing machines file counts as unpaired (no tools); a broken one also leaves
-no tools and logs one warning line. A new or upgraded plugin file is still
-picked up by the engine on its next plugin load; the webui never restarts the
-engine for it. While paired it registers:
+It watches `<state>/opencode-webui/machines.json` and the proxy bridge file.
+While the bridge exists it registers the connection tools (`machine_invite`,
+`machine_join`, `machine_rename`, `machine_unpair`, each behind a visible
+permission question; see "Remote agents"); once at least one machine is paired
+it also registers the paired-machine tools below, and when the last pair is
+removed those vanish again without an engine restart (the plugin re-registers
+its tool transform). A missing machines file counts as unpaired (no
+paired-machine tools); a broken one also leaves no paired-machine tools and
+logs one warning line. A new or upgraded plugin file is still picked up by
+the engine on its next plugin load; the webui never restarts the engine for
+it. While paired it registers:
 
 - `machines_list { for? }` — this machine plus paired machines: one readable
   line plus fields per machine (ids, online, encrypted, via, home, version,
@@ -699,6 +703,8 @@ engine for it. While paired it registers:
   skipped and reported. The skipped list is returned in the files-info JSON
   body, never in an HTTP response header (the link layer bounds control
   frames). Destination cleanup is idempotent even for an unknown move.
+- The built-in `subagent` tool gains optional `machine` and `directory`
+  arguments and routes remote starts and follow-ups (see "Remote agents").
 
 The plugin reads ONE bridge file, `<state>/opencode-webui/move-agent.json`
 (or `<state>/opencode-webui/move-agent.sandbox-<port>.json` in sandbox; a
@@ -813,33 +819,108 @@ to a later change.
   `data-oc-move-use-old`, `data-oc-move-take-back`.
 
 
-## Remote agents (later step — design)
+## Remote agents
 
-Step 1 makes every machine's load visible, ranked and reservable; step 2 will
-let an agent start work on another machine using that information. A caller
-tool (for example `agent_start`) takes the agent type, prompt, optional working
-directory and `machine`: either a paired machine id or `auto`. `auto` calls the
-same ranking function with `for: "agent"` (or the caller's kind, e.g. `build`
-or `browser`), respects memory/cores/battery/busy rules, and leaves the same
-3-minute reservation so concurrent callers spread out. The caller's proxy then
-opens a child session on machine X through the existing authenticated link and
-starts it there with the same agent/prompt; the child runs on X's engine with
-X's model, provider login and account, not the caller's. That is deliberate:
-model and credentials stay on the machine that does the work, and account
-limits (Go, Claude) remain account limits — routing work elsewhere does not
-move or save them. The result streams back over the link as a normal subagent
-result (tool output plus final text, with bounded size) and is delivered to the
-caller as the child's result, so the caller continues with a compact answer
-rather than X's whole transcript. While the child runs, its machine's load and
-`chatsRunning` include it, and the reservation is released as soon as the child
-actually starts or after 3 minutes.
+An agent on one paired machine starts a helper on another paired machine and
+gets its final answer back in the calling chat. The helper runs on the other
+machine's engine, in a folder of the same project, with that machine's model
+login and permissions.
 
-If X goes away mid-run, the caller does not spawn a duplicate and does not
-silently fall back to another machine: X's session is durable on X, the caller
-marks the remote child `offline/pending`, keeps the remote session id, and
-warns the user. On reconnect the caller resumes waiting for/collecting the
-result; if X stays offline the user can cancel (best effort when X returns) or
-leave the child parked on X. Only an explicit user choice starts a local clone
-when X is lost, because a clone on another machine uses a different model,
-login and filesystem. Paired machines only; load/reservation messages never
-carry prompts, chat titles, process names or file contents.
+### Tool surface
+
+The normal `subagent` tool gains two optional arguments, added in place with
+`api.tool.transform` (`editor.update("subagent", ...)`, rebuilding the input
+schema with `effect/Schema` after inspecting the running engine v2.7.0 tool):
+`machine` (paired machine id, name, or `auto`) and `directory` (an explicit
+working folder on that machine when no matching project exists there). A
+transform is safe here because the engine replays transforms over built-in
+tools and accepts a replaced input schema, description and execute wrapper;
+the wrapper only changes calls that name a machine (or resume a remote helper)
+and passes every local call unchanged to the original execute. A separate
+`agent_start` would split one concept into two tools and lose the built-in
+subagent follow-up shape, so it is not used. Follow-up uses the built-in
+`sessionID` argument: when it names a remote helper owned by this machine, the
+wrapper routes it over the link. `brother_agent` in the user's own extension
+takes a small patch (kept as a file in `evidence-remote-agents/`, not applied)
+through the same route.
+
+With `machine: "auto"`, selection uses the same `rankMachines` rule as
+`machines_list` with `for: "agent"`, creates the same 3-minute reservation and
+releases it once the helper starts. A self pick just runs the original local
+subagent. A named machine must be paired; offline is a clear refusal for a
+start (a running helper instead waits). Before starting on X, X checks its own
+agent load against the Part 0 memory limit (`agentCapacity`, 28 MB per active
+helper after the 1.5 GB free-memory floor) and refuses or lets `auto` pick the
+next machine.
+
+### Start and folder identity
+
+The caller proxy (`A`) writes a durable outbound record first, then asks `X`
+over the existing authenticated link (`/api/webui/remote-agent/peer/start`)
+for an idempotent start keyed by the caller's request id. `X` derives a
+deterministic child session id and prompt message id from the caller machine
+and request id, so a retry, lost reply or restart never creates or prompts the
+session twice. `X` resolves the folder before creating anything:
+
+- if `directory` was given: it must exist as a directory on X (inside X's
+  home or absolute as given), and is used exactly;
+- otherwise the caller's project identity is inspected the same way moves do
+  it — git remote identity and root commit — and matched against X's known
+  project directories (`/api/project` plus the same home-relative path) with
+  `remoteIdentitiesEqual`. The matching repository root (or the matching
+  subfolder) is used;
+- if there is no match (or the caller's folder is not a git repository), the
+  start is refused with a clear message: give a directory explicitly, or send
+  the project first with `session_move` / `machine_get_files`. X never guesses
+  a folder and never falls back to its home directory.
+
+The model is resolved on A (explicit tool model, else the caller's effective
+model) and checked on X against its available model catalog (`/api/model`,
+which only lists enabled models of logged-in/active providers). A missing or
+unlogged model refuses before any session exists, lists the models X does
+have, and never substitutes another model. The agent type must also exist on
+X. The session is created on X's engine with `location.directory`, agent,
+model, X's own normal permissions (no rules copied from A), and metadata
+`webuiRemoteAgent` carrying the caller machine, parent session id, request id
+and description. X cannot set a foreign `parentID` on the engine, so the
+caller-side UI maps that metadata to the parent row when merging remote
+sessions; the helper then appears under its parent chat with X's machine mark
+and opens like any remote chat.
+
+### Result, durability and control
+
+The child runs in the background like a local subagent; the caller's tool
+returns immediately with the remote session id. A monitor on A watches the
+helper through X (`/peer/status`), storing the record on disk (0600 atomic
+JSON beside the machine state file). When the child goes idle, X reports the
+final assistant text, folder, machine name and git state (repository root,
+branch, number of changed/untracked files), computed from its engine and
+disk. A delivers one synthetic result message to the parent session (the
+engine's `<background-result kind="subagent">` shape plus folder/machine/git
+lines) using a deterministic message id, which the engine deduplicates;
+the delivered flag is persisted only after acceptance. Records survive
+restarts of either proxy, link cuts and X being offline: the monitor backs
+off, reports `offline/waiting` (and notes it in the parent chat once), never
+starts a second helper elsewhere, and delivers the result once when the link
+returns. Follow-up messages (deterministic prompt ids), stop (`interrupt` on
+X), status and reading the last text are idempotent per caller/request id and
+work over the same link; the caller proxy exposes them to the tool surface
+and API.
+
+Permissions and safety: only paired machines authenticate the peer routes.
+A remote helper runs with X's own agent/session permissions, never more, and
+its permission and question requests live on X's engine; the caller's
+existing remote pending queue already pulls them into the calling machine's
+pending list, where the machine badge names X. Remote depth is recorded on X:
+a local session may start a remote helper (level 1), a remote helper may start
+at most one more level (level 2), and a further remote start is refused.
+Local subagent children inherit the same effective level through the engine
+parent chain. Files stay on X's disk; fetching uses `machine_get_files` and
+nothing merges automatically.
+
+Connection tools (`machine_invite`, `machine_join`, `machine_rename`,
+`machine_unpair`) call loopback proxy routes and never touch the password or
+security settings. Each asks through `api.permission.assert` using dedicated
+`machine_*` actions; the plugin appends `ask` rules for those actions to agent
+permission sets so the engine's visible permission question is always raised
+before the action, and a rejection performs nothing.
