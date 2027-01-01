@@ -6,7 +6,7 @@
  */
 
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
-import { open } from "node:fs/promises";
+import { lstat as lstatAsync, open, readdir as readdirAsync, readlink as readlinkAsync } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { MoveHttpError } from "./moveErrors";
@@ -23,6 +23,7 @@ import {
   removeCreated,
   safeRelativePath,
   writeTarFile,
+  yieldEventLoop,
   type ArchiveEntry,
   type SkippedItem,
 } from "./moveFiles";
@@ -120,11 +121,11 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
     };
 
     const considerFile = async (abs: string, relOut: string): Promise<void> => {
-      const st = lstatSync(abs);
+      const st = await lstatAsync(abs);
       if (st.isSymbolicLink()) {
         let target = "";
         try {
-          target = readlinkSync(abs);
+          target = await readlinkAsync(abs);
         } catch {
           skipped.push({ path: relOut, reason: "unreadable symlink" });
           return;
@@ -153,19 +154,27 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
       archiveEntries.push({ rel: relOut, abs, kind: "file" });
     };
 
+    let walked = 0;
     const walk = async (dir: string, relPrefix: string): Promise<void> => {
       let list;
       try {
-        list = readdirSync(dir, { withFileTypes: true });
+        list = await readdirAsync(dir, { withFileTypes: true });
       } catch {
         skipped.push({ path: relPrefix || ".", reason: "unreadable directory" });
         return;
       }
       list.sort((a, b) => a.name.localeCompare(b.name));
       for (const ent of list) {
+        if (++walked % 64 === 0) await yieldEventLoop();
         const abs = join(dir, ent.name);
         const rel = relPrefix === "" ? ent.name : `${relPrefix}/${ent.name}`;
-        const st = lstatSync(abs);
+        let st;
+        try {
+          st = await lstatAsync(abs);
+        } catch {
+          skipped.push({ path: rel, reason: "unreadable entry" });
+          continue;
+        }
         if (st.isSymbolicLink()) {
           await considerFile(abs, rel);
           continue;
@@ -185,7 +194,7 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
         const baseName = basename(abs);
         if (seenNames.has(baseName)) throw new MoveHttpError(400, `duplicate destination name: ${baseName}`);
         seenNames.add(baseName);
-        const st = lstatSync(abs);
+        const st = await lstatAsync(abs);
         if (st.isSymbolicLink()) {
           await considerFile(abs, baseName);
           continue;
@@ -274,7 +283,6 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
         "content-type": "application/x-tar",
         "x-move-mode": plan.mode,
         "x-move-files": String(plan.files),
-        "x-move-skipped": Buffer.from(JSON.stringify(plan.skipped)).toString("base64url"),
       },
     });
   }
@@ -339,18 +347,11 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
       }
       throw new MoveHttpError(502, msg);
     }
-    const skippedHeader = archiveRes.headers.get("x-move-skipped");
-    let skipped: SkippedItem[] = Array.isArray(infoJson.skipped)
+    // The skipped list travels only in the files-info response body (never in
+    // an HTTP response header, which the link layer bounds at 1 MB).
+    const skipped: SkippedItem[] = Array.isArray(infoJson.skipped)
       ? (infoJson.skipped as Array<Record<string, unknown>>).map((s) => ({ path: String(s.path ?? ""), reason: String(s.reason ?? "") }))
       : [];
-    if (skippedHeader) {
-      try {
-        const raw = JSON.parse(Buffer.from(skippedHeader, "base64url").toString("utf8")) as unknown;
-        if (Array.isArray(raw)) skipped = raw as SkippedItem[];
-      } catch {
-        /* keep info skipped */
-      }
-    }
     const tmpDir = mkdtempSync(join(tmpdir(), "webui-move-gotfiles-"));
     const created: string[] = [];
     try {
