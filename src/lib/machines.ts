@@ -897,9 +897,34 @@ export async function cancelMove(moveID: string): Promise<void> {
   void refreshMoved();
 }
 
-export async function reclaimSession(sessionID: string): Promise<void> {
-  await localPost(`/api/webui/machines/moved/${encodeURIComponent(sessionID)}/reclaim`);
+export interface ReclaimResult {
+  ok?: boolean;
+  reclaimed?: boolean;
+  movedTo?: string;
+  destinationUpdated?: boolean;
+  bringBack?: boolean;
+  moveID?: string;
+  waiting?: boolean;
+}
+
+export async function reclaimSession(sessionID: string): Promise<ReclaimResult> {
+  const res = await localPost<ReclaimResult>(
+    `/api/webui/machines/moved/${encodeURIComponent(sessionID)}/reclaim`,
+  );
   await Promise.all([refreshMoved(), refreshMoves()]);
+  return res ?? {};
+}
+
+/** Bring this machine's old copy back with the newer messages and files. */
+export async function bringBackSession(
+  sessionID: string,
+): Promise<{ moveID: string; waiting: boolean }> {
+  const res = await localPost<ReclaimResult>(
+    `/api/webui/machines/moved/${encodeURIComponent(sessionID)}/reclaim`,
+    { bringBack: true },
+  );
+  await Promise.all([refreshMoved(), refreshMoves()]);
+  return { moveID: res?.moveID ?? "", waiting: res?.waiting === true };
 }
 
 // ---- event hook -----------------------------------------------------------

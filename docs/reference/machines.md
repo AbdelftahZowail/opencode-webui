@@ -237,11 +237,22 @@ existing target directory is given a suffixed name instead.
   directory. Move records/journals live beside it in
   `moves.json` / `moves.sandbox-<port>.json` (which also holds the per-session
   departure checkout fingerprints used for move-back reuse).
-- `POST /api/webui/machines/moved/<sessionID>/reclaim` → `{ ok, reclaimed,
-  movedTo, destinationUpdated }`. Clears a moved-away mark so this machine can
-  take the session back; when the destination is online it is told to mark its
-  copy `{ movedTo: <this machine>, at }` so turn-starting/changing routes are
-  blocked too.
+- `POST /api/webui/machines/moved/<sessionID>/reclaim` with optional body
+  `{ bringBack?: true }`.
+  - Without `bringBack` (the old behaviour): `{ ok, reclaimed, movedTo,
+    destinationUpdated }`. Clears a moved-away mark so this machine can use its
+    old copy; when the destination is online it is told to mark its copy
+    `{ movedTo: <this machine>, at }` so turn-starting/changing routes are
+    blocked too. Newer messages and files on the other machine stay there.
+  - With `{ bringBack: true }`: `{ ok, bringBack, moveID, movedTo, waiting? }`.
+    Asks the paired machine that currently has the chat to start a regular move
+    back to this machine (`/api/webui/move/peer/bring-back`), using the normal
+    move engine, progress, cancel, backup and safety checks. Marks and session
+    copies change only when that move completes; failure or cancel leaves both
+    sides as they were. If the chat is running there, the move waits for the
+    current turn to end like any normal move (`waiting: true` in the reply). If
+    that machine is offline or has an older proxy version, the route returns a
+    clear error and changes nothing.
 - Every non-read session route on a session marked as moved away is rejected
   by the proxy with `409 { error, movedTo }` until reclaimed: prompt, command,
   shell, synthetic, compact, revert stage/commit/clear, generate, background,
@@ -452,15 +463,20 @@ to a later change.
   paired.
 - `session.moveDialog` — `sessionID: string`, `targetID?: string | null`,
   `onClose: () => void`. Move to another paired machine (optional "Continue
-  there" + instruction) or take back a session this machine moved away
-  (reclaim route; warns that newer changes on the other machine are not
-  transferred).
+  there" + instruction). For a session this machine moved away, offers "Bring
+  back" (the normal move from the other machine back here, with its newer
+  messages and files) and "Use the old copy here" (old reclaim behaviour,
+  leaving newer changes on the other machine behind); offline only offers the
+  old copy and says why.
 - `session.moveBanner` — `sessionID: string`. Truthful moved-copy banner:
   local source shows "Moved to <machine>" with Open there; destination copy
-  shows "Moved from <machine> — showing <machine>'s copy"; Take back carries
-  the reclaim warning.
+  shows "Moved from <machine> — showing <machine>'s copy". Main action is
+  "Bring back" (newer work comes home via a normal move); "Use the old copy
+  here" stays as the second action with one sentence on what is left behind.
+  Offline offers only the old copy and says why.
 - `move.notices` — no props. Active move progress cards (phase, percent,
-  bytes, cancel) and a dismissible notice for agent-made moves.
+  bytes, cancel; incoming moves read "Bringing session from <machine>") and a
+  dismissible notice for agent-made moves.
 - `message.markdown` also takes `machine: string | null` so shelf links in
   remote transcripts resolve through `/api/webui/m/<id>/api/shelf/file/...`.
 
@@ -497,4 +513,5 @@ to a later change.
   `data-oc-move-agent-notice`, `data-oc-move-notice-dismiss`,
   `data-oc-move-notice-open`, `data-oc-moved-banner`,
   `data-oc-moved-from-banner`, `data-oc-moved-warning`,
-  `data-oc-move-open-there`, `data-oc-move-take-back`.
+  `data-oc-move-open-there`, `data-oc-move-bring-back`,
+  `data-oc-move-use-old`, `data-oc-move-take-back`.

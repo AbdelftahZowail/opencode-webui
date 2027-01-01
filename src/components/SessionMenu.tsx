@@ -34,7 +34,13 @@ import { Target } from "../extensions/registry";
 // `permission.rulesEditor` target (rendered through <Target> below), so its
 // module must evaluate here.
 import "./PermissionRulesEditor";
-import { machineOfSession, useMachines, useMovedMark } from "../lib/machines";
+import {
+  bringBackSession,
+  machineOfSession,
+  reclaimSession,
+  useMachines,
+  useMovedMark,
+} from "../lib/machines";
 import "./machines/MoveDialog";
 
 type SessionDialog = "rename" | "fork" | "compact" | "permissions" | "move" | null;
@@ -48,15 +54,55 @@ export function SessionMenu({ sessionID }: { sessionID: string }) {
   const mark = useMovedMark(sessionID);
   const sourceMachineID = machineOfSession(sessionID) ?? self?.id;
   const localSource = !!self && sourceMachineID === self.id;
-  const canTakeBack = !!self && !localSource && mark?.movedTo === sourceMachineID;
+  const movedAwayTo = mark?.movedTo ?? null;
+  const holder = movedAwayTo ? (machines.find((m) => m.id === movedAwayTo) ?? null) : null;
+  const holderName = holder?.name ?? movedAwayTo?.slice(0, 10) ?? "the other machine";
+  const holderOnline = holder?.online === true;
   // Remote-owned sessions cannot start a move from this browser: the link's
   // deny list rejects /api/webui/machines/move on the owner. The one valid
-  // remote-owned action here is taking a moved-away session back via reclaim.
-  const moveTargets = localSource
-    ? machines.filter((m) => m.id !== sourceMachineID)
-    : canTakeBack && self
-      ? [{ id: self.id, name: self.name, online: true, back: true }]
-      : [];
+  // remote-owned action here is bringing a moved-away session back.
+  const moveTargets = localSource ? machines.filter((m) => m.id !== sourceMachineID) : [];
+  const [busyAction, setBusyAction] = useState<"bring" | "old" | null>(null);
+
+  const bringBack = async () => {
+    if (busyAction) return;
+    setBusyAction("bring");
+    setMenuOpen(false);
+    try {
+      const res = await bringBackSession(sessionID);
+      notify({
+        title: res.waiting
+          ? `Bringing session back from ${holderName} after the current turn ends`
+          : `Bringing session back from ${holderName}`,
+      });
+    } catch (err) {
+      notify({
+        title: "Could not bring the session back",
+        description: err instanceof Error ? err.message : String(err),
+        variant: "destructive",
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const useOldCopy = async () => {
+    if (busyAction) return;
+    setBusyAction("old");
+    setMenuOpen(false);
+    try {
+      await reclaimSession(sessionID);
+      notify({ title: `Took the old copy back from ${holderName}` });
+    } catch (err) {
+      notify({
+        title: "Could not use the old copy",
+        description: err instanceof Error ? err.message : String(err),
+        variant: "destructive",
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   return (
     <>
@@ -76,30 +122,64 @@ export function SessionMenu({ sessionID }: { sessionID: string }) {
           <DropdownMenuItem onSelect={() => void downloadTranscript(sessionID)}>
             <Download /> Export
           </DropdownMenuItem>
-          {paired && moveTargets.length > 0 && (
+          {paired && (movedAwayTo || moveTargets.length > 0) && (
             <DropdownMenuSub>
               <DropdownMenuSubTrigger data-oc-move-menu>
-                <ArrowRightLeft /> Move to…
+                <ArrowRightLeft /> {movedAwayTo ? "Bring back…" : "Move to…"}
               </DropdownMenuSubTrigger>
-              <DropdownMenuSubContent className="w-56">
-                {moveTargets.map((m) => (
-                  <DropdownMenuItem
-                    key={m.id}
-                    data-oc-move-to={m.id}
-                    disabled={!m.online}
-                    onSelect={() => {
-                      setMoveTarget(m.id);
-                      setDialog("move");
-                    }}
-                  >
-                    <span className="min-w-0 flex-1 truncate">
-                      {"back" in m && m.back ? `Take back to ${m.name}` : `Move to ${m.name}`}
-                    </span>
-                    {!m.online && (
-                      <span className="shrink-0 font-mono text-[10px] text-[var(--text-weaker)]">offline</span>
+              <DropdownMenuSubContent className="w-64">
+                {movedAwayTo ? (
+                  <>
+                    {holderOnline ? (
+                      <DropdownMenuItem
+                        data-oc-move-to={self?.id ?? ""}
+                        data-oc-move-bring-back
+                        disabled={busyAction !== null}
+                        onSelect={() => void bringBack()}
+                      >
+                        <span className="flex min-w-0 flex-col">
+                          <span>Bring back</span>
+                          <span className="text-[10px] text-[var(--text-weaker)]">
+                            Move newer messages and files from {holderName} to here.
+                          </span>
+                        </span>
+                      </DropdownMenuItem>
+                    ) : (
+                      <div className="px-2 py-1.5 text-[11px] text-[var(--text-weaker)]">
+                        Bring back needs {holderName} online.
+                      </div>
                     )}
-                  </DropdownMenuItem>
-                ))}
+                    <DropdownMenuItem
+                      data-oc-move-use-old
+                      disabled={busyAction !== null}
+                      onSelect={() => void useOldCopy()}
+                    >
+                      <span className="flex min-w-0 flex-col">
+                        <span>Use the old copy here</span>
+                        <span className="text-[10px] text-[var(--text-weaker)]">
+                          Newer messages and files on {holderName} stay there.
+                        </span>
+                      </span>
+                    </DropdownMenuItem>
+                  </>
+                ) : (
+                  moveTargets.map((m) => (
+                    <DropdownMenuItem
+                      key={m.id}
+                      data-oc-move-to={m.id}
+                      disabled={!m.online}
+                      onSelect={() => {
+                        setMoveTarget(m.id);
+                        setDialog("move");
+                      }}
+                    >
+                      <span className="min-w-0 flex-1 truncate">Move to {m.name}</span>
+                      {!m.online && (
+                        <span className="shrink-0 font-mono text-[10px] text-[var(--text-weaker)]">offline</span>
+                      )}
+                    </DropdownMenuItem>
+                  ))
+                )}
               </DropdownMenuSubContent>
             </DropdownMenuSub>
           )}

@@ -1,7 +1,14 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, ArrowRightLeft, RefreshCw } from "lucide-react";
 import { autoRegister } from "../../extensions/registry";
-import { machineOfSession, reclaimSession, startMove, useMachines, useMovedMark } from "../../lib/machines";
+import {
+  bringBackSession,
+  machineOfSession,
+  reclaimSession,
+  startMove,
+  useMachines,
+  useMovedMark,
+} from "../../lib/machines";
 import { notify } from "../../lib/notify";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../ui/dialog";
@@ -43,16 +50,26 @@ export function MoveDialog({ sessionID, targetID, onClose }: MoveDialogProps) {
       : [];
   const selected = targets.find((m) => m.id === to) ?? null;
   const takingBack = !!self && to === self.id && canTakeBack;
+  const sourceOnline = machines.find((m) => m.id === sourceID)?.online === true;
 
-  async function submit() {
+  async function submit(bringBack = false) {
     if (!to || busy) return;
     if (to === sourceID) return;
     setBusy(true);
     setError(null);
     try {
       if (takingBack) {
-        await reclaimSession(sessionID);
-        notify({ title: `Took session back from ${sourceName}` });
+        if (bringBack) {
+          const res = await bringBackSession(sessionID);
+          notify({
+            title: res.waiting
+              ? `Bringing session back from ${sourceName} after the current turn ends`
+              : `Bringing session back from ${sourceName}`,
+          });
+        } else {
+          await reclaimSession(sessionID);
+          notify({ title: `Took the old copy back from ${sourceName}` });
+        }
       } else {
         await startMove(sessionID, to, {
           continue: continueThere,
@@ -71,10 +88,10 @@ export function MoveDialog({ sessionID, targetID, onClose }: MoveDialogProps) {
     <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
       <DialogContent data-oc-move-dialog className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>{takingBack ? "Take session back" : "Move session to another machine"}</DialogTitle>
+          <DialogTitle>{takingBack ? "Bring session back" : "Move session to another machine"}</DialogTitle>
           <DialogDescription>
             {takingBack
-              ? "Restores this machine's copy that was left marked as moved away and blocks the other copy from starting turns. Newer changes on the other machine are not transferred."
+              ? `Bring back moves newer messages and files from ${sourceName} to here. Use the old copy here leaves newer changes on ${sourceName} behind.`
               : "Sends the transcript, subagents and uncommitted files. A copy of the old side stays marked as moved away."}
           </DialogDescription>
         </DialogHeader>
@@ -128,6 +145,12 @@ export function MoveDialog({ sessionID, targetID, onClose }: MoveDialogProps) {
                 This machine is offline right now; the move will fail at preflight until it is back.
               </p>
             )}
+            {takingBack && !sourceOnline && (
+              <p className="flex items-start gap-1.5 rounded-md border border-[var(--surface-warning-base)] bg-[var(--surface-warning-weak)] px-2 py-1.5 text-[11px] text-[var(--surface-warning-strong)]">
+                <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                Bring back needs {sourceName} online; use the old copy here.
+              </p>
+            )}
 
             {!takingBack && (
             <div className="space-y-2 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] p-2.5">
@@ -167,9 +190,31 @@ export function MoveDialog({ sessionID, targetID, onClose }: MoveDialogProps) {
           <Button variant="outline" disabled={busy} onClick={onClose}>
             Cancel
           </Button>
-          <Button data-oc-move-start disabled={busy || !to || !selected} onClick={() => void submit()}>
+          {takingBack && (
+            <Button
+              data-oc-move-take-back
+              variant="outline"
+              disabled={busy || !selected}
+              onClick={() => void submit(false)}
+            >
+              Use the old copy here
+            </Button>
+          )}
+          <Button
+            data-oc-move-start
+            disabled={busy || !to || !selected || (takingBack && !sourceOnline)}
+            onClick={() => void submit(takingBack)}
+          >
             {busy ? <RefreshCw className="animate-spin" /> : <ArrowRightLeft />}
-            {busy ? (takingBack ? "Taking back…" : "Starting…") : selected ? (takingBack ? `Take back to ${selected.name}` : `Move to ${selected.name}`) : "Move"}
+            {busy
+              ? takingBack
+                ? "Bringing back…"
+                : "Starting…"
+              : takingBack
+                ? "Bring back"
+                : selected
+                  ? `Move to ${selected.name}`
+                  : "Move"}
           </Button>
         </DialogFooter>
       </DialogContent>

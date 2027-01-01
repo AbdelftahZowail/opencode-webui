@@ -4195,6 +4195,18 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
+  async function handlePeerBringBack(req: Request): Promise<Response> {
+    const body = await readJsonBody(req);
+    const sessionID = typeof body.sessionID === "string" ? body.sessionID : "";
+    const to = typeof body.to === "string" ? body.to : "";
+    if (!/^ses/.test(sessionID) || !to) {
+      return Response.json({ error: "sessionID and to required" }, { status: 400 });
+    }
+    const res = await startMove({ sessionID, to, continue: false, by: "user" });
+    const waiting = await isSessionActive(sessionID);
+    return Response.json({ ok: true, moveID: res.moveID, waiting });
+  }
+
   // ---- Authed routes (browser + paired-link internal protocol) ------------
 
   async function handleAuthedRoute(
@@ -4324,6 +4336,57 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (!mark?.movedTo) return Response.json({ error: "session is not marked as moved away" }, { status: 400 });
         const destId = mark.movedTo;
         const self = deps.self();
+        let bringBack = false;
+        const rawBody = await req.text().catch(() => "");
+        if (rawBody.trim() !== "") {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(rawBody);
+          } catch {
+            return Response.json({ error: "invalid JSON body" }, { status: 400 });
+          }
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            bringBack = (parsed as Record<string, unknown>).bringBack === true;
+          }
+        }
+        if (bringBack) {
+          const dest = deps.machineList().machines.find((m) => m.id === destId);
+          const destName = dest && typeof dest.name === "string" ? dest.name : destId;
+          if (!dest || dest.online !== true) {
+            return Response.json(
+              { error: `${destName} is offline; cannot bring back the new work. Use the old copy here instead.` },
+              { status: 503 },
+            );
+          }
+          const r = await peerJson(null, destId, "/api/webui/move/peer/bring-back", { sessionID: sid, to: self.id });
+          if (!r.ok) {
+            if (r.status === 404 || r.status === 405 || r.status === 501) {
+              return Response.json(
+                { error: `${destName} has an older version and cannot bring the new work back. Update it there, or use the old copy here.` },
+                { status: 502 },
+              );
+            }
+            const status = r.status >= 400 && r.status < 500 ? r.status : 502;
+            return Response.json(
+              { error: `could not bring the session back from ${destName}: ${r.error}` },
+              { status },
+            );
+          }
+          const moveID = typeof r.body.moveID === "string" ? r.body.moveID : "";
+          if (!moveID) {
+            return Response.json(
+              { error: `could not bring the session back from ${destName}: no move was started` },
+              { status: 502 },
+            );
+          }
+          return Response.json({
+            ok: true,
+            bringBack: true,
+            moveID,
+            movedTo: destId,
+            ...(r.body.waiting === true ? { waiting: true } : {}),
+          });
+        }
         const at = Date.now();
         delete marksFile.marks[sid];
         saveMarks();
@@ -4356,6 +4419,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       // Source file collection for machine_get_files.
       if (path === "/api/webui/move/peer/files-info" && method === "POST") return await peerFiles.handlePeerFilesInfo(await readJsonBody(req));
       if (path === "/api/webui/move/peer/files-archive" && method === "POST") return await peerFiles.handlePeerFilesArchive(await readJsonBody(req));
+      if (path === "/api/webui/move/peer/bring-back" && method === "POST") return await handlePeerBringBack(req);
     } catch (err) {
       return errorResponse(err);
     }

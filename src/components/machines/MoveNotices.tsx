@@ -17,6 +17,7 @@ type MoveView = {
   progress?: number;
   error?: string;
   by?: "user" | "agent";
+  role?: "source" | "destination";
   startedAt?: number;
   updatedAt?: number;
   cancelable?: boolean;
@@ -73,6 +74,7 @@ export function MoveNotices() {
   }, [machines]);
 
   const nameFor = (m: MoveView) => m.toName || names.get(m.to) || m.to.slice(0, 10);
+  const fromNameFor = (m: MoveView) => m.fromName || names.get(m.from) || m.from.slice(0, 10);
 
   // One-shot notifications on terminal transitions (not for the initial list).
   useEffect(() => {
@@ -85,12 +87,21 @@ export function MoveNotices() {
       const before = prev.get(m.moveID);
       if (before === undefined || before === m.step || !TERMINAL.has(m.step)) continue;
       if (m.by === "agent") continue; // agent moves get a persistent card below
+      const incoming = m.role === "destination";
       if (m.step === "done") {
-        notify({ title: `Moved session to ${nameFor(m)}` });
+        notify({
+          title: incoming
+            ? `Session moved here from ${fromNameFor(m)}`
+            : `Moved session to ${nameFor(m)}`,
+        });
       } else if (m.step === "failed") {
-        notify({ title: "Session move failed", description: m.error ?? undefined, variant: "destructive" });
+        notify({
+          title: incoming ? "Bringing the session here failed" : "Session move failed",
+          description: m.error ?? undefined,
+          variant: "destructive",
+        });
       } else if (m.step === "cancelled") {
-        notify({ title: "Session move cancelled" });
+        notify({ title: incoming ? "Bringing the session here was cancelled" : "Session move cancelled" });
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -142,7 +153,9 @@ export function MoveNotices() {
             <div className="flex items-center gap-2">
               <RefreshCw className="size-3.5 shrink-0 animate-spin text-[var(--text-interactive-base)]" />
               <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-[var(--text-strong)]">
-                Moving session to {nameFor(m)}
+                {m.role === "destination"
+                  ? `Bringing session from ${fromNameFor(m)}`
+                  : `Moving session to ${nameFor(m)}`}
               </span>
               {m.cancelable && (
                 <Button
