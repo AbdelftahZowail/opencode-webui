@@ -17,19 +17,21 @@ One table in `server.ts`, one request shape for all three
 | --- | --- | --- |
 | Groq (default) | `https://api.groq.com/openai/v1` | `whisper-large-v3` |
 | OpenAI | `https://api.openai.com/v1` | `gpt-transcribe` |
-| Other (OpenAI-compatible) | user address (e.g. a local Whisper server) | `whisper-1` |
+| Other (OpenAI-compatible) | user address (e.g. a local Whisper server) | `whisper-1` (key optional) |
 
 The model is editable per provider (empty resets to the default). Defaults
 follow the providers' current documented endpoints/models: Groq keeps
 `whisper-large-v3` as before; OpenAI's current file-transcription guide
 recommends `gpt-transcribe` (the older `whisper-1` / `gpt-4o-*-transcribe`
 models are deprecated for February 2027); "Other" accepts any OpenAI-compatible
-address and model. The Test button calls `<base>/models` with the stored key.
+address and model. The Test button calls `<base>/models` with the stored key when one is set.
 
 Settings live in **Settings › Extensions › Voice input**: provider, model,
 address for Other, one key per provider, Test, and the saved-recordings cap.
-Clicking the mic with no key for the active provider explains what to do and
-opens that settings page.
+Other's key is optional (an address is still required): without one, no
+`Authorization` header is sent, for local Whisper servers. Groq and OpenAI
+require a key. Clicking the mic without the required key (or without Other's
+address) explains what to do and opens that settings page.
 
 ## Keys and security
 

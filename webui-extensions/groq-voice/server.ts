@@ -11,7 +11,7 @@
  * `POST <base>/audio/transcriptions`, multipart `file` + `model`):
  *   groq    https://api.groq.com/openai/v1  whisper-large-v3   (default)
  *   openai  https://api.openai.com/v1       gpt-transcribe
- *   other   user address + model            whisper-1
+ *   other   user address + model            whisper-1 (key optional — local servers)
  * Groq keeps the legacy KV slot `apiKey` as a fallback, so the key stored by
  * the earlier version keeps working with no action. `GROQ_API_KEY` on the
  * proxy still overrides the Groq key.
@@ -684,14 +684,14 @@ export default {
         const provider = body.provider === undefined ? activeProvider(ctx) : parseProvider(body.provider);
         if (provider === null) return json({ ok: false, error: "bad-provider" });
         const { key } = effectiveKey(ctx, provider);
-        if (key === "") return json({ ok: false, error: "missing-key" });
+        // Other (OpenAI-compatible) may be a local server with no auth; Groq/OpenAI need a key.
+        if (key === "" && provider !== "other") return json({ ok: false, error: "missing-key" });
         const base = baseUrlFor(ctx, provider);
         if (!base.ok) return json({ ok: false, error: base.error });
+        const authHeaders: Record<string, string> = key === "" ? {} : { Authorization: `Bearer ${key}` };
         let res: Response;
         try {
-          res = await noRedirectFetch(`${base.value}/models`, {
-            headers: { Authorization: `Bearer ${key}` },
-          });
+          res = await noRedirectFetch(`${base.value}/models`, { headers: authHeaders });
         } catch (err) {
           return json({ ok: false, error: scrub(messageOf(err), key) });
         }
@@ -770,19 +770,21 @@ export default {
         };
 
         const { key } = effectiveKey(ctx, provider);
-        if (key === "") return failSaved("missing-key", key, 400);
+        // Other (OpenAI-compatible) may need no key; Groq/OpenAI still require one.
+        if (key === "" && provider !== "other") return failSaved("missing-key", key, 400);
         const base = baseUrlFor(ctx, provider);
         if (!base.ok) return failSaved(base.error, key, 400);
 
         const out = new FormData();
         out.append("file", file, file instanceof File && file.name !== "" ? file.name : "voice.webm");
         out.append("model", model);
+        const authHeaders: Record<string, string> = key === "" ? {} : { Authorization: `Bearer ${key}` };
 
         let res: Response;
         try {
           res = await noRedirectFetch(`${base.value}/audio/transcriptions`, {
             method: "POST",
-            headers: { Authorization: `Bearer ${key}` },
+            headers: authHeaders,
             body: out,
           });
         } catch (err) {

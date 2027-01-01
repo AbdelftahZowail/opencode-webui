@@ -767,7 +767,10 @@ function GroqVoiceSettingsSection() {
     lineClass = "text-destructive";
   } else if (result !== null) {
     if (result.ok) {
-      line = `${label} accepted the key${result.status ? ` (${result.status})` : ""}`;
+      const keylessOther = provider === "other" && !hasStored && key.trim() === "";
+      line = keylessOther
+        ? `${label} responded${result.status ? ` (${result.status})` : ""}`
+        : `${label} accepted the key${result.status ? ` (${result.status})` : ""}`;
       lineClass = "text-[color:var(--surface-success-strong)]";
     } else if (result.error === "missing-key") {
       line = "Enter a key first";
@@ -784,6 +787,8 @@ function GroqVoiceSettingsSection() {
     lineClass = "text-[color:var(--surface-success-strong)]";
   } else if (config === null) {
     line = "Checking the server for a key…";
+  } else if (provider === "other") {
+    line = "No key set. Fine if your server needs none.";
   } else {
     line = "No key on the server yet — add one below (stored on the proxy, not in this browser)";
   }
@@ -1105,7 +1110,7 @@ function startVoiceRecording(): void {
   const cfg = voiceConfig;
   if (cfg !== null) {
     const keyInfo = cfg.keys[cfg.provider];
-    if (!keyInfo || !keyInfo.set) {
+    if (cfg.provider !== "other" && (!keyInfo || !keyInfo.set)) {
       const label = cfg.labels[cfg.provider];
       showTransient({
         kind: "error",
