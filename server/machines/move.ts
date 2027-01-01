@@ -68,12 +68,14 @@ import {
 } from "./moveNotes";
 import {
   buildGitEnv,
+  buildDepartureRecord,
   buildGitSnapshot,
   chooseNewBranchName,
   chooseWorktreePath,
   checkoutMatchesDeparture,
   deleteTempRef,
   fetchBundleToTempRef,
+  fingerprintCheckout,
   findSensitiveBundlePaths,
   gitBlobSha256,
   gitCommonDir,
@@ -86,7 +88,6 @@ import {
   gitRepoRoot,
   gitRootCommit,
   gitRun,
-  gitStreamBlobToFile,
   gitWriteBlobToHandle,
   hasUnsupportedReuseCheckout,
   loadDepartureRecord,
@@ -179,19 +180,6 @@ interface Journal {
   /** True once destination session import was entered (used by boot cleanup). */
   importing?: boolean;
   tempRef?: { repoRoot: string; ref: string };
-  ff?: {
-    repoRoot: string;
-    originalHead: string;
-    originalBranch: string | null;
-    sourceHead?: string;
-    workCommit: string;
-    stagedTree?: string;
-    addedPaths: string[];
-    originalModes?: Record<string, number>;
-    appliedModes?: Record<string, number>;
-    originalDirModes?: Record<string, number>;
-    appliedDirModes?: Record<string, number>;
-  };
   reuse?: {
     repoRoot: string;
     backupDir: string;
@@ -238,7 +226,8 @@ interface Journal {
 
 interface IncomingPlan {
   fileKind: "none" | "non-git" | "git";
-  gitMode?: "ff" | "worktree" | "create" | "reuse";
+  gitMode?: "worktree" | "create" | "reuse";
+  expectedHead?: string | null;
   repoRoot?: string;
   worktreePath?: string | null;
   branchName?: string | null;
@@ -308,6 +297,8 @@ export interface ReuseBackupManifest {
   createdAt: number;
   depHead: string;
   depBranch: string | null;
+  sourceHead?: string;
+  sourceBranch?: string | null;
   branchChange?: { branch: string; existed: boolean; oldHead: string | null };
   indexPath: string;
   indexExisted: boolean;
@@ -2041,7 +2032,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
   async function decideRepoChoice(
     gitInfo: GitSourceInfo,
     match: RepoInspection & { branchRef?: { exists: boolean; head: string | null; checkedOut: boolean } },
-  ): Promise<{ strategy: "ff" | "worktree"; branchAction: string; expectedHead: string | null; expectedBranchRefHead: string | null }> {
+  ): Promise<{ strategy: "reuse" | "worktree"; branchAction: string; expectedHead: string | null; expectedBranchRefHead: string | null }> {
     const destHeadIsAncestor =
       match.head !== null &&
       (match.head === gitInfo.head ||
@@ -2050,7 +2041,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const branchRef = match.branchRef ?? { exists: false, head: null, checkedOut: false };
     if (canFf) {
       return {
-        strategy: "ff",
+        strategy: "reuse",
         branchAction: "fast-forward",
         expectedHead: match.head,
         expectedBranchRefHead: branchRef.head,
@@ -3111,16 +3102,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
           return null;
         }
         const expectedHead = typeof repoChoice.expectedHead === "string" ? repoChoice.expectedHead : null;
-        const strategy = repoChoice.strategy === "ff" ? "ff" : "worktree";
+        const wantsFastForward =
+          repoChoice.branchAction === "fast-forward" || repoChoice.strategy === "ff";
         const branchRef = await inspectBranchRef(repoRoot, sourceBranch);
         const departure = departures[sessionID];
         const canReuse =
-          strategy !== "ff" &&
+          !wantsFastForward &&
           !!departure &&
           resolve(departure.repoRoot) === resolve(repoRoot) &&
           !(await hasUnsupportedReuseCheckout(repoRoot)) &&
           (await checkoutMatchesDeparture(repoRoot, departure));
-        if (strategy === "ff") {
+        if (wantsFastForward) {
           if (!inspection.clean || inspection.branch !== sourceBranch || (expectedHead && inspection.head !== expectedHead)) {
             return Response.json(
               { error: "destination repository changed during planning; refusing to overwrite it" },
@@ -3133,7 +3125,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
           targetSessionDir = target;
           Object.assign(incomingPlan, {
             fileKind: "git",
-            gitMode: "ff",
+            gitMode: "reuse",
+            expectedHead: inspection.head,
             repoRoot,
             worktreePath: null,
             branchName: sourceBranch,
@@ -3152,6 +3145,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           Object.assign(incomingPlan, {
             fileKind: "git",
             gitMode: "reuse",
+            expectedHead: null,
             repoRoot,
             worktreePath: null,
             branchName: null,
@@ -3879,6 +3873,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     moveID: string,
     plan: ReusePlan,
     branchChange: { branch: string; existed: boolean; oldHead: string | null } | undefined,
+    sourceHead: string,
+    sourceBranch: string | null,
   ): Promise<{ backupDir: string; manifest: ReuseBackupManifest }> {
     const root = moveBackupsRoot();
     mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -4092,6 +4088,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
       createdAt: Date.now(),
       depHead: dep.head,
       depBranch: dep.branch,
+      sourceHead,
+      sourceBranch,
       ...(branchChange ? { branchChange } : {}),
       indexPath,
       indexExisted,
@@ -4303,6 +4301,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
       createdAt: m.createdAt,
       depHead: m.depHead,
       depBranch: m.depBranch,
+      ...(typeof m.sourceHead === "string" ? { sourceHead: m.sourceHead } : {}),
+      ...(m.sourceBranch === null || typeof m.sourceBranch === "string" ? { sourceBranch: m.sourceBranch } : {}),
       ...(branchChange ? { branchChange } : {}),
       indexPath: m.indexPath,
       indexExisted: m.indexExisted,
@@ -4454,23 +4454,86 @@ export function createMoves(deps: MoveDeps): MovesManager {
     } catch (err) {
       console.error("[webui] reuse rollback could not restore index:", err instanceof Error ? err.message : String(err));
     }
-    // Restore refs and HEAD to the departure checkout state.
+    // Restore refs and HEAD to the departure checkout state. When the manifest
+    // records what was applied, move a ref only while it still equals that
+    // value (expected-old-value); a ref the user moved meanwhile is left alone.
     try {
-      if (manifest.depBranch) {
-        const r1 = gitSync(["update-ref", `refs/heads/${manifest.depBranch}`, manifest.depHead], root);
-        if (r1.code !== 0) console.error("[webui] reuse rollback update-ref branch failed:", r1.stderr.trim().slice(0, 200));
-        const r2 = gitSync(["symbolic-ref", "HEAD", `refs/heads/${manifest.depBranch}`], root);
-        if (r2.code !== 0) console.error("[webui] reuse rollback symbolic-ref failed:", r2.stderr.trim().slice(0, 200));
-      } else {
-        const r = gitSync(["update-ref", "--no-deref", "HEAD", manifest.depHead], root);
+      const appliedHead = manifest.sourceHead ?? null;
+      const appliedBranch = manifest.sourceBranch;
+      const headBefore = gitSyncRefValue(root, "HEAD");
+      const symR = gitSync(["symbolic-ref", "--quiet", "--short", "HEAD"], root);
+      const symBefore = symR.code === 0 ? new TextDecoder().decode(symR.stdout).trim() : null;
+      const restoreBranchRef = (branch: string, oldHead: string | null, existed: boolean): boolean => {
+        const ref = `refs/heads/${branch}`;
+        if (appliedHead) {
+          const cur = gitSyncRefValue(root, ref);
+          if (cur !== appliedHead) {
+            if (cur !== null && cur !== (existed ? oldHead : null)) {
+              console.error(`[webui] reuse rollback left branch ${branch} unchanged (moved since the move)`);
+            }
+            return cur === null && !existed;
+          }
+          const r = existed && oldHead
+            ? gitSync(["update-ref", ref, oldHead, appliedHead], root)
+            : gitSync(["update-ref", "-d", ref, appliedHead], root);
+          if (r.code !== 0) console.error("[webui] reuse rollback ref restore failed:", r.stderr.trim().slice(0, 200));
+          return r.code === 0;
+        }
+        if (existed && oldHead) gitSync(["update-ref", ref, oldHead], root);
+        else gitSync(["update-ref", "-d", ref], root);
+        return true;
+      };
+      const restoreHeadSym = (): void => {
+        if (!manifest.depBranch) return;
+        const r = gitSync(["symbolic-ref", "HEAD", `refs/heads/${manifest.depBranch}`], root);
+        if (r.code !== 0) console.error("[webui] reuse rollback symbolic-ref failed:", r.stderr.trim().slice(0, 200));
+      };
+      const restoreHeadDetached = (expectedOld?: string): void => {
+        const args = ["update-ref", "--no-deref", "HEAD", manifest.depHead];
+        if (expectedOld) args.push(expectedOld);
+        const r = gitSync(args, root);
         if (r.code !== 0) console.error("[webui] reuse rollback detach HEAD failed:", r.stderr.trim().slice(0, 200));
-      }
-      if (manifest.branchChange) {
+      };
+      if (!appliedHead || appliedBranch === undefined) {
+        // Legacy manifests without recorded ref targets: restore the old state.
+        if (manifest.depBranch) {
+          gitSync(["update-ref", `refs/heads/${manifest.depBranch}`, manifest.depHead], root);
+          restoreHeadSym();
+        } else {
+          gitSync(["update-ref", "--no-deref", "HEAD", manifest.depHead], root);
+        }
         const bc = manifest.branchChange;
-        if (bc.existed && bc.oldHead) {
-          gitSync(["update-ref", `refs/heads/${bc.branch}`, bc.oldHead], root);
-        } else if (!bc.existed) {
-          gitSync(["update-ref", "-d", `refs/heads/${bc.branch}`], root);
+        if (bc) {
+          if (bc.existed && bc.oldHead) gitSync(["update-ref", `refs/heads/${bc.branch}`, bc.oldHead], root);
+          else if (!bc.existed) gitSync(["update-ref", "-d", `refs/heads/${bc.branch}`], root);
+        }
+      } else if (appliedBranch === null) {
+        // Source left detached: apply only moved HEAD, depBranch stayed put.
+        const detachedApplied = symBefore === null && headBefore === appliedHead;
+        if (detachedApplied) {
+          restoreHeadDetached(appliedHead);
+          if (manifest.depBranch) {
+            const depCur = gitSyncRefValue(root, `refs/heads/${manifest.depBranch}`);
+            if (depCur === manifest.depHead) restoreHeadSym();
+          }
+        }
+      } else if (appliedBranch === manifest.depBranch) {
+        // In-place branch update: restore the branch if it still points at sourceHead.
+        restoreBranchRef(appliedBranch, manifest.depHead, true);
+      } else {
+        // Moved onto another branch: restore that branch, then the original HEAD.
+        const bc = manifest.branchChange;
+        const oldHead = bc?.oldHead ?? null;
+        const existed = bc?.existed ?? false;
+        const ok = restoreBranchRef(appliedBranch, oldHead, existed);
+        if (ok) {
+          const symWasApplied = symBefore === appliedBranch;
+          const detachedWasApplied = symBefore === null && headBefore === appliedHead;
+          if (manifest.depBranch) {
+            if (symWasApplied || detachedWasApplied) restoreHeadSym();
+          } else if (symWasApplied || detachedWasApplied) {
+            restoreHeadDetached();
+          }
         }
       }
     } catch (err) {
@@ -4856,74 +4919,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return /^[0-9a-f]{40,64}$/i.test(v) ? v : null;
   }
 
-  function restoreRecordedDirModesDeepSync(
-    root: string,
-    original: Record<string, number> | undefined,
-    applied: Record<string, number> | undefined,
-    changedDirs: Map<string, number>,
-  ): void {
-    const finalModes = new Map<string, number>();
-    for (const [abs, pre] of changedDirs) finalModes.set(abs, pre);
-    for (const [rel, mode] of Object.entries(original ?? {})) {
-      const abs = resolve(root, rel);
-      if (isInside(root, abs) && abs !== root) finalModes.set(abs, mode);
-    }
-    const sorted = [...finalModes.entries()].sort(
-      (a, b) => b[0].split("/").length - a[0].split("/").length || b[0].localeCompare(a[0]),
-    );
-    for (const [abs, mode] of sorted) {
-      try {
-        const st = lstatSync(abs);
-        if (!st.isDirectory() || st.isSymbolicLink()) continue;
-        if ((st.mode & 0o7777) !== mode) chmodSync(abs, mode);
-      } catch {
-        /* absent */
-      }
-    }
-    void applied;
-  }
-
-  function bootRollbackFfSync(
-    j: Journal,
-  ): { left?: string; note: string } {
-    const ff = j.ff!;
-    const root = ff.repoRoot;
-    const leave = (reason: string): { left: string; note: string } => ({
-      left: root,
-      note: `fast-forwarded checkout left at ${root} (${reason})`,
-    });
-    if (!ff.sourceHead) return leave("missing recorded branch head");
-    const head = gitSyncRefValue(root, "HEAD");
-    if (head !== ff.sourceHead) return leave("branch changed after the move");
-    if (ff.originalBranch) {
-      const refVal = gitSyncRefValue(root, `refs/heads/${ff.originalBranch}`);
-      if (refVal !== ff.sourceHead) return leave("branch changed after the move");
-      const sym = gitSync(["symbolic-ref", "--quiet", "--short", "HEAD"], root);
-      if (sym.code !== 0 || new TextDecoder().decode(sym.stdout).trim() !== ff.originalBranch) {
-        return leave("branch changed after the move");
-      }
-    } else {
-      const sym = gitSync(["symbolic-ref", "--quiet", "HEAD"], root);
-      if (sym.code === 0) return leave("branch changed after the move");
-    }
-    if (ff.stagedTree && gitSyncWriteTree(root) !== ff.stagedTree) return leave("index changed after the move");
-    const exact = verifyWorktreeExactSync(root, ff.workCommit, j.createdManifestPath, j.stageDir);
-    if (!exact.ok) return leave(exact.reason ?? "files changed after the move");
-    const changedDirs = new Map<string, number>();
-    makeTreeDirsWritable(root, changedDirs);
-    const ref = ff.originalBranch ? `refs/heads/${ff.originalBranch}` : "HEAD";
-    const upd = ff.originalBranch
-      ? gitSync(["update-ref", ref, ff.originalHead, ff.sourceHead], root)
-      : gitSync(["update-ref", "--no-deref", "HEAD", ff.originalHead, ff.sourceHead], root);
-    if (upd.code !== 0) return leave("branch changed during rollback");
-    const reset = gitSync(["reset", "--hard", ff.originalHead], root);
-    if (reset.code !== 0) {
-      return { left: root, note: `fast-forwarded checkout at ${root} could not be reset: ${reset.stderr.trim().slice(0, 160)}` };
-    }
-    restoreRecordedDirModesDeepSync(root, ff.originalDirModes, ff.appliedDirModes, changedDirs);
-    return { note: "fast-forwarded checkout rolled back" };
-  }
-
   function bootRollbackWorktreeSync(
     j: Journal,
     incoming: IncomingRecord,
@@ -5006,7 +5001,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
         !!j.createdRepo ||
         !!j.worktreeAttempt ||
         !!j.worktree ||
-        !!j.ff ||
         (Array.isArray(j.createdPaths) && j.createdPaths.length > 0) ||
         !!j.createdManifestPath;
       if (!appliedOrImporting) {
@@ -5056,16 +5050,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const leftoverNotes: string[] = [];
       let leaveCheckout = false;
       if (incoming.plan.fileKind === "git") {
-        if (j.ff) {
-          const res = bootRollbackFfSync(j);
-          if (res.left) {
-            leaveCheckout = true;
-            leftoverNotes.push(res.note);
-          } else {
-            leftoverNotes.push(res.note);
-          }
-          j.ff = undefined;
-        }
         if (j.worktreeAttempt || j.worktree) {
           const res = bootRollbackWorktreeSync(j, incoming);
           if (res.left) {
@@ -5508,87 +5492,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
     await batch.flush();
   }
 
-  async function materializeDiffAtomic(
-    incoming: IncomingRecord,
-    repoRoot: string,
-    originalHead: string,
-    workCommit: string,
-    modes: Record<string, number>,
-    signal?: AbortSignal,
-    touchedDirs?: Set<string>,
-    restoreDirFinalModes?: Map<string, number>,
-  ): Promise<void> {
-    const diffRes = await gitRun(
-      ["diff-tree", "-r", "--no-commit-id", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", originalHead, workCommit],
-      { cwd: repoRoot, allowFail: true },
-    );
-    if (diffRes.code !== 0) throw new Error("could not compute fast-forward file changes");
-    const paths = new TextDecoder().decode(diffRes.stdout).split("\0").filter(Boolean);
-    if (paths.length === 0) return;
-    const origRes = await gitRun(["ls-tree", "-r", "-z", originalHead], { cwd: repoRoot, allowFail: true });
-    const workRes = await gitRun(["ls-tree", "-r", "-z", workCommit], { cwd: repoRoot, allowFail: true });
-    const origTree = origRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(origRes.stdout)) : new Map();
-    const workTree = workRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(workRes.stdout)) : new Map();
-    const batch = new IncomingFileBatch(incoming, signal, 128, touchedDirs);
-    let count = 0;
-    for (const rel of paths) {
-      const norm = safeRelativePath(rel);
-      if (!norm || norm !== rel) continue;
-      const abs = resolve(repoRoot, norm);
-      if (!isInside(repoRoot, abs) || abs === repoRoot) throw new Error(`unsafe fast-forward path ${norm}`);
-      const expected = workTree.get(norm);
-      const original = origTree.get(norm);
-      if (expected) {
-        if (expected.mode === "160000") continue;
-        ensureCheckoutParents(repoRoot, norm, touchedDirs, restoreDirFinalModes);
-        let existing: ReturnType<typeof lstatSync> | null = null;
-        try {
-          existing = lstatSync(abs);
-        } catch {
-          existing = null;
-        }
-        if (existing && existing.isDirectory() && !existing.isSymbolicLink()) {
-          throw new Error(`fast-forward target is a directory: ${norm}`);
-        }
-        if (expected.mode === "120000") {
-          const link = new TextDecoder().decode(await gitReadBlob(repoRoot, expected.oid));
-          writeSymlinkAtomic(incoming, abs, link);
-          touchedDirs?.add(dirname(abs));
-        } else {
-          const mode =
-            typeof modes[norm] === "number" ? modes[norm]! : expected.mode === "100755" ? 0o755 : 0o644;
-          await batch.addGit(repoRoot, expected.oid, abs, mode);
-        }
-      } else {
-        let st: ReturnType<typeof lstatSync>;
-        try {
-          st = lstatSync(abs);
-        } catch {
-          continue;
-        }
-        if (st.isDirectory() && !st.isSymbolicLink()) {
-          throw new Error(`refusing to remove directory during fast-forward: ${norm}`);
-        }
-        if (original) {
-          if (original.mode === "120000") {
-            if (!st.isSymbolicLink()) throw new Error(`checkout changed during fast-forward: ${norm}`);
-            const oldLink = new TextDecoder().decode(await gitReadBlob(repoRoot, original.oid));
-            if (readlinkSync(abs) !== oldLink) throw new Error(`checkout changed during fast-forward: ${norm}`);
-          } else if (original.mode !== "160000") {
-            if (!st.isFile()) throw new Error(`checkout changed during fast-forward: ${norm}`);
-            if ((await hashFile(abs)) !== (await gitBlobSha256(repoRoot, original.oid))) {
-              throw new Error(`checkout changed during fast-forward: ${norm}`);
-            }
-          }
-        }
-        unlinkSync(abs);
-        touchedDirs?.add(dirname(abs));
-      }
-      if (++count % 20 === 0) await yieldEventLoop();
-    }
-    await batch.flush();
-  }
-
   async function applyGitFiles(
     incoming: IncomingRecord,
     git: Record<string, unknown>,
@@ -5616,132 +5519,54 @@ export function createMoves(deps: MoveDeps): MovesManager {
     let repoRoot = plan.repoRoot ?? "";
     let targetWorkingDir = "";
 
+    let reuseDep: DepartureRecord | undefined;
     if (mode === "reuse") {
-      const depRaw = departures[incoming.sessionID];
-      const dep = depRaw ? await loadDepartureRecord(depRaw, { signal: gitSignal }) : undefined;
-      let reusable =
-        !!dep &&
-        !(await hasUnsupportedReuseCheckout(repoRoot)) &&
-        (await checkoutMatchesDeparture(repoRoot, dep, { signal: gitSignal }));
-      if (reusable && plan.sourceBranch && dep && plan.sourceBranch !== dep.branch) {
+      const fresh = plan.branchAction === "fast-forward";
+      if (fresh) {
+        const inspection = await inspectDestinationRepo(repoRoot);
+        const expected = plan.expectedHead ?? incoming.knownShas[0] ?? null;
+        if (
+          inspection &&
+          inspection.clean &&
+          inspection.branch === plan.sourceBranch &&
+          (!expected || inspection.head === expected) &&
+          !(await hasUnsupportedReuseCheckout(repoRoot))
+        ) {
+          const fp = await fingerprintCheckout(repoRoot);
+          reuseDep = await buildDepartureRecord(
+            repoRoot,
+            incoming.sessionID,
+            plan.sessionRelInRepo ?? "",
+            { head: fp.head, branch: fp.branch, stagedTree: fp.stagedTree, workTree: fp.workTree },
+            [],
+            { signal: gitSignal },
+          );
+        }
+      } else {
+        const depRaw = departures[incoming.sessionID];
+        const dep = depRaw ? await loadDepartureRecord(depRaw, { signal: gitSignal }) : undefined;
+        if (
+          dep &&
+          !(await hasUnsupportedReuseCheckout(repoRoot)) &&
+          (await checkoutMatchesDeparture(repoRoot, dep, { signal: gitSignal }))
+        ) {
+          reuseDep = dep;
+        }
+      }
+      let reusable = !!reuseDep;
+      if (reusable && plan.sourceBranch && reuseDep && plan.sourceBranch !== reuseDep.branch) {
         const ref = await inspectBranchRef(repoRoot, plan.sourceBranch);
         if (ref.checkedOut) reusable = false;
       }
       if (!reusable) {
+        reuseDep = undefined;
         await switchPlanToWorktree(incoming, sourceHead);
         mode = plan.gitMode;
         repoRoot = plan.repoRoot ?? "";
       }
     }
 
-    if (mode === "ff") {
-      const inspection = await inspectDestinationRepo(repoRoot);
-      if (!inspection) throw new Error("destination repository is missing");
-      if (!inspection.clean || inspection.branch !== plan.sourceBranch) {
-        throw new Error("destination repository is no longer clean or on the expected branch");
-      }
-      if (incoming.knownShas[0] && inspection.head !== incoming.knownShas[0]) {
-        throw new Error("destination repository moved after planning");
-      }
-      const ffNotSent = await loadNotSentFromStage(stageDir, git);
-      if (ffNotSent.complete && ffNotSent.paths.some((p) => pathExists(join(repoRoot, p)))) {
-        await switchPlanToWorktree(incoming, sourceHead);
-        return await applyGitFiles(incoming, git, gitSignal, true);
-      }
-      const tempRef = await fetchBundleToTempRef(repoRoot, bundlePath, incoming.moveID);
-      j.tempRef = { repoRoot, ref: tempRef };
-      saveMoves();
-      if (
-        !(await gitObjectExists(repoRoot, sourceHead)) ||
-        !(await gitObjectExists(repoRoot, workCommit)) ||
-        !(await gitObjectExists(repoRoot, stagedTree))
-      ) {
-        throw new Error("bundle did not contain the expected source snapshot");
-      }
-      const originalHead = inspection.head ?? sourceHead;
-      const addedRes = await gitRun(
-        ["diff-tree", "-r", "--no-commit-id", "--name-only", "--diff-filter=A", "--no-renames", "-z", "--no-ext-diff", "--no-textconv", sourceHead, workCommit],
-        { cwd: repoRoot, allowFail: true },
-      );
-      const addedPaths =
-        addedRes.code === 0
-          ? new TextDecoder()
-              .decode(addedRes.stdout)
-              .split("\0")
-              .filter(Boolean)
-          : [];
-      const originalModes: Record<string, number> = {};
-      const modePaths = new Set<string>(Object.keys(modes));
-      const changedRes = await gitRun(
-        ["diff-tree", "-r", "--no-commit-id", "--name-only", "--no-renames", "-z", "--no-ext-diff", "--no-textconv", originalHead, workCommit],
-        { cwd: repoRoot, allowFail: true },
-      );
-      if (changedRes.code === 0) {
-        for (const rel of new TextDecoder().decode(changedRes.stdout).split("\0")) {
-          if (rel) modePaths.add(rel);
-        }
-      }
-      for (const rel of modePaths) {
-        const norm = safeRelativePath(rel);
-        if (!norm || norm !== rel) continue;
-        try {
-          const st = lstatSync(join(repoRoot, rel));
-          if (st.isFile() || st.isSymbolicLink()) originalModes[rel] = st.mode & 0o7777;
-        } catch {
-          /* absent (new path) */
-        }
-      }
-      const appliedModes: Record<string, number> = {};
-      for (const [rel, mode] of Object.entries(modes)) {
-        const abs = resolve(repoRoot, rel);
-        if (!isInside(repoRoot, abs)) continue;
-        try {
-          if (lstatSync(abs).isFile()) appliedModes[rel] = mode;
-        } catch {
-          /* absent or not a regular file */
-        }
-      }
-      const originalDirModes: Record<string, number> = {};
-      const appliedDirModes: Record<string, number> = {};
-      for (const [rel, mode] of Object.entries(dirModes)) {
-        const norm = safeRelativePath(rel);
-        if (!norm || norm !== rel || rel.split("/").includes(".git")) continue;
-        const abs = resolve(repoRoot, rel);
-        if (!isInside(repoRoot, abs) || abs === repoRoot) continue;
-        try {
-          const st = lstatSync(abs);
-          if (st.isDirectory() && !st.isSymbolicLink()) originalDirModes[rel] = st.mode & 0o7777;
-        } catch {
-          /* absent (new directory) */
-        }
-        appliedDirModes[rel] = mode;
-      }
-      j.ff = {
-        repoRoot,
-        originalHead,
-        originalBranch: inspection.branch,
-        sourceHead,
-        workCommit,
-        stagedTree,
-        addedPaths,
-        originalModes,
-        appliedModes,
-        originalDirModes,
-        appliedDirModes,
-      };
-      saveMoves();
-      await materializeDiffAtomic(incoming, repoRoot, originalHead, workCommit, modes, gitSignal, touchedDirs, restoreDirFinalModes);
-      if (inspection.branch) {
-        await gitRun(["update-ref", `refs/heads/${inspection.branch}`, sourceHead], { cwd: repoRoot });
-        await gitRun(["symbolic-ref", "HEAD", `refs/heads/${inspection.branch}`], { cwd: repoRoot });
-      } else {
-        await gitRun(["update-ref", "--no-deref", "HEAD", sourceHead], { cwd: repoRoot });
-      }
-      await deleteTempRef(repoRoot, tempRef);
-      j.tempRef = undefined;
-      saveMoves();
-      targetWorkingDir = repoRoot;
-    } else if (mode === "worktree") {
+    if (mode === "worktree") {
       const worktreePath = plan.worktreePath ?? "";
       if (!worktreePath || pathExists(worktreePath)) throw new Error("worktree target already exists");
       if (!plan.branchAction) throw new Error("missing branch action");
@@ -5810,8 +5635,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       await materializeCommitTreeAtomic(incoming, repoRoot, worktreePath, workCommit, modes, gitSignal, touchedDirs, restoreDirFinalModes);
       targetWorkingDir = worktreePath;
     } else if (mode === "reuse") {
-      const depRaw = departures[incoming.sessionID];
-      const dep = depRaw ? await loadDepartureRecord(depRaw, { signal: gitSignal }) : undefined;
+      const dep = reuseDep;
       if (!dep) {
         await switchPlanToWorktree(incoming, sourceHead);
         return await applyGitFiles(incoming, git, gitSignal, true);
@@ -5825,6 +5649,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (sourceBranch && sourceBranch !== dep.branch) {
           const ref = await inspectBranchRef(repoRoot, sourceBranch);
           if (ref.checkedOut) throw new ReuseConflictError("destination branch is checked out in another worktree");
+          if (ref.exists && !ref.head) throw new ReuseConflictError("destination branch has no readable head");
           branchChange = { branch: sourceBranch, existed: ref.exists, oldHead: ref.head };
         }
         const notSent = await loadNotSentFromStage(stageDir, git);
@@ -5837,6 +5662,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
           !(await gitObjectExists(repoRoot, stagedTree))
         ) {
           throw new Error("bundle did not contain the expected source snapshot");
+        }
+        if (plan.branchAction === "fast-forward" && !(await gitIsAncestor(repoRoot, dep.head, sourceHead))) {
+          throw new ReuseConflictError("source commit is not a fast-forward of the destination checkout");
         }
         const reusePlan = await buildReusePlan(repoRoot, dep, workCommit, stageDir, notSent);
         tempExtractDir = reusePlan.extractDir;
@@ -5875,6 +5703,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
           incoming.moveID,
           reusePlan,
           branchChange,
+          sourceHead,
+          sourceBranch,
         );
         backupDir = built.backupDir;
         const manifest = built.manifest;
@@ -6041,10 +5871,16 @@ export function createMoves(deps: MoveDeps): MovesManager {
         await gitRun(["read-tree", stagedTree], { cwd: repoRoot });
         await restoreIndexEntriesForPaths(repoRoot, protectedIndexPaths, savedProtectedIndex);
         if (sourceBranch) {
-          await gitRun(["update-ref", `refs/heads/${sourceBranch}`, sourceHead], { cwd: repoRoot });
+          // Ref update last, only if the branch still has the value we planned against.
+          const expectedOld = branchChange
+            ? branchChange.existed && branchChange.oldHead
+              ? branchChange.oldHead
+              : "0".repeat(sourceHead.length)
+            : dep.head;
+          await gitRun(["update-ref", `refs/heads/${sourceBranch}`, sourceHead, expectedOld], { cwd: repoRoot });
           await gitRun(["symbolic-ref", "HEAD", `refs/heads/${sourceBranch}`], { cwd: repoRoot });
         } else {
-          await gitRun(["update-ref", "--no-deref", "HEAD", sourceHead], { cwd: repoRoot });
+          await gitRun(["update-ref", "--no-deref", "HEAD", sourceHead, dep.head], { cwd: repoRoot });
         }
         await deleteTempRef(repoRoot, tempRef);
         j.tempRef = undefined;
@@ -7154,212 +6990,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     }
   }
-  function parseTreeEntries(output: string): Map<string, { mode: string; oid: string }> {
-    const map = new Map<string, { mode: string; oid: string }>();
-    for (const rec of output.split("\0")) {
-      if (!rec) continue;
-      const tab = rec.indexOf("\t");
-      if (tab < 0) continue;
-      const meta = rec.slice(0, tab).split(" ");
-      if (meta.length < 3) continue;
-      map.set(rec.slice(tab + 1), { mode: meta[0]!, oid: meta[2]! });
-    }
-    return map;
-  }
-
-  /** Undo a fast-forward apply without overwriting files the user changed after it. */
-  async function rollbackFf(
-    ff: NonNullable<Journal["ff"]>,
-    moveID: string,
-    j: Journal,
-  ): Promise<void> {
-    const repoRoot = ff.repoRoot;
-    const hooks = journalTempHooks(j);
-    const writeRollbackFile = async (oid: string, abs: string, mode: number): Promise<void> => {
-      for (let attempt = 0; ; attempt++) {
-        const temp = moveTempPathFor(abs, moveID);
-        hooks.beforeTemp(temp);
-        let created = false;
-        let dev = 0;
-        let ino = 0;
-        try {
-          await gitStreamBlobToFile(repoRoot, oid, temp, mode, {
-            onCreated: (d, i) => {
-              created = true;
-              dev = d;
-              ino = i;
-              hooks.createdTemp?.(temp, d, i);
-            },
-          });
-          renameSync(temp, abs);
-          created = false;
-          hooks.afterTemp?.(temp);
-          return;
-        } catch (err) {
-          if (created) removeOwnedTempSync(temp, dev, ino);
-          hooks.discardTemp?.(temp);
-          if (!created && isTempExistsError(err) && attempt + 1 < MAX_TEMP_FILE_ATTEMPTS) continue;
-          throw err;
-        }
-      }
-    };
-    const writeRollbackSymlink = (abs: string, link: string): void => {
-      symlinkAtomicSync(abs, link, moveID, hooks);
-    };
-
-    const diffRes = await gitRun(
-      ["diff-tree", "-r", "--no-commit-id", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", ff.originalHead, ff.workCommit],
-      { cwd: repoRoot, allowFail: true },
-    );
-    const changed = diffRes.code === 0 ? new TextDecoder().decode(diffRes.stdout).split("\0").filter(Boolean) : [];
-    const changedSet = new Set(changed);
-    const origRes = await gitRun(["ls-tree", "-r", "-z", ff.originalHead], { cwd: repoRoot, allowFail: true });
-    const workRes = await gitRun(["ls-tree", "-r", "-z", ff.workCommit], { cwd: repoRoot, allowFail: true });
-    const origTree = origRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(origRes.stdout)) : new Map();
-    const workTree = workRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(workRes.stdout)) : new Map();
-    const relSet = new Set<string>(changed);
-    for (const rel of Object.keys(ff.originalModes ?? {})) relSet.add(rel);
-    for (const rel of Object.keys(ff.appliedModes ?? {})) relSet.add(rel);
-    const dirModePaths = new Set([
-      ...Object.keys(ff.originalDirModes ?? {}),
-      ...Object.keys(ff.appliedDirModes ?? {}),
-    ]);
-    // Make every folder involved owner-writable before restoring files.
-    const preDirModes = new Map<string, number>();
-    const makeDirWritable = (abs: string): void => {
-      if (!isInside(repoRoot, abs) || abs === repoRoot) return;
-      try {
-        const st = lstatSync(abs);
-        if (!st.isDirectory() || st.isSymbolicLink()) return;
-        if (!preDirModes.has(abs)) preDirModes.set(abs, st.mode & 0o7777);
-        if ((st.mode & 0o700) !== 0o700) chmodSync(abs, (st.mode & 0o7777) | 0o700);
-      } catch {
-        /* absent */
-      }
-    };
-    const addPathFolders = (abs: string): void => {
-      let cur = resolve(abs);
-      while (cur !== repoRoot && isInside(repoRoot, cur)) {
-        makeDirWritable(cur);
-        const parent = dirname(cur);
-        if (parent === cur) break;
-        cur = parent;
-      }
-    };
-    for (const rel of dirModePaths) addPathFolders(resolve(repoRoot, rel));
-    for (const rel of relSet) addPathFolders(resolve(repoRoot, rel));
-
-    for (const rel of [...relSet].sort()) {
-      const norm = safeRelativePath(rel);
-      if (!norm || norm !== rel) continue;
-      const abs = resolve(repoRoot, norm);
-      if (!isInside(repoRoot, abs) || abs === repoRoot) continue;
-      const expected = workTree.get(norm);
-      const original = origTree.get(norm);
-      let exists = false;
-      let st = null as ReturnType<typeof lstatSync> | null;
-      try {
-        st = lstatSync(abs);
-        exists = true;
-      } catch {
-        exists = false;
-      }
-      const appliedMode =
-        typeof ff.appliedModes?.[norm] === "number" ? ff.appliedModes[norm]! : undefined;
-      const origMode =
-        typeof ff.originalModes?.[norm] === "number"
-          ? ff.originalModes[norm]!
-          : original
-            ? original.mode === "100755"
-              ? 0o755
-              : 0o644
-            : undefined;
-      if (expected) {
-        if (expected.mode === "160000") continue;
-        let contentMatches = false;
-        if (expected.mode === "120000") {
-          if (exists && st!.isSymbolicLink()) {
-            const expectedLink = new TextDecoder().decode(await gitReadBlob(repoRoot, expected.oid));
-            contentMatches = readlinkSync(abs) === expectedLink;
-          }
-        } else if (exists && st!.isFile()) {
-          contentMatches = (await hashFile(abs)) === (await gitBlobSha256(repoRoot, expected.oid));
-        }
-        // Only revert a path whose current content still equals what the move wrote.
-        if (!contentMatches) continue;
-        const sameOriginal =
-          !!original &&
-          original.mode !== "160000" &&
-          original.mode === expected.mode &&
-          original.oid === expected.oid;
-        if (!changedSet.has(norm) && sameOriginal) {
-          // Mode-only path: restore the original mode only if the current mode
-          // is exactly the mode this move applied.
-          if (appliedMode !== undefined && origMode !== undefined && st && st.isFile()) {
-            const curMode = Number(st.mode) & 0o7777;
-            if (curMode === appliedMode && curMode !== origMode) chmodSync(abs, origMode);
-          }
-          continue;
-        }
-        if (appliedMode !== undefined && exists && st && st.isFile() && (Number(st.mode) & 0o7777) !== appliedMode) {
-          // User changed the mode after the move; leave the path untouched.
-          continue;
-        }
-        if (original) {
-          if (exists && st && st.isDirectory() && !st.isSymbolicLink()) continue;
-          ensureCheckoutParents(repoRoot, norm);
-          if (original.mode === "120000") {
-            const link = new TextDecoder().decode(await gitReadBlob(repoRoot, original.oid));
-            writeRollbackSymlink(abs, link);
-          } else if (original.mode !== "160000") {
-            await writeRollbackFile(original.oid, abs, origMode ?? (original.mode === "100755" ? 0o755 : 0o644));
-          }
-        } else if (exists && st) {
-          if (st.isDirectory() && !st.isSymbolicLink()) continue;
-          unlinkSync(abs);
-        }
-      } else if (!exists && original) {
-        // The move deleted this path; restore it only while it is still gone.
-        ensureCheckoutParents(repoRoot, norm);
-        if (original.mode === "120000") {
-          const link = new TextDecoder().decode(await gitReadBlob(repoRoot, original.oid));
-          writeRollbackSymlink(abs, link);
-        } else if (original.mode !== "160000") {
-          await writeRollbackFile(original.oid, abs, origMode ?? (original.mode === "100755" ? 0o755 : 0o644));
-        }
-      }
-    }
-    if (ff.originalBranch) {
-      await gitRun(["update-ref", `refs/heads/${ff.originalBranch}`, ff.originalHead], { cwd: repoRoot, allowFail: true });
-      await gitRun(["symbolic-ref", "HEAD", `refs/heads/${ff.originalBranch}`], { cwd: repoRoot, allowFail: true });
-    } else {
-      await gitRun(["update-ref", "--no-deref", "HEAD", ff.originalHead], { cwd: repoRoot, allowFail: true });
-    }
-    await gitRun(["read-tree", ff.originalHead], { cwd: repoRoot, allowFail: true });
-    // Restore directory modes at the very end, deepest first.
-    const preSorted = [...preDirModes.entries()].sort(
-      (a, b) => b[0].split("/").length - a[0].split("/").length || b[0].localeCompare(a[0]),
-    );
-    for (const [abs, preMode] of preSorted) {
-      let finalMode = preMode;
-      const rel = abs.slice(repoRoot.length + 1);
-      const applied = ff.appliedDirModes?.[rel];
-      const orig = ff.originalDirModes?.[rel];
-      if (applied !== undefined && orig !== undefined) {
-        const app = applied & 0o7777;
-        const o = orig & 0o7777;
-        const accepted = new Set([app, o, app | 0o700, o | 0o700]);
-        if (accepted.has(preMode)) finalMode = orig;
-      }
-      try {
-        const st = lstatSync(abs);
-        if (!st.isDirectory() || st.isSymbolicLink()) continue;
-        if ((st.mode & 0o7777) !== finalMode) chmodSync(abs, finalMode);
-      } catch {
-        /* absent */
-      }
-    }
-  }
   /** True when a new checkout contains files this move did not create. */
   async function hasUnexpectedCheckoutFiles(
     root: string,
@@ -7448,7 +7078,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const j0 = incoming.journal;
       const lockRepo =
         j0.reuse?.repoRoot ??
-        j0.ff?.repoRoot ??
         j0.worktreeAttempt?.repoRoot ??
         j0.worktree?.repoRoot ??
         j0.createdRepo?.path ??
@@ -7537,11 +7166,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
           cwd: j.branchUpdated.repoRoot,
           allowFail: true,
         }).catch(() => undefined);
-      }
-      if (j.ff) {
-        await rollbackFf(j.ff, incoming.moveID, j).catch((err) =>
-          console.error("[webui] move ff rollback:", err instanceof Error ? err.message : String(err)),
-        );
       }
       if (j.createdRepo) {
         const root = j.createdRepo.path;
