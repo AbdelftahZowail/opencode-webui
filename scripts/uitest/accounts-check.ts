@@ -289,8 +289,8 @@ check(
     !contract.validateSharedItemValue("account.acc_0123456789abcdef", { integrationID: "opencode-go", label: "x", key: "secret" }) &&
     !contract.validateSharedItemValue("account.acc_0123456789abcdef", { integrationID: "opencode-go", label: "x", fingerprint: "f".repeat(64) }) &&
     !contract.defaultLocalOnlyForItem("account.acc_0123456789abcdef") &&
-    contract.isNeverHereMarker({ deleted: true, localOnly: true, rev: { n: 0, by: "x" } }) &&
-    !contract.isNeverHereMarker({ deleted: true, localOnly: true, rev: { n: 5, by: "x" } }),
+    contract.isNeverHereMarker({ deleted: true, localOnly: true, rev: { n: 0 } }) &&
+    !contract.isNeverHereMarker({ deleted: true, localOnly: true, rev: { n: 5 } }),
 );
 
 // 2. B1 consent: empty auto-review, settings-only review, one side only, unpair reset.
