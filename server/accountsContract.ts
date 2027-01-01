@@ -1,8 +1,8 @@
 /**
  * Shared-store contract for key-account metadata (`account.<uid>`), active
- * account switches (`accountactive.<integrationID>`), merge tombstones
- * (`accountmerge.<uid>`) and the machine-local account cache. Pure and
- * browser-safe so proxy and browser register the same prefixes and validators.
+ * account switches (`accountactive.<integrationID>`) and the machine-local
+ * account cache. Pure and browser-safe so proxy and browser register the same
+ * prefixes and validators.
  *
  * Item values carry only provider, label, optional last-4 suffix, timestamps
  * and counters — never a key or a fingerprint usable across pairings.
@@ -12,14 +12,12 @@ import { registerSharedItemPrefix } from "./sharedSettings/contract";
 
 export const ACCOUNT_SHARED_PREFIX = "account.";
 export const ACCOUNT_ACTIVE_PREFIX = "accountactive.";
-export const ACCOUNT_MERGE_PREFIX = "accountmerge.";
 export const ACCOUNT_SHARED_DEFAULT_LOCAL_ONLY = false;
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 export const ACCOUNT_UID_RE = /^acc_[a-z0-9]{8,64}$/;
 const ACCOUNT_FIELDS = new Set(["integrationID", "label", "suffix", "createdAt", "keyRev", "mergedInto"]);
 const ACTIVE_FIELDS = new Set(["account", "label", "suffix"]);
-const MERGE_FIELDS = new Set(["mergedInto"]);
 const MAX_ID = 128;
 const MAX_LABEL = 120;
 
@@ -36,10 +34,6 @@ export interface AccountActiveValue {
   account: string | null;
   label?: string | null;
   suffix?: string | null;
-}
-
-export interface AccountMergeValue {
-  mergedInto: string;
 }
 
 export interface SigninInfo {
@@ -84,6 +78,8 @@ export interface AccountsLocal {
   peerAgreed: Record<string, string>;
   pendingDeletes: AccountPendingDelete[];
   retiredCreds: Record<string, string>;
+  /** Locally validated merge losers -> winner uid (never synced). */
+  merged: Record<string, string>;
   switchNotices: AccountSwitchNotice[];
   warnings: string[];
 }
@@ -110,22 +106,12 @@ export function parseActiveItemId(id: string): { integrationID: string } | null 
   return ID_RE.test(integrationID) ? { integrationID } : null;
 }
 
-export function mergeItemId(loserUid: string): string {
-  return `${ACCOUNT_MERGE_PREFIX}${loserUid}`;
-}
-
-export function parseMergeItemId(id: string): { loserUid: string } | null {
-  if (!id.startsWith(ACCOUNT_MERGE_PREFIX)) return null;
-  const loserUid = id.slice(ACCOUNT_MERGE_PREFIX.length);
-  return ACCOUNT_UID_RE.test(loserUid) ? { loserUid } : null;
-}
-
 export function isAccountSharedItemId(id: string): boolean {
-  return parseAccountItemId(id) !== null || parseActiveItemId(id) !== null || parseMergeItemId(id) !== null;
+  return parseAccountItemId(id) !== null || parseActiveItemId(id) !== null;
 }
 
 export function isAccountItemId(id: string): boolean {
-  return id.startsWith(ACCOUNT_SHARED_PREFIX) || id.startsWith(ACCOUNT_ACTIVE_PREFIX) || id.startsWith(ACCOUNT_MERGE_PREFIX);
+  return id.startsWith(ACCOUNT_SHARED_PREFIX) || id.startsWith(ACCOUNT_ACTIVE_PREFIX);
 }
 
 export function safeAccountId(v: unknown): string | null {
@@ -143,6 +129,12 @@ export function safeAccountLabel(v: unknown): string | null {
 export function keySuffix(key: string): string {
   const t = key.trim();
   return t.length <= 4 ? t : t.slice(-4);
+}
+
+/** Copy account metadata without an incoming merge hint (we never write hints). */
+export function accountMetaWithoutHint(meta: AccountMetaValue): AccountMetaValue {
+  const { mergedInto: _hint, ...rest } = meta;
+  return rest;
 }
 
 export function normalizeAccountMetaValue(raw: unknown): AccountMetaValue | null {
@@ -182,11 +174,6 @@ export function normalizeAccountActiveValue(raw: unknown): AccountActiveValue | 
     label: typeof raw.label === "string" ? raw.label.slice(0, 120) : null,
     suffix: typeof raw.suffix === "string" ? raw.suffix.slice(0, 8) : null,
   };
-}
-
-export function normalizeAccountMergeValue(raw: unknown): AccountMergeValue | null {
-  if (!isRecord(raw) || typeof raw.mergedInto !== "string" || !ACCOUNT_UID_RE.test(raw.mergedInto)) return null;
-  return { mergedInto: raw.mergedInto };
 }
 
 export function normalizeSignins(raw: unknown, max: number): SigninInfo[] {
@@ -247,12 +234,6 @@ export function validateAccountActiveValue(value: unknown): boolean {
   return true;
 }
 
-export function validateAccountMergeValue(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  for (const key of Object.keys(value)) if (!MERGE_FIELDS.has(key)) return false;
-  return typeof value.mergedInto === "string" && ACCOUNT_UID_RE.test(value.mergedInto);
-}
-
 export function registerAccountSharedPrefix(): void {
   registerSharedItemPrefix(ACCOUNT_SHARED_PREFIX, {
     validate: validateAccountSharedItemValue,
@@ -262,14 +243,18 @@ export function registerAccountSharedPrefix(): void {
     validate: validateAccountActiveValue,
     defaultLocalOnly: ACCOUNT_SHARED_DEFAULT_LOCAL_ONLY,
   });
-  registerSharedItemPrefix(ACCOUNT_MERGE_PREFIX, {
-    validate: validateAccountMergeValue,
-    defaultLocalOnly: ACCOUNT_SHARED_DEFAULT_LOCAL_ONLY,
-  });
 }
 
 /** Negative when a wins: older createdAt, then smaller uid. */
-export function compareAccountWinner(aUid: string, a: AccountMetaValue, bUid: string, b: AccountMetaValue): number {
+export function compareAccountWinner(
+  aUid: string,
+  a: AccountMetaValue,
+  bUid: string,
+  b: AccountMetaValue,
+  aLocalOnly = false,
+  bLocalOnly = false,
+): number {
+  if (aLocalOnly !== bLocalOnly) return aLocalOnly ? 1 : -1;
   if ((a.createdAt ?? 0) !== (b.createdAt ?? 0)) return (a.createdAt ?? 0) - (b.createdAt ?? 0);
   return aUid < bUid ? -1 : aUid > bUid ? 1 : 0;
 }
@@ -300,6 +285,7 @@ export function emptyAccountsLocal(): AccountsLocal {
     peerAgreed: {},
     pendingDeletes: [],
     retiredCreds: {},
+    merged: {},
     switchNotices: [],
     warnings: [],
   };
@@ -353,6 +339,13 @@ export function normalizeAccountsLocal(raw: unknown, maxPeers: number, maxSignin
   if (isRecord(raw.retiredCreds)) {
     for (const [credId, uid] of Object.entries(raw.retiredCreds)) {
       if (safeAccountId(credId) && typeof uid === "string" && ACCOUNT_UID_RE.test(uid)) out.retiredCreds[credId] = uid;
+    }
+  }
+  if (isRecord(raw.merged)) {
+    for (const [loserUid, winnerUid] of Object.entries(raw.merged).slice(0, 512)) {
+      if (ACCOUNT_UID_RE.test(loserUid) && typeof winnerUid === "string" && ACCOUNT_UID_RE.test(winnerUid) && loserUid !== winnerUid) {
+        out.merged[loserUid] = winnerUid;
+      }
     }
   }
   if (Array.isArray(raw.switchNotices)) {

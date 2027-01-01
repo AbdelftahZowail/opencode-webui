@@ -106,6 +106,8 @@ export interface SharedSettingsManager {
   listItems: () => Array<{ id: string; item: SharedItem }>;
   putItem: (id: string, value: unknown, opts?: { localOnly?: boolean }) => SharedItem;
   deleteItem: (id: string, opts?: { localOnly?: boolean }) => SharedItem;
+  /** Hard-drop an acknowledged feature tombstone (accounts GC only; never a user delete). */
+  dropItem: (id: string) => boolean;
   setLocalOnly: (id: string, localOnly: boolean) => SharedItem;
   restoreBackup: (id: string, backupIndex: number) => SharedItem;
   getPeer: (peerId: string) => SharedPeerViewState | undefined;
@@ -511,6 +513,22 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     emitChanged([id]);
     if (!item.localOnly) schedulePush([id]);
     return item;
+  }
+
+  function dropItem(id: string): boolean {
+    if (!hasOwn(state.items, id)) return false;
+    let dropped = false;
+    commit((draft) => {
+      if (!hasOwn(draft.items, id)) return false;
+      delete draft.items[id];
+      dropped = true;
+      return true;
+    });
+    if (dropped) {
+      for (const set of pendingPushByPeer.values()) set.delete(id);
+      for (const set of dirtyIds.values()) set.delete(id);
+    }
+    return dropped;
   }
 
   function setLocalOnly(id: string, localOnly: boolean): SharedItem {
@@ -1403,6 +1421,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     listItems,
     putItem,
     deleteItem,
+    dropItem,
     setLocalOnly,
     restoreBackup,
     getPeer,
