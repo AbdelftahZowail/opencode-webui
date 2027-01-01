@@ -151,6 +151,8 @@ export interface SlashContribution {
 export interface PageContribution {
   title: string;
   description?: string;
+  /** Optional quiet open count shown beside the page's sidebar More-menu entry. */
+  badge?: number;
   render: (ctx: { sessionID?: string }) => ReactNode;
 }
 

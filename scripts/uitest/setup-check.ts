@@ -375,8 +375,8 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
     const paired = await runSetup(load());
     const names = paired.map((t) => t.name).sort().join(",");
     check(
-      "machines: adds machines_list, session_move and machine_get_files once a machine is paired",
-      names === "machine_get_files,machine_invite,machine_join,machine_rename,machine_unpair,machines_list,session_move",
+      "machines: registers the four tools once a machine is paired",
+      names === "machine_get_files,machine_invite,machine_join,machine_notes,machine_rename,machine_unpair,machines_list,session_move",
       names || "(none)",
     );
   });

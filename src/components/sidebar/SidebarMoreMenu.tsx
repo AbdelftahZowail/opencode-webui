@@ -139,6 +139,16 @@ export function SidebarMoreMenu({ collapsed = false, compact = false }: { collap
           >
             <Puzzle className="size-3.5" />
             <span className="min-w-0 flex-1 truncate">{page.item.title}</span>
+            {typeof page.item.badge === "number" && page.item.badge > 0 && (
+              <span
+                data-oc-more-page-badge={page.id}
+                aria-label={`${page.item.badge} open`}
+                title={`${page.item.badge} open`}
+                className="shrink-0 tabular-nums text-[11px] text-[var(--text-weak)]"
+              >
+                {page.item.badge}
+              </span>
+            )}
           </DropdownMenuItem>
         ))}
         <DropdownMenuSeparator />
