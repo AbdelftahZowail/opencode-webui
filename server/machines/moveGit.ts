@@ -282,10 +282,20 @@ export function remoteIdentitiesEqual(
   a: RemoteIdentity | null | undefined,
   b: RemoteIdentity | null | undefined,
 ): boolean {
-  if (!a || !b) return false;
-  const equal = (x: string | null | undefined, y: string | null | undefined): boolean =>
-    typeof x === "string" && x.length > 0 && typeof y === "string" && x === y;
-  return equal(a.configured, b.configured) || equal(a.expanded, b.expanded);
+  const norm = (id: RemoteIdentity | null | undefined): RemoteIdentity => ({
+    configured: id && typeof id.configured === "string" && id.configured.length > 0 ? id.configured : null,
+    expanded: id && typeof id.expanded === "string" && id.expanded.length > 0 ? id.expanded : null,
+  });
+  const left = norm(a);
+  const right = norm(b);
+  const hasLeft = left.configured !== null || left.expanded !== null;
+  const hasRight = right.configured !== null || right.expanded !== null;
+  // Both sides without a remote are the same repository (rootCommit is
+  // compared separately); only one side without a remote is different.
+  if (!hasLeft && !hasRight) return true;
+  if (!hasLeft || !hasRight) return false;
+  const equal = (x: string | null, y: string | null): boolean => x !== null && y !== null && x === y;
+  return equal(left.configured, right.configured) || equal(left.expanded, right.expanded);
 }
 
 export async function gitHasSubmodules(repo: string): Promise<boolean> {

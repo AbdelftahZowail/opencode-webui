@@ -1447,6 +1447,76 @@ async function run(): Promise<void> {
     );
   }
 
+  // ---- Scenario 5b-noremote: no-remote repo bring-back reuses same folder ----
+  {
+    const sid = "ses_move_noremote_bringback";
+    const repoA = join(A.home, "work", "noremote-project");
+    const repoB = join(B.home, "work", "noremote-project");
+    initRepo(repoA);
+    runGit(repoA, ["remote", "remove", "origin"]);
+    writeFileSync(join(repoA, "app.txt"), "base app\n");
+    writeFileSync(join(repoA, "staged.txt"), "base staged\n");
+    writeFileSync(join(repoA, "binary.bin"), Buffer.from([0, 1, 2, 3, 255, 254]));
+    writeFileSync(join(repoA, "run.sh"), "#!/bin/sh\necho hi\n");
+    chmodSync(join(repoA, "run.sh"), 0o755);
+    writeFileSync(join(repoA, ".gitignore"), ".env\nignored/\nnode_modules/\nbuild.log\n");
+    mkdirSync(join(repoA, "ignored"), { recursive: true });
+    writeFileSync(join(repoA, "ignored", "cache.txt"), "ignored cache\n");
+    mkdirSync(join(repoA, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(repoA, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+    commitAll(repoA, "base");
+    writeFileSync(join(repoA, "staged.txt"), "staged change\n");
+    runGit(repoA, ["add", "staged.txt"]);
+    writeFileSync(join(repoA, "app.txt"), "unstaged change\n");
+    writeFileSync(join(repoA, "notes-untracked.txt"), "untracked\n");
+    writeFileSync(join(repoA, "extra-untracked.txt"), "extra untracked\n");
+    writeFileSync(join(repoA, "build.log"), "build log\n");
+    writeFileSync(join(repoA, ".env"), "SECRET=made-up-env-value-123\n");
+    const sourceTree = hashTree(repoA, { excludeGit: true });
+    engA.createSession(sid, repoA);
+    const linkA = (await machines(A.base)).machines.find((m) => m.id === idB) as Record<string, unknown> | undefined;
+    const toB = await startMove(A.base, { sessionID: sid, to: idB, by: "user" });
+    const toBId = String(toB.body.moveID ?? "");
+    const toBDone = await waitStep(A.base, toBId, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const bTree = existsSync(repoB) ? hashTree(repoB, { excludeGit: true }) : {};
+    check(
+      "no-remote fixture: encrypted first move creates destination repo with staged/unstaged/untracked/ignored/.env intact",
+      linkA?.encrypted === true &&
+        toBDone?.step === "done" &&
+        !existsSync(join(B.home, "work", "noremote-project-2")) &&
+        mapsEqual(bTree, sourceTree),
+      `encrypted=${String(linkA?.encrypted)} step=${toBDone?.step} err=${toBDone?.error ?? ""} diff=${mapDiff(bTree, sourceTree)}`,
+    );
+    // Work added on B; bring back must match A's untouched original checkout (no remote on both sides).
+    writeFileSync(join(repoB, "new-on-t3.txt"), "new from t3\n");
+    writeFileSync(join(repoB, "staged.txt"), "staged from B\n");
+    runGit(repoB, ["add", "staged.txt"]);
+    writeFileSync(join(repoB, "app.txt"), "unstaged from B\n");
+    writeFileSync(join(repoB, "notes-untracked.txt"), "untracked from B\n");
+    writeFileSync(join(repoB, "ignored", "cache.txt"), "ignored cache from B\n");
+    writeFileSync(join(repoB, ".env"), "SECRET=made-up-env-value-from-b\n");
+    const bTreeBefore = hashTree(repoB, { excludeGit: true });
+    const bStatusBefore = runGit(repoB, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    const siblingsBefore = readdirSync(join(A.home, "work")).filter((n) => n.startsWith("noremote-project")).sort();
+    const back = await startMove(B.base, { sessionID: sid, to: idA, continue: false, by: "user" });
+    const backId = String(back.body.moveID ?? "");
+    const backDone = await waitStep(B.base, backId, (m) => m.step === "done" || m.step === "failed", 40_000);
+    const loc = String((engA.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+    const siblingsAfter = readdirSync(join(A.home, "work")).filter((n) => n.startsWith("noremote-project")).sort();
+    const aTreeAfter = hashTree(repoA, { excludeGit: true });
+    const aStatusAfter = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+    check(
+      "no-remote bring-back reuses the SAME original folder (not -2), with B new files/modes/.env and status matching B",
+      backDone?.step === "done" &&
+        loc === repoA &&
+        JSON.stringify(siblingsAfter) === JSON.stringify(siblingsBefore) &&
+        !existsSync(join(A.home, "work", "noremote-project-2")) &&
+        mapsEqual(aTreeAfter, bTreeBefore) &&
+        aStatusAfter === bStatusBefore,
+      `step=${backDone?.step} err=${backDone?.error ?? ""} loc=${loc} dirs=${siblingsAfter.join(",")} diff=${mapDiff(aTreeAfter, bTreeBefore)} status=${aStatusAfter.replace(/\n/g, " | ")}`,
+    );
+  }
+
   // ---- Scenario 5c: path-scoped reuse never deletes user files ------------
   {
     const waitHook = (dir: string, phase: string): Promise<boolean> =>

@@ -444,7 +444,9 @@ When the session directory is inside a git repository:
 
 - The same repository is matched on the destination by root commit id plus
   remote URL compared both as configured and after `url.*.insteadOf` expansion
-  (equal on either matches; no network lookup) among the destination's known project directories
+  (equal on either matches; no network lookup; both sides without a remote
+  match because the root commit is still compared, one without a remote does
+  not) among the destination's known project directories
   (then the same home-relative repository path). If none matches, a new
   repository is created at the same home-relative path from a git bundle; an
   existing non-empty directory there is never used (a suffixed name is).
