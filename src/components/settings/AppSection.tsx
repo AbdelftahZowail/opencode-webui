@@ -27,6 +27,7 @@ import {
   subscribePrefs,
   type StreamMode,
 } from "../../prefs";
+import { SharedItemControls } from "./SharedSettingsSection";
 
 export function AppSection() {
   const [, bump] = useState(0);
@@ -123,6 +124,7 @@ export function AppSection() {
             ))}
           </div>
         </div>
+        <SharedItemControls itemId="pref.streamMode" />
       </div>
 
       <div>

@@ -5,10 +5,13 @@ import { Button } from "../components/ui/button";
 import { Switch } from "../components/ui/switch";
 import { setTabsEnabled, useStore } from "../store";
 import { loadCustomThemes } from "../lib/themeFiles";
+import { SharedItemControls } from "../components/settings/SharedSettingsSection";
 import {
   activeScheme,
+  getRequestedThemeId,
   getTheme,
   getThemeMode,
+  isThemeInstalled,
   listAllThemes,
   resolveScheme,
   selectTheme,
@@ -84,6 +87,9 @@ export function AppearanceSection() {
 
   const scheme = activeScheme();
   const system = resolveScheme("system");
+  const requestedTheme = getRequestedThemeId();
+  const missingTheme =
+    requestedTheme && !isThemeInstalled(requestedTheme) ? requestedTheme : null;
 
   function pickMode(next: ThemeMode): void {
     setMode(setThemeMode(next));
@@ -146,6 +152,7 @@ export function AppearanceSection() {
             })}
           </div>
         </div>
+        <SharedItemControls itemId="theme.mode" />
       </section>
 
       <section className="space-y-2 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] p-3">
@@ -178,6 +185,16 @@ export function AppearanceSection() {
             <RefreshCw className={loadingCustom ? "animate-spin" : ""} /> Reload custom
           </Button>
         </div>
+
+        {missingTheme && (
+          <p
+            data-oc-theme-missing
+            className="rounded-md border border-[var(--surface-warning-base)] bg-[var(--surface-warning-weak)] px-2.5 py-1.5 text-[11px] text-[var(--surface-warning-strong)]"
+          >
+            Theme “{missingTheme}” is not installed here — showing the default dark theme.
+          </p>
+        )}
+        <SharedItemControls itemId="theme.id" />
 
         {customError && (
           <p className="whitespace-pre-wrap rounded-md border border-[var(--surface-warning-base)] bg-[var(--surface-warning-weak)] px-2.5 py-1.5 text-[11px] text-[var(--surface-warning-strong)]">
