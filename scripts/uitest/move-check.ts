@@ -3729,6 +3729,89 @@ async function run(): Promise<void> {
       );
     });
 
+    // R18 B2: hanging import times out cleanly, gate and liveImports released.
+    await withDirect("r18-hang", async (ctx) => {
+      const sid = "ses_r18_hang";
+      const oldID = "mov_R18HANGOLD1";
+      const newID = "mov_R18HANGNEW1";
+      const p1 = await directPlan(ctx, oldID, sid);
+      await directUploadSession(ctx, oldID, sid);
+      const prevTimeout = process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+      ctx.eng.holdImport = true;
+      ctx.eng.importReached = false;
+      const abort = new AbortController();
+      let blockedPrompt: { status: number; body: Record<string, unknown> } = { status: 0, body: {} };
+      let afterPrompt: { status: number; body: Record<string, unknown> } = { status: 0, body: {} };
+      let planDuring: { status: number; body: Record<string, unknown> } = { status: 0, body: {} };
+      let planAfterAbort: { status: number; body: Record<string, unknown> } = { status: 0, body: {} };
+      let planAfterEnd: { status: number; body: Record<string, unknown> } = { status: 0, body: {} };
+      let oldImport: { status: number; body: Record<string, unknown> } = { status: 0, body: {} };
+      let reached = false;
+      try {
+        process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = "400";
+        const url = new URL("http://127.0.0.1/api/webui/move/dest/import-session");
+        const oldImportP = ctx.manager
+          .handleAuthedRoute(
+            new Request(url, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ moveID: oldID }),
+              signal: abort.signal,
+            }),
+            url,
+            null,
+            { peer: { id: "mA", encrypted: true } },
+          )
+          .then(async (r) => ({ status: r?.status ?? 0, body: (r ? await r.json().catch(() => ({})) : {}) as Record<string, unknown> }))
+          .catch((e) => ({ status: 0, body: { error: String(e) } }));
+        reached = await pollUntil(() => ctx.eng.importReached, 5000, 10);
+        abort.abort();
+        blockedPrompt = await directRaw(
+          ctx.manager,
+          `/api/session/${sid}/prompt`,
+          { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "x" }) },
+          { trusted: true },
+        );
+        planDuring = await directPlan(ctx, newID, sid);
+        await sleep(120);
+        planAfterAbort = await directPlan(ctx, newID, sid);
+        oldImport = await Promise.race([
+          oldImportP,
+          sleep(5000).then(() => ({ status: -1, body: { error: "handler did not end" } })),
+        ]);
+        afterPrompt = await directRaw(
+          ctx.manager,
+          `/api/session/${sid}/prompt`,
+          { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "x" }) },
+          { trusted: true },
+        );
+        planAfterEnd = await directPlan(ctx, newID, sid);
+        const st = readDirectMoves(ctx);
+        const oldInc = st.incoming[oldID] as { supersededBy?: string } | undefined;
+        check(
+          "R18 hang: import engine timeout ends cleanly, releases gate/liveImports, refusal names since and deadline",
+          p1.status === 200 &&
+            reached &&
+            blockedPrompt.status === 409 &&
+            planDuring.status === 409 &&
+            /still importing this chat .*since .*will end by .*latest/.test(String(planDuring.body.error ?? "")) &&
+            planAfterAbort.status === 409 &&
+            oldImport.status >= 400 &&
+            /did not answer within 400 ms/.test(String(oldImport.body.error ?? "")) &&
+            // directRaw only handles move routes: status 0 means the prompt route was not blocked by the import gate.
+            afterPrompt.status === 0 &&
+            planAfterEnd.status === 200 &&
+            oldInc?.supersededBy === newID &&
+            st.incoming[newID] !== undefined,
+          `p1=${p1.status} reached=${reached} blocked=${blockedPrompt.status} during=${planDuring.status}/${String(planDuring.body.error ?? "")} afterAbort=${planAfterAbort.status} oldImport=${oldImport.status}/${String(oldImport.body.error ?? "")} afterPrompt=${afterPrompt.status} end=${planAfterEnd.status}/${String(planAfterEnd.body.error ?? "")} oldSup=${String(oldInc?.supersededBy ?? "")}`,
+        );
+      } finally {
+        ctx.eng.releaseHeldImport();
+        if (prevTimeout === undefined) delete process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+        else process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = prevTimeout;
+      }
+    });
+
     // R18 live apply marker: new plan is refused while old apply is waiting before any journal write.
     await withDirect(
       "r18-live-apply",

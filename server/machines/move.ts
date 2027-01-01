@@ -4,6 +4,7 @@
  * local agent bridge used by the managed engine plugin.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   closeSync,
@@ -960,8 +961,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
   // In-memory liveness only: retirement never decides an upload or import is
   // stale by the clock.
   const liveTransfers = new Map<string, number>();
-  const liveImports = new Set<string>();
+  const liveImports = new Map<string, { startedAt: number; deadline: number }>();
   const liveApplies = new Set<string>();
+  interface ImportCallContext {
+    controller: AbortController;
+    timeoutMs: number;
+    deadline: number;
+    timedOut: boolean;
+  }
+  const importCallContext = new AsyncLocalStorage<ImportCallContext>();
   function beginLiveTransfer(moveID: string): void {
     liveTransfers.set(moveID, (liveTransfers.get(moveID) ?? 0) + 1);
   }
@@ -1729,10 +1737,64 @@ export function createMoves(deps: MoveDeps): MovesManager {
   }
   // ---- Local engine helpers -------------------------------------------------
 
+  function moveImportTimeoutMs(): number {
+    const raw = process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+    const n = raw ? Number(raw) : NaN;
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 10 * 60 * 1000;
+  }
+
+  function importTimeoutError(timeoutMs: number): Error {
+    return new Error(`destination engine did not answer within ${timeoutMs} ms; move import aborted`);
+  }
+
   async function engineRequest(path: string, init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
     headers.set("x-webui-move-internal", internalHeaderToken);
-    return deps.localRequest(path, { ...init, headers });
+    const ctx = importCallContext.getStore();
+    const requestInit: RequestInit = { ...init, headers };
+    if (!ctx) return deps.localRequest(path, requestInit);
+    requestInit.signal = init.signal ?? ctx.controller.signal;
+    const remaining = ctx.deadline - Date.now();
+    if (remaining <= 0) {
+      ctx.timedOut = true;
+      ctx.controller.abort();
+      throw importTimeoutError(ctx.timeoutMs);
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await new Promise<Response>((resolvePromise, rejectPromise) => {
+        let settled = false;
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          ctx.timedOut = true;
+          ctx.controller.abort();
+          rejectPromise(importTimeoutError(ctx.timeoutMs));
+        }, remaining);
+        timer.unref?.();
+        Promise.resolve(deps.localRequest(path, requestInit)).then(
+          (res) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            resolvePromise(res);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            rejectPromise(ctx.timedOut ? importTimeoutError(ctx.timeoutMs) : err);
+          },
+        );
+      });
+    } catch (err) {
+      if (ctx.timedOut && !(err instanceof Error && /did not answer within/.test(err.message))) {
+        throw importTimeoutError(ctx.timeoutMs);
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   async function engineJson(
@@ -3176,10 +3238,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
     for (const [oldID, oldRaw] of Object.entries(incomingMap)) {
       const old = oldRaw as IncomingRecord;
       if (!old || old.sessionID !== sessionID) continue;
-      if (liveImports.has(oldID)) {
+      const importInfo = liveImports.get(oldID);
+      if (importInfo) {
+        const since = new Date(importInfo.startedAt).toISOString();
+        const by = new Date(importInfo.deadline).toISOString();
         return Response.json(
           {
-            error: `an earlier move${old.fromName ? ` from ${old.fromName}` : ""} is still importing this chat on the destination; try again when that import has finished`,
+            error: `an earlier move${old.fromName ? ` from ${old.fromName}` : ""} is still importing this chat on the destination since ${since}; it will end by ${by} at the latest — try again when that import has finished`,
           },
           { status: 409 },
         );
@@ -7156,10 +7221,21 @@ export function createMoves(deps: MoveDeps): MovesManager {
         { status: 409 },
       );
     }
-    liveImports.add(moveID);
+    const timeoutMs = moveImportTimeoutMs();
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
+    const controller = new AbortController();
+    const ctx: ImportCallContext = { controller, timeoutMs, deadline, timedOut: false };
+    const timer = setTimeout(() => {
+      ctx.timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    timer.unref?.();
+    liveImports.set(moveID, { startedAt, deadline });
     try {
-      return await handleDestImportRun(body);
+      return await importCallContext.run(ctx, () => handleDestImportRun(body));
     } finally {
+      clearTimeout(timer);
       liveImports.delete(moveID);
     }
   }
