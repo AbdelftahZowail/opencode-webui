@@ -598,10 +598,12 @@ to a later change.
 ### Targets and props
 
 - `settings.machines` — no props. Settings › Machines section: rename this
-  machine, list paired machines (online, direct/`via` relay, encrypted or not,
-  last seen, unpair with confirmation), create an invite (copy + QR +
-  10-minute countdown) or join with one. It states plainly that a paired
-  machine gets full control.
+  machine, list paired machines (online, direct/`via` relay, encrypted or not
+  from the server's `encrypted` value, last seen, unpair with confirmation),
+  create an invite (copy + QR + 10-minute countdown) or join with one. After
+  unpairing, the notice follows the server's `notified` value: when false it
+  says the other machine has not confirmed and will be told as soon as it is
+  reachable. It states plainly that a paired machine gets full control.
 - `machine.badge` — `machineID: string`. A quiet label with a stable
   chart-token colour, shown on session rows, the conversation header, search
   results and permission/question notices only while at least one machine is
@@ -620,8 +622,11 @@ to a later change.
   here" stays as the second action with one sentence on what is left behind.
   Offline offers only the old copy and says why.
 - `move.notices` — no props. Active move progress cards (phase, percent,
-  bytes, cancel; incoming moves read "Bringing session from <machine>") and a
-  dismissible notice for agent-made moves.
+  bytes, cancel; incoming moves read "Bringing session from <machine>"), a
+  dismissible outcome card for a refused or failed move in plain words
+  (including a repository refused over an unencrypted link because its history
+  contains committed secrets) and for files that stayed on the source machine,
+  and a dismissible notice for agent-made moves.
 - `message.markdown` also takes `machine: string | null` so shelf links in
   remote transcripts resolve through `/api/webui/m/<id>/api/shelf/file/...`.
 
@@ -636,7 +641,8 @@ to a later change.
   `data-oc-machine-status`, `data-oc-machine-online`, `data-oc-machine-via`,
   `data-oc-machine-encrypted`, `data-oc-machine-lastseen`,
   `data-oc-machine-unpair`, `data-oc-machine-unpair-confirm`,
-  `data-oc-machine-unpair-cancel`, `data-oc-machine-add`,
+  `data-oc-machine-unpair-cancel`, `data-oc-machine-unpair-notice`,
+  `data-oc-machine-add`,
   `data-oc-create-invite`, `data-oc-invite`, `data-oc-invite-qr`,
   `data-oc-invite-text`, `data-oc-invite-expiry`, `data-oc-copy-invite`,
   `data-oc-invite-input`, `data-oc-join-machine`, `data-oc-join-error`,
@@ -655,8 +661,11 @@ to a later change.
   `data-oc-move-instruction`, `data-oc-move-start`, `data-oc-move-error`,
   `data-oc-move-notices`, `data-oc-move-progress` (`= moveID`),
   `data-oc-move-step`, `data-oc-move-phase`, `data-oc-move-cancel`,
-  `data-oc-move-agent-notice`, `data-oc-move-notice-dismiss`,
-  `data-oc-move-notice-open`, `data-oc-moved-banner`,
+  `data-oc-move-outcome` (`= moveID`), `data-oc-move-outcome-step`,
+  `data-oc-move-outcome-title`, `data-oc-move-outcome-error`,
+  `data-oc-move-outcome-stayed`, `data-oc-move-agent-notice`,
+  `data-oc-move-notice-dismiss`, `data-oc-move-notice-open`,
+  `data-oc-moved-banner`,
   `data-oc-moved-from-banner`, `data-oc-moved-warning`,
   `data-oc-move-open-there`, `data-oc-move-bring-back`,
   `data-oc-move-use-old`, `data-oc-move-take-back`.

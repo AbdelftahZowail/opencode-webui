@@ -28,6 +28,7 @@ export function MachinesSection() {
   const [confirmUnpair, setConfirmUnpair] = useState<string | null>(null);
   const [unpairBusy, setUnpairBusy] = useState<string | null>(null);
   const [unpairError, setUnpairError] = useState<string | null>(null);
+  const [unpairNotice, setUnpairNotice] = useState<{ name: string; notified: boolean } | null>(null);
 
   const [invite, setInvite] = useState<{ invite: string; expiresAt: number } | null>(null);
   const [inviteBusy, setInviteBusy] = useState(false);
@@ -93,12 +94,14 @@ export function MachinesSection() {
     }
   }
 
-  async function unpair(id: string) {
+  async function unpair(id: string, name: string) {
     setUnpairBusy(id);
     setUnpairError(null);
+    setUnpairNotice(null);
     try {
-      await unpairMachine(id);
+      const result = await unpairMachine(id);
       setConfirmUnpair(null);
+      setUnpairNotice({ name, notified: result.notified });
     } catch (err) {
       setUnpairError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -226,6 +229,17 @@ export function MachinesSection() {
           <span className="font-mono text-[10px] text-[var(--text-weaker)]">{machines.length}</span>
         </div>
         {unpairError && <ErrorNote message={unpairError} />}
+        {unpairNotice && (
+          <p
+            data-oc-machine-unpair-notice={unpairNotice.notified ? "notified" : "pending"}
+            role="status"
+            className="rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-1.5 text-[11px] text-[var(--text-base)]"
+          >
+            {unpairNotice.notified
+              ? `Unpaired from ${unpairNotice.name}; it has been told.`
+              : `Unpaired from ${unpairNotice.name}. It has not confirmed yet; it will be told as soon as it is reachable.`}
+          </p>
+        )}
         {machines.length === 0 ? (
           <p
             data-oc-machines-empty
@@ -280,7 +294,7 @@ export function MachinesSection() {
                         m.encrypted ? "text-[var(--text-weak)]" : "text-[var(--surface-warning-strong)]"
                       }`}
                     >
-                      {m.encrypted ? "encrypted" : viaName ? "relayed, not end-to-end verified" : "not encrypted"}
+                      {m.encrypted ? "encrypted" : "not encrypted"}
                     </span>
                     <span className="ml-auto whitespace-nowrap text-[10px] text-[var(--text-weaker)]" data-oc-machine-lastseen>
                       {m.lastSeen ? `last seen ${timeAgo(m.lastSeen)}` : "never seen"}
@@ -311,7 +325,7 @@ export function MachinesSection() {
                           variant="destructive"
                           size="xs"
                           disabled={unpairBusy === m.id}
-                          onClick={() => void unpair(m.id)}
+                          onClick={() => void unpair(m.id, m.name)}
                         >
                           {unpairBusy === m.id ? "Unpairing…" : "Unpair"}
                         </Button>

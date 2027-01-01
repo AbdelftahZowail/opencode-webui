@@ -24,6 +24,7 @@ type MoveView = {
   phase?: string;
   bytesDone?: number;
   bytesTotal?: number;
+  notTransferredSummary?: unknown;
   notSent?: unknown;
 };
 
@@ -36,23 +37,60 @@ function fmtBytes(n: number): string {
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-function notSentSummary(v: unknown): string | null {
-  if (!v) return null;
-  if (typeof v === "string") return v;
-  if (Array.isArray(v)) {
-    const parts = v
-      .map((item) => (typeof item === "string" ? item : item && typeof item === "object" ? String((item as { reason?: unknown; path?: unknown }).path ?? (item as { reason?: unknown }).reason ?? "") : ""))
-      .filter(Boolean);
-    if (parts.length === 0) return null;
-    return parts.length > 3 ? `${parts.slice(0, 3).join(", ")} +${parts.length - 3} more` : parts.join(", ");
+function parseStayedLine(line: string): string | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  const match = /^(.*?):\s*(\d+)(?:\s*\[(.*)\])?$/.exec(trimmed);
+  if (!match) return trimmed;
+  const reason = match[1]!.trim();
+  const count = Number(match[2]);
+  const examples = match[3] ? ` (${match[3]})` : "";
+  const files = count === 1 ? "1 file" : `${count} files`;
+  if (/needs an encrypted link/i.test(reason)) {
+    return `${files} stayed home because the link is not encrypted${examples}`;
   }
-  if (typeof v === "object") {
-    const o = v as { count?: unknown; files?: unknown; skipped?: unknown };
-    if (typeof o.count === "number") return `${o.count} item${o.count === 1 ? "" : "s"} not sent`;
-    if (Array.isArray(o.files)) return `${o.files.length} item${o.files.length === 1 ? "" : "s"} not sent`;
-    if (Array.isArray(o.skipped)) return `${o.skipped.length} item${o.skipped.length === 1 ? "" : "s"} not sent`;
+  return `${files} stayed home: ${reason}${examples}`;
+}
+
+function stayedHomeLines(m: MoveView): string[] {
+  const raw = m.notTransferredSummary ?? m.notSent;
+  if (!raw) return [];
+  if (typeof raw === "string") {
+    const line = parseStayedLine(raw);
+    return line ? [line] : [];
   }
-  return null;
+  if (Array.isArray(raw)) {
+    const out: string[] = [];
+    for (const item of raw) {
+      if (typeof item === "string") {
+        const line = parseStayedLine(item);
+        if (line) out.push(line);
+      } else if (item && typeof item === "object") {
+        const o = item as { path?: unknown; reason?: unknown };
+        const text = [o.reason, o.path].filter((x) => typeof x === "string" && x.length > 0).join(": ");
+        if (text) out.push(text);
+      }
+    }
+    return out;
+  }
+  if (typeof raw === "object") {
+    const o = raw as { count?: unknown; files?: unknown; skipped?: unknown };
+    const n = typeof o.count === "number" ? o.count : Array.isArray(o.files) ? o.files.length : Array.isArray(o.skipped) ? o.skipped.length : 0;
+    if (n > 0) return [n === 1 ? "1 file stayed home" : `${n} files stayed home`];
+  }
+  return [];
+}
+
+function plainMoveError(m: MoveView): string {
+  const err = (m.error ?? "").trim();
+  if (/unencrypted link cannot carry repository history containing sensitive paths/i.test(err)) {
+    const match = /sensitive paths:\s*(.*?)\.(?:\s|$)/i.exec(err);
+    const paths = match?.[1]?.trim();
+    return `This move was refused: the repository history contains ${
+      paths ? `secret files (${paths})` : "secret files"
+    }, and a link that is not encrypted cannot carry them. Connect over HTTPS or Tailscale and try again.`;
+  }
+  return err || "The move failed.";
 }
 
 /**
@@ -108,11 +146,19 @@ export function MoveNotices() {
   }, [moves]);
 
   const active = moves.filter((m) => !TERMINAL.has(m.step));
+  const outcomes = moves.filter(
+    (m) =>
+      m.by !== "agent" &&
+      TERMINAL.has(m.step) &&
+      !dismissed.has(m.moveID) &&
+      Date.now() - (m.updatedAt ?? 0) < 10 * 60_000 &&
+      (m.step === "failed" || (m.step === "done" && stayedHomeLines(m).length > 0)),
+  );
   const agentDone = moves.filter(
     (m) => m.by === "agent" && TERMINAL.has(m.step) && !dismissed.has(m.moveID) && Date.now() - (m.updatedAt ?? 0) < 10 * 60_000,
   );
 
-  if (active.length === 0 && agentDone.length === 0) return null;
+  if (active.length === 0 && outcomes.length === 0 && agentDone.length === 0) return null;
 
   const cancel = async (moveID: string) => {
     setCanceling(moveID);
@@ -140,7 +186,7 @@ export function MoveNotices() {
           typeof m.bytesTotal === "number" && m.bytesTotal > 0
             ? `${fmtBytes(m.bytesDone ?? 0)} / ${fmtBytes(m.bytesTotal)}`
             : null;
-        const skipped = notSentSummary(m.notSent);
+        const stayed = stayedHomeLines(m);
         return (
           <div
             key={m.moveID}
@@ -180,8 +226,77 @@ export function MoveNotices() {
               <span>{Math.round(pct)}%</span>
               {bytes && <span>{bytes}</span>}
             </div>
-            {m.error && <p className="mt-1 text-[10px] text-[var(--surface-critical-strong)]">{m.error}</p>}
-            {skipped && <p className="mt-1 text-[10px] text-[var(--surface-warning-strong)]">Not sent: {skipped}</p>}
+            {m.error && <p className="mt-1 text-[10px] text-[var(--surface-critical-strong)]">{plainMoveError(m)}</p>}
+            {stayed.length > 0 && (
+              <div className="mt-1 text-[10px] text-[var(--surface-warning-strong)]">
+                <p>Files that stayed on {fromNameFor(m)}:</p>
+                <ul className="mt-0.5 list-disc pl-4">
+                  {stayed.map((line, i) => (
+                    <li key={i}>{line}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        );
+      })}
+      {outcomes.map((m) => {
+        const incoming = m.role === "destination";
+        const stayed = stayedHomeLines(m);
+        const title =
+          m.step === "failed"
+            ? incoming
+              ? `Bringing the session from ${fromNameFor(m)} was refused`
+              : `Moving the session to ${nameFor(m)} was refused`
+            : incoming
+              ? `Session moved here from ${fromNameFor(m)}`
+              : `Moved session to ${nameFor(m)}`;
+        return (
+          <div
+            key={m.moveID}
+            role="status"
+            data-oc-move-outcome={m.moveID}
+            data-oc-move-outcome-step={m.step}
+            className="pointer-events-auto rounded-lg border border-[var(--border-weak-base)] bg-[var(--surface-float-base)] p-2.5 text-xs text-[var(--text-base)] shadow-md"
+          >
+            <div className="flex items-start gap-2">
+              <span
+                aria-hidden
+                className={`mt-1 size-1.5 shrink-0 rounded-full ${
+                  m.step === "failed" ? "bg-[var(--surface-critical-strong)]" : "bg-[var(--surface-brand-base)]"
+                }`}
+              />
+              <div className="min-w-0 flex-1">
+                <p className="text-[12px] font-medium text-[var(--text-strong)]" data-oc-move-outcome-title>
+                  {title}
+                </p>
+                {m.step === "failed" && (
+                  <p className="mt-0.5 text-[10px] text-[var(--surface-critical-strong)]" data-oc-move-outcome-error>
+                    {plainMoveError(m)}
+                  </p>
+                )}
+                {stayed.length > 0 && (
+                  <div className="mt-1 text-[10px] text-[var(--surface-warning-strong)]" data-oc-move-outcome-stayed>
+                    <p>Files that stayed on {fromNameFor(m)}:</p>
+                    <ul className="mt-0.5 list-disc pl-4">
+                      {stayed.map((line, i) => (
+                        <li key={i}>{line}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                data-oc-move-notice-dismiss={m.moveID}
+                aria-label="Dismiss move notice"
+                title="Dismiss"
+                onClick={() => setDismissed((prev) => new Set(prev).add(m.moveID))}
+                className="flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-weaker)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
           </div>
         );
       })}

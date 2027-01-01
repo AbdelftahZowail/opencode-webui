@@ -651,15 +651,17 @@ export async function renameSelf(name: string): Promise<void> {
   await refreshMachines();
 }
 
-export async function unpairMachine(id: string): Promise<void> {
+export async function unpairMachine(id: string): Promise<{ notified: boolean }> {
   const affected = new Set<string>();
   for (const [sid, mid] of sessionMachines) if (mid === id) affected.add(sid);
   for (const [sid, mid] of learnedSessionMachines) if (mid === id) affected.add(sid);
-  await localJson<{ ok?: boolean }>(`/api/webui/machines/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-  });
+  const res = await localJson<{ ok?: boolean; notified?: boolean }>(
+    `/api/webui/machines/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
   await refreshMachines();
   await pruneMachineCachesAfterUnpair(id, affected);
+  return { notified: res?.notified === true };
 }
 
 // Prune hook the store registers so an unpaired machine's cached rows vanish.
