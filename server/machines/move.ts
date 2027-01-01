@@ -3936,27 +3936,29 @@ export function createMoves(deps: MoveDeps): MovesManager {
     };
   }
 
-  function captureRepoOwnership(repoRoot: string): RepoOwnership {
+  function captureRepoOwnership(repoRoot: string): { ok: true; ownership: RepoOwnership } | { ok: false; error: string } {
     const refs: Record<string, string> = {};
     const r = gitSync(["for-each-ref", "--format=%(refname) %(objectname)"], repoRoot);
-    if (r.code === 0) {
-      for (const line of new TextDecoder().decode(r.stdout).split("\n")) {
-        const t = line.trim();
-        if (!t) continue;
-        const sp = t.indexOf(" ");
-        if (sp <= 0) continue;
-        refs[t.slice(0, sp)] = t.slice(sp + 1).trim();
-      }
+    if (r.code !== 0) {
+      return { ok: false, error: `git for-each-ref failed: ${r.stderr.trim().slice(0, 160) || `exit ${r.code}`}` };
+    }
+    for (const line of new TextDecoder().decode(r.stdout).split("\n")) {
+      const t = line.trim();
+      if (!t) continue;
+      const sp = t.indexOf(" ");
+      if (sp <= 0) continue;
+      refs[t.slice(0, sp)] = t.slice(sp + 1).trim();
     }
     const worktrees: string[] = [];
     const w = gitSync(["worktree", "list", "--porcelain"], repoRoot);
-    if (w.code === 0) {
-      for (const line of new TextDecoder().decode(w.stdout).split("\n")) {
-        if (line.startsWith("worktree ")) worktrees.push(resolve(line.slice(9).trim()));
-      }
+    if (w.code !== 0) {
+      return { ok: false, error: `git worktree list failed: ${w.stderr.trim().slice(0, 160) || `exit ${w.code}`}` };
+    }
+    for (const line of new TextDecoder().decode(w.stdout).split("\n")) {
+      if (line.startsWith("worktree ")) worktrees.push(resolve(line.slice(9).trim()));
     }
     worktrees.sort();
-    return { worktrees, refs };
+    return { ok: true, ownership: { worktrees, refs } };
   }
 
   function refsDiffer(a: Record<string, string>, b: Record<string, string>): boolean {
@@ -3972,7 +3974,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
   function worktreeRepoForeignState(attempt: NonNullable<Journal["worktreeAttempt"]>, repoRoot: string, wtPath: string): string | null {
     const before = attempt.repoBefore;
     if (!before) return "repository ownership was not recorded";
-    const cur = captureRepoOwnership(repoRoot);
+    const capture = captureRepoOwnership(repoRoot);
+    if (!capture.ok) return `repository ownership could not be checked (${capture.error})`;
+    const cur = capture.ownership;
     const expectedRefs: Record<string, string> = { ...before.refs };
     if (attempt.branchCreated && attempt.branch && attempt.sourceHead) {
       expectedRefs[`refs/heads/${attempt.branch}`] = attempt.sourceHead;
@@ -3988,7 +3992,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
   function createdRepoForeignState(created: NonNullable<Journal["createdRepo"]>, incoming: IncomingRecord): string | null {
     const branch = created.branch ?? (incoming.plan.sourceBranch || "move");
     if (!created.sourceHead) return "repository ownership was not recorded";
-    const cur = captureRepoOwnership(created.path);
+    const capture = captureRepoOwnership(created.path);
+    if (!capture.ok) return `repository ownership could not be checked (${capture.error})`;
+    const cur = capture.ownership;
     const expectedRef = `refs/heads/${branch}`;
     for (const [name, oid] of Object.entries(cur.refs)) {
       if (name !== expectedRef || oid !== created.sourceHead) return "repository has another branch, ref, stash or commit";
@@ -6492,7 +6498,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const worktreePath = plan.worktreePath ?? "";
       if (!worktreePath || pathExists(worktreePath)) throw new Error("worktree target already exists");
       if (!plan.branchAction) throw new Error("missing branch action");
-      const repoBefore = captureRepoOwnership(repoRoot);
+      const repoCapture = captureRepoOwnership(repoRoot);
+      if (!repoCapture.ok) {
+        throw new Error(`destination repository ownership could not be checked (${repoCapture.error})`);
+      }
+      const repoBefore = repoCapture.ownership;
       const tempRef = await fetchBundleToTempRef(repoRoot, bundlePath, incoming.moveID);
       j.tempRef = { repoRoot, ref: tempRef };
       saveMoves();

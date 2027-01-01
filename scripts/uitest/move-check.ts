@@ -4646,6 +4646,52 @@ async function run(): Promise<void> {
       );
     });
 
+    // R19 fail-closed ownership: git worktree list failure deletes nothing.
+    await withDirect("r19-git-check-fails", async (ctx) => {
+      const f = await setupGitFixture(ctx);
+      const sid = "ses_r19_git_fail";
+      const oldID = "mov_R19GITFAIL1";
+      const destRepo = join(ctx.home, "work", "app");
+      const p = await directPlanGit(ctx, f, oldID, sid, {
+        kind: "create",
+        repoRelHome: "work/app",
+        sessionRelInRepo: "",
+        sourceBranch: "main",
+      });
+      if (p.status === 200) await uploadGitFixture(ctx, f, oldID);
+      const applied = p.status === 200 ? await directApplyGit(ctx, f, oldID) : { status: 0, body: {} };
+      const fakeBin = join(ctx.base, "fakebin");
+      mkdirSync(fakeBin, { recursive: true });
+      const fakeGit = join(fakeBin, "git");
+      writeFileSync(
+        fakeGit,
+        `#!/bin/sh\ncase " $* " in *" worktree list "*) echo "injected worktree list failure" >&2; exit 128 ;; esac\nexec /usr/bin/git "$@"\n`,
+      );
+      chmodSync(fakeGit, 0o755);
+      const origPath = process.env.PATH ?? "";
+      let cleanupRes = { status: 0, body: {} as Record<string, unknown> };
+      try {
+        process.env.PATH = `${fakeBin}:${origPath}`;
+        cleanupRes = await directCleanup(ctx, oldID);
+      } finally {
+        process.env.PATH = origPath;
+      }
+      const final = readDirectMoves(ctx);
+      const rec = final.moves.find((m) => m.moveID === oldID) as Record<string, unknown> | undefined;
+      const head = existsSync(destRepo) ? runGit(destRepo, ["rev-parse", "HEAD"], true) : "";
+      check(
+        "R19 captureRepoOwnership fails closed: worktree list failure leaves repo with leftAt",
+        p.status === 200 &&
+          applied.status === 200 &&
+          cleanupRes.status === 200 &&
+          existsSync(destRepo) &&
+          head === f.sourceHead &&
+          rec?.leftAt === destRepo &&
+          /could not be checked/.test(String(rec?.error ?? "")),
+        `plan=${p.status} apply=${applied.status}/${String(applied.body.error ?? "")} cleanup=${cleanupRes.status} repo=${existsSync(destRepo)} head=${head === f.sourceHead} leftAt=${String(rec?.leftAt ?? "")} err=${String(rec?.error ?? "")}`,
+      );
+    });
+
     // R17 disk estimate: modified-history compressible file exceeds the old check.
     {
       const base = mkdtempSync(join(SCRATCH, "r17-disk-"));
