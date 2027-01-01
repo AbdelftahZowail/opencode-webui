@@ -443,7 +443,8 @@ Incoming requests decide whether `.env*`/ignored files may travel from
 When the session directory is inside a git repository:
 
 - The same repository is matched on the destination by root commit id plus
-  normalized remote URL among the destination's known project directories
+  remote URL compared both as configured and after `url.*.insteadOf` expansion
+  (equal on either matches; no network lookup) among the destination's known project directories
   (then the same home-relative repository path). If none matches, a new
   repository is created at the same home-relative path from a git bundle; an
   existing non-empty directory there is never used (a suffixed name is).
@@ -515,7 +516,13 @@ When the session directory is inside a git repository:
   `git rev-list <tips> --not <prereqs>` piped into `git diff-tree --stdin -r -m
   --root --no-renames --diff-filter=d --no-commit-id --name-only -z --no-ext-diff
   --no-textconv`; any non-zero exit of either command refuses the move rather
-  than reporting nothing found. So a `.env` added under any commit that
+  than reporting nothing found. All git calls start from one cleaned
+  environment (inherited `GIT_*` removed, `GIT_NO_REPLACE_OBJECTS=1`,
+  `GIT_GRAFT_FILE=/dev/null`), and the history check runs in the same temporary
+  bundle repository/environment as `git bundle create`, so replace refs and
+  grafts cannot make check and bundle disagree. Bundle creation, `rev-list` and
+  `diff-tree` run in their own process groups; timeout, cancel and early stop
+  kill the whole group and do not wait for pipe EOF. So a `.env` added under any commit that
   travels to the destination is refused before any transfer, listing up to five
   paths and telling you to pair over https or Tailscale (or remove the committed
   secret first); it is never reported as not sent when it would have been sent.

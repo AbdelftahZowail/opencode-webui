@@ -55,12 +55,55 @@ const GIT_BASE_ENV: Record<string, string> = {
   GIT_CONFIG_NOSYSTEM: "0",
 };
 
-export async function gitRun(args: string[], opts: GitRunOptions = {}): Promise<GitRunResult> {
+/**
+ * The one git environment builder. Every git call (gitRun and the streamed
+ * history/bundle processes) starts from this cleaned environment: all
+ * inherited GIT_* variables are removed, then only the explicitly supplied
+ * values (and GIT_NO_REPLACE_OBJECTS/GIT_GRAFT_FILE) are set.
+ */
+export function buildGitEnv(extra: Record<string, string> = {}): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined) env[k] = v;
+    if (v !== undefined && !k.startsWith("GIT_")) env[k] = v;
   }
-  Object.assign(env, GIT_BASE_ENV, opts.env ?? {});
+  Object.assign(env, GIT_BASE_ENV, extra);
+  env.GIT_NO_REPLACE_OBJECTS = "1";
+  env.GIT_GRAFT_FILE = "/dev/null";
+  return env;
+}
+
+function killProcessGroup(proc: { pid?: number; kill: (signal?: any) => void }): void {
+  if (typeof proc.pid === "number" && proc.pid > 0) {
+    try {
+      process.kill(-proc.pid, "SIGKILL");
+      return;
+    } catch {
+      /* fall back to the leader pid */
+    }
+  }
+  try {
+    proc.kill("SIGKILL");
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Wait briefly for the process group to disappear (not for pipe EOF). */
+async function waitProcessGroupGone(proc: { pid?: number }): Promise<void> {
+  const pid = proc.pid;
+  if (typeof pid !== "number" || pid <= 0) return;
+  for (let i = 0; i < 40; i++) {
+    try {
+      process.kill(-pid, 0);
+    } catch {
+      return;
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+export async function gitRun(args: string[], opts: GitRunOptions = {}): Promise<GitRunResult> {
+  const env = buildGitEnv(opts.env ?? {});
   const configArgs: string[] = [];
   for (const [k, v] of Object.entries(opts.config ?? {})) configArgs.push("-c", `${k}=${v}`);
   let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
@@ -203,24 +246,46 @@ function normalizeRawFallback(s: string): string {
   return normalizePath(s);
 }
 
-export async function gitCanonicalRemote(repo: string): Promise<string | null> {
+export interface RemoteIdentity {
+  /** Remote URL as configured (raw config value, normalized). */
+  configured: string | null;
+  /** Remote URL after user url.*.insteadOf expansion (no network access). */
+  expanded: string | null;
+}
+
+export async function gitRemoteIdentity(repo: string): Promise<RemoteIdentity> {
   const namesResult = await gitRun(["remote"], { cwd: repo, allowFail: true });
-  if (namesResult.code !== 0) return null;
+  if (namesResult.code !== 0) return { configured: null, expanded: null };
   const names = trimText(namesResult)
     .split("\n")
     .map((l) => l.trim())
     .filter(Boolean);
-  if (names.length === 0) return null;
+  if (names.length === 0) return { configured: null, expanded: null };
   const ordered = names.includes("origin") ? ["origin", ...names.filter((n) => n !== "origin")] : names.slice().sort();
   for (const name of ordered) {
-    // Read the configured URL directly: plumbing config output is not rewritten
-    // by user url.*.insteadOf rules (which git remote get-url applies).
-    const r = await gitRun(["config", "--get", `remote.${name}.url`], { cwd: repo, allowFail: true });
-    if (r.code !== 0) continue;
-    const norm = normalizeRemoteUrl(trimText(r));
-    if (norm) return norm;
+    // Configured URL is raw config output (not rewritten by insteadOf).
+    const rawRes = await gitRun(["config", "--get", `remote.${name}.url`], { cwd: repo, allowFail: true });
+    const configured = rawRes.code === 0 ? normalizeRemoteUrl(trimText(rawRes)) : null;
+    // Expanded URL uses insteadOf rules only; git remote get-url does no network.
+    const expRes = await gitRun(["remote", "get-url", name], { cwd: repo, allowFail: true });
+    const expanded = expRes.code === 0 ? normalizeRemoteUrl(trimText(expRes)) : null;
+    if (configured || expanded) return { configured, expanded };
   }
-  return null;
+  return { configured: null, expanded: null };
+}
+
+export async function gitCanonicalRemote(repo: string): Promise<string | null> {
+  return (await gitRemoteIdentity(repo)).configured;
+}
+
+export function remoteIdentitiesEqual(
+  a: RemoteIdentity | null | undefined,
+  b: RemoteIdentity | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  const equal = (x: string | null | undefined, y: string | null | undefined): boolean =>
+    typeof x === "string" && x.length > 0 && typeof y === "string" && x === y;
+  return equal(a.configured, b.configured) || equal(a.expanded, b.expanded);
 }
 
 export async function gitHasSubmodules(repo: string): Promise<boolean> {
@@ -290,6 +355,7 @@ export interface GitSourceInfo {
   sessionRelInRepo: string;
   rootCommit: string | null;
   remote: string | null;
+  remoteExpanded: string | null;
   branch: string | null;
   head: string;
   hasSubmodules: boolean;
@@ -302,7 +368,9 @@ export async function inspectSourceGit(sessionDir: string, home: string): Promis
   const head = await gitHead(repoRoot);
   if (!head) return null;
   const rootCommit = await gitRootCommit(repoRoot);
-  const remote = await gitCanonicalRemote(repoRoot);
+  const remoteId = await gitRemoteIdentity(repoRoot);
+  const remote = remoteId.configured;
+  const remoteExpanded = remoteId.expanded;
   const branch = await gitBranch(repoRoot);
   const repoHome = homeRelativePath(repoRoot, home);
   const sessionRel = sessionDir === repoRoot ? "" : relativePosix(repoRoot, sessionDir);
@@ -312,6 +380,7 @@ export async function inspectSourceGit(sessionDir: string, home: string): Promis
     sessionRelInRepo: sessionRel,
     rootCommit,
     remote,
+    remoteExpanded,
     branch,
     head,
     hasSubmodules: await gitHasSubmodules(repoRoot),
@@ -394,6 +463,21 @@ function moveEnv(tempObjects: string, sourceObjects: string): Record<string, str
   };
 }
 
+async function createBundleRepoEnv(
+  tempDir: string,
+  sourceObjects: string,
+): Promise<{ tempObjects: string; baseEnv: Record<string, string>; bundleRepo: string; bundleEnv: Record<string, string> }> {
+  const tempObjects = join(tempDir, "objects");
+  mkdirSync(tempObjects, { recursive: true, mode: 0o700 });
+  const baseEnv = moveEnv(tempObjects, sourceObjects);
+  const bundleRepo = join(tempDir, "bundle-repo");
+  await gitRun(["init", "--bare", "-q", bundleRepo], { cwd: tempDir });
+  // One shared full environment object for both git bundle create and the
+  // history check run in this same temporary bundle repository.
+  const bundleEnv = buildGitEnv({ ...baseEnv, GIT_DIR: bundleRepo });
+  return { tempObjects, baseEnv, bundleRepo, bundleEnv };
+}
+
 /** Bundle creation may run long on a big history; fail only when progress stops. */
 const BUNDLE_NO_PROGRESS_TIMEOUT_MS = 180_000;
 
@@ -402,14 +486,6 @@ async function gitBundleCreateWithProgress(
   revs: string[],
   opts: { cwd: string; env: Record<string, string>; signal?: AbortSignal },
 ): Promise<void> {
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined) env[k] = v;
-  }
-  delete env.GIT_DIR;
-  delete env.GIT_WORK_TREE;
-  delete env.GIT_INDEX_FILE;
-  Object.assign(env, GIT_BASE_ENV, opts.env);
   const args = [
     "-c",
     "core.hooksPath=/dev/null",
@@ -421,35 +497,44 @@ async function gitBundleCreateWithProgress(
     bundlePath,
     ...revs,
   ];
+  if (opts.signal?.aborted) throw new Error("aborted");
   let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
     proc = Bun.spawn(["git", ...args], {
       cwd: opts.cwd,
-      env,
+      env: opts.env,
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      detached: true,
     });
   } catch (err) {
     throw new Error(`git bundle create could not start: ${err instanceof Error ? err.message : String(err)}`);
   }
   let lastProgress = Date.now();
-  let stalled = false;
-  let aborted = false;
+  let stopReason: "timeout" | "abort" | null = null;
+  let resolveStop!: (reason: "timeout" | "abort") => void;
+  const stopped = new Promise<"timeout" | "abort">((resolve) => {
+    resolveStop = resolve;
+  });
+  let normalSettled = false;
+  const triggerStop = (reason: "timeout" | "abort"): void => {
+    if (normalSettled || stopReason) return;
+    stopReason = reason;
+    resolveStop(reason);
+    killProcessGroup(proc);
+  };
+  const onAbort = (): void => triggerStop("abort");
+  opts.signal?.addEventListener("abort", onAbort, { once: true });
+  if (opts.signal?.aborted) triggerStop("abort");
   const timer = setInterval(() => {
-    if (opts.signal?.aborted) {
-      aborted = true;
-      try { proc.kill("SIGKILL"); } catch { /* ignore */ }
-      return;
-    }
-    if (Date.now() - lastProgress >= BUNDLE_NO_PROGRESS_TIMEOUT_MS) {
-      stalled = true;
-      try { proc.kill("SIGKILL"); } catch { /* ignore */ }
-    }
+    if (normalSettled || stopReason) return;
+    if (Date.now() - lastProgress >= BUNDLE_NO_PROGRESS_TIMEOUT_MS) triggerStop("timeout");
   }, 1000);
   timer.unref?.();
-  const drain = async (stream: ReadableStream<Uint8Array>, progress: boolean): Promise<string> => {
-    const reader = stream.getReader();
+  const errReader = proc.stderr.getReader();
+  const outReader = proc.stdout.getReader();
+  const readStream = async (reader: ReadableStreamDefaultReader<Uint8Array>, progress: boolean): Promise<string> => {
     const decoder = new TextDecoder();
     let out = "";
     try {
@@ -462,30 +547,38 @@ async function gitBundleCreateWithProgress(
         }
       }
       if (out.length < 65_536) out += decoder.decode();
-    } finally {
-      await reader.cancel().catch(() => undefined);
+    } catch {
+      /* stream cancelled during stop */
     }
     return out;
   };
-  let stderrText = "";
-  let code = 1;
-  try {
-    const [err, _out, exitCode] = await Promise.all([
-      drain(proc.stderr, true),
-      drain(proc.stdout, false),
-      proc.exited,
-    ]);
-    stderrText = err;
-    code = exitCode;
-  } finally {
-    clearInterval(timer);
-  }
-  if (aborted) throw new Error("aborted");
-  if (stalled) {
+  const errPromise = readStream(errReader, true);
+  const outPromise = readStream(outReader, false);
+  const normalPromise = Promise.all([errPromise, outPromise, proc.exited]).then(([err, _out, code]) => {
+    normalSettled = true;
+    return { kind: "normal" as const, err, code };
+  });
+  void normalPromise.catch(() => undefined);
+  const outcome = await Promise.race([
+    normalPromise,
+    stopped.then((reason) => ({ kind: "stopped" as const, reason })),
+  ]);
+  clearInterval(timer);
+  opts.signal?.removeEventListener("abort", onAbort);
+  if (outcome.kind === "stopped") {
+    normalSettled = true;
+    killProcessGroup(proc);
+    // Early stop/timeout: close readers without waiting for pipe EOF.
+    void errReader.cancel().catch(() => undefined);
+    void outReader.cancel().catch(() => undefined);
+    await Promise.race([proc.exited.catch(() => undefined), new Promise<void>((resolve) => setTimeout(resolve, 100))]);
+    await waitProcessGroupGone(proc);
+    if (outcome.reason === "abort") throw new Error("aborted");
     throw new Error(`git bundle create timed out: no progress for ${Math.round(BUNDLE_NO_PROGRESS_TIMEOUT_MS / 1000)}s`);
   }
-  if (code !== 0) {
-    throw new Error(`git bundle create failed (${code}): ${stderrText.trim().slice(0, 300)}`);
+  if (opts.signal?.aborted) throw new Error("aborted");
+  if (outcome.code !== 0) {
+    throw new Error(`git bundle create failed (${outcome.code}): ${outcome.err.trim().slice(0, 300)}`);
   }
 }
 
@@ -544,14 +637,12 @@ export async function buildGitSnapshot(
   }
   const sourceBranch = await gitBranch(repoRoot);
   const rootCommit = await gitRootCommit(repoRoot);
-  const remote = await gitCanonicalRemote(repoRoot);
+  const remote = (await gitRemoteIdentity(repoRoot)).configured;
   const hasSubmodules = await gitHasSubmodules(repoRoot);
   const hasLfs = await gitHasLfs(repoRoot);
 
-  const tempObjects = join(tempDir, "objects");
-  mkdirSync(tempObjects, { recursive: true, mode: 0o700 });
   const sourceObjects = await gitObjectsPath(repoRoot);
-  const baseEnv = moveEnv(tempObjects, sourceObjects);
+  const { baseEnv, bundleEnv } = await createBundleRepoEnv(tempDir, sourceObjects);
 
   // Staged tree from a copy of the source's real index.
   const stagedIndex = join(tempDir, "staged.index");
@@ -663,12 +754,18 @@ export async function buildGitSnapshot(
       /* deleted */
     }
   }
+  // Advertise the snapshot chain from the same throwaway bare repo the
+  // history check will inspect; both use the same bundleEnv object.
+  const tipRef = "refs/heads/opencode-webui-move-bundle";
+  await gitRun(["update-ref", tipRef, stagedCommit], { cwd: tempDir, env: bundleEnv });
+  await gitRun(["symbolic-ref", "HEAD", tipRef], { cwd: tempDir, env: bundleEnv });
   if (opts.encrypted === false) {
     // Scan every commit tip that will be in the bundle (synthetic commits
-    // included) using exactly the same prerequisites as bundle --not.
+    // included) in the bundle repository with the same env/pre-reqs as create.
     const sensitive = await findSensitivePathsInCommits(repoRoot, [stagedCommit], prereqs, {
       signal: opts.signal,
-      env: baseEnv,
+      env: bundleEnv,
+      cwd: tempDir,
     });
     if (sensitive.length > 0) {
       throw new Error(
@@ -677,15 +774,6 @@ export async function buildGitSnapshot(
       );
     }
   }
-  // Advertise the snapshot chain from a throwaway bare repo so the bundle has
-  // a real ref reaching the synthetic commits; the source repo's refs/objects
-  // are never touched.
-  const bundleRepo = join(tempDir, "bundle-repo");
-  await gitRun(["init", "--bare", "-q", bundleRepo], { cwd: tempDir });
-  const bundleEnv = { ...baseEnv, GIT_DIR: bundleRepo };
-  const tipRef = "refs/heads/opencode-webui-move-bundle";
-  await gitRun(["update-ref", tipRef, stagedCommit], { cwd: tempDir, env: bundleEnv });
-  await gitRun(["symbolic-ref", "HEAD", tipRef], { cwd: tempDir, env: bundleEnv });
   const revs: string[] = ["HEAD"];
   if (prereqs.length > 0) revs.push("--not", ...prereqs);
   const bundlePath = join(tempDir, "repo.bundle");
@@ -718,20 +806,10 @@ async function findSensitivePathsInCommits(
   repoRoot: string,
   tips: string[],
   prerequisites: string[],
-  opts: { signal?: AbortSignal; env?: Record<string, string> } = {},
+  opts: { signal?: AbortSignal; env?: Record<string, string>; cwd?: string } = {},
 ): Promise<string[]> {
-  const env: Record<string, string> = { ...process.env } as Record<string, string>;
-  delete env.GIT_DIR;
-  delete env.GIT_WORK_TREE;
-  delete env.GIT_INDEX_FILE;
-  delete env.GIT_EXTERNAL_DIFF;
-  delete env.GIT_DIFF_OPTS;
-  Object.assign(env, opts.env ?? {}, {
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_OPTIONAL_LOCKS: "0",
-    LC_ALL: "C",
-    GIT_CONFIG_NOSYSTEM: "0",
-  });
+  const env = opts.env ?? buildGitEnv();
+  const cwd = opts.cwd ?? repoRoot;
   const common = ["-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"];
   const revArgs = [...common, "rev-list", ...tips];
   if (prerequisites.length > 0) revArgs.push("--not", ...prerequisites);
@@ -753,11 +831,12 @@ async function findSensitivePathsInCommits(
   let revProc: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
     revProc = Bun.spawn(["git", ...revArgs], {
-      cwd: repoRoot,
+      cwd,
       env,
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      detached: true,
     });
   } catch (err) {
     throw new Error(
@@ -766,34 +845,75 @@ async function findSensitivePathsInCommits(
   }
   const spawnDiffTree = () =>
     Bun.spawn(["git", ...diffArgs], {
-      cwd: repoRoot,
+      cwd,
       env,
       stdin: revProc.stdout,
       stdout: "pipe",
       stderr: "pipe",
+      detached: true,
     });
   let diffProc: ReturnType<typeof spawnDiffTree>;
   try {
     diffProc = spawnDiffTree();
   } catch (err) {
-    try { revProc.kill("SIGKILL"); } catch { /* ignore */ }
-    await revProc.exited.catch(() => undefined);
+    killProcessGroup(revProc);
+    void revProc.stderr.cancel().catch(() => undefined);
     throw new Error(
       `could not inspect repository history for the unencrypted move: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  const revErrPromise = new Response(revProc.stderr).text().catch(() => "");
-  const diffErrPromise = new Response(diffProc.stderr).text().catch(() => "");
-  const killBoth = (): void => {
-    try { revProc.kill("SIGKILL"); } catch { /* ignore */ }
-    try { diffProc.kill("SIGKILL"); } catch { /* ignore */ }
+  const revErrReader = revProc.stderr.getReader();
+  const diffErrReader = diffProc.stderr.getReader();
+  const outReader = diffProc.stdout.getReader();
+  const readErr = async (reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string> => {
+    const decoder = new TextDecoder();
+    let out = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0 && out.length < 65_536) {
+          out += decoder.decode(value, { stream: true }).slice(0, 65_536 - out.length);
+        }
+      }
+      if (out.length < 65_536) out += decoder.decode();
+    } catch {
+      /* stream cancelled */
+    }
+    return out;
   };
+  const revErrPromise = readErr(revErrReader);
+  const diffErrPromise = readErr(diffErrReader);
+  void revErrPromise.catch(() => undefined);
+  void diffErrPromise.catch(() => undefined);
+  const killBoth = (): void => {
+    killProcessGroup(revProc);
+    killProcessGroup(diffProc);
+  };
+  const cancelPipes = (): void => {
+    void outReader.cancel().catch(() => undefined);
+    void revErrReader.cancel().catch(() => undefined);
+    void diffErrReader.cancel().catch(() => undefined);
+  };
+  const waitParentsGone = async (): Promise<void> => {
+    await Promise.race([
+      Promise.allSettled([revProc.exited, diffProc.exited]),
+      new Promise<void>((resolve) => setTimeout(resolve, 100)),
+    ]);
+  };
+  let abortTriggered = false;
+  const onAbort = (): void => {
+    abortTriggered = true;
+    killBoth();
+    cancelPipes();
+  };
+  opts.signal?.addEventListener("abort", onAbort, { once: true });
+  if (opts.signal?.aborted) onAbort();
   const found: string[] = [];
   const seen = new Set<string>();
   let buffer = "";
   let pathCount = 0;
   let stopped = false;
-  const reader = diffProc.stdout.getReader();
   const decoder = new TextDecoder();
   const checkPath = (path: string): boolean => {
     if (!path || !isSensitivePath(path) || seen.has(path)) return false;
@@ -803,11 +923,13 @@ async function findSensitivePathsInCommits(
   };
   try {
     for (;;) {
-      if (opts.signal?.aborted) {
+      if (opts.signal?.aborted || abortTriggered) {
         killBoth();
+        cancelPipes();
+        await waitParentsGone();
         throw new Error("aborted");
       }
-      const { done, value } = await reader.read();
+      const { done, value } = await outReader.read();
       if (done) break;
       if (value && value.byteLength > 0) {
         buffer += decoder.decode(value, { stream: true });
@@ -819,6 +941,7 @@ async function findSensitivePathsInCommits(
           if (checkPath(path)) {
             stopped = true;
             killBoth();
+            cancelPipes();
             break;
           }
         }
@@ -828,18 +951,29 @@ async function findSensitivePathsInCommits(
     }
     if (!stopped) {
       buffer += decoder.decode();
-      if (buffer && checkPath(buffer)) stopped = true;
+      if (buffer && checkPath(buffer)) {
+        stopped = true;
+        killBoth();
+        cancelPipes();
+      }
     }
   } catch (err) {
     killBoth();
-    await Promise.allSettled([revProc.exited, diffProc.exited]);
+    cancelPipes();
+    await waitParentsGone();
     throw err;
   } finally {
-    await reader.cancel().catch(() => undefined);
+    opts.signal?.removeEventListener("abort", onAbort);
+  }
+  if (opts.signal?.aborted || abortTriggered) {
+    killBoth();
+    cancelPipes();
+    await waitParentsGone();
+    throw new Error("aborted");
   }
   if (stopped) {
-    await Promise.allSettled([revProc.exited, diffProc.exited]);
-    await Promise.allSettled([revErrPromise, diffErrPromise]);
+    // Early stop: group killed, pipes closed/cancelled; do not wait for pipes.
+    await waitParentsGone();
     return found;
   }
   const [revCode, diffCode, revErr, diffErr] = await Promise.all([
@@ -861,8 +995,8 @@ async function findSensitivePathsInCommits(
 
 /**
  * Return up to five sensitive paths that would travel in an unencrypted
- * bundle. Scans every path in every commit (renames, merges, root commits)
- * using the exact prerequisites the bundle build will use.
+ * bundle. Runs the same history check in the same kind of temporary bundle
+ * repository/environment that buildGitSnapshot uses for bundle creation.
  */
 export async function findSensitiveBundlePaths(
   repoRoot: string,
@@ -872,7 +1006,25 @@ export async function findSensitiveBundlePaths(
 ): Promise<string[]> {
   if (!/^[0-9a-f]{40,64}$/i.test(sourceHead)) return [];
   const prereqs = await computeBundlePrerequisites(repoRoot, destinationKnownShas);
-  return await findSensitivePathsInCommits(repoRoot, [sourceHead], prereqs, { signal: opts.signal });
+  const tempDir = mkdtempSync(join(tmpdir(), "webui-move-history-"));
+  try {
+    const sourceObjects = await gitObjectsPath(repoRoot);
+    const { bundleEnv } = await createBundleRepoEnv(tempDir, sourceObjects);
+    const tipRef = "refs/heads/opencode-webui-move-history";
+    await gitRun(["update-ref", tipRef, sourceHead], { cwd: tempDir, env: bundleEnv });
+    await gitRun(["symbolic-ref", "HEAD", tipRef], { cwd: tempDir, env: bundleEnv });
+    return await findSensitivePathsInCommits(repoRoot, [sourceHead], prereqs, {
+      signal: opts.signal,
+      env: bundleEnv,
+      cwd: tempDir,
+    });
+  } finally {
+    try {
+      rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  }
 }
 
 export interface IgnoredCollection {
@@ -1710,7 +1862,7 @@ export async function gitReadBlob(repoRoot: string, sha: string): Promise<Uint8A
 export async function gitBlobSha256(repoRoot: string, sha: string): Promise<string> {
   const proc = Bun.spawn(["git", "-c", "core.hooksPath=/dev/null", "cat-file", "blob", sha], {
     cwd: repoRoot,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" },
+    env: buildGitEnv(),
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -1753,7 +1905,7 @@ export async function gitStreamBlobToFile(
     opts.onCreated?.(dev, ino);
     proc = Bun.spawn(["git", "-c", "core.hooksPath=/dev/null", "cat-file", "blob", sha], {
       cwd: repoRoot,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" },
+      env: buildGitEnv(),
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -1797,6 +1949,7 @@ export interface RepoInspection {
   repoRoot: string;
   rootCommit: string | null;
   remote: string | null;
+  remoteExpanded?: string | null;
   branch: string | null;
   head: string | null;
   clean: boolean;
@@ -1822,10 +1975,12 @@ export async function inspectDestinationRepo(repoRoot: string): Promise<RepoInsp
       },
     );
     const clean = status.code === 0 && trimText(status) === "";
+    const remoteId = await gitRemoteIdentity(realRoot);
     return {
       repoRoot: realRoot,
       rootCommit: await gitRootCommit(realRoot),
-      remote: await gitCanonicalRemote(realRoot),
+      remote: remoteId.configured,
+      remoteExpanded: remoteId.expanded,
       branch: await gitBranch(realRoot),
       head,
       clean,
@@ -1953,12 +2108,7 @@ export async function generateUncommittedPatch(
     ],
     {
       cwd: repoCwd,
-      env: (() => {
-        const env: Record<string, string> = { ...process.env } as Record<string, string>;
-        delete env.GIT_EXTERNAL_DIFF;
-        delete env.GIT_DIFF_OPTS;
-        return { ...env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "0" };
-      })(),
+      env: buildGitEnv(),
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
