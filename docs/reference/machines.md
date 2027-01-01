@@ -410,8 +410,13 @@ runs before its final rename. Existing-checkout writes (git blobs, copied
 ignored files, atomic ignored-tar extraction) record the batch of temp paths
 and inodes durably first, fsync the temp files in parallel batches before any
 rename, then rename the batch; a crash leaves only complete old/new files and
-boot recovery removes the recorded temps. Boot
-recovery and cleanup remove a recorded temp file only when it has the exact
+boot recovery removes the recorded temps. Boot also sweeps source-side
+`$TMPDIR` folders with exact mkdtemp names (`webui-move-<6 alnum>` and the
+exact `webui-move-export-`, `webui-move-history-`, `webui-move-fp-` forms) and
+destination `move-staging/<moveID>` dirs with exact generated move ids: only
+when owned by a move in our state (recorded source temp path / known move id)
+or older than 24 h, never a symlink and never while that move is running.
+Boot recovery and cleanup remove a recorded temp file only when it has the exact
 generated name for that move id: a regular file with a recorded device+inode
 must match that inode, and without one only an empty regular file is removed
 (the inode is recorded before the first byte is written); a symlink is removed
@@ -511,6 +516,17 @@ When the session directory is inside a git repository:
   removes only paths this reuse created, restores the original index and
   HEAD/branch, cleans staging, and marks the interrupted move failed. A later
   failure (for example session import) rolls back from the same manifest.
+- Boot recovery also cleans a destination move interrupted after files were
+  applied or session import began (for example killed during import): it
+  removes staging files, removes created files whose recorded content still
+  matches, removes an empty target folder only when its recorded device+inode
+  still matches (or an originally empty created repo's contents), and marks
+  the move failed interrupted. Upload-phase incoming moves stay resumable for
+  a source retry; an empty staging folder is removed and recreated on demand.
+  A move that later finishes `done` clears its old `error` and `reason`. Move
+  records carry an optional `reason` field: `interrupted` (stopped by a proxy
+  restart), `refused` (a deliberate precondition refusal), or `error` (any
+  other failure).
 - There are no file-size, total-size, file-count or skipped-directory limits.
   Ignored directories and files (`node_modules`, `dist`, `.venv`, caches,
   `.env*`, everything) are sent in full over a link marked encrypted. Untracked

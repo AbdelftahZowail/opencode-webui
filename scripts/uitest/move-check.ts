@@ -681,6 +681,7 @@ interface MoveRecordView {
   step: string;
   progress: number;
   error?: string;
+  reason?: string;
   by: string;
   continue: boolean;
   cancelable?: boolean;
@@ -2053,6 +2054,7 @@ async function run(): Promise<void> {
     check(
       "failure midway: move fails with error, source usable and unmarked",
       failedMove?.step === "failed" &&
+        failedMove.reason === "error" &&
         typeof failedMove.error === "string" &&
         failedMove.error.includes("injected import failure") &&
         marksAfterFailA[sid] === undefined &&
@@ -2356,6 +2358,31 @@ async function run(): Promise<void> {
       "unencrypted link: .env is not sent and is listed as not transferred; normal files still move",
       done?.step === "done" && loc.startsWith(C.home) && readFileSync(join(loc, "public.txt"), "utf8") === "public file\n" && !existsSync(join(loc, ".env")) && note.includes(".env") && note.includes("needs an encrypted link"),
       `step=${done?.step} err=${done?.error ?? ""} loc=${loc} note=${note.slice(0, 220)}`,
+    );
+    // Committed .env history over an unencrypted link is a plain refusal with reason "refused".
+    const sidRef = "ses_move_unencrypted_history_refused";
+    const repoRef = join(B.home, "work", "committed-env-history");
+    initRepo(repoRef, "https://example.test/org/committed-env.git");
+    writeFileSync(join(repoRef, ".env"), "COMMITTED=made-up\n");
+    writeFileSync(join(repoRef, "readme.txt"), "readme\n");
+    commitAll(repoRef, "base with env");
+    engB.createSession(sidRef, repoRef);
+    const refStart = await startMove(B.base, { sessionID: sidRef, to: idC, by: "user" });
+    const refID = String(refStart.body.moveID ?? "");
+    const refDone = await waitStep(B.base, refID, (m) => m.step === "done" || m.step === "failed", 20_000);
+    const refMarkB = (await movedMarks(B.base))[sidRef];
+    const refDestDir = join(C.home, "work", "committed-env-history");
+    check(
+      "unencrypted link: committed .env history refusal has reason refused and creates nothing",
+      refStart.status === 200 &&
+        refDone?.step === "failed" &&
+        refDone.reason === "refused" &&
+        typeof refDone.error === "string" &&
+        refDone.error.includes("unencrypted link cannot carry repository history containing sensitive paths: .env") &&
+        refMarkB === undefined &&
+        !engC.hasSession(sidRef) &&
+        !existsSync(refDestDir),
+      JSON.stringify({ step: refDone?.step, reason: refDone?.reason, err: refDone?.error, mark: refMarkB, dest: existsSync(refDestDir) }),
     );
     // machine_get_files from C to B over the same relayed (unencrypted) link.
     const mod: { exports: { setup: (api: unknown) => Promise<void> } } = { exports: { setup: async () => undefined } };

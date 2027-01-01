@@ -47,6 +47,8 @@ export interface MoveRecord {
   olderCopies?: OlderCopyInfo[];
   /** Internal: active source temp folder recorded for boot cleanup. */
   tempDir?: string;
+  /** Failure classification: interrupted by restart, deliberate refusal, or error. */
+  reason?: "interrupted" | "refused" | "error";
 }
 
 export interface SessionStateSnapshot {
@@ -312,6 +314,7 @@ function validMoveRecord(raw: unknown): MoveRecord | null {
     ...(Array.isArray(m.notTransferredSummary) ? { notTransferredSummary: m.notTransferredSummary.map(String) } : {}),
     ...(Array.isArray(m.transferredSummary) ? { transferredSummary: m.transferredSummary.map(String) } : {}),
     ...(typeof m.tempDir === "string" && m.tempDir.length > 0 ? { tempDir: m.tempDir } : {}),
+    ...(m.reason === "interrupted" || m.reason === "refused" || m.reason === "error" ? { reason: m.reason } : {}),
     ...(() => {
       if (!Array.isArray(m.olderCopies)) return {};
       const olderCopies: OlderCopyInfo[] = [];

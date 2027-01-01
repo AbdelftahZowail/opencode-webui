@@ -48,7 +48,7 @@ import {
   writeTarFile,
   yieldEventLoop,
 } from "./moveFiles";
-import { MoveCancelledError, MoveHttpError } from "./moveErrors";
+import { MoveCancelledError, MoveHttpError, MoveRefusalError, isMoveRefusalMessage } from "./moveErrors";
 import {
   copyFileAtomicSync,
   isMoveTempName,
@@ -153,9 +153,23 @@ interface Journal {
   stagedFiles: string[];
   stagedBytes?: number;
   createdRoot?: string;
+  /** Device+inode of the non-git target folder (same inode as createdRootTemp). */
+  createdRootInode?: { dev: number; ino: number };
   /** Sibling temp folder for a non-git target: path recorded before mkdir, dev+ino after. */
   createdRootTemp?: { path: string; dev?: number; ino?: number };
-  createdRepo?: { path: string; preexistedEmpty: boolean; sourceHead?: string; workCommit?: string };
+  createdRepo?: {
+    path: string;
+    preexistedEmpty: boolean;
+    sourceHead?: string;
+    workCommit?: string;
+    createdInode?: { dev: number; ino: number };
+  };
+  /** Inodes of session directories this move created. */
+  createdDirInodes?: Record<string, { dev: number; ino: number }>;
+  /** True once destination files were applied (used by boot cleanup). */
+  applied?: boolean;
+  /** True once destination session import was entered (used by boot cleanup). */
+  importing?: boolean;
   tempRef?: { repoRoot: string; ref: string };
   ff?: {
     repoRoot: string;
@@ -1059,6 +1073,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (["waiting", "preflight", "files", "session", "mark", "continue"].includes(rec.step)) {
       rec.step = "failed";
       rec.error = rec.error ?? "interrupted by proxy restart";
+      rec.reason = "interrupted";
       rec.updatedAt = Date.now();
     }
   }
@@ -1912,11 +1927,16 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  async function cleanupDestination(active: ActiveMove, error?: string): Promise<string | null> {
+  async function cleanupDestination(
+    active: ActiveMove,
+    error?: string,
+    reason?: MoveRecord["reason"],
+  ): Promise<string | null> {
     try {
       const r = await peerJson(null, active.record.to, "/api/webui/move/dest/cleanup", {
         moveID: active.record.moveID,
         ...(error ? { error } : {}),
+        ...(reason ? { reason } : {}),
       });
       if (!r.ok) return r.error || `cleanup failed (${r.status})`;
       return null;
@@ -2130,7 +2150,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
             hasReport: skipAcc.count > 0,
           },
         });
-        if (!applyRes.ok) throw new Error(applyRes.error || "destination could not restore files");
+        if (!applyRes.ok) {
+          const msg = applyRes.error || "destination could not restore files";
+          if ((applyRes.status >= 400 && applyRes.status < 500) || applyRes.status === 507) throw new MoveRefusalError(msg);
+          throw new Error(msg);
+        }
         if (typeof applyRes.body.targetSessionDir === "string" && applyRes.body.targetSessionDir.startsWith("/")) {
           plan.targetSessionDir = applyRes.body.targetSessionDir;
         }
@@ -2336,15 +2360,19 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
       const pre = await peerJson(active, rec.to, "/api/webui/move/dest/preflight", basePayload);
       checkCancel(active);
-      if (!pre.ok) throw new Error(pre.error || "destination preflight failed");
+      if (!pre.ok) {
+        const msg = pre.error || "destination preflight failed";
+        if ((pre.status >= 400 && pre.status < 500) || pre.status === 507) throw new MoveRefusalError(msg);
+        throw new Error(msg);
+      }
       if (pre.body.protocolVersion !== MOVE_PROTOCOL_VERSION) {
-        throw new Error(
+        throw new MoveRefusalError(
           `move protocol version mismatch: source ${MOVE_PROTOCOL_VERSION} vs destination ${String(pre.body.protocolVersion)}`,
         );
       }
       const destHome = typeof pre.body.destinationHome === "string" ? pre.body.destinationHome : "";
       if (typeof pre.body.freeBytes === "number" && pre.body.freeBytes < destNeeded) {
-        throw new Error(
+        throw new MoveRefusalError(
           `destination does not have enough disk space: needs ~${destNeeded} bytes (staging copy + reuse backup), free ${pre.body.freeBytes} bytes`,
         );
       }
@@ -2398,7 +2426,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           { signal: active.abort.signal },
         );
         if (sensitivePaths.length > 0) {
-          throw new Error(
+          throw new MoveRefusalError(
             `unencrypted link cannot carry repository history containing sensitive paths: ` +
               `${sensitivePaths.join(", ")}. Pair over https or Tailscale to move them encrypted, ` +
               `or remove the committed secrets from the repository history before moving.`,
@@ -2411,15 +2439,19 @@ export function createMoves(deps: MoveDeps): MovesManager {
         repoChoice,
       });
       checkCancel(active);
-      if (!planRes.ok) throw new Error(planRes.error || "destination plan failed");
+      if (!planRes.ok) {
+        const msg = planRes.error || "destination plan failed";
+        if ((planRes.status >= 400 && planRes.status < 500) || planRes.status === 507) throw new MoveRefusalError(msg);
+        throw new Error(msg);
+      }
       if (planRes.body.protocolVersion !== MOVE_PROTOCOL_VERSION) {
-        throw new Error(
+        throw new MoveRefusalError(
           `move protocol version mismatch: source ${MOVE_PROTOCOL_VERSION} vs destination ${String(planRes.body.protocolVersion)}`,
         );
       }
       const plannedTarget = planRes.body.targetSessionDir;
       if (typeof plannedTarget !== "string" || !plannedTarget.startsWith("/")) {
-        throw new Error("destination returned an invalid target directory");
+        throw new MoveRefusalError("destination returned an invalid target directory");
       }
       let targetSessionDir = plannedTarget;
       const fileKind = gitInfo ? "git" : noFiles ? "none" : "non-git";
@@ -2494,7 +2526,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const importRes = await peerJson(active, rec.to, "/api/webui/move/dest/import-session", {
         moveID: rec.moveID,
       });
-      if (!importRes.ok) throw new Error(importRes.error || "destination could not import the session");
+      if (!importRes.ok) {
+        const msg = importRes.error || "destination could not import the session";
+        if ((importRes.status >= 400 && importRes.status < 500) || importRes.status === 507) throw new MoveRefusalError(msg);
+        throw new Error(msg);
+      }
 
       // ---- Mark step ------------------------------------------------------
       setStep(active, "mark", 75);
@@ -2511,7 +2547,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
         sourceSessionDir,
         report,
       });
-      if (!markRes.ok) throw new Error(markRes.error || "destination could not record the transfer");
+      if (!markRes.ok) {
+        const msg = markRes.error || "destination could not record the transfer";
+        if ((markRes.status >= 400 && markRes.status < 500) || markRes.status === 507) throw new MoveRefusalError(msg);
+        throw new Error(msg);
+      }
       const olderCopies = Array.isArray(markRes.body.olderCopies) ? markRes.body.olderCopies : undefined;
       if (olderCopies && olderCopies.length > 0) {
         updateMove(rec, { olderCopies: olderCopies as OlderCopyInfo[] }, false);
@@ -2525,7 +2565,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
           sessionID: rec.sessionID,
           instruction: rec.instruction ?? "",
         });
-        if (!contRes.ok) throw new Error(contRes.error || "destination could not start the continuation");
+        if (!contRes.ok) {
+          const msg = contRes.error || "destination could not start the continuation";
+          if ((contRes.status >= 400 && contRes.status < 500) || contRes.status === 507) throw new MoveRefusalError(msg);
+          throw new Error(msg);
+        }
       }
 
       const sourceNote = sourceNoteText(
@@ -2545,24 +2589,29 @@ export function createMoves(deps: MoveDeps): MovesManager {
       await peerJson(active, rec.to, "/api/webui/move/dest/finish", { moveID: rec.moveID }).catch(() => undefined);
       activeMoves.delete(rec.moveID);
       finishProgress(active);
-      updateMove(rec, { step: "done", progress: 100, error: undefined, phase: "done" });
+      updateMove(rec, { step: "done", progress: 100, error: undefined, reason: undefined, phase: "done" });
       delete rec.error;
+      delete rec.reason;
       saveMoves();
     } catch (err) {
       cleanupLocalTemp(active);
       activeMoves.delete(rec.moveID);
       if (err instanceof MoveCancelledError || active.cancelRequested) {
         const cleanupErr = await cleanupDestination(active, "move cancelled");
-        updateMove(rec, { step: "cancelled", progress: rec.progress });
+        updateMove(rec, { step: "cancelled", progress: rec.progress, reason: undefined });
         delete rec.error;
+        delete rec.reason;
+        saveMoves();
         if (cleanupErr) console.error("[webui] move cancel cleanup:", cleanupErr);
         return;
       }
       errorMessage = err instanceof Error ? err.message : String(err);
-      const cleanupErr = await cleanupDestination(active, errorMessage);
+      const reason: NonNullable<MoveRecord["reason"]> = err instanceof MoveRefusalError ? "refused" : "error";
+      const cleanupErr = await cleanupDestination(active, errorMessage, reason);
       updateMove(rec, {
         step: "failed",
         error: cleanupErr ? `${errorMessage} (destination cleanup: ${cleanupErr})` : errorMessage,
+        reason,
       });
     }
   }
@@ -3198,6 +3247,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (!owned && !(st.mtimeMs < now - MOVE_STALE_TEMP_MS)) continue;
         try {
           rmSync(abs, { recursive: true, force: true });
+          let recordChanged = false;
+          for (const m of movesFile.moves) {
+            if (typeof m.tempDir === "string" && resolve(m.tempDir) === abs) {
+              delete m.tempDir;
+              recordChanged = true;
+            }
+          }
+          if (recordChanged) saveMoves();
         } catch {
           /* best effort */
         }
@@ -3214,6 +3271,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
       for (const name of names) {
         if (!MOVE_ID_RE.test(name)) continue;
         if (activeMoves.has(name)) continue;
+        // An incoming move kept for a source upload retry still needs its
+        // non-empty staging files; empty ones were cleared above.
+        if (Object.prototype.hasOwnProperty.call(incomingMap, name)) continue;
         const abs = join(stagingRoot, name);
         let st;
         try {
@@ -4080,40 +4140,313 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
+  interface BootCreatedManifest {
+    root: string;
+    entries: Array<{ kind: "dir" | "file" | "symlink"; path: string; sha256?: string; link?: string }>;
+  }
+
+  function readCreatedManifestSync(manifestPath: string): BootCreatedManifest | null {
+    let text: string;
+    try {
+      text = readFileSync(manifestPath, "utf8");
+    } catch {
+      return null;
+    }
+    let root = "";
+    let sawMeta = false;
+    let sawEnd = false;
+    let endCount = -1;
+    const entries: BootCreatedManifest["entries"] = [];
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+      if (obj.kind === "meta" && typeof obj.root === "string") {
+        if (sawMeta) return null;
+        sawMeta = true;
+        root = resolve(obj.root);
+      } else if (obj.kind === "end") {
+        if (sawEnd || typeof obj.count !== "number" || !Number.isInteger(obj.count) || obj.count < 0) return null;
+        sawEnd = true;
+        endCount = obj.count;
+      } else if (obj.kind === "dir" || obj.kind === "file" || obj.kind === "symlink") {
+        if (sawEnd || typeof obj.path !== "string" || obj.path.length === 0) return null;
+        entries.push({
+          kind: obj.kind,
+          path: obj.path,
+          ...(typeof obj.sha256 === "string" ? { sha256: obj.sha256 } : {}),
+          ...(typeof obj.link === "string" ? { link: obj.link } : {}),
+        });
+      } else {
+        return null;
+      }
+    }
+    if (!sawMeta || !sawEnd || endCount !== entries.length || root === "") return null;
+    return { root, entries };
+  }
+
+  function removeManifestCreatedSync(manifestPath: string): void {
+    const manifest = readCreatedManifestSync(manifestPath);
+    if (!manifest) return;
+    const root = manifest.root;
+    for (let i = manifest.entries.length - 1; i >= 0; i--) {
+      const e = manifest.entries[i]!;
+      if (e.kind === "dir") continue;
+      const abs = resolve(root, e.path);
+      if (!isInside(root, abs) || abs === root) continue;
+      try {
+        const st = lstatSync(abs);
+        if (e.kind === "file") {
+          if (!st.isFile() || !e.sha256 || sha256FileSync(abs) !== e.sha256) continue;
+          unlinkSync(abs);
+        } else {
+          if (!st.isSymbolicLink() || readlinkSync(abs) !== (e.link ?? "")) continue;
+          unlinkSync(abs);
+        }
+      } catch {
+        /* absent or unreadable */
+      }
+    }
+    const dirs = manifest.entries
+      .filter((e) => e.kind === "dir")
+      .map((e) => e.path)
+      .sort((a, b) => b.split("/").length - a.split("/").length || b.localeCompare(a));
+    for (const rel of dirs) {
+      const abs = resolve(root, rel);
+      if (!isInside(root, abs) || abs === root) continue;
+      try {
+        if (lstatSync(abs).isDirectory()) rmdirSync(abs);
+      } catch {
+        /* absent or non-empty */
+      }
+    }
+  }
+
+  function removeEmptyCreatedDirSync(abs: string, inode?: { dev: number; ino: number }): void {
+    if (!inode) return;
+    try {
+      const st = lstatSync(abs);
+      if (!st.isDirectory() || st.isSymbolicLink()) return;
+      if (st.dev !== inode.dev || st.ino !== inode.ino) return;
+      if (readdirSync(abs).length > 0) return;
+      rmdirSync(abs);
+    } catch {
+      /* absent or non-empty */
+    }
+  }
+
+  function createdRepoHasOnlyExpectedPaths(
+    repoRoot: string,
+    created: NonNullable<Journal["createdRepo"]>,
+    manifestPath: string | undefined,
+  ): boolean {
+    const expected = new Set<string>();
+    const workCommit = created.workCommit;
+    if (!workCommit || !/^[0-9a-f]{40,64}$/i.test(workCommit)) return false;
+    const tree = gitSync(["ls-tree", "-r", "--name-only", "-z", workCommit], repoRoot);
+    if (tree.code !== 0) return false;
+    for (const rel of new TextDecoder().decode(tree.stdout).split("\0")) {
+      if (rel) expected.add(rel);
+    }
+    if (manifestPath && existsSync(manifestPath)) {
+      const manifest = readCreatedManifestSync(manifestPath);
+      if (manifest) {
+        for (const e of manifest.entries) expected.add(e.path);
+      }
+    }
+    const allowedDirs = new Set<string>();
+    for (const rel of expected) {
+      const parts = rel.split("/");
+      for (let i = 1; i < parts.length; i++) allowedDirs.add(parts.slice(0, i).join("/"));
+    }
+    let onlyExpected = true;
+    const visit = (dir: string, relDir: string): void => {
+      if (!onlyExpected) return;
+      let names: string[] = [];
+      try {
+        names = readdirSync(dir);
+      } catch {
+        onlyExpected = false;
+        return;
+      }
+      for (const name of names) {
+        if (relDir === "" && name === ".git") continue;
+        const rel = relDir === "" ? name : `${relDir}/${name}`;
+        const abs = join(dir, name);
+        let st;
+        try {
+          st = lstatSync(abs);
+        } catch {
+          onlyExpected = false;
+          return;
+        }
+        if (st.isDirectory() && !st.isSymbolicLink()) {
+          if (!allowedDirs.has(rel) && !expected.has(rel)) {
+            onlyExpected = false;
+            return;
+          }
+          visit(abs, rel);
+        } else if (st.isFile() || st.isSymbolicLink()) {
+          if (!expected.has(rel)) {
+            onlyExpected = false;
+            return;
+          }
+        } else {
+          onlyExpected = false;
+          return;
+        }
+      }
+    };
+    visit(repoRoot, "");
+    return onlyExpected;
+  }
+
+  function cleanupCreatedRepoSync(created: NonNullable<Journal["createdRepo"]>, manifestPath: string | undefined): void {
+    let st;
+    try {
+      st = lstatSync(created.path);
+    } catch {
+      return;
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) return;
+    if (created.createdInode && (created.createdInode.dev !== st.dev || created.createdInode.ino !== st.ino)) return;
+    if (!createdRepoHasOnlyExpectedPaths(created.path, created, manifestPath)) return;
+    if (created.preexistedEmpty) {
+      try {
+        for (const name of readdirSync(created.path)) {
+          rmSync(join(created.path, name), { recursive: true, force: true });
+        }
+      } catch {
+        /* best effort */
+      }
+      return;
+    }
+    // Only remove a folder this move created (recorded inode must still match).
+    if (!created.createdInode) return;
+    try {
+      rmSync(created.path, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  }
+
   function recoverInterruptedReuseAtBoot(): void {
     let touched = false;
     for (const [moveID, raw] of Object.entries(incomingMap)) {
       const incoming = raw as IncomingRecord;
       const j = incoming?.journal;
       if (!j) continue;
+      let changed = false;
       // Remove exactly the temp paths this move recorded before making them.
       if (Array.isArray(j.tempFiles) && j.tempFiles.length > 0) {
         for (const p of j.tempFiles) removeRecordedTemp(moveID, p);
         j.tempFiles = [];
-        touched = true;
+        changed = true;
       }
       if (incoming.plan.fileKind === "non-git" && j.createdRootTemp) {
         removeRecordedTempDir(moveID, j.createdRootTemp);
         j.createdRootTemp = undefined;
-        touched = true;
+        changed = true;
       }
-      if (!j.reuse) continue;
-      try {
-        const manifest = readReuseManifest(j.reuse.backupDir);
-        restoreReuseManifest(j.reuse.backupDir, manifest, journalTempHooks(j));
-        if (Array.isArray(j.tempFiles)) {
-          for (const p of j.tempFiles) removeRecordedTemp(moveID, p);
-          j.tempFiles = [];
+      const appliedOrImporting =
+        !!j.applied ||
+        !!j.importing ||
+        !!j.reuse ||
+        !!j.createdRoot ||
+        !!j.createdRepo ||
+        !!j.worktreeAttempt ||
+        !!j.worktree ||
+        !!j.ff ||
+        (Array.isArray(j.createdPaths) && j.createdPaths.length > 0) ||
+        !!j.createdManifestPath;
+      if (!appliedOrImporting) {
+        // Upload/plan phase: keep the incoming record for a source retry, but
+        // remove an empty staging folder and let ensureStageDir recreate it.
+        if (j.stageDir) {
+          const dir = j.stageDir;
+          try {
+            const st = lstatSync(dir);
+            if (st.isDirectory() && !st.isSymbolicLink() && readdirSync(dir).length === 0) {
+              rmdirSync(dir);
+              j.stageDir = undefined;
+              changed = true;
+            }
+          } catch {
+            /* absent or unreadable */
+          }
         }
-      } catch (err) {
-        console.error(
-          `[webui] boot recovery of move ${moveID} reuse failed:`,
-          err instanceof Error ? err.message : String(err),
-        );
+        if (changed) touched = true;
+        continue;
+      }
+      // A move interrupted after files were applied (for example during
+      // session import): roll back what we can and remove staging files.
+      if (j.reuse) {
+        try {
+          const manifest = readReuseManifest(j.reuse.backupDir);
+          restoreReuseManifest(j.reuse.backupDir, manifest, journalTempHooks(j));
+          if (Array.isArray(j.tempFiles)) {
+            for (const p of j.tempFiles) removeRecordedTemp(moveID, p);
+            j.tempFiles = [];
+          }
+        } catch (err) {
+          console.error(
+            `[webui] boot recovery of move ${moveID} reuse failed:`,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
       }
       if (j.tempRef) {
         gitSync(["update-ref", "-d", j.tempRef.ref], j.tempRef.repoRoot);
         j.tempRef = undefined;
+      }
+      if (incoming.plan.fileKind === "non-git") {
+        if (j.createdRoot) {
+          if (j.createdManifestPath && existsSync(j.createdManifestPath)) {
+            try {
+              removeManifestCreatedSync(j.createdManifestPath);
+            } catch {
+              /* best effort */
+            }
+          }
+          if (j.createdRootInode) {
+            try {
+              const st = lstatSync(j.createdRoot);
+              if (
+                st.isDirectory() &&
+                !st.isSymbolicLink() &&
+                st.dev === j.createdRootInode.dev &&
+                st.ino === j.createdRootInode.ino
+              ) {
+                rmdirSync(j.createdRoot);
+              }
+            } catch {
+              /* absent or non-empty */
+            }
+          }
+        }
+      }
+      if (incoming.plan.fileKind === "git") {
+        if (j.createdManifestPath && existsSync(j.createdManifestPath)) {
+          try {
+            removeManifestCreatedSync(j.createdManifestPath);
+          } catch {
+            /* best effort */
+          }
+        }
+        if (j.createdRepo) {
+          try {
+            cleanupCreatedRepoSync(j.createdRepo, j.createdManifestPath);
+          } catch {
+            /* best effort */
+          }
+        }
+        for (const p of j.createdPaths ?? []) {
+          removeEmptyCreatedDirSync(p, j.createdDirInodes?.[p]);
+        }
       }
       if (j.stageDir) {
         try {
@@ -4125,9 +4458,19 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       delete incomingMap[moveID];
       const rec = movesFile.moves.find((m) => m.moveID === moveID);
-      if (rec) {
+      if (rec && rec.step !== "done") {
+        const restored = !!j.reuse;
         rec.step = "failed";
-        rec.error = rec.error ? `${rec.error}; checkout restored from backup` : "interrupted by proxy restart; checkout restored from backup";
+        rec.reason = "interrupted";
+        rec.error = restored
+          ? rec.error && rec.error.includes("checkout restored from backup")
+            ? rec.error
+            : rec.error
+              ? `${rec.error}; interrupted by proxy restart; checkout restored from backup`
+              : "interrupted by proxy restart; checkout restored from backup"
+          : rec.error && /interrupted by proxy restart/.test(rec.error)
+            ? rec.error
+            : "interrupted by proxy restart";
         rec.updatedAt = Date.now();
       }
       touched = true;
@@ -4956,6 +5299,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (!pathExists(plan.targetSessionDir)) {
           mkdirSync(plan.targetSessionDir, { recursive: true });
           j.createdPaths.push(plan.targetSessionDir);
+          try {
+            const st = lstatSync(plan.targetSessionDir);
+            j.createdDirInodes = { ...(j.createdDirInodes ?? {}), [plan.targetSessionDir]: { dev: st.dev, ino: st.ino } };
+          } catch {
+            /* best effort */
+          }
           saveMoves();
         }
         return;
@@ -5001,6 +5350,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
       j.createdRepo = { path: target, preexistedEmpty, sourceHead, workCommit };
       saveMoves();
       await initRepoFromBundle(target, bundlePath, sourceHead, plan.sourceBranch ?? null);
+      if (!preexistedEmpty) {
+        try {
+          const st = lstatSync(target);
+          j.createdRepo.createdInode = { dev: st.dev, ino: st.ino };
+          saveMoves();
+        } catch {
+          /* best effort */
+        }
+      }
       await materializeCommitTreeAtomic(incoming, target, target, workCommit, modes, gitSignal);
       targetWorkingDir = target;
     } else {
@@ -5056,6 +5414,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (!pathExists(plan.targetSessionDir)) {
       mkdirSync(plan.targetSessionDir, { recursive: true });
       j.createdPaths.push(plan.targetSessionDir);
+      try {
+        const st = lstatSync(plan.targetSessionDir);
+        j.createdDirInodes = { ...(j.createdDirInodes ?? {}), [plan.targetSessionDir]: { dev: st.dev, ino: st.ino } };
+      } catch {
+        /* best effort */
+      }
       saveMoves();
     }
   }
@@ -5083,6 +5447,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         try {
           if (!gitMeta) throw new Error("git metadata is required");
           await applyGitFiles(incoming, gitMeta, req.signal, true);
+          incoming.journal.applied = true;
           saveMoves();
           if (rec) {
             updateMove(rec, {
@@ -5098,13 +5463,16 @@ export function createMoves(deps: MoveDeps): MovesManager {
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          await cleanupIncoming(incoming, msg, true, true);
+          const reason: MoveRecord["reason"] = err instanceof MoveRefusalError ? "refused" : isMoveRefusalMessage(msg) ? "refused" : "error";
+          await cleanupIncoming(incoming, msg, true, true, reason);
           return Response.json({ error: msg }, { status: 400 });
         }
       });
     }
     try {
       if (kind === "none") {
+        incoming.journal.applied = true;
+        saveMoves();
         if (rec) updateMove(rec, { step: "files", progress: 50 });
         return Response.json({ ok: true, targetSessionDir: incoming.targetSessionDir });
       }
@@ -5155,6 +5523,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (pathExists(target)) throw new Error("destination directory already exists");
         renameSync(tempDir, target);
         j.createdRootTemp = undefined;
+        j.createdRootInode = { dev: tempStat.dev, ino: tempStat.ino };
+        j.applied = true;
         saveMoves();
         if (rec) updateMove(rec, { step: "files", progress: 50 });
         return Response.json({ ok: true, targetSessionDir: target });
@@ -5162,7 +5532,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
       throw new Error("unknown file kind");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      await cleanupIncoming(incoming, msg, true);
+      const reason: MoveRecord["reason"] = err instanceof MoveRefusalError ? "refused" : isMoveRefusalMessage(msg) ? "refused" : "error";
+      await cleanupIncoming(incoming, msg, true, false, reason);
       return Response.json({ error: msg }, { status: 400 });
     }
   }
@@ -5412,6 +5783,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
     const rec = findMoveRecord(moveID);
     if (rec) updateMove(rec, { step: "session", progress: 60, phase: "importing session" });
+    incoming.journal.importing = true;
+    saveMoves();
     const stageDir = incoming.journal.stageDir;
     if (!stageDir) return Response.json({ error: "session export was not uploaded" }, { status: 400 });
     const sessionsPath = join(stageDir, "sessions.json");
@@ -5800,7 +6173,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
       saveMoves();
     }
     const rec = findMoveRecord(moveID);
-    if (rec) updateMove(rec, { step: "done", progress: 100, phase: "done" });
+    if (rec) {
+      updateMove(rec, { step: "done", progress: 100, error: undefined, reason: undefined, phase: "done" });
+      delete rec.error;
+      delete rec.reason;
+      saveMoves();
+    }
     return Response.json({ ok: true });
   }
 
@@ -6207,6 +6585,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     error: string | undefined,
     updateRecord = true,
     lockHeld = false,
+    reason?: MoveRecord["reason"],
   ): Promise<void> {
     if (incoming.plan.fileKind === "git" && !lockHeld) {
       const j0 = incoming.journal;
@@ -6220,7 +6599,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         "";
       if (lockRepo) {
         return await withRepoLock(lockRepo, undefined, () =>
-          cleanupIncoming(incoming, error, updateRecord, true),
+          cleanupIncoming(incoming, error, updateRecord, true, reason),
         );
       }
     }
@@ -6362,9 +6741,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (updateRecord) {
       const rec = findMoveRecord(moveID);
       if (rec && rec.step !== "done") {
+        const cancelled = error?.includes("cancel") === true;
+        const failureReason: MoveRecord["reason"] | undefined = cancelled
+          ? undefined
+          : reason ?? (error ? (isMoveRefusalMessage(error) ? "refused" : "error") : "error");
         updateMove(rec, {
-          step: error?.includes("cancel") ? "cancelled" : "failed",
+          step: cancelled ? "cancelled" : "failed",
           ...(error ? { error } : {}),
+          ...(failureReason ? { reason: failureReason } : {}),
         });
       }
     }
@@ -6376,7 +6760,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ ok: true, removed: false });
     const error = typeof body.error === "string" ? body.error : "move failed";
-    await cleanupIncoming(incoming, error, true);
+    const rawReason = body.reason;
+    const reason: MoveRecord["reason"] | undefined =
+      rawReason === "interrupted" || rawReason === "refused" || rawReason === "error" ? rawReason : undefined;
+    await cleanupIncoming(incoming, error, true, false, reason);
     return Response.json({ ok: true, removed: true });
   }
 
@@ -6596,6 +6983,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             step: m.step,
             progress: m.progress,
             ...(m.error ? { error: m.error } : {}),
+            ...(m.reason ? { reason: m.reason } : {}),
             by: m.by,
             continue: m.continue,
             ...(m.instruction !== undefined ? { instruction: m.instruction } : {}),
