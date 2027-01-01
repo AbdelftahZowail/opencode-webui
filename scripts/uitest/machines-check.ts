@@ -459,6 +459,14 @@ interface MachineList {
     home: string | null;
     lastSeen: number | null;
   }>;
+  connectNotices?: Array<{
+    id: string;
+    machineId: string;
+    machineName: string;
+    at: number;
+    encrypted: boolean;
+    by: { kind: "you" } | { kind: "agent"; chatTitle: string | null } | null;
+  }>;
 }
 
 async function machines(base: string): Promise<MachineList> {
@@ -925,6 +933,69 @@ async function run(): Promise<void> {
     }, 5000, 100);
     const ma2 = await machines(A.base);
     check("name: PATCH self persists and propagates over the link", ren.status === 200 && ma2.self.name === "A-renamed" && renamed);
+  }
+
+  // ---- 2b. connect notices ------------------------------------------------
+  {
+    const aList = await machines(A.base);
+    const bList = await machines(B.base);
+    const aNotices = (aList.connectNotices ?? []).filter((n) => n.machineId === idB);
+    const bNotices = (bList.connectNotices ?? []).filter((n) => n.machineId === idA);
+    const noticeA = aNotices[0];
+    check(
+      "connect notice: appears on both newly paired machines with when, encrypted and who",
+      aNotices.length === 1 && bNotices.length === 1 &&
+        !!noticeA && noticeA.machineName.length > 0 && noticeA.at > 0 && noticeA.at <= Date.now() &&
+        noticeA.encrypted === true && noticeA.by?.kind === "you" &&
+        bNotices[0]!.encrypted === true && bNotices[0]!.by?.kind === "you",
+      `A=${aNotices.length} B=${bNotices.length}`,
+    );
+    A = await restartProxy(A);
+    const survived = await pollUntil(async () => {
+      const list = await machines(A.base);
+      return (list.connectNotices ?? []).filter((n) => n.machineId === idB).length === 1 &&
+        (list.connectNotices ?? []).some((n) => n.id === noticeA?.id);
+    }, 15_000, 100);
+    const reconnected = await pollUntil(async () => {
+      const la = await machines(A.base);
+      const lb = await machines(B.base);
+      return findMachine(la, idB)?.online === true && findMachine(lb, idA)?.online === true;
+    }, 15_000, 100);
+    const bAfterReconnect = await machines(B.base);
+    check(
+      "connect notice: survives a proxy restart and a reconnect adds no duplicate",
+      survived && reconnected && (bAfterReconnect.connectNotices ?? []).filter((n) => n.machineId === idA).length === 1,
+      `survived=${survived} reconnected=${reconnected} B=${(bAfterReconnect.connectNotices ?? []).length}`,
+    );
+    const dismissed = noticeA
+      ? await jsonGet<{ ok?: boolean }>(`${A.base}/api/webui/machines/connect-notices/${encodeURIComponent(noticeA.id)}`, {
+          method: "DELETE",
+        })
+      : null;
+    const aAfterDismiss = await machines(A.base);
+    const bAfterDismiss = await machines(B.base);
+    A = await restartProxy(A);
+    const goneAfterRestart = await pollUntil(async () => {
+      const list = await machines(A.base);
+      return !(list.connectNotices ?? []).some((n) => n.machineId === idB);
+    }, 15_000, 100);
+    const backAgain = await pollUntil(async () => {
+      const la = await machines(A.base);
+      const lb = await machines(B.base);
+      return findMachine(la, idB)?.online === true && findMachine(lb, idA)?.online === true;
+    }, 15_000, 100);
+    const finalA = await machines(A.base);
+    const finalB = await machines(B.base);
+    check(
+      "connect notice: dismissed once, stays gone after another restart/reconnect, other machine keeps its own",
+      dismissed?.status === 200 &&
+        !(aAfterDismiss.connectNotices ?? []).some((n) => n.id === noticeA?.id) &&
+        (bAfterDismiss.connectNotices ?? []).some((n) => n.machineId === idA) &&
+        goneAfterRestart && backAgain &&
+        (finalA.connectNotices ?? []).length === 0 &&
+        (finalB.connectNotices ?? []).filter((n) => n.machineId === idA).length === 1,
+      `del=${dismissed?.status} gone=${goneAfterRestart} back=${backAgain} A=${(finalA.connectNotices ?? []).length} B=${(finalB.connectNotices ?? []).length}`,
+    );
   }
 
   // ---- 3. wrong / reused / expired / rate-limit ---------------------------

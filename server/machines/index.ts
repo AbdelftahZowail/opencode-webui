@@ -42,6 +42,7 @@ import {
   type RankCandidate,
 } from "./load";
 import { createMoves, type MovesManager } from "./move";
+import { writeJsonAtomic } from "./moveState";
 import { createRemoteAgents, type RemoteAgentsManager } from "./remoteAgents";
 
 import { createNotesManager, remoteChangedBy, type NotesManager } from "./notes";
@@ -170,6 +171,60 @@ interface RelayedPeer {
   online: boolean;
   /** The relay's own link to this machine is encrypted. */
   encrypted: boolean;
+}
+
+type ConnectNoticeBy = { kind: "you" } | { kind: "agent"; chatTitle: string | null };
+
+interface ConnectNoticeRecord {
+  id: string;
+  machineId: string;
+  machineName: string;
+  at: number;
+  encrypted: boolean;
+  by: ConnectNoticeBy | null;
+}
+
+function connectNoticesPathFor(stateFile: string): string {
+  const base = stateFile.split("/").pop() || "machines.json";
+  return join(dirname(stateFile), base.replace(/^machines/, "connect-notices"));
+}
+
+function parseConnectNoticeBy(raw: unknown): ConnectNoticeBy | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (r.kind === "you") return { kind: "you" };
+  if (r.kind === "agent") {
+    const title = typeof r.chatTitle === "string" ? r.chatTitle.trim().slice(0, 200) : "";
+    return { kind: "agent", chatTitle: title || null };
+  }
+  return null;
+}
+
+function loadConnectNotices(path: string): ConnectNoticeRecord[] {
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    const rawList = parsed && typeof parsed === "object" && Array.isArray(parsed.notices) ? parsed.notices : [];
+    const out: ConnectNoticeRecord[] = [];
+    for (const item of rawList) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const n = item as Record<string, unknown>;
+      if (typeof n.id !== "string" || n.id.length === 0 || n.id.length > 80) continue;
+      if (typeof n.machineId !== "string" || !MACHINE_ID_RE.test(n.machineId)) continue;
+      if (typeof n.machineName !== "string" || n.machineName.trim().length === 0) continue;
+      if (out.some((existing) => existing.machineId === n.machineId)) continue;
+      out.push({
+        id: n.id,
+        machineId: n.machineId,
+        machineName: n.machineName.trim().slice(0, 100),
+        at: typeof n.at === "number" && Number.isFinite(n.at) ? n.at : Date.now(),
+        encrypted: n.encrypted === true,
+        by: parseConnectNoticeBy(n.by),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 interface BrowserWsBridge {
@@ -339,6 +394,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   }
   if (encryptionNormalized) saveMachineState(deps.stateFile, state);
 
+  const connectNoticesFile = connectNoticesPathFor(deps.stateFile);
+  let connectNotices = loadConnectNotices(connectNoticesFile);
   const invites = new Map<string, InviteEntry>();
   const linksByPeer = new Map<string, Link>();
   const relayedVia = new Map<string, Map<string, RelayedPeer>>();
@@ -378,6 +435,65 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     if (json === lastMachinesJSON) return;
     lastMachinesJSON = json;
     deps.emitEvent({ type: "webui.machines.changed", data: {} });
+  }
+
+  function saveConnectNotices(): void {
+    writeJsonAtomic(connectNoticesFile, { version: 1, notices: connectNotices });
+  }
+
+  // A notice exists only while its machine is still paired.
+  {
+    const kept = connectNotices.filter((n) => !!state.peers[n.machineId]);
+    if (kept.length !== connectNotices.length) {
+      connectNotices = kept;
+      saveConnectNotices();
+    }
+  }
+
+  function addConnectNotice(
+    machine: { id: string; name: string },
+    encrypted: boolean,
+    by: ConnectNoticeBy | null,
+  ): void {
+    connectNotices = connectNotices.filter((n) => n.machineId !== machine.id);
+    connectNotices.push({
+      id: "cn_" + randomBytes(12).toString("base64url"),
+      machineId: machine.id,
+      machineName: machine.name.trim().slice(0, 100) || machine.id,
+      at: Date.now(),
+      encrypted,
+      by,
+    });
+    if (connectNotices.length > 20) connectNotices = connectNotices.slice(connectNotices.length - 20);
+    saveConnectNotices();
+    notifyChanged();
+  }
+
+  function removeConnectNoticeForMachine(machineId: string): void {
+    const next = connectNotices.filter((n) => n.machineId !== machineId);
+    if (next.length === connectNotices.length) return;
+    connectNotices = next;
+    saveConnectNotices();
+  }
+
+  function dismissConnectNotice(id: string): boolean {
+    const next = connectNotices.filter((n) => n.id !== id);
+    if (next.length === connectNotices.length) return false;
+    connectNotices = next;
+    saveConnectNotices();
+    notifyChanged();
+    return true;
+  }
+
+  function syncConnectNoticeEncryption(machineId: string, encrypted: boolean): void {
+    let changed = false;
+    for (const n of connectNotices) {
+      if (n.machineId === machineId && n.encrypted !== encrypted) {
+        n.encrypted = encrypted;
+        changed = true;
+      }
+    }
+    if (changed) saveConnectNotices();
   }
 
   function revocationActive(rev: RevocationRecord, now = Date.now()): boolean {
@@ -448,7 +564,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       });
     }
     machines.sort((a, b) => String(a.id).localeCompare(String(b.id)));
-    return { self: selfInfo(), machines };
+    const notices = connectNotices
+      .slice()
+      .sort((a, b) => b.at - a.at || a.id.localeCompare(b.id))
+      .map((n) => ({ ...n, by: n.by ? { ...n.by } : null }));
+    return { self: selfInfo(), machines, connectNotices: notices };
   }
 
   const notes: NotesManager = createNotesManager({
@@ -592,6 +712,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       peer.encrypted = encrypted;
       peer.lastSeen = Date.now();
       save();
+      syncConnectNoticeEncryption(peerId, encrypted);
     }
     broadcastPeersToAll();
     notifyChanged();
@@ -715,6 +836,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     peerLoads.delete(peerId);
     peerReservations.delete(peerId);
     notes.prunePeers(Object.keys(state.peers));
+    removeConnectNoticeForMachine(peerId);
     if (dropLocalReservationsForMachine(peerId)) broadcastReservations();
     broadcastPeersToAll();
     notifyChanged();
@@ -767,6 +889,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     peerLoads.delete(peerId);
     peerReservations.delete(peerId);
     notes.prunePeers(Object.keys(state.peers));
+    removeConnectNoticeForMachine(peerId);
     if (dropLocalReservationsForMachine(peerId)) broadcastReservations();
     broadcastPeersToAll();
     notifyChanged();
@@ -1724,6 +1847,36 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
   }
 
+  // The agent config tool runs a browser-approved confirmation; while its
+  // machine_join action executes, that approved record names the chat.
+  function activeAgentJoinBy(): ConnectNoticeBy {
+    try {
+      const base = deps.stateFile.split("/").pop() || "machines.json";
+      const confirmFile = join(dirname(deps.stateFile), base.replace(/^machines/, "remote-agent-confirmations"));
+      const parsed = JSON.parse(readFileSync(confirmFile, "utf8")) as Record<string, unknown>;
+      const rawRecords =
+        parsed && typeof parsed === "object" && parsed.records && typeof parsed.records === "object"
+          ? Object.values(parsed.records as Record<string, unknown>)
+          : [];
+      let best: Record<string, unknown> | null = null;
+      let bestDecided = -1;
+      for (const item of rawRecords) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const rec = item as Record<string, unknown>;
+        if (rec.action !== "machine_join" || rec.status !== "approved" || rec.executing !== true) continue;
+        const decided = typeof rec.decidedAt === "number" ? rec.decidedAt : 0;
+        if (!best || decided >= bestDecided) {
+          best = rec;
+          bestDecided = decided;
+        }
+      }
+      const title = best && typeof best.chatTitle === "string" ? best.chatTitle.trim().slice(0, 200) : "";
+      return { kind: "agent", chatTitle: title || null };
+    } catch {
+      return { kind: "agent", chatTitle: null };
+    }
+  }
+
   async function handlePair(req: Request, srv: BunServer): Promise<Response> {
     const ip = peerIP(req, srv, deps.trustProxy);
     const limit = rateLimitStatus(ip, "pair");
@@ -1779,6 +1932,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       platform: null,
       home: null,
     };
+    const wasPaired = !!state.peers[id];
+    const noticeEncrypted = parsed.encrypted === true;
+    const noticeBy = parseConnectNoticeBy(parsed.by);
     const oldLink = linksByPeer.get(id);
     if (oldLink) {
       linksByPeer.delete(id);
@@ -1789,6 +1945,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     save();
     clearAuthFailures(ip, "pair");
     broadcastPeersToAll();
+    if (!wasPaired) addConnectNotice(peer, noticeEncrypted, noticeBy);
     notifyChanged();
     return Response.json({ id: state.self.id, name: state.self.name, secret });
   }
@@ -1868,7 +2025,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     return Response.json({ invite, expiresAt });
   }
 
-  async function handleJoin(req: Request): Promise<Response> {
+  async function handleJoin(req: Request, noticeBy: ConnectNoticeBy = { kind: "you" }): Promise<Response> {
     const body = await readBodyLimited(req, 64 * 1024);
     if (!body.ok) {
       return Response.json({ error: body.tooLarge ? "request body too large" : "invalid request body" }, { status: 400 });
@@ -1906,7 +2063,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         const res = await fetch(`${cand.url}/api/webui/machines/pair`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ code: invite.code, id: state.self.id, name: state.self.name }),
+          body: JSON.stringify({
+            code: invite.code,
+            id: state.self.id,
+            name: state.self.name,
+            encrypted: cand.encrypted,
+            by: noticeBy,
+          }),
           signal: AbortSignal.timeout(8_000),
           redirect: "manual",
         });
@@ -1925,6 +2088,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           continue;
         }
         const existing = state.peers[invite.id];
+        const wasPaired = !!existing;
         const oldLink = linksByPeer.get(invite.id);
         const peer: PeerRecord = {
           id: invite.id,
@@ -1945,6 +2109,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         state.peers[peer.id] = peer;
         delete state.revocations[peer.id];
         save();
+        if (!wasPaired) addConnectNotice(peer, cand.encrypted, noticeBy);
         notifyChanged();
         startDial(peer.id);
         return Response.json({ ok: true, machine: { id: peer.id, name: peer.name } });
@@ -3076,6 +3241,19 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       if (method !== "PATCH") return Response.json({ error: "method not allowed" }, { status: 405 });
       return handlePatchSelf(req);
     }
+    if (path.startsWith("/api/webui/machines/connect-notices/")) {
+      if (method !== "DELETE") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const rawId = path.slice("/api/webui/machines/connect-notices/".length);
+      let noticeId: string;
+      try {
+        noticeId = decodeURIComponent(rawId);
+      } catch {
+        return Response.json({ error: "invalid notice id" }, { status: 400 });
+      }
+      if (!noticeId || noticeId.includes("/")) return Response.json({ error: "invalid notice id" }, { status: 400 });
+      const dismissed = dismissConnectNotice(noticeId);
+      return Response.json({ ok: true, dismissed });
+    }
     if (path.startsWith("/api/webui/machines/")) {
       const rawId = path.slice("/api/webui/machines/".length);
       if (!rawId.includes("/")) {
@@ -3272,7 +3450,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ invite }),
       });
-      return handleJoin(req);
+      return handleJoin(req, activeAgentJoinBy());
     },
     configRename: async (name) => {
       const req = new Request("http://localhost/api/webui/machines/self", {

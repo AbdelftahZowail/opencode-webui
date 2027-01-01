@@ -98,9 +98,21 @@ export interface OlderCopyInfo {
 
 export type MovedMark = { movedTo?: string; movedFrom?: string; at: number };
 
+export type ConnectNoticeBy = { kind: "you" } | { kind: "agent"; chatTitle: string | null };
+
+export interface ConnectNotice {
+  id: string;
+  machineId: string;
+  machineName: string;
+  at: number;
+  encrypted: boolean;
+  by: ConnectNoticeBy | null;
+}
+
 export interface MachinesSnapshot {
   self: Machine | null;
   machines: Machine[];
+  connectNotices: ConnectNotice[];
   paired: boolean;
 }
 
@@ -124,9 +136,18 @@ interface WireMachine {
   home?: string | null;
   lastSeen?: number | null;
 }
+interface WireConnectNotice {
+  id?: unknown;
+  machineId?: unknown;
+  machineName?: unknown;
+  at?: unknown;
+  encrypted?: unknown;
+  by?: unknown;
+}
 interface WireMachines {
   self?: WireSelf;
   machines?: WireMachine[];
+  connectNotices?: WireConnectNotice[];
 }
 
 // ---- tiny local fetch helpers (machine routes stay local) -----------------
@@ -159,13 +180,54 @@ function localPost<T>(path: string, body?: unknown): Promise<T> {
 
 // ---- machine list ---------------------------------------------------------
 
-let snapshot: MachinesSnapshot = { self: null, machines: [], paired: false };
+let snapshot: MachinesSnapshot = { self: null, machines: [], connectNotices: [], paired: false };
 const listeners = new Set<() => void>();
 let loaded = false;
 let loading: Promise<void> | null = null;
 
 function emit(): void {
   for (const fn of listeners) fn();
+}
+
+function sameNotice(a: ConnectNotice, b: ConnectNotice): boolean {
+  const aTitle = a.by?.kind === "agent" ? a.by.chatTitle : null;
+  const bTitle = b.by?.kind === "agent" ? b.by.chatTitle : null;
+  return (
+    a.id === b.id &&
+    a.machineId === b.machineId &&
+    a.machineName === b.machineName &&
+    a.at === b.at &&
+    a.encrypted === b.encrypted &&
+    a.by?.kind === b.by?.kind &&
+    aTitle === bTitle
+  );
+}
+
+function toConnectNotice(raw: WireConnectNotice): ConnectNotice | null {
+  if (
+    typeof raw?.id !== "string" ||
+    typeof raw.machineId !== "string" ||
+    typeof raw.machineName !== "string" ||
+    typeof raw.at !== "number"
+  ) {
+    return null;
+  }
+  let by: ConnectNoticeBy | null = null;
+  if (raw.by && typeof raw.by === "object" && !Array.isArray(raw.by)) {
+    const b = raw.by as Record<string, unknown>;
+    if (b.kind === "you") by = { kind: "you" };
+    else if (b.kind === "agent") {
+      by = { kind: "agent", chatTitle: typeof b.chatTitle === "string" ? b.chatTitle : null };
+    }
+  }
+  return {
+    id: raw.id,
+    machineId: raw.machineId,
+    machineName: raw.machineName,
+    at: raw.at,
+    encrypted: raw.encrypted === true,
+    by,
+  };
 }
 
 function setMachines(next: MachinesSnapshot): void {
@@ -188,6 +250,11 @@ function setMachines(next: MachinesSnapshot): void {
         m.home === n.home &&
         m.lastSeen === n.lastSeen
       );
+    }) &&
+    snapshot.connectNotices.length === next.connectNotices.length &&
+    snapshot.connectNotices.every((n, i) => {
+      const m = next.connectNotices[i];
+      return !!m && sameNotice(n, m);
     });
   if (same) return;
   snapshot = next;
@@ -227,8 +294,13 @@ function applyWire(body: WireMachines): void {
       }
     : snapshot.self;
   const machines = Array.isArray(body.machines) ? body.machines.map(toMachine) : [];
+  const connectNotices = Array.isArray(body.connectNotices)
+    ? body.connectNotices
+        .map((raw) => toConnectNotice(raw))
+        .filter((n): n is ConnectNotice => n !== null)
+    : [];
   const wasPaired = snapshot.paired;
-  setMachines({ self, machines, paired: machines.length > 0 });
+  setMachines({ self, machines, connectNotices, paired: machines.length > 0 });
   // Once paired, warm the move/mark caches so hooks have data without waiting.
   if (machines.length > 0 && !wasPaired) {
     void refreshMoves();
@@ -656,6 +728,14 @@ export async function joinMachine(invite: string): Promise<{ id: string; name: s
   await refreshMachines();
   if (!machine) throw new Error("join returned no machine");
   return { id: machine.id, name: machine.name };
+}
+
+export async function dismissConnectNotice(id: string): Promise<void> {
+  await localJson<{ ok?: boolean; dismissed?: boolean }>(
+    `/api/webui/machines/connect-notices/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
+  await refreshMachines();
 }
 
 export async function renameSelf(name: string): Promise<void> {
