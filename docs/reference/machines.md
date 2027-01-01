@@ -1007,19 +1007,23 @@ no half copy or repeated pile-up remains. The result carries `olderCopies` and
 the outcome card says the older copy had its own messages and shows its title,
 session id and location.
 
-At the mark step both sessions get a synthetic note (admitted through the
-engine's synthetic-message API with `resume: false`, so no turn is started):
-from where to where, when, who moved it (user or agent), the new directory,
-and what was and was not transferred. The destination note also says old
-paths, services and tool results belong to the previous machine and must be
-re-checked, and that `machine_get_files` can fetch more local-only files while
-the other machine is online. On a real engine the synthetic input is queued in
-the session inbox and drains into projected messages when the session next
-runs; the destination continuation drains it immediately, while on the source
-copy it stays pending in the inbox until that session runs/reclaims. The
-source gets `{ movedTo, at }` and the destination `{ movedFrom, at }` in the
-same step. Moving back replaces the older marked copy and updates the marks to
-point at the new active machine.
+At the mark step both sessions get the one move notice: a synthetic message
+(admitted through the engine's synthetic-message API with `resume: false`, so
+no turn is started) whose `metadata.kind` is `"webui-move"` with the from/to
+machines, time, mover (user or agent), new folder and the not-sent summary
+lines/count/path. In the chat it renders as one quiet divider at the point of
+the move ("Moved from <from> to <to>, 14:32, 2 files left behind"), with the
+not-sent list opening on click; there is no second banner notice. The same
+message's text is one or two sentences for the agent in its context: the new
+machine and folder, what is missing, and that old paths, services and tool
+results belong to the previous machine and must be re-checked, with
+`machine_get_files` for fetching files while the other machine is online. On a
+real engine the synthetic input is queued in the session inbox and drains into
+projected messages when the session next runs; the destination continuation
+drains it immediately, while on the source copy it stays pending in the inbox
+until that session runs/reclaims. The source gets `{ movedTo, at }` and the
+destination `{ movedFrom, at }` in the same step. Moving back replaces the
+older marked copy and updates the marks to point at the new active machine.
 
 With `continue: true`, the destination posts a prompt on the moved session:
 the supplied instruction, or `Briefly say what was in flight, then continue.`

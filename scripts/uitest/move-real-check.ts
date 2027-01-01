@@ -436,27 +436,44 @@ try {
   );
   const destNotes = syntheticTexts(expB1.data?.messages ?? []);
   check(
-    "real move A->B: destination synthetic note records from/to/by/new dir/report/machine_get_files",
+    "real move A->B: destination synthetic notice records from/to/by/new dir/missing/machine_get_files",
     destNotes.some(
       (t) =>
         t.includes("⟦webui-move⟧") &&
-        t.includes("moved from") &&
+        t.includes("Moved from") &&
         t.includes(idA) &&
         t.includes(idB) &&
         t.includes("by user") &&
         t.includes(repoB) &&
-        t.includes("Transferred:") &&
-        t.includes("Not transferred:") &&
+        t.includes("you are now on") &&
+        (t.includes("Not here:") || t.includes("All files came along")) &&
         t.includes("machine_get_files"),
     ),
     destNotes.join(" || ").slice(0, 400),
   );
+  const destNoticeMsg = (expB1.data?.messages ?? []).find(
+    (m) =>
+      m.type === "synthetic" &&
+      typeof m.text === "string" &&
+      m.text.includes("⟦webui-move⟧"),
+  );
+  const destNoticeMeta = destNoticeMsg?.metadata as Record<string, unknown> | undefined;
+  check(
+    "real move A->B: destination notice carries webui-move metadata for the chat divider",
+    destNoticeMeta?.kind === "webui-move" &&
+      destNoticeMeta.role === "destination" &&
+      destNoticeMeta.fromId === idA &&
+      destNoticeMeta.toId === idB &&
+      typeof destNoticeMeta.at === "number" &&
+      Array.isArray(destNoticeMeta.leftBehind),
+    JSON.stringify(destNoticeMeta ?? null).slice(0, 300),
+  );
   const srcInbox = await fetchJson(`${hA!.proxy.url}/api/session/${sessionID}/inbox`);
   check(
-    "real move A->B: source note is durable pending inbox synthetic input on A (real engine doesn't drain without a turn)",
+    "real move A->B: source notice is durable pending inbox synthetic input on A (real engine doesn't drain without a turn)",
     srcInbox.status === 200 &&
       srcInbox.text.includes("⟦webui-move⟧") &&
-      srcInbox.text.includes("Old directory:") &&
+      srcInbox.text.includes("source copy on") &&
       srcInbox.text.includes(repoA) &&
       srcInbox.text.includes(idB),
     srcInbox.text.slice(0, 300),
@@ -527,9 +544,9 @@ try {
     `step=${String(doneBA?.step)} msgs=${expBackA.data?.messages.length} child=${childBackA.data?.messages.length}`,
   );
   check(
-    "real move B->A: destination note from B and source B note coexist correctly",
+    "real move B->A: destination notice from B records from/to/by",
     syntheticTexts(expBackA.data?.messages ?? []).some(
-      (t) => t.includes("moved from") && t.includes(idB) && t.includes(idA) && t.includes("by user"),
+      (t) => t.includes("Moved from") && t.includes(idB) && t.includes(idA) && t.includes("by user"),
     ),
     syntheticTexts(expBackA.data?.messages ?? []).join(" || ").slice(0, 300),
   );

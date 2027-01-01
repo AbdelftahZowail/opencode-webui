@@ -63,8 +63,8 @@ import {
 } from "./moveAtomic";
 import { createPeerFiles, type PeerFilesApi } from "./movePeer";
 import {
-  destinationNoteText,
-  sourceNoteText,
+  destinationNotice,
+  sourceNotice,
   type TransferReport,
 } from "./moveNotes";
 import {
@@ -1966,10 +1966,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  async function postSyntheticNote(sessionID: string, text: string): Promise<void> {
+  async function postSyntheticNote(
+    sessionID: string,
+    text: string,
+    metadata?: Record<string, unknown>,
+  ): Promise<void> {
     const res = await engineJson(
       `/api/session/${encodeURIComponent(sessionID)}/synthetic`,
-      jsonRequestInit("POST", { text, resume: false }),
+      jsonRequestInit("POST", { text, resume: false, ...(metadata ? { metadata } : {}) }),
     );
     if (!res.ok) {
       throw new Error(`could not record transfer note in session ${sessionID}: ${errorTextOf(res)}`);
@@ -3155,7 +3159,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
       }
 
-      const sourceNote = sourceNoteText(
+      const sourceNote = sourceNotice(
         self.name,
         self.id,
         rec.toName,
@@ -3166,7 +3170,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         targetSessionDir,
         report,
       );
-      await postSyntheticNote(rec.sessionID, sourceNote);
+      await postSyntheticNote(rec.sessionID, sourceNote.text, sourceNote.metadata as unknown as Record<string, unknown>);
       setSourceMark(rec.sessionID, rec.to, at, departureStates);
       active.finished = true;
       await peerJson(active, rec.to, "/api/webui/move/dest/finish", { moveID: rec.moveID }).catch(() => undefined);
@@ -8753,7 +8757,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (existsSync(srcReport) && report.notTransferredCount === 0) report.notTransferredPath = srcReport;
     }
     const self = deps.self();
-    const text = destinationNoteText(
+    const notice = destinationNotice(
       fromName,
       fromId,
       self.name,
@@ -8764,7 +8768,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       report,
     );
     try {
-      await postSyntheticNote(sessionID, text);
+      await postSyntheticNote(sessionID, notice.text, notice.metadata as unknown as Record<string, unknown>);
       const imp = incoming.journal.imported;
       if (imp) {
         imp.markPrev = marksFile.marks[sessionID] ?? null;
