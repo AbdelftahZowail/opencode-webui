@@ -14,6 +14,8 @@ import { dirname, join } from "node:path";
 import { stateBaseDir } from "./auth";
 import { readBodyLimited } from "./machines/transport";
 import type { PeerIdentity } from "./machines/index";
+import { isSharedIdShape, MAX_SHARED_PEER_BODY_BYTES } from "./sharedSettings/contract";
+import { registerAccountSharedPrefix } from "./accountsContract";
 
 export const ACCOUNTS_STATE_V = 1;
 export const ACCOUNT_BACKUP_CAP = 5;
@@ -22,26 +24,12 @@ export const ACCOUNTS_MAX_ACCOUNTS = 512;
 export const ACCOUNTS_MAX_SWITCHES = 256;
 export const ACCOUNTS_MAX_PEERS = 64;
 export const ACCOUNTS_MAX_SIGNINS = 128;
-export const ACCOUNTS_MAX_PEER_BODY_BYTES = 512 * 1024;
+export const ACCOUNTS_MAX_PEER_BODY_BYTES = MAX_SHARED_PEER_BODY_BYTES;
 const MAX_ID = 128;
 const MAX_LABEL = 120;
 const MAX_NAME = 120;
 const MAX_SUFFIX = 8;
 const MAX_ORIGIN = MAX_ID;
-const RESERVED_KEYS = new Set([
-  "__proto__",
-  "constructor",
-  "prototype",
-  "toString",
-  "valueOf",
-  "hasOwnProperty",
-  "isPrototypeOf",
-  "propertyIsEnumerable",
-  "__defineGetter__",
-  "__defineSetter__",
-  "__lookupGetter__",
-  "__lookupSetter__",
-]);
 
 export interface Rev {
   n: number;
@@ -200,7 +188,7 @@ function getOwn<T>(map: Record<string, T>, key: string): T | undefined {
 function safeId(v: unknown): string | null {
   if (typeof v !== "string") return null;
   const t = v.trim();
-  if (!t || t.length > MAX_ID || RESERVED_KEYS.has(t)) return null;
+  if (!t || t.length > MAX_ID || !isSharedIdShape(t)) return null;
   return t;
 }
 
@@ -493,6 +481,8 @@ export function scrubSecrets(text: string, secrets: string[]): string {
   return out;
 }
 
+registerAccountSharedPrefix();
+
 export function createAccounts(deps: AccountsDeps): AccountsManager {
   const state = loadState(deps.stateFile);
   let applyingRemote = 0;
@@ -554,7 +544,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     let rec = getOwn(state.peers, peerId);
     if (!rec) {
       rec = { localConsent: false, peerConsent: false, lastSyncAt: null, status: "offline", dirty: false };
-      if (!RESERVED_KEYS.has(peerId)) state.peers[peerId] = rec;
+      if (isSharedIdShape(peerId)) state.peers[peerId] = rec;
     }
     return rec;
   }
@@ -1976,7 +1966,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
       }
       if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
       try {
-        const body = await readJson(req, ACCOUNTS_MAX_PEER_BODY_BYTES);
+        const body = await readJson(req, MAX_SHARED_PEER_BODY_BYTES);
         if (!body.ok) return body.response;
         if (!peerSecret(peer.id)) return Response.json({ error: "unknown peer" }, { status: 403 });
         if (path === "/api/webui/shared-accounts/peer/sync") return await handlePeerSyncRoute(peer.id, body.value);

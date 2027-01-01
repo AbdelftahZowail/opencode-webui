@@ -816,6 +816,13 @@ secret.
   checked before memory/engine mutation, reserved ids are rejected, unreadable
   state is kept as `shared-accounts.json.unreadable-<time>`, and accepted
   changes propagate to other consented peers with the original revision.
+- **Shared-settings contract** — both the proxy (`server/accounts.ts`) and
+  the browser (`src/lib/accounts.ts`) register the `account.` prefix with
+  `server/sharedSettings/contract.ts` through `server/accountsContract.ts`:
+  metadata values (provider, label, optional suffix/active; never key or
+  fingerprint) validate there and default shared (`defaultLocalOnly: false`),
+  matching the account sharing default; secret transfer remains in this
+  subsystem's encrypted-link consent flow.
 - **UI anchors** — `data-oc-shared-accounts`,
   `data-oc-accounts-consent-panel`, `data-oc-accounts-consent`,
   `data-oc-accounts-consent-share`, `data-oc-accounts-consent-localonly`,

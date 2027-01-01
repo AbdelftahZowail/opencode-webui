@@ -8,6 +8,7 @@
 
 import { useSyncExternalStore } from "react";
 import { subscribeEvents } from "./eventBus";
+import { registerAccountSharedPrefix } from "../../server/accountsContract";
 
 export interface AccountRev {
   n: number;
@@ -99,6 +100,8 @@ const EMPTY: AccountsSnapshot = {
   peers: [],
   signins: [],
 };
+
+registerAccountSharedPrefix();
 
 let snapshot: AccountsSnapshot = EMPTY;
 const listeners = new Set<() => void>();
