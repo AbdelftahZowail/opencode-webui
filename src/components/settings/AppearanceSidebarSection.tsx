@@ -4,6 +4,7 @@ import {
   setSidebarLayout,
   useSidebarPrefs,
 } from "../sidebar/sidebarPrefs";
+import { SharedItemControls } from "./SharedSettingsSection";
 
 export function AppearanceSidebarSection() {
   const prefs = useSidebarPrefs();
@@ -53,6 +54,7 @@ export function AppearanceSidebarSection() {
           })}
         </div>
       </div>
+      <SharedItemControls itemId="sidebar.layout" />
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
           <p className="text-[13px] text-[var(--text-strong)]">Auto-settle after</p>
@@ -87,6 +89,7 @@ export function AppearanceSidebarSection() {
           })}
         </div>
       </div>
+      <SharedItemControls itemId="sidebar.autoSettleDays" />
     </section>
   );
 }

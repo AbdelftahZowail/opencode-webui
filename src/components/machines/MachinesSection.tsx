@@ -20,6 +20,7 @@ import { registerPoller } from "../../lib/scheduler";
 import { timeAgo } from "../ui";
 import { Button } from "../ui/button";
 import { ErrorNote, SectionHeader, inputCls } from "../settings/shared";
+import { SharedSettingsSection } from "../settings/SharedSettingsSection";
 
 /**
  * Settings › Machines — pair this webui with other webui proxies.
@@ -387,6 +388,8 @@ export function MachinesSection() {
           </div>
         )}
       </section>
+
+      <SharedSettingsSection />
 
       <section data-oc-machine-add className="space-y-3">
         <h4 className="text-[12px] font-medium text-[var(--text-strong)]">Add a machine</h4>

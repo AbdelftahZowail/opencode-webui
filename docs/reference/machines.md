@@ -867,6 +867,75 @@ and source internals run over `/api/webui/move/dest/*` and
 plugins. The compiled binary runs the same install (and the same pairing,
 remote session and move paths).
 
+## Shared settings
+
+`server/sharedSettings/` syncs a small fixed set of UI preferences between
+directly paired machines over encrypted links (`POST
+/api/webui/shared-settings/peer/sync` and `/peer/items`; browser
+`/api/webui/shared-settings` routes are loopback/cookie only and denied over
+links). State is `shared-settings.json` (`0600`, sandbox gets its own file).
+Limits: 1 MB store, 64 KB per item, 512 KB peer body; the budget is checked
+before memory changes and an over-limit peer write answers 413.
+
+- **One contract** — `server/sharedSettings/contract.ts` is pure and
+  browser-safe, imported by the proxy and browser: fixed ids (`pref.*`,
+  `theme.*`, `sidebar.*`), extension ids `ext.<ext>.settings.<key>`, id shape
+  and reserved names, limits, per-item value validation and the "Only this
+  machine" default. Features with their own ids call
+  `registerSharedItemPrefix(prefix, { validate, defaultLocalOnly })` on both
+  sides (a feature such as accounts registers its own prefix, e.g. `account.`).
+  Unknown ids, and extension settings whose manifest this app does not know
+  (the proxy reads the installed extension manifests server-side), are never
+  stored; the peer answer lists them in `unknown` with `message: "unknown
+  here"`, and the sender keeps its item to send again after an app update.
+- **Only this machine by default** — `pref.autoAcceptPermissions` and any
+  extension setting whose key looks secret/path/address/command (`secret`,
+  `token`, `password`, `path`, `dir`, `url`, `uri`, `host`, `endpoint`,
+  `webhook`, `command`, `exec`, `script`, `binary`, `shell`, `args`, …), or
+  whose manifest field has `"secret": true` (known from the server-side
+  manifest too, not only after a browser opens the extension), starts
+  local-only. A local-only
+  item is neither sent nor overwritten by incoming values. An absent
+  local-only item is never created shared by a peer; the first-pairing global
+  choice does not enable it either — only an explicit per-item pick does.
+- **First pairing and review** — a new peer's first snapshot is held in
+  pending review until chosen; while pending, newer arrivals refresh the
+  pending snapshot. Applying a peer's value re-reads the latest snapshot, so
+  a stale review cannot revert a newer peer value. Overwrites keep backups
+  (restorable per item).
+- **Propagation and clocks** — an accepted newer value is passed on to the
+  other paired encrypted machines with its original revision, never back to
+  the source and never when already known, so chains and triangles converge
+  with bounded messages. Revisions more than 10 minutes ahead are refused;
+  status names a wrong peer clock when a third machine settles it (`clock
+  wrong on <name>`), otherwise says `the clocks differ`. When the local clock
+  is corrected backwards, own future revisions are rebased and accepted
+  again.
+- **Recovery and seed** — every successful save writes the main file first
+  and then `shared-settings.json.bak`; a missing or unreadable state file
+  takes `.bak`, an unreadable main and/or damaged `.bak` are kept as
+  `<file>.corrupt-<time>`, main is written before `.bak` is touched, and
+  Settings shows a notice. A browser seed is not a user change: it gets the
+  lowest revision `n = 0`, so any real change from any machine wins whenever
+  it arrives, two seeds never overwrite each other, and the pairing choice or
+  the next real change decides.
+- **Unpair / encryption** — unencrypted links are refused and never synced;
+  the last-known encrypted flag is kept for display while a peer is offline.
+  Unpairing removes the peer record and its known values, and an in-flight
+  sync for a removed peer is ignored.
+
+UI: Settings › Machines holds the shared-settings table (all known items,
+including unknown local items with Remove), peer status/review, backups and
+the notice. Inline row controls (Only this machine, peer diffs, "Use
+<peer>'s value", compatibility/version note) use `SharedItemControls`.
+Anchors: `data-oc-shared-settings`, `data-oc-shared-peer`,
+`data-oc-shared-status`, `data-oc-shared-notice`, `data-oc-shared-controls`,
+`data-oc-shared-toggle`, `data-oc-shared-table`, `data-oc-shared-row`,
+`data-oc-shared-table-toggle`, `data-oc-shared-remove`, `data-oc-shared-diff`,
+`data-oc-shared-use-remote`, `data-oc-shared-review`,
+`data-oc-shared-review-item`, `data-oc-shared-review-apply`,
+`data-oc-shared-backups`, `data-oc-shared-restore`, `data-oc-shared-sync-now`.
+
 ## Extensions
 
 Extension sharing is not implemented here. `GET /api/webui/extensions` through
