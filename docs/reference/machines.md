@@ -698,9 +698,9 @@ When the session directory is inside a git repository:
   stay untouched. Uncommitted changes are snapshotted into synthetic commits
   with a temporary `GIT_INDEX_FILE`: a working-tree tree (staged, unstaged,
   untracked, deletions, binary and mode changes) and a staged tree. Bundle
-  creation uses normal delta compression (a thin pack may use a real
-  prerequisite as its base) and times out only when `--progress` output stops,
-  not at a fixed total duration.
+  creation uses no compression and no delta window in the temporary bundle (a
+  thin pack may still use a real prerequisite as its base) and times out only
+  when `--progress` output stops, not at a fixed total duration.
 - A forward move never writes into an existing checkout. When the matching
   destination checkout exists, a new git worktree is created beside it as
   `<repo>-<branch>-<short id>`; otherwise a new repository is created. The
