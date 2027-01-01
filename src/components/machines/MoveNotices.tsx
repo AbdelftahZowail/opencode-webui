@@ -1,7 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, ChevronDown, ChevronRight, ChevronUp, RefreshCw, X } from "lucide-react";
 import { autoRegister } from "../../extensions/registry";
-import { cancelMove, startMove, useMachines, useMoves, type Move } from "../../lib/machines";
+import {
+  cancelMove,
+  continueWithoutRestore,
+  refreshMoves,
+  retryMoveRestore,
+  startMove,
+  useMachines,
+  useMoves,
+  type Move,
+} from "../../lib/machines";
 import {
   describeMove,
   formatMoveBytes,
@@ -39,6 +48,8 @@ export function MoveNotices() {
   );
   const [canceling, setCanceling] = useState<string | null>(null);
   const [retrying, setRetrying] = useState<string | null>(null);
+  const [restoreBusy, setRestoreBusy] = useState<string | null>(null);
+  const [continueAsk, setContinueAsk] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState("");
   const lastSpoken = useRef("");
   const [tick, setTick] = useState(0);
@@ -216,6 +227,47 @@ export function MoveNotices() {
     }
   };
 
+  const retryRestoreForMove = async (m: Move) => {
+    setRestoreBusy(m.moveID);
+    try {
+      await retryMoveRestore(m.moveID);
+      await refreshMoves();
+    } catch (err) {
+      notify({
+        title: "Could not put the older copy back",
+        description: err instanceof Error ? err.message : String(err),
+        variant: "destructive",
+      });
+      await refreshMoves();
+    } finally {
+      setRestoreBusy(null);
+    }
+  };
+
+  const confirmContinueWithout = async (m: Move) => {
+    setRestoreBusy(m.moveID);
+    try {
+      const res = await continueWithoutRestore(m.moveID, true);
+      await refreshMoves();
+      setContinueAsk(null);
+      if (res?.keptPath) {
+        notify({
+          title: "The older copy stays as a file",
+          description: res.keptPath,
+        });
+      }
+    } catch (err) {
+      notify({
+        title: "Could not continue without it",
+        description: err instanceof Error ? err.message : String(err),
+        variant: "destructive",
+      });
+      await refreshMoves();
+    } finally {
+      setRestoreBusy(null);
+    }
+  };
+
   const renderRunning = (m: Move) => {
     const info = infoFor(m);
     const pct = movePercent(m);
@@ -293,6 +345,85 @@ export function MoveNotices() {
             {info.title}
           </p>
           {info.detail && <p className="mt-1 text-sm text-[var(--text-base)]">{info.detail}</p>}
+          {info.restore && (
+            <div
+              data-oc-move-restore={m.moveID}
+              className="mt-2 rounded-md border border-[var(--border-base)] bg-[var(--surface-base)] p-2 text-sm"
+            >
+              <p className="font-medium text-[var(--text-strong)]" data-oc-move-restore-sentence>
+                {info.restore.sentence}
+              </p>
+              <p className="mt-1 break-words text-[var(--text-base)]">
+                <span data-oc-move-restore-reason>{info.restore.reason}</span>{" "}
+                <span data-oc-move-restore-path>{info.restore.path}</span>
+              </p>
+              {info.restore.canActHere ? (
+                continueAsk === m.moveID ? (
+                  <div className="mt-2" data-oc-move-restore-confirm-box>
+                    <p className="text-[var(--text-base)]" data-oc-move-restore-warning>
+                      {info.restore.warning}
+                    </p>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <Button
+                        data-oc-move-restore-confirm={m.moveID}
+                        size="sm"
+                        variant="destructive"
+                        disabled={restoreBusy === m.moveID}
+                        onClick={() => void confirmContinueWithout(m)}
+                      >
+                        {restoreBusy === m.moveID ? "Continuing…" : "Continue without it"}
+                      </Button>
+                      <Button
+                        data-oc-move-restore-cancel={m.moveID}
+                        size="sm"
+                        variant="ghost"
+                        disabled={restoreBusy === m.moveID}
+                        onClick={() => setContinueAsk(null)}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <Button
+                      data-oc-move-restore-try={m.moveID}
+                      size="sm"
+                      variant="outline"
+                      disabled={restoreBusy === m.moveID}
+                      onClick={() => void retryRestoreForMove(m)}
+                    >
+                      {restoreBusy === m.moveID ? "Trying…" : "Try again"}
+                    </Button>
+                    <Button
+                      data-oc-move-restore-continue={m.moveID}
+                      size="sm"
+                      variant="outline"
+                      disabled={restoreBusy === m.moveID}
+                      onClick={() => setContinueAsk(m.moveID)}
+                    >
+                      Continue without it
+                    </Button>
+                  </div>
+                )
+              ) : (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <Button
+                    data-oc-move-restore-try={m.moveID}
+                    size="sm"
+                    variant="outline"
+                    disabled={retrying === m.moveID}
+                    onClick={() => void tryAgain(m)}
+                  >
+                    {retrying === m.moveID ? "Trying…" : "Try again"}
+                  </Button>
+                  <p data-oc-move-restore-elsewhere className="text-sm text-[var(--text-base)]">
+                    {info.restore.elsewhere}
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
           {info.rawError && (
             <details className="mt-1.5 text-sm text-[var(--text-base)]" data-oc-move-details>
               <summary className="cursor-pointer text-sm text-[var(--text-base)] hover:underline">Details</summary>

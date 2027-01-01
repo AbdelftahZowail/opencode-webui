@@ -72,8 +72,20 @@ export interface Move {
   leftAt?: string;
   /** An import that did not finish may have left a copy on the destination. */
   unfinishedCopy?: boolean;
+  /** A destination restore is pending and cannot succeed yet. */
+  restoreBlock?: RestoreBlock;
   /** Alias for the not-sent summary used by the move worker (wt/move). */
   notSent?: string[];
+}
+
+export type RestoreBlockReason = "missing" | "damaged" | "refused" | "no-space";
+
+export interface RestoreBlock {
+  machineId: string;
+  machineName: string;
+  reason: RestoreBlockReason;
+  backupPath: string;
+  backupPaths?: string[];
 }
 
 export interface OlderCopyInfo {
@@ -737,6 +749,31 @@ function normalizeMove(raw: Partial<Move> & Record<string, unknown>): Move | nul
     ...(Array.isArray(raw.transferredSummary)
       ? { transferredSummary: (raw.transferredSummary as unknown[]).map(String) }
       : {}),
+    ...(() => {
+      const r = raw.restoreBlock as unknown;
+      if (!r || typeof r !== "object" || Array.isArray(r)) return {};
+      const o = r as Record<string, unknown>;
+      const reason = o.reason;
+      if (
+        (reason !== "missing" && reason !== "damaged" && reason !== "refused" && reason !== "no-space") ||
+        typeof o.machineId !== "string" ||
+        typeof o.machineName !== "string" ||
+        typeof o.backupPath !== "string"
+      ) {
+        return {};
+      }
+      const paths = Array.isArray(o.backupPaths)
+        ? (o.backupPaths as unknown[]).filter((p): p is string => typeof p === "string")
+        : undefined;
+      const restoreBlock: RestoreBlock = {
+        machineId: o.machineId,
+        machineName: o.machineName,
+        reason,
+        backupPath: o.backupPath,
+        ...(paths && paths.length > 0 ? { backupPaths: paths } : {}),
+      };
+      return { restoreBlock };
+    })(),
     ...(Array.isArray(raw.olderCopies)
       ? {
           olderCopies: (raw.olderCopies as unknown[])
@@ -966,6 +1003,39 @@ export async function cancelMove(moveID: string): Promise<void> {
   await localPost(`/api/webui/machines/moves/${encodeURIComponent(moveID)}/cancel`);
   void refreshMoves();
   void refreshMoved();
+}
+
+/** Retry a pending destination restore from the local browser. */
+export async function retryMoveRestore(moveID: string): Promise<{ ok?: boolean }> {
+  const res = await localPost<{ ok?: boolean }>(
+    `/api/webui/machines/moves/${encodeURIComponent(moveID)}/retry-restore`,
+  );
+  void refreshMoves();
+  return res;
+}
+
+/** Ask once, then keep the backup folder and clear the pending restore. */
+export async function continueWithoutRestore(
+  moveID: string,
+  confirm = false,
+): Promise<{
+  ok?: boolean;
+  needsConfirm?: boolean;
+  warning?: string;
+  backupPath?: string;
+  keptPath?: string;
+  keptBackupPath?: string;
+}> {
+  const res = await localPost<{
+    ok?: boolean;
+    needsConfirm?: boolean;
+    warning?: string;
+    backupPath?: string;
+    keptPath?: string;
+    keptBackupPath?: string;
+  }>(`/api/webui/machines/moves/${encodeURIComponent(moveID)}/continue-without-it`, { confirm });
+  if (confirm) void refreshMoves();
+  return res;
 }
 
 export interface ReclaimResult {

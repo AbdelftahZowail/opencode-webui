@@ -121,6 +121,8 @@ import {
   type MoveStep,
   type MovesFile,
   type OlderCopyInfo,
+  type RestoreBlock,
+  type RestoreBlockReason,
   type SentFileRecord,
   type SessionStateSnapshot,
 } from "./moveState";
@@ -265,6 +267,19 @@ interface Journal {
     /** True while a destination copy has been deleted but its backup was not restored yet. */
     restorePending?: boolean;
     restoreErrors?: string[];
+    /** Fork intent journaled before /fork and its returned id, recorded before verifying. */
+    forkAttempt?: {
+      sourceId: string;
+      sourceTitle: string;
+      expectedTitle: string;
+      parentID?: string | null;
+      locationDir?: string | null;
+      createdAt: number;
+      forkId?: string;
+      forkTitle?: string;
+    };
+    /** Fork chats left behind because cleanup could not safely delete them. */
+    forkLeftovers?: string[];
   };
 }
 
@@ -1382,6 +1397,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (rec.olderCopies && rec.olderCopies.length > 0) data.olderCopies = rec.olderCopies;
     if (rec.leftAt) data.leftAt = rec.leftAt;
     if (rec.unfinishedCopy) data.unfinishedCopy = true;
+    if (rec.restoreBlock) data.restoreBlock = rec.restoreBlock;
     deps.emitEvent({ type: "webui.move", data });
   }
 
@@ -2792,6 +2808,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const rec = active.record;
     const self = deps.self();
     let errorMessage = "";
+    let planRestoreBlock: RestoreBlock | undefined;
     const departureStates: Record<string, SessionStateSnapshot> = {};
     try {
       await waitForIdle(active, rec.sessionID);
@@ -2983,6 +3000,27 @@ export function createMoves(deps: MoveDeps): MovesManager {
       checkCancel(active);
       if (!planRes.ok) {
         const msg = planRes.error || "destination plan failed";
+        const rawBlock = planRes.body.restoreBlock;
+        if (rawBlock && typeof rawBlock === "object" && !Array.isArray(rawBlock)) {
+          const rb = rawBlock as Record<string, unknown>;
+          const reason = rb.reason;
+          if (
+            (reason === "missing" || reason === "damaged" || reason === "refused" || reason === "no-space") &&
+            typeof rb.machineId === "string" &&
+            typeof rb.machineName === "string" &&
+            typeof rb.backupPath === "string"
+          ) {
+            planRestoreBlock = {
+              machineId: rb.machineId,
+              machineName: rb.machineName,
+              reason,
+              backupPath: rb.backupPath,
+              ...(Array.isArray(rb.backupPaths)
+                ? { backupPaths: rb.backupPaths.filter((p): p is string => typeof p === "string") }
+                : {}),
+            };
+          }
+        }
         if ((planRes.status >= 400 && planRes.status < 500) || planRes.status === 507) throw new MoveRefusalError(msg);
         throw new Error(msg);
       }
@@ -3157,6 +3195,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         step: "failed",
         error: cleanupErr ? `${errorMessage} (destination cleanup: ${cleanupErr})` : errorMessage,
         reason,
+        ...(planRestoreBlock ? { restoreBlock: planRestoreBlock } : {}),
       });
     }
   }
@@ -3351,22 +3390,29 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (!old || old.sessionID !== sessionID) continue;
       if (!needsImportRestore(old.journal.imported)) continue;
       if (isSupersededRecord(old)) {
+        const recOld = findMoveRecord(oldID);
+        const block = currentRestoreBlock(old, recOld);
+        if (recOld) setRecordRestoreBlock(recOld, block);
         return Response.json(
-          { error: `an earlier superseded move still has a destination chat missing: ${importRestorePendingNote(old.journal.imported!)}; its backup was kept` },
+          { error: restorePlan409(block, true), restoreBlock: block },
           { status: 409 },
         );
       }
       const restoredChatIds = old.journal.imported!.backups.map((b) => b.id);
-      const rb = await rollbackImported(old);
+      await rollbackImported(old);
       if (needsImportRestore(old.journal.imported)) {
-        const note = old.journal.imported ? importRestorePendingNote(old.journal.imported) : rb ?? "restore incomplete";
+        const recOld = findMoveRecord(oldID);
+        const block = currentRestoreBlock(old, recOld);
+        if (recOld) setRecordRestoreBlock(recOld, block);
         return Response.json(
-          { error: `an earlier move of this chat left a destination chat missing; ${note}; restore or try again when the engine answers` },
+          { error: restorePlan409(block, false), restoreBlock: block },
           { status: 409 },
         );
       }
+      const recRestored = findMoveRecord(oldID);
+      if (recRestored && recRestored.restoreBlock) delete recRestored.restoreBlock;
       appendRecordNote(
-        findMoveRecord(oldID),
+        recRestored,
         `destination chat${restoredChatIds.length === 1 ? "" : "s"} ${restoredChatIds.join(", ")} restored from backup before trying again`,
       );
     }
@@ -4028,7 +4074,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     const cutoff = Date.now() - REUSE_RETENTION_MS;
     for (const name of names) {
-      if (protectedNames.has(name)) continue;
+      if (name === "kept" || protectedNames.has(name)) continue;
       const dir = join(root, name);
       let created: number | null = null;
       try {
@@ -5870,9 +5916,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
           rec.step = "failed";
           rec.reason = "interrupted";
           appendRecordNote(rec, pendingNote);
+          rec.restoreBlock = currentRestoreBlock(incoming, rec);
           rec.updatedAt = Date.now();
         } else if (rec) {
           appendRecordNote(rec, pendingNote);
+          rec.restoreBlock = currentRestoreBlock(incoming, rec);
         }
         pendingImportRestores.push(moveID);
         touched = true;
@@ -6071,9 +6119,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
           }
           const note = incoming.journal.imported ? importRestorePendingNote(incoming.journal.imported) : rb ?? "restore still pending";
           if (note) appendRecordNote(rec, note);
+          rec.restoreBlock = currentRestoreBlock(incoming, rec);
           rec.updatedAt = Date.now();
         }
         saveMoves();
+        if (rec) emitMove(rec);
         continue;
       }
       const note = restoredIds.length > 0 ? `; restored destination chat${restoredIds.length === 1 ? "" : "s"} ${restoredIds.join(", ")} from backup` : "";
@@ -7284,14 +7334,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  function readBackupMessageEntries(backupMessagesPath: string): SessionEvidenceEntry[] {
-    try {
-      return evidenceEntries(JSON.parse(readFileSync(backupMessagesPath, "utf8")));
-    } catch {
-      return [];
-    }
-  }
-
   async function renameSessionBestEffort(id: string, title: string): Promise<boolean> {
     let res = await engineJson(`/api/session/${encodeURIComponent(id)}`, jsonRequestInit("PATCH", { title }));
     if (!res.ok && (res.status === 404 || res.status === 405)) {
@@ -7338,6 +7380,184 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
+  type ForkAttempt = NonNullable<NonNullable<Journal["imported"]>["forkAttempt"]>;
+
+  function clearForkAttempt(incoming: IncomingRecord, attempt: ForkAttempt | null | undefined): void {
+    const imp = incoming.journal.imported;
+    if (!attempt || !imp?.forkAttempt) return;
+    if (imp.forkAttempt.createdAt !== attempt.createdAt || imp.forkAttempt.sourceId !== attempt.sourceId) return;
+    delete imp.forkAttempt;
+    saveMoves();
+  }
+
+  function noteForkLeftover(incoming: IncomingRecord, id: string): void {
+    const imp = incoming.journal.imported;
+    if (!imp || !id) return;
+    const list = imp.forkLeftovers ?? [];
+    if (!list.includes(id)) {
+      imp.forkLeftovers = [...list, id];
+      saveMoves();
+    }
+  }
+
+  function forkTitleMatches(title: string, attempt: ForkAttempt): boolean {
+    const t = title.trim();
+    if (!t) return false;
+    if (t === attempt.expectedTitle || t === attempt.sourceTitle) return true;
+    if (attempt.forkTitle && t === attempt.forkTitle) return true;
+    if (attempt.sourceTitle) {
+      if (t.startsWith(`${attempt.sourceTitle} (fork`)) return true;
+      if (t.startsWith(`${attempt.sourceTitle} (older copy`)) return true;
+    }
+    return false;
+  }
+
+  async function findUnrecordedFork(
+    attempt: ForkAttempt,
+    backup: ImportBackupContent,
+    excludeIds: Set<string>,
+  ): Promise<{ id: string; title: string; location: string | null } | null> {
+    const seen = new Map<string, Record<string, unknown>>();
+    const urls = ["/api/session?limit=1000"];
+    if (typeof attempt.parentID === "string" && attempt.parentID.length > 0) {
+      urls.push(`/api/session?parentID=${encodeURIComponent(attempt.parentID)}&limit=1000`);
+    }
+    for (const u of urls) {
+      try {
+        const res = await engineJson(u);
+        if (!res.ok) continue;
+        const root = res.data && typeof res.data === "object" ? (res.data as Record<string, unknown>) : {};
+        const dataField = root.data && typeof root.data === "object" ? root.data : root;
+        const list = Array.isArray(dataField)
+          ? dataField
+          : dataField && typeof dataField === "object" && Array.isArray((dataField as Record<string, unknown>).data)
+            ? ((dataField as Record<string, unknown>).data as unknown[])
+            : [];
+        for (const item of list) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const info = item as Record<string, unknown>;
+          if (typeof info.id === "string" && info.id.length > 0) seen.set(info.id, info);
+        }
+      } catch {
+        /* best effort search */
+      }
+    }
+    const backupMessages = Array.isArray(backup.messages) ? backup.messages : null;
+    if (!backupMessages) return null;
+    const wantParent = typeof attempt.parentID === "string" && attempt.parentID.length > 0 ? attempt.parentID : undefined;
+    for (const info of seen.values()) {
+      const id = String(info.id);
+      if (excludeIds.has(id)) continue;
+      const gotParent = typeof info.parentID === "string" && info.parentID.length > 0 ? info.parentID : undefined;
+      if (gotParent !== wantParent) continue;
+      const locObj = info.location && typeof info.location === "object" ? (info.location as Record<string, unknown>) : {};
+      const dir = typeof locObj.directory === "string" ? locObj.directory : "";
+      if (attempt.locationDir && dir !== attempt.locationDir) continue;
+      const title = typeof info.title === "string" ? info.title : "";
+      if (!forkTitleMatches(title, attempt)) continue;
+      const st = await exportCurrentSessionState(id);
+      if (st.kind !== "present" || !Array.isArray(st.messages)) continue;
+      if (st.messages.length !== backupMessages.length) continue;
+      if (textSignature(st.messages) !== textSignature(backupMessages)) continue;
+      return { id, title, location: dir || null };
+    }
+    return null;
+  }
+
+  /**
+   * Resolve a journaled fork attempt during cleanup: a recorded fork id is
+   * deleted only when its content still equals the backup; an intent without
+   * an id is only searched and named in the note, never deleted.
+   */
+  async function cleanupForkAttempt(
+    incoming: IncomingRecord,
+    allowDelete: boolean,
+  ): Promise<{ note?: string; leftoverId?: string }> {
+    const imp = incoming.journal.imported;
+    const attempt = imp?.forkAttempt;
+    if (!imp || !attempt) return {};
+    const rec = findMoveRecord(incoming.moveID);
+    const addNote = (note: string): void => {
+      if (rec) appendRecordNote(rec, note);
+    };
+    const b = imp.backups.find((x) => x.id === attempt.sourceId);
+    let backup: ImportBackupContent | null = null;
+    if (b) {
+      try {
+        backup = readImportBackup(b, incoming.targetSessionDir);
+      } catch {
+        backup = null;
+      }
+    }
+    if (attempt.forkId) {
+      const forkId = attempt.forkId;
+      const state = await exportCurrentSessionState(forkId);
+      if (state.kind === "absent") {
+        clearForkAttempt(incoming, attempt);
+        return {};
+      }
+      if (state.kind === "error") {
+        const note = `fork chat ${forkId}${attempt.forkTitle ? ` "${attempt.forkTitle}"` : ""} could not be checked during cleanup: ${state.error}`;
+        addNote(note);
+        noteForkLeftover(incoming, forkId);
+        clearForkAttempt(incoming, attempt);
+        saveMoves();
+        return { note, leftoverId: forkId };
+      }
+      const matches =
+        !!backup &&
+        Array.isArray(state.messages) &&
+        Array.isArray(backup.messages) &&
+        state.messages.length === backup.messages.length &&
+        textSignature(state.messages) === textSignature(backup.messages);
+      if (allowDelete && matches) {
+        const del = await guardedDeleteSession({
+          incoming,
+          id: forkId,
+          extraAllowedKeys: evidenceKeys(state.messages),
+        });
+        if (del.kind === "deleted" || del.kind === "absent") {
+          clearForkAttempt(incoming, attempt);
+          saveMoves();
+          return {};
+        }
+      }
+      const title = typeof state.info.title === "string" && state.info.title ? ` "${state.info.title}"` : attempt.forkTitle ? ` "${attempt.forkTitle}"` : "";
+      const why = !allowDelete
+        ? "left untouched (move was superseded)"
+        : matches
+          ? "left untouched during cleanup"
+          : "left untouched (content differs from backup)";
+      const note = `fork chat ${forkId}${title} ${why}`;
+      addNote(note);
+      noteForkLeftover(incoming, forkId);
+      clearForkAttempt(incoming, attempt);
+      saveMoves();
+      return { note, leftoverId: forkId };
+    }
+    const known = new Set<string>([
+      ...imp.order,
+      ...imp.createdIds,
+      ...imp.replacedIds,
+      ...imp.backups.map((x) => x.id),
+      ...(imp.olderCopyIds ?? []),
+      ...(imp.forkLeftovers ?? []),
+      attempt.sourceId,
+    ]);
+    let found: { id: string; title: string; location: string | null } | null = null;
+    if (backup) found = await findUnrecordedFork(attempt, backup, known);
+    clearForkAttempt(incoming, attempt);
+    if (!found) {
+      saveMoves();
+      return {};
+    }
+    const note = `found an unrecorded fork chat ${found.id}${found.title ? ` "${found.title}"` : ""}${found.location ? ` at ${found.location}` : ""} with identical content; left it untouched`;
+    addNote(note);
+    noteForkLeftover(incoming, found.id);
+    saveMoves();
+    return { note, leftoverId: found.id };
+  }
+
   async function createOlderCopy(opts: {
     incoming: IncomingRecord;
     oldId: string;
@@ -7351,9 +7571,23 @@ export function createMoves(deps: MoveDeps): MovesManager {
     targetSessionDir: string;
     stageDir: string;
   }): Promise<{ id: string; entries: SessionEvidenceEntry[] }> {
+    // Journal the fork intent before calling the engine, then the returned id
+    // right after it, before verification, so cleanup knows the fork.
+    const imp = opts.incoming.journal.imported;
+    let attempt: ForkAttempt | null = null;
+    if (imp) {
+      attempt = {
+        sourceId: opts.oldId,
+        sourceTitle: opts.title,
+        expectedTitle: opts.copyTitle,
+        parentID: opts.expectedParentID ?? null,
+        locationDir: opts.oldLocation ?? opts.targetSessionDir,
+        createdAt: Date.now(),
+      };
+      imp.forkAttempt = attempt;
+      saveMoves();
+    }
     // Prefer the engine's own fork when it preserves the complete text.
-    let forkId = "";
-    const fallbackBackupEntries = readBackupMessageEntries(opts.backupMessagesPath);
     try {
       let fres = await engineJson(
         `/api/session/${encodeURIComponent(opts.oldId)}/fork`,
@@ -7368,49 +7602,43 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (fres.ok) {
         const root = fres.data && typeof fres.data === "object" ? (fres.data as Record<string, unknown>) : {};
         const info = root.data && typeof root.data === "object" ? (root.data as Record<string, unknown>) : null;
-        forkId = info && typeof info.id === "string" ? info.id : "";
+        const forkId = info && typeof info.id === "string" ? info.id : "";
         if (forkId) {
+          if (attempt && opts.incoming.journal.imported?.forkAttempt) {
+            const cur = opts.incoming.journal.imported.forkAttempt;
+            if (cur.createdAt === attempt.createdAt) {
+              cur.forkId = forkId;
+              if (typeof info?.title === "string") cur.forkTitle = info.title;
+              saveMoves();
+            }
+          }
           const gotParent = info && typeof info.parentID === "string" ? info.parentID : undefined;
           if ((gotParent ?? undefined) !== (opts.expectedParentID ?? undefined)) {
-            await guardedDeleteSession({
-              incoming: opts.incoming,
-              id: forkId,
-              extraAllowedKeys: evidenceKeysFromEntries(fallbackBackupEntries),
-            });
-            forkId = "";
+            await cleanupForkAttempt(opts.incoming, true);
           } else {
             const verified = await verifyOlderCopy(forkId, opts.backupMessagesPath, opts.expectedTotal, opts.stageDir);
             if (!verified.ok) {
-              await guardedDeleteSession({
-                incoming: opts.incoming,
-                id: forkId,
-                extraAllowedKeys: evidenceKeysFromEntries(fallbackBackupEntries),
-              });
-              forkId = "";
+              await cleanupForkAttempt(opts.incoming, true);
             } else if (!(await renameSessionBestEffort(forkId, opts.copyTitle))) {
-              await guardedDeleteSession({
-                incoming: opts.incoming,
-                id: forkId,
-                extraAllowedKeys: evidenceKeysFromEntries(verified.entries),
-              });
-              forkId = "";
+              await cleanupForkAttempt(opts.incoming, true);
             } else {
+              clearForkAttempt(opts.incoming, attempt);
+              saveMoves();
               return { id: forkId, entries: verified.entries };
             }
           }
+        } else {
+          clearForkAttempt(opts.incoming, attempt);
         }
+      } else {
+        clearForkAttempt(opts.incoming, attempt);
       }
     } catch {
-      if (forkId) {
-        await guardedDeleteSession({
-          incoming: opts.incoming,
-          id: forkId,
-          extraAllowedKeys: evidenceKeysFromEntries(fallbackBackupEntries),
-        });
-      }
-      forkId = "";
+      await cleanupForkAttempt(opts.incoming, true);
     }
-    if (forkId) return { id: forkId, entries: [] };
+    if (opts.incoming.journal.imported?.forkAttempt) {
+      await cleanupForkAttempt(opts.incoming, true);
+    }
 
     // Fallback: import the backed-up transcript under new session and message ids.
     let messages: unknown;
@@ -7463,17 +7691,131 @@ export function createMoves(deps: MoveDeps): MovesManager {
     locationDir: string;
   }
 
+  interface RestoreFailure {
+    error: string;
+    reason: RestoreBlockReason;
+    backupPath: string;
+  }
+
+  function isNoSpaceText(text: string): boolean {
+    return /\bENOSPC\b|no space left|not enough (?:free )?(?:disk )?space|disk full|not enough space|quota exceeded/i.test(text);
+  }
+
+  function errnoText(err: unknown): string {
+    if (err instanceof Error) {
+      const code = (err as NodeJS.ErrnoException).code;
+      return `${code ?? ""} ${err.message}`;
+    }
+    return String(err);
+  }
+
+  function isMissingBackupError(err: unknown): boolean {
+    const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return true;
+    return /\bENOENT\b|\bENOTDIR\b|no such file or directory/i.test(errnoText(err));
+  }
+
+  function backupFailureReason(err: unknown): RestoreBlockReason {
+    return isMissingBackupError(err) ? "missing" : "damaged";
+  }
+
+  function engineFailureReason(err: unknown): RestoreBlockReason {
+    const text = err instanceof Error ? err.message : String(err);
+    return isNoSpaceText(text) ? "no-space" : "refused";
+  }
+
+  function restoreReasonText(reason: RestoreBlockReason): string {
+    switch (reason) {
+      case "missing":
+        return "the backup file is missing";
+      case "damaged":
+        return "the backup file is damaged";
+      case "no-space":
+        return "there is no space left on the destination";
+      default:
+        return "OpenCode refuses to import it";
+    }
+  }
+
+  function restoreBlockFromFailures(failures: RestoreFailure[]): RestoreBlock {
+    const self = deps.self();
+    const paths = [...new Set(failures.map((f) => f.backupPath).filter((p) => typeof p === "string" && p.length > 0))];
+    const reason = failures[0]?.reason ?? "refused";
+    return {
+      machineId: self.id,
+      machineName: self.name,
+      reason,
+      backupPath: paths[0] ?? "",
+      ...(paths.length > 1 ? { backupPaths: paths } : {}),
+    };
+  }
+
+  function currentRestoreBlock(incoming: IncomingRecord, rec?: MoveRecord | null): RestoreBlock {
+    const imp = incoming.journal.imported;
+    const pending = (imp?.backups ?? []).filter((b) => !b.restored && !(imp?.createdIds ?? []).includes(b.id));
+    let reason: RestoreBlockReason | null = null;
+    for (const b of pending) {
+      try {
+        readImportBackup(b, incoming.targetSessionDir);
+      } catch (err) {
+        reason = backupFailureReason(err);
+        break;
+      }
+    }
+    if (!reason && rec?.restoreBlock) reason = rec.restoreBlock.reason;
+    if (!reason && imp?.restoreErrors && imp.restoreErrors.length > 0) {
+      const text = imp.restoreErrors.join("; ");
+      reason = isNoSpaceText(text) ? "no-space" : "refused";
+    }
+    const self = deps.self();
+    const paths = pending.map((b) => b.path).filter((p) => typeof p === "string" && p.length > 0);
+    if (paths.length === 0 && rec?.restoreBlock?.backupPath) paths.push(rec.restoreBlock.backupPath);
+    return {
+      machineId: self.id,
+      machineName: self.name,
+      reason: reason ?? rec?.restoreBlock?.reason ?? "refused",
+      backupPath: paths[0] ?? rec?.restoreBlock?.backupPath ?? "",
+      ...(paths.length > 1 ? { backupPaths: paths } : {}),
+    };
+  }
+
+  function setRecordRestoreBlock(rec: MoveRecord | null | undefined, block: RestoreBlock): void {
+    if (!rec) return;
+    rec.restoreBlock = block;
+    rec.updatedAt = Date.now();
+    saveMoves();
+    emitMove(rec);
+  }
+
+  function restorePlan409(block: RestoreBlock, superseded: boolean): string {
+    const prefix = superseded
+      ? "an earlier superseded move still has a destination chat missing"
+      : "an earlier move of this chat left a destination chat missing";
+    const where = `backup at ${block.backupPath || "(unknown path)"}`;
+    return `${prefix}: an older copy of this chat could not be put back on ${block.machineName}; ${restoreReasonText(block.reason)}; ${where}. Try again, or click Continue without it in the browser on ${block.machineName}.`;
+  }
+
   function readImportBackup(b: NonNullable<Journal["imported"]>["backups"][number], fallbackDir: string): ImportBackupContent {
-    const raw = JSON.parse(readFileSync(b.path, "utf8")) as Record<string, unknown>;
-    if (raw.version === 2 && typeof raw.info === "object" && raw.info && typeof raw.messagesFile === "string") {
+    const rawValue: unknown = JSON.parse(readFileSync(b.path, "utf8"));
+    if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) throw new Error("backup file is damaged");
+    const raw = rawValue as Record<string, unknown>;
+    if (raw.version === 2) {
+      if (!raw.info || typeof raw.info !== "object" || Array.isArray(raw.info) || typeof raw.messagesFile !== "string" || !raw.messagesFile) {
+        throw new Error("backup file is damaged");
+      }
       const messagesPath = join(dirname(b.path), raw.messagesFile);
-      const messages = JSON.parse(readFileSync(messagesPath, "utf8"));
+      const messages: unknown = JSON.parse(readFileSync(messagesPath, "utf8"));
+      if (!Array.isArray(messages)) throw new Error("backup messages are damaged");
       const locationDir = b.location || (typeof raw.location === "string" ? raw.location : null) || fallbackDir;
       return { legacy: false, info: raw.info as Record<string, unknown>, messages, messagesPath, locationDir };
     }
-    const data = raw.data && typeof raw.data === "object" ? (raw.data as Record<string, unknown>) : {};
-    const info = data.info && typeof data.info === "object" ? (data.info as Record<string, unknown>) : {};
-    const messages = Array.isArray(data.messages) ? data.messages : [];
+    if (raw.version !== undefined && raw.version !== 1) throw new Error("backup file is damaged");
+    const data = raw.data && typeof raw.data === "object" && !Array.isArray(raw.data) ? (raw.data as Record<string, unknown>) : null;
+    if (!data || !data.info || typeof data.info !== "object" || Array.isArray(data.info) || !Array.isArray(data.messages)) {
+      throw new Error("backup file is damaged");
+    }
+    const info = data.info as Record<string, unknown>;
+    const messages = data.messages;
     return { legacy: true, info, messages, messagesPath: null, locationDir: b.location || fallbackDir };
   }
 
@@ -7757,12 +8099,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
   async function restoreOneImportBackup(
     incoming: IncomingRecord,
     b: NonNullable<Journal["imported"]>["backups"][number],
-  ): Promise<string | null> {
+  ): Promise<RestoreFailure | null> {
     let backup: ImportBackupContent;
     try {
       backup = readImportBackup(b, incoming.targetSessionDir);
     } catch (err) {
-      return `backup cannot be read: ${err instanceof Error ? err.message : String(err)}`;
+      const reason = backupFailureReason(err);
+      return {
+        error: `backup cannot be read: ${err instanceof Error ? err.message : String(err)}`,
+        reason,
+        backupPath: b.path,
+      };
     }
     try {
       for (let round = 0; round < 2; round++) {
@@ -7771,7 +8118,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
           id: b.id,
           backupContent: backup,
         });
-        if (guard.kind === "error") return guard.error;
+        if (guard.kind === "error") {
+          return { error: guard.error, reason: engineFailureReason(guard.error), backupPath: b.path };
+        }
         if (guard.kind === "kept-restored" || guard.kind === "kept-newer") {
           b.restored = true;
           return null;
@@ -7790,19 +8139,36 @@ export function createMoves(deps: MoveDeps): MovesManager {
             }),
           );
         }
-        if (!res.ok) return `restore import failed: ${errorTextOf(res)}`;
+        if (!res.ok) {
+          const msg = `restore import failed: ${errorTextOf(res)}`;
+          return {
+            error: msg,
+            reason: res.status === 507 || isNoSpaceText(msg) ? "no-space" : "refused",
+            backupPath: b.path,
+          };
+        }
         // Check once more after it; a late copy must not win and nothing doubled.
         const after = await exportCurrentSessionState(b.id);
-        if (after.kind === "error") return `could not verify restored chat: ${after.error}`;
-        if (after.kind === "absent") return `chat ${b.id} is missing after restore`;
+        if (after.kind === "error") {
+          const msg = `could not verify restored chat: ${after.error}`;
+          return { error: msg, reason: engineFailureReason(msg), backupPath: b.path };
+        }
+        if (after.kind === "absent") {
+          return { error: `chat ${b.id} is missing after restore`, reason: "refused", backupPath: b.path };
+        }
         if (backupContentMatches(backup, after.info, after.messages)) {
           b.restored = true;
           return null;
         }
       }
-      return `chat ${b.id} content did not match its backup after restore`;
+      return {
+        error: `chat ${b.id} content did not match its backup after restore`,
+        reason: "refused",
+        backupPath: b.path,
+      };
     } catch (err) {
-      return err instanceof Error ? err.message : String(err);
+      const msg = err instanceof Error ? err.message : String(err);
+      return { error: msg, reason: engineFailureReason(msg), backupPath: b.path };
     }
   }
 
@@ -7822,6 +8188,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const imp = incoming.journal.imported;
     if (!imp) return null;
     if (isSupersededRecord(incoming)) {
+      await withUndoEngineContext(async () => {
+        await cleanupForkAttempt(incoming, false);
+      });
       const ids = [...new Set([...imp.createdIds, ...imp.replacedIds, ...imp.backups.map((b) => b.id), ...(imp.olderCopyIds ?? [])])];
       appendRecordNote(
         findMoveRecord(incoming.moveID),
@@ -7833,7 +8202,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return await withUndoEngineContext(async () => {
       imp.restorePending = true;
       saveMoves();
+      await cleanupForkAttempt(incoming, true);
       const errors: string[] = [];
+      const failures: RestoreFailure[] = [];
       const backupIds = new Set(imp.backups.map((b) => b.id));
       const extraIds = new Set<string>([
         ...imp.order,
@@ -7847,10 +8218,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (guard.kind === "error") errors.push(`chat ${id}: ${guard.error}`);
       }
       for (const b of imp.backups) {
-        const err = await restoreOneImportBackup(incoming, b);
-        if (err) {
+        const fail = await restoreOneImportBackup(incoming, b);
+        if (fail) {
           b.restored = false;
-          errors.push(`chat ${b.id} (backup at ${b.path}): ${err}`);
+          failures.push(fail);
+          errors.push(`chat ${b.id} (backup at ${b.path}): ${fail.error}`);
         }
       }
       if (errors.length === 0) {
@@ -7859,7 +8231,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (rec && incoming.olderCopies && incoming.olderCopies.length > 0) {
           rec.olderCopies = incoming.olderCopies;
         }
+        if (rec && rec.restoreBlock) delete rec.restoreBlock;
         saveMoves();
+        if (rec) emitMove(rec);
         removeImportBackupDir(incoming.moveID);
         return null;
       }
@@ -7867,7 +8241,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
       imp.restoreErrors = errors;
       const rec = findMoveRecord(incoming.moveID);
       if (rec) appendRecordNote(rec, importRestorePendingNote(imp));
+      const block = restoreBlockFromFailures(failures);
+      if (rec && failures.length > 0) rec.restoreBlock = block;
       saveMoves();
+      if (rec) emitMove(rec);
       return errors.join("; ");
     });
   }
@@ -8128,18 +8505,19 @@ export function createMoves(deps: MoveDeps): MovesManager {
       );
     });
     const olderCopyEvidence = new Map<string, SessionEvidenceEntry[]>();
-    const cleanupOlderCopies = async (ids: string[]): Promise<string[]> => {
-      const failed: string[] = [];
-      for (const id of [...ids].reverse()) {
-        const res = await guardedDeleteSession({
-          incoming,
-          id,
-          extraAllowedKeys: evidenceKeysFromEntries(olderCopyEvidence.get(id) ?? []),
-        });
-        if (res.kind === "error") failed.push(`chat ${id}: ${res.error}`);
-      }
-      return failed;
-    };
+    const cleanupOlderCopies = async (ids: string[]): Promise<string[]> =>
+      withUndoEngineContext(async () => {
+        const failed: string[] = [];
+        for (const id of [...ids].reverse()) {
+          const res = await guardedDeleteSession({
+            incoming,
+            id,
+            extraAllowedKeys: evidenceKeysFromEntries(olderCopyEvidence.get(id) ?? []),
+          });
+          if (res.kind === "error") failed.push(`chat ${id}: ${res.error}`);
+        }
+        return failed;
+      });
     const olderCopies: OlderCopyInfo[] = [];
     if (needsOlderCopy && existing.length > 0) {
       const copyIdByOldId = new Map<string, string>();
@@ -8205,15 +8583,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
             { status: 500 },
           );
         }
+        const leftoverForks = [...(incoming.journal.imported?.forkLeftovers ?? [])];
         incoming.journal.imported = undefined;
         incoming.olderCopies = undefined;
         removeImportBackupDir(moveID);
         saveMoves();
         const msg = err instanceof Error ? err.message : String(err);
-        return Response.json(
-          { error: `${msg}. The move stopped and nothing was changed.` },
-          { status: 409 },
-        );
+        const forkNote =
+          leftoverForks.length > 0
+            ? ` The move stopped. Fork chat${leftoverForks.length === 1 ? "" : "s"} ${leftoverForks.join(", ")} remain${leftoverForks.length === 1 ? "s" : ""} untouched.`
+            : " The move stopped and nothing was changed.";
+        return Response.json({ error: `${msg}.${forkNote}` }, { status: 409 });
       }
       incoming.olderCopies = olderCopies;
       if (rec && olderCopies.length > 0) updateMove(rec, { olderCopies }, false);
@@ -8450,8 +8830,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     if (incoming) {
       if (needsImportRestore(incoming.journal.imported)) {
+        const block = currentRestoreBlock(incoming, rec);
+        if (rec) setRecordRestoreBlock(rec, block);
         return Response.json(
-          { error: `cannot finish the move while a destination chat is still missing: ${importRestorePendingNote(incoming.journal.imported!)}` },
+          {
+            error: `cannot finish the move while a destination chat is still missing: ${importRestorePendingNote(incoming.journal.imported!)}`,
+            restoreBlock: block,
+          },
           { status: 409 },
         );
       }
@@ -8475,6 +8860,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       updateMove(rec, { step: "done", progress: 100, error: undefined, reason: undefined, phase: "done" });
       delete rec.error;
       delete rec.reason;
+      delete rec.restoreBlock;
       saveMoves();
     }
     return Response.json({ ok: true });
@@ -8900,6 +9286,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           : reason ?? (error ? (isMoveRefusalMessage(error) ? "refused" : "error") : "error");
         const failError = importRestorePending && rb ? (error ? `${error}; ${rb}` : rb) : error;
         const notesBefore = rec.error;
+        if (!importRestorePending && rec.restoreBlock) delete rec.restoreBlock;
         updateMove(rec, {
           step: cancelled ? "cancelled" : "failed",
           ...(failError ? { error: failError } : {}),
@@ -9184,6 +9571,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             ...(m.olderCopies && m.olderCopies.length > 0 ? { olderCopies: m.olderCopies } : {}),
             ...(m.leftAt ? { leftAt: m.leftAt } : {}),
             ...(m.unfinishedCopy ? { unfinishedCopy: true } : {}),
+            ...(m.restoreBlock ? { restoreBlock: m.restoreBlock } : {}),
           }));
         return Response.json({ moves });
       }
@@ -9208,6 +9596,138 @@ export function createMoves(deps: MoveDeps): MovesManager {
         active.cancelRequested = true;
         active.abort.abort();
         return Response.json({ ok: true, canceling: true, moveID });
+      }
+      const restoreRetryMatch = /^\/api\/webui\/machines\/moves\/([^/]+)\/retry-restore$/.exec(path);
+      if (restoreRetryMatch) {
+        if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+        if (opts?.trusted || opts?.peer || req.headers.get("authorization")) {
+          return Response.json(
+            { error: "this restore action is only available in the logged-in browser on the machine that has the backup" },
+            { status: 403 },
+          );
+        }
+        let moveID: string;
+        try {
+          moveID = decodeURIComponent(restoreRetryMatch[1]!);
+        } catch {
+          return Response.json({ error: "invalid move id" }, { status: 400 });
+        }
+        const incoming = incomingMap[moveID];
+        if (!incoming || !needsImportRestore(incoming.journal.imported)) {
+          return Response.json({ error: "no restore is pending for this move" }, { status: 409 });
+        }
+        const rb = await rollbackImported(incoming);
+        const rec = findMoveRecord(moveID);
+        if (needsImportRestore(incoming.journal.imported)) {
+          const block = currentRestoreBlock(incoming, rec);
+          if (rec) setRecordRestoreBlock(rec, block);
+          return Response.json(
+            {
+              error: `could not put the older copy back on ${block.machineName}: ${restoreReasonText(block.reason)}${rb ? ` (${rb})` : ""}; backup at ${block.backupPath}`,
+              restoreBlock: block,
+            },
+            { status: 409 },
+          );
+        }
+        if (rec) {
+          appendRecordNote(rec, "older copy restored from backup after Try again");
+          delete rec.restoreBlock;
+          rec.updatedAt = Date.now();
+          saveMoves();
+          emitMove(rec);
+        }
+        return Response.json({ ok: true });
+      }
+      const continueWithoutMatch = /^\/api\/webui\/machines\/moves\/([^/]+)\/continue-without-it$/.exec(path);
+      if (continueWithoutMatch) {
+        if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+        if (opts?.trusted || opts?.peer || req.headers.get("authorization")) {
+          return Response.json(
+            { error: "this restore action is only available in the logged-in browser on the machine that has the backup" },
+            { status: 403 },
+          );
+        }
+        let moveID: string;
+        try {
+          moveID = decodeURIComponent(continueWithoutMatch[1]!);
+        } catch {
+          return Response.json({ error: "invalid move id" }, { status: 400 });
+        }
+        const incoming = incomingMap[moveID];
+        if (!incoming || !needsImportRestore(incoming.journal.imported)) {
+          return Response.json({ error: "no restore is pending for this move" }, { status: 409 });
+        }
+        const body = await readJsonBody(req);
+        const imp = incoming.journal.imported!;
+        const backupPaths = (imp.backups ?? []).map((b) => b.path).filter((p) => typeof p === "string" && p.length > 0);
+        const backupPath = backupPaths[0] ?? "";
+        const importDir = importBackupDir(moveID);
+        const keptRoot = join(moveBackupsRoot(), "kept");
+        const keptDir = join(keptRoot, moveID);
+        const relBackup = backupPath && isInside(resolve(importDir), resolve(backupPath))
+          ? resolve(backupPath).slice(resolve(importDir).length + 1)
+          : "";
+        const keptBackupPath = relBackup ? join(keptDir, relBackup) : backupPath;
+        const warning = `The older copy stays as a file at ${backupPath}. It will no longer be restored by itself.`;
+        if (body.confirm !== true) {
+          return Response.json({
+            ok: false,
+            needsConfirm: true,
+            warning,
+            backupPath,
+            keptPath: keptDir,
+            keptBackupPath,
+          });
+        }
+        try {
+          mkdirSync(keptRoot, { recursive: true, mode: 0o700 });
+          chmodSync(keptRoot, 0o700);
+          const importExists = existsSync(importDir);
+          const keptExists = existsSync(keptDir);
+          if (importExists && keptExists) {
+            return Response.json(
+              { error: `kept folder already exists at ${keptDir}; nothing moved` },
+              { status: 409 },
+            );
+          }
+          if (importExists) {
+            const st = lstatSync(importDir);
+            if (!st.isDirectory() || st.isSymbolicLink()) {
+              return Response.json({ error: `backup folder at ${importDir} is not a folder; nothing moved` }, { status: 409 });
+            }
+            renameSync(importDir, keptDir);
+            chmodSync(keptDir, 0o700);
+            try {
+              rmdirSync(dirname(importDir));
+            } catch {
+              /* parent still holds other files or is absent */
+            }
+          } else if (!keptExists) {
+            mkdirSync(keptDir, { recursive: true, mode: 0o700 });
+            chmodSync(keptDir, 0o700);
+          }
+        } catch (err) {
+          return Response.json(
+            { error: `could not keep the backup folder: ${err instanceof Error ? err.message : String(err)}` },
+            { status: 500 },
+          );
+        }
+        // Clear the import journal entry so the chat is free for moves again.
+        delete incoming.journal.imported;
+        saveMoves();
+        const rec = findMoveRecord(moveID);
+        if (rec) {
+          appendRecordNote(rec, `continued without the older copy; backup folder kept at ${keptDir}`);
+          delete rec.restoreBlock;
+          rec.updatedAt = Date.now();
+          saveMoves();
+          emitMove(rec);
+        }
+        return Response.json({
+          ok: true,
+          keptPath: keptDir,
+          ...(backupPath ? { backupPath: keptBackupPath } : {}),
+        });
       }
       if (path === "/api/webui/machines/moved") {
         if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });

@@ -29,6 +29,16 @@ export interface OriginRepoRecord {
   receivedBy?: string;
 }
 
+export type RestoreBlockReason = "missing" | "damaged" | "refused" | "no-space";
+
+export interface RestoreBlock {
+  machineId: string;
+  machineName: string;
+  reason: RestoreBlockReason;
+  backupPath: string;
+  backupPaths?: string[];
+}
+
 export interface MoveRecord {
   moveID: string;
   sessionID: string;
@@ -71,6 +81,8 @@ export interface MoveRecord {
   unfinishedCopy?: boolean;
   /** Failure classification: interrupted by restart, deliberate refusal, or error. */
   reason?: "interrupted" | "refused" | "error";
+  /** A destination restore is pending and cannot succeed yet. */
+  restoreBlock?: RestoreBlock;
 }
 
 export interface SessionStateSnapshot {
@@ -325,6 +337,24 @@ function validOriginRepo(raw: unknown): OriginRepoRecord | null {
   };
 }
 
+function validRestoreBlock(raw: unknown): RestoreBlock | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const reason = r.reason;
+  if (reason !== "missing" && reason !== "damaged" && reason !== "refused" && reason !== "no-space") return null;
+  if (typeof r.machineId !== "string" || typeof r.machineName !== "string" || typeof r.backupPath !== "string") return null;
+  const paths = Array.isArray(r.backupPaths)
+    ? r.backupPaths.filter((p): p is string => typeof p === "string" && p.length > 0)
+    : undefined;
+  return {
+    machineId: r.machineId,
+    machineName: r.machineName,
+    reason,
+    backupPath: r.backupPath,
+    ...(paths && paths.length > 0 ? { backupPaths: paths } : {}),
+  };
+}
+
 function validMoveRecord(raw: unknown): MoveRecord | null {
   if (!raw || typeof raw !== "object") return null;
   const m = raw as Record<string, unknown>;
@@ -369,6 +399,7 @@ function validMoveRecord(raw: unknown): MoveRecord | null {
     ...(typeof m.leftAt === "string" && m.leftAt.length > 0 ? { leftAt: m.leftAt } : {}),
     ...(m.unfinishedCopy === true ? { unfinishedCopy: true } : {}),
     ...(m.reason === "interrupted" || m.reason === "refused" || m.reason === "error" ? { reason: m.reason } : {}),
+    ...(validRestoreBlock(m.restoreBlock) ? { restoreBlock: validRestoreBlock(m.restoreBlock)! } : {}),
     ...(() => {
       if (!Array.isArray(m.olderCopies)) return {};
       const olderCopies: OlderCopyInfo[] = [];

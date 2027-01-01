@@ -3,7 +3,7 @@
  * Pure (no DOM/React) so the component stays a thin renderer and the wording
  * lives in one place.
  */
-import type { Move } from "./machines";
+import type { Move, RestoreBlockReason } from "./machines";
 
 export type MoveTone = "running" | "success" | "warning" | "error" | "neutral";
 
@@ -17,6 +17,17 @@ export interface OlderCopyLine {
   sessionID: string;
   title: string;
   line: string;
+}
+
+export interface RestoreInfo {
+  /** Visible plain sentence, never only inside Details. */
+  sentence: string;
+  reason: string;
+  path: string;
+  machineName: string;
+  warning: string;
+  canActHere: boolean;
+  elsewhere: string;
 }
 
 export interface MoveDescription {
@@ -36,6 +47,7 @@ export interface MoveDescription {
   olderCopiesLabel?: string;
   canRetry: boolean;
   canOpenSession: boolean;
+  restore?: RestoreInfo;
 }
 
 export function machineDisplayName(
@@ -168,6 +180,35 @@ function refusalDetail(err: string, toName: string): string {
   return "The move was not accepted.";
 }
 
+export function restoreReasonText(reason: RestoreBlockReason): string {
+  switch (reason) {
+    case "missing":
+      return "The backup file is missing.";
+    case "damaged":
+      return "The backup file is damaged.";
+    case "no-space":
+      return "There is no space left on the machine.";
+    default:
+      return "OpenCode refuses to import it.";
+  }
+}
+
+function restoreInfoFor(move: Move, fallbackMachineName: string): RestoreInfo | undefined {
+  const rb = move.restoreBlock;
+  if (!rb) return undefined;
+  const machineName = rb.machineName.trim() || fallbackMachineName;
+  const path = rb.backupPath.trim();
+  return {
+    sentence: `An older copy of this chat could not be put back on ${machineName}.`,
+    reason: restoreReasonText(rb.reason),
+    path,
+    machineName,
+    warning: `The older copy stays as a file at ${path}. It will no longer be restored by itself.`,
+    canActHere: move.role === "destination",
+    elsewhere: `To continue without it, click Continue without it on ${machineName}.`,
+  };
+}
+
 /**
  * The one wording function for move cards: chat title, machine names,
  * interrupted vs refused, plain phases, and the raw error kept for Details.
@@ -191,6 +232,8 @@ export function describeMove(move: Move, ctx: MoveCardContext): MoveDescription 
     olderCopies.length > 0
       ? "The older copy had its own messages and was kept as its own chat:"
       : undefined;
+  const restore = restoreInfoFor(move, toName);
+  const restoreField = restore ? { restore } : {};
 
   if (move.step === "done") {
     return {
@@ -235,7 +278,8 @@ export function describeMove(move: Move, ctx: MoveCardContext): MoveDescription 
         ...(stayedLabel ? { stayedLabel } : {}),
         olderCopies,
         ...(olderCopiesLabel ? { olderCopiesLabel } : {}),
-        canRetry: canTryAgain,
+        ...restoreField,
+        canRetry: restore ? false : canTryAgain,
         canOpenSession: false,
       };
     }
@@ -250,6 +294,7 @@ export function describeMove(move: Move, ctx: MoveCardContext): MoveDescription 
         ...(stayedLabel ? { stayedLabel } : {}),
         olderCopies,
         ...(olderCopiesLabel ? { olderCopiesLabel } : {}),
+        ...restoreField,
         canRetry: false,
         canOpenSession: false,
       };
@@ -264,7 +309,8 @@ export function describeMove(move: Move, ctx: MoveCardContext): MoveDescription 
       ...(stayedLabel ? { stayedLabel } : {}),
       olderCopies,
       ...(olderCopiesLabel ? { olderCopiesLabel } : {}),
-      canRetry: !!unfinished && canTryAgain,
+      ...restoreField,
+      canRetry: restore ? false : !!unfinished && canTryAgain,
       canOpenSession: false,
     };
   }
