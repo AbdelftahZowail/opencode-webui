@@ -14,7 +14,7 @@
  *    normal streaming freeze is under 300 ms; final persisted text is exact
  */
 import { mkdirSync } from "node:fs";
-import { Reporter, expect, sleep, start, waitFor, type TestkitHandle } from "../testkit/harness";
+import { Reporter, expect, putSharedSetting, sleep, start, waitFor, type TestkitHandle } from "../testkit/harness";
 
 const EVIDENCE = "/tmp/opencode/evidence/checks/stream-truncation-browser";
 mkdirSync(EVIDENCE, { recursive: true });
@@ -178,13 +178,18 @@ try {
   }
   await h!.ui.start();
   await h!.ui.goto("/");
-  await h!.ui.evaluate(
-    `localStorage.setItem("webui.prefs", JSON.stringify({ ...(JSON.parse(localStorage.getItem("webui.prefs") || "{}")), autoAcceptPermissions: true }))`,
-  );
+  await putSharedSetting(h!.proxy.url, "pref.autoAcceptPermissions", true);
   const sid = String((await h!.client.createSession({ title: "long stream" }) as { id: string }).id);
   const otherSid = String((await h!.client.createSession({ title: "switch target" }) as { id: string }).id);
   await h!.ui.goto(`/session/${sid}`);
   await h!.ui.waitForSelector("[data-oc-composer-input]");
+  await waitFor(
+    async () =>
+      await h!.ui.evaluate<boolean>(
+        `(async () => (await import("/src/prefs.ts")).getPrefs().autoAcceptPermissions === true)()`,
+      ),
+    { timeoutMs: 10_000, intervalMs: 50, label: "shared auto-accept pref loaded" },
+  );
   await h!.ui.evaluate(monitorExpr(sid));
   await h!.ui.fill("[data-oc-composer-input]", "STREAM_RESILIENCE_PROMPT");
   await h!.ui.press("[data-oc-composer-input]", "Enter");
@@ -367,14 +372,18 @@ try {
     });
     browser2 = b2;
     const ctx2 = await b2.newContext({ viewport: { width: 1440, height: 900 } });
-    await ctx2.addInitScript(
-      `localStorage.setItem("webui.prefs", JSON.stringify({ ...(JSON.parse(localStorage.getItem("webui.prefs") || "{}")), autoAcceptPermissions: true }))`,
-    );
     page2 = await ctx2.newPage();
     const appUrl = h!.ui.appUrl;
     if (!appUrl) throw new Error("no app URL");
     await page2.goto(`${appUrl}/session/${sid}`, { waitUntil: "domcontentloaded", timeout: 30_000 });
     await page2.waitForSelector("[data-oc-composer-input]", { timeout: 20_000 });
+    await waitFor(
+      async () =>
+        await page2.evaluate(
+          `(async () => (await import("/src/prefs.ts")).getPrefs().autoAcceptPermissions === true)()`,
+        ),
+      { timeoutMs: 10_000, intervalMs: 50, label: "fresh device shared auto-accept pref loaded" },
+    );
     await page2.evaluate(monitorExpr(sid));
     await waitFor(
       async () => {
