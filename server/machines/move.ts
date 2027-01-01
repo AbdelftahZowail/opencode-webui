@@ -2360,7 +2360,29 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       if (gitInfo) {
         setPhase(active, "scanning");
-        const snapshot = await buildGitSnapshot(gitInfo.repoRoot, tempDir, knownShas, { encrypted });
+        const scanStarted = Date.now();
+        const scanTotal = rec.bytesTotal ?? 0;
+        let latestScanRatio = 0;
+        const pushScanProgress = (): void => {
+          if (scanTotal > 0) updateBytes(active, Math.round(latestScanRatio * scanTotal), "scanning");
+        };
+        // Show scan progress in the card once a scan has run over 2 s.
+        const scanProgressTimer = setTimeout(() => pushScanProgress(), 2000);
+        scanProgressTimer.unref?.();
+        let snapshot;
+        try {
+          snapshot = await buildGitSnapshot(gitInfo.repoRoot, tempDir, knownShas, {
+            encrypted,
+            signal: active.abort.signal,
+            scanTotalBytes: scanTotal,
+            onProgress: (ratio) => {
+              latestScanRatio = ratio;
+              if (Date.now() - scanStarted >= 2000) pushScanProgress();
+            },
+          });
+        } finally {
+          clearTimeout(scanProgressTimer);
+        }
         checkCancel(active);
         for (const line of remoteNotSent) await reportWriter.writeLine(line);
         const ignoredPresentPath = join(tempDir, "ignored-present.jsonl");

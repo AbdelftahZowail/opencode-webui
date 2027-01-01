@@ -33,6 +33,8 @@ export interface GitRunOptions {
   allowFail?: boolean;
   /** Extra `-c key=value` config overrides placed before the subcommand. */
   config?: Record<string, string>;
+  /** Called about every 200 ms while the command runs (progress polling). */
+  onTick?: () => void;
 }
 
 export interface GitRunResult {
@@ -136,12 +138,19 @@ export async function gitRun(args: string[], opts: GitRunOptions = {}): Promise<
       }, opts.timeoutMs)
     : null;
   timer?.unref?.();
+  const tickTimer = opts.onTick
+    ? setInterval(() => {
+        try { opts.onTick?.(); } catch { /* progress only */ }
+      }, 200)
+    : null;
+  tickTimer?.unref?.();
   const [outBuf, errBuf, code] = await Promise.all([
     new Response(proc.stdout).arrayBuffer(),
     new Response(proc.stderr).arrayBuffer(),
     proc.exited,
   ]);
   if (timer) clearTimeout(timer);
+  if (tickTimer) clearInterval(tickTimer);
   const stderr = new TextDecoder().decode(errBuf);
   const result: GitRunResult = { code, stdout: new Uint8Array(outBuf), stderr };
   if (code !== 0 && !opts.allowFail) {
@@ -730,7 +739,12 @@ async function nestedRepoExclusions(repoRoot: string, signal?: AbortSignal): Pro
   return [...new Set([...nested, ...submodules])].sort();
 }
 
-async function addWorktreeFiles(repoRoot: string, env: Record<string, string>, signal?: AbortSignal): Promise<void> {
+async function addWorktreeFiles(
+  repoRoot: string,
+  env: Record<string, string>,
+  signal?: AbortSignal,
+  onTick?: () => void,
+): Promise<void> {
   const excluded = await nestedRepoExclusions(repoRoot, signal);
   const args = [
     "add",
@@ -739,7 +753,13 @@ async function addWorktreeFiles(repoRoot: string, env: Record<string, string>, s
     ".",
     ...excluded.map((rel) => `:(exclude,literal)${rel}`),
   ];
-  await gitRun(args, { cwd: repoRoot, env, timeoutMs: 120_000, config: RAW_WORKTREE_CONFIG });
+  await gitRun(args, {
+    cwd: repoRoot,
+    env,
+    timeoutMs: 300_000,
+    onTick,
+    config: { ...RAW_WORKTREE_CONFIG, "core.looseCompression": "0", "core.compression": "0" },
+  });
   // Exclude only exact generated move temp names (never ordinary user files
   // that merely share the prefix) from the snapshot index.
   const staged = await gitRun(["ls-files", "-z"], { cwd: repoRoot, env, timeoutMs: 60_000 });
@@ -802,13 +822,21 @@ const BUNDLE_NO_PROGRESS_TIMEOUT_MS = 180_000;
 async function gitBundleCreateWithProgress(
   bundlePath: string,
   revs: string[],
-  opts: { cwd: string; env: Record<string, string>; signal?: AbortSignal },
+  opts: { cwd: string; env: Record<string, string>; signal?: AbortSignal; onFraction?: (fraction: number) => void },
 ): Promise<void> {
   const args = [
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
     "log.showSignature=false",
+    // Random already-packed data does not compress: no zlib and no delta
+    // window keeps the snapshot scan fast (pack size is the same).
+    "-c",
+    "pack.compression=0",
+    "-c",
+    "pack.window=0",
+    "-c",
+    "core.compression=0",
     "bundle",
     "create",
     "--progress",
@@ -855,13 +883,24 @@ async function gitBundleCreateWithProgress(
   const readStream = async (reader: ReadableStreamDefaultReader<Uint8Array>, progress: boolean): Promise<string> => {
     const decoder = new TextDecoder();
     let out = "";
+    let lastPct = -1;
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
-          if (progress) lastProgress = Date.now();
-          if (out.length < 65_536) out += decoder.decode(value, { stream: true }).slice(0, 65_536 - out.length);
+          const chunk = decoder.decode(value, { stream: true });
+          if (progress) {
+            lastProgress = Date.now();
+            for (const m of chunk.matchAll(/(\d{1,3})%/g)) {
+              const pct = Math.min(100, Number(m[1]));
+              if (pct > lastPct) {
+                lastPct = pct;
+                try { opts.onFraction?.(pct / 100); } catch { /* progress only */ }
+              }
+            }
+          }
+          if (out.length < 65_536) out += chunk.slice(0, 65_536 - out.length);
         }
       }
       if (out.length < 65_536) out += decoder.decode();
@@ -938,6 +977,32 @@ export interface BuildGitSnapshotOptions {
   /** When false, untracked/modified .env* content is never committed to the snapshot. */
   encrypted?: boolean;
   signal?: AbortSignal;
+  /** Rough total size used to scale scan progress (0..1). */
+  scanTotalBytes?: number;
+  /** Scan progress 0..1 (worktree object ingest + bundle creation). */
+  onProgress?: (ratio: number) => void;
+}
+
+async function looseObjectsBytes(dir: string): Promise<number> {
+  let total = 0;
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const ent of entries) {
+    const p = join(dir, ent.name);
+    if (ent.isDirectory()) total += await looseObjectsBytes(p);
+    else if (ent.isFile()) {
+      try {
+        total += (await lstat(p)).size;
+      } catch {
+        /* vanished */
+      }
+    }
+  }
+  return total;
 }
 
 export async function buildGitSnapshot(
@@ -972,7 +1037,24 @@ export async function buildGitSnapshot(
   const workIndex = join(tempDir, "work.index");
   const gitBaseEnv = { ...baseEnv, GIT_INDEX_FILE: workIndex };
   await gitRun(["read-tree", "HEAD"], { cwd: repoRoot, env: gitBaseEnv });
-  await addWorktreeFiles(repoRoot, gitBaseEnv, opts.signal);
+  const objectsDir = (gitBaseEnv as Record<string, string>).GIT_OBJECT_DIRECTORY ?? "";
+  const totalScan = typeof opts.scanTotalBytes === "number" && opts.scanTotalBytes > 0 ? opts.scanTotalBytes : 0;
+  let progressBusy = false;
+  const reportScan = (): void => {
+    if (!opts.onProgress || !objectsDir || progressBusy) return;
+    progressBusy = true;
+    void looseObjectsBytes(objectsDir)
+      .then((bytes) => {
+        if (!opts.onProgress) return;
+        const ratio = totalScan > 0 ? Math.min(1, bytes / totalScan) : 0;
+        try { opts.onProgress(Math.min(0.45, ratio * 0.45)); } catch { /* progress only */ }
+      })
+      .finally(() => {
+        progressBusy = false;
+      });
+  };
+  await addWorktreeFiles(repoRoot, gitBaseEnv, opts.signal, reportScan);
+  try { opts.onProgress?.(0.45); } catch { /* progress only */ }
   // An unencrypted link must never carry untracked sensitive working-tree
   // content (or untracked key-like files); tracked key-like files are kept.
   const excludedEnvPaths: string[] = [];
@@ -1130,7 +1212,11 @@ export async function buildGitSnapshot(
     cwd: tempDir,
     env: bundleEnv,
     signal: opts.signal,
+    onFraction: (fraction) => {
+      try { opts.onProgress?.(0.45 + 0.55 * Math.max(0, Math.min(1, fraction))); } catch { /* progress only */ }
+    },
   });
+  try { opts.onProgress?.(1); } catch { /* progress only */ }
   const bundleBytes = statSync(bundlePath).size;
   return {
     sourceHead,
