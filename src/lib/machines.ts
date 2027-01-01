@@ -61,6 +61,12 @@ export type MoveStep =
   | "failed"
   | "cancelled";
 
+export interface MoveLimits {
+  maxFileBytes?: number;
+  maxTotalBytes?: number;
+  excludeImages?: boolean;
+}
+
 export interface Move {
   moveID: string;
   sessionID: string;
@@ -92,6 +98,8 @@ export interface Move {
   unfinishedCopy?: boolean;
   /** A destination restore is pending and cannot succeed yet. */
   restoreBlock?: RestoreBlock;
+  /** Optional limits chosen for this move. */
+  limits?: MoveLimits;
   /** Alias for the not-sent summary used by the move worker (wt/move). */
   notSent?: string[];
 }
@@ -909,6 +917,20 @@ function emitMoves(): void {
   for (const fn of moveListeners) fn();
 }
 
+export function normalizeMoveLimits(raw: unknown): MoveLimits | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const o = raw as Record<string, unknown>;
+  const out: MoveLimits = {};
+  if (typeof o.maxFileBytes === "number" && Number.isFinite(o.maxFileBytes) && o.maxFileBytes > 0) {
+    out.maxFileBytes = Math.floor(o.maxFileBytes);
+  }
+  if (typeof o.maxTotalBytes === "number" && Number.isFinite(o.maxTotalBytes) && o.maxTotalBytes > 0) {
+    out.maxTotalBytes = Math.floor(o.maxTotalBytes);
+  }
+  if (o.excludeImages === true) out.excludeImages = true;
+  return out.maxFileBytes !== undefined || out.maxTotalBytes !== undefined || out.excludeImages ? out : undefined;
+}
+
 function normalizeMove(raw: Partial<Move> & Record<string, unknown>): Move | null {
   if (typeof raw.moveID !== "string" || typeof raw.sessionID !== "string") return null;
   const notTransferred = Array.isArray(raw.notTransferredSummary)
@@ -927,6 +949,10 @@ function normalizeMove(raw: Partial<Move> & Record<string, unknown>): Move | nul
     by: raw.by === "agent" ? "agent" : "user",
     continue: raw.continue === true,
     ...(typeof raw.instruction === "string" ? { instruction: raw.instruction } : {}),
+    ...(() => {
+      const limits = normalizeMoveLimits(raw.limits);
+      return limits ? { limits } : {};
+    })(),
     startedAt: typeof raw.startedAt === "number" ? raw.startedAt : Date.now(),
     updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : Date.now(),
     cancelable: raw.cancelable === true,
@@ -1152,7 +1178,7 @@ export function useMovedMarks(): Record<string, MovedMark> {
 export async function startMove(
   sessionID: string,
   to: string,
-  opts: { continue?: boolean; instruction?: string } = {},
+  opts: { continue?: boolean; instruction?: string; limits?: MoveLimits } = {},
 ): Promise<{ moveID: string }> {
   const owner = machineOfSession(sessionID);
   if (owner === undefined) throw new Error("Session owner is unknown; cannot move it.");
@@ -1182,6 +1208,8 @@ export async function startMove(
     continue: opts.continue === true,
   };
   if (opts.instruction !== undefined) body.instruction = opts.instruction;
+  const limits = normalizeMoveLimits(opts.limits);
+  if (limits) body.limits = limits;
   const res = await localJson<{ moveID: string }>("/api/webui/machines/move", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -1300,6 +1328,10 @@ export function handleMachineEvent(event: {
             ? { notTransferredPath: data.notTransferredPath }
             : {}),
           ...(Array.isArray(data.olderCopies) ? { olderCopies: data.olderCopies as OlderCopyInfo[] } : {}),
+          ...(() => {
+            const limits = normalizeMoveLimits(data.limits);
+            return limits ? { limits } : {};
+          })(),
           updatedAt: Date.now(),
         };
         moves = [...moves.slice(0, idx), merged, ...moves.slice(idx + 1)];

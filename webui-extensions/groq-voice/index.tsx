@@ -627,7 +627,8 @@ function GroqVoiceSettingsSection() {
     return msg;
   }
 
-  function run(kind: "settings" | "key" | "test" | "clear", fn: () => Promise<void>): void {
+  type RunKind = "settings" | "key" | "test" | "clear";
+  function run(kind: RunKind, fn: () => Promise<void>): void {
     setBusy(kind);
     setFailure("");
     setResult(null);

@@ -184,7 +184,7 @@ Additive contract extension for the composer round-3 work (no registry shape or
 
 ### 5.7 Addendum — store facade actions + page badge (2026-12-31)
 
-Additive contract extension for the Complaints and Voice input extensions (no
+Additive contract extension for Voice input and personal extensions (no
 registry kind or item shape removed; existing v3 code keeps working):
 
 - **`EXT_API_VERSION` 4** — `store` facade actions:
@@ -198,6 +198,18 @@ registry kind or item shape removed; existing v3 code keeps working):
 - **`pages` item** gains optional `badge?: number` — a quiet count rendered
   beside the page entry in the sidebar More menu when positive; re-registering
   the page id updates it (no pop-up).
+
+### 5.8 Addendum — mention groups and message selection menu (Wave 3)
+
+Additive contract extension (no registry shape or `EXT_API_VERSION` change):
+
+- **Target**: `message.selectionMenu` — `sessionID?`, `messageID?`. Core
+  default is the text-selection bar (Reply / Ask aside / Copy) mounted once
+  per message row.
+- **DOM anchors**: `data-oc-mention-group` (`= kind`) and
+  `data-oc-mention-kind` (`= kind`) on the composer `@` menu groups/rows;
+  `data-oc-selection-menu` and `data-oc-selection-action`
+  (`= reply | ask-aside | copy`) on the selection bar and its buttons.
 
 ## 6. Hot paths — no refreshes, no restarts
 

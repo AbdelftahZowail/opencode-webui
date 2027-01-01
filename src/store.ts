@@ -30,6 +30,7 @@ import {
   promptFilesToHistory,
 } from "./lib/attachments";
 import { BoundedMap } from "./lib/boundedMap";
+import { stripMachineMentionNotes } from "./lib/machineMentions";
 import {
   confirmSentDraft,
   findPreparedSentDraft,
@@ -3115,11 +3116,19 @@ function retireRestoredLiveOrphans(sessionID: string, history: MessageInfo[]) {
   if (!nextLive.some((live) => live.sessionID === sessionID)) clearPersistedLive(sessionID);
 }
 
+/** User-facing copy of an engine message: hide our own trailing machine note. */
+function displayMessage(message: MessageInfo): MessageInfo {
+  if (message.type !== "user") return message;
+  const visible = stripMachineMentionNotes(message.text ?? "");
+  return visible === message.text ? message : { ...message, text: visible };
+}
+
 function applyFetchedMessages(
   sessionID: string,
-  history: MessageInfo[],
+  rawHistory: MessageInfo[],
   opts: { onAdded?: (m: MessageInfo) => void; fullHistory?: boolean } = {},
 ) {
+  const history = rawHistory.map(displayMessage);
   hydrateLiveFromHistory(sessionID, history);
   const fullHistoryLoaded = opts.fullHistory === true || state.messageLoad[sessionID]?.loaded === true;
   const prevIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
@@ -3249,10 +3258,11 @@ function applyFetchedMessages(
  */
 function applyBackfilledMessages(
   sessionID: string,
-  older: MessageInfo[],
+  rawOlder: MessageInfo[],
   opts: { onAdded?: (m: MessageInfo) => void } = {},
 ) {
-  if (older.length === 0) return;
+  if (rawOlder.length === 0) return;
+  const older = rawOlder.map(displayMessage);
   const existing = state.messages[sessionID] ?? [];
   const byID = new Map(existing.map((m) => [m.id, m]));
   const added: MessageInfo[] = [];
@@ -6829,7 +6839,10 @@ function inboxItemText(item: InboxInfo): string {
 function isOwnIdleAdmission(sessionID: string, text: string): boolean {
   if (text === "" || sessionBusy(sessionID)) return false;
   return (state.messages[sessionID] ?? []).some(
-    (m) => m.type === "user" && m.id.startsWith("msg_local_") && m.text === text,
+    (m) =>
+      m.type === "user" &&
+      m.id.startsWith("msg_local_") &&
+      stripMachineMentionNotes(m.text) === stripMachineMentionNotes(text),
   );
 }
 
@@ -7188,7 +7201,7 @@ function appendOptimisticUserMessage(sid: string, text: string, files?: PromptFi
   const optimistic: MessageInfo = {
     id,
     type: "user",
-    text,
+    text: stripMachineMentionNotes(text),
     time: { created: Date.now() },
     ...(files && files.length > 0 ? { files: promptFilesToHistory(files) } : {}),
   };

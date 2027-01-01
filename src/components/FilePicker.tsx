@@ -1,17 +1,20 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Bot, BookMarked, File, Folder, Plug, Sparkles } from "lucide-react";
+import { Bot, BookMarked, Cpu, File, Folder, Laptop, Monitor, Plug, Sparkles } from "lucide-react";
 import { api } from "../api/client";
 import type { FsEntry, McpResource, ReferenceInfo } from "../api/client";
-import type { AgentInfo, SkillInfo } from "../api/types";
+import type { AgentInfo, ModelInfo, SkillInfo } from "../api/types";
 import { frecencyScore } from "../lib/frecency";
 import { useCatalog } from "../lib/catalog";
 import {
   agentsCatalog,
   mcpResourcesCatalog,
+  modelsCatalog,
   referencesCatalog,
   skillsCatalog,
 } from "../lib/catalogs";
 import { loadFrecency, recordFileUsage } from "../lib/frecencyStore";
+import { useMachines, type Machine } from "../lib/machines";
+import { machineMentionToken } from "../lib/machineMentions";
 import {
   Command,
   CommandGroup,
@@ -20,8 +23,8 @@ import {
 } from "@/components/ui/command";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 
-/** The kinds an `@` reference can resolve to (parity R8). */
-export type MentionKind = "file" | "agent" | "skill" | "mcp" | "reference";
+/** The kinds an `@` reference can resolve to (parity R8, plus machines/models). */
+export type MentionKind = "file" | "agent" | "skill" | "mcp" | "reference" | "machine" | "model";
 
 /** What the composer receives when a mention row is picked. */
 export interface MentionPick {
@@ -33,6 +36,8 @@ export interface MentionPick {
   skill?: SkillInfo;
   resource?: McpResource;
   reference?: ReferenceInfo;
+  machine?: Machine;
+  model?: ModelInfo;
 }
 
 interface FilePickerProps {
@@ -50,6 +55,8 @@ interface FilePickerProps {
 const MENTION_LIMIT = 10;
 
 const KIND_LABEL: Record<MentionKind, string> = {
+  machine: "machine",
+  model: "model",
   file: "file",
   agent: "agent",
   skill: "skill",
@@ -57,14 +64,26 @@ const KIND_LABEL: Record<MentionKind, string> = {
   reference: "ref",
 };
 
+const GROUP_LABEL: Record<MentionKind, string> = {
+  machine: "Machines",
+  model: "Models",
+  file: "Files",
+  agent: "Agents",
+  skill: "Skills",
+  mcp: "MCP resources",
+  reference: "References",
+};
+
 // ---- catalogs (shared stale-while-revalidate cache) -----------------------
 //
-// Agents / skills / MCP resources / reference aliases are the "beyond files"
-// `@` targets. They share one cache with the composer; opening the `@` menu
-// refreshes stale entries (at most every 5 s) while cached rows render at once.
+// Agents / skills / MCP resources / reference aliases / models are the "beyond
+// files" `@` targets. They share one cache with the composer; opening the `@`
+// menu refreshes stale entries (at most every 5 s) while cached rows render at
+// once. Machines come from the paired-machine snapshot already in memory.
 
 const EMPTY_AGENTS: AgentInfo[] = [];
 const EMPTY_SKILLS: SkillInfo[] = [];
+const EMPTY_MODELS: ModelInfo[] = [];
 const EMPTY_RESOURCES: McpResource[] = [];
 const EMPTY_REFERENCES: ReferenceInfo[] = [];
 
@@ -104,12 +123,16 @@ interface MentionItem {
   label: string;
   search: string;
   mention: string;
+  /** Right-side hint (provider for models, online state for machines, kind otherwise). */
+  hint: string;
   icon: ReactNode;
   entry?: FsEntry;
   agent?: AgentInfo;
   skill?: SkillInfo;
   resource?: McpResource;
   reference?: ReferenceInfo;
+  machine?: Machine;
+  model?: ModelInfo;
 }
 
 function toPick(item: MentionItem): MentionPick {
@@ -121,30 +144,41 @@ function toPick(item: MentionItem): MentionPick {
     skill: item.skill,
     resource: item.resource,
     reference: item.reference,
+    machine: item.machine,
+    model: item.model,
   };
 }
 
 /**
- * @-mention autocomplete (parity R8): files, agents, skills, MCP resources and
- * reference aliases in ONE fuzzy + frecency-ranked list, capped at ten. The
- * popover hosts a <Command> instance whose selection is driven IMPERATIVELY
- * from the wrapped textarea's onKeyDown (Composer routes ArrowUp/Down to
- * commandMove and Enter/Tab to commandSelectActive) — no document-level keys.
+ * @-mention autocomplete (parity R8): files, paired machines, enabled models,
+ * agents, skills, MCP resources and reference aliases in ONE fuzzy +
+ * frecency-ranked list, capped at ten and rendered under small group labels.
+ * The popover hosts a <Command> instance whose selection is driven
+ * IMPERATIVELY from the wrapped textarea's onKeyDown (Composer routes
+ * ArrowUp/Down to commandMove and Enter/Tab to commandSelectActive) — no
+ * document-level keys.
  */
 export function FilePicker({ open, query, location, machine, onOpenChange, onPick, children }: FilePickerProps) {
   const [files, setFiles] = useState<FsEntry[]>([]);
   const [resolvedLocation, setResolvedLocation] = useState<string | undefined>(location);
+  const { self, machines, paired } = useMachines();
   const agentsCat = useMemo(() => agentsCatalog(machine), [machine]);
   const skillsCat = useMemo(() => skillsCatalog(machine), [machine]);
   const referencesCat = useMemo(() => referencesCatalog(machine), [machine]);
+  const modelsCat = useMemo(() => modelsCatalog(machine), [machine]);
   const agents = useCatalog(agentsCat, EMPTY_AGENTS, { active: open });
   const skills = useCatalog(skillsCat, EMPTY_SKILLS, { active: open });
   const references = useCatalog(referencesCat, EMPTY_REFERENCES, { active: open });
+  // Model mentions follow T3: at least two typed characters, so one letter
+  // never fills the `@` menu with models and pushes files out. The catalog
+  // itself is the composer's eager in-memory one (no extra load).
+  const modelQueryActive = open && query.trim().length >= 2;
+  const models = useCatalog(modelsCat, EMPTY_MODELS, { active: modelQueryActive });
   const resourcesCatalog = useMemo(() => mcpResourcesCatalog(resolvedLocation, machine), [resolvedLocation, machine]);
   const resources = useCatalog(resourcesCatalog, EMPTY_RESOURCES, { active: open });
   const cat = useMemo(
-    () => ({ agents, skills, resources, references }),
-    [agents, skills, resources, references],
+    () => ({ agents, skills, resources, references, models }),
+    [agents, skills, resources, references, models],
   );
 
   // Session location can arrive after the picker mounts (session list/hydration);
@@ -188,13 +222,50 @@ export function FilePicker({ open, query, location, machine, onOpenChange, onPic
   const globalFrecency = useMemo(() => loadFrecency(undefined), []);
 
   const items = useMemo<MentionItem[]>(() => {
+    const q = query.trim();
+    const machineItems: MentionItem[] = paired
+      ? [self, ...machines]
+          .filter((m): m is Machine => !!m)
+          .map((m) => ({
+            key: `machine:${m.id}`,
+            kind: "machine" as const,
+            label: m.name,
+            search: `${m.name} ${m.id} ${m.self ? "this machine" : ""}`,
+            mention: machineMentionToken(m),
+            hint: m.self ? "this machine" : m.online ? "machine" : "offline",
+            icon: m.self ? (
+              <Monitor className="text-[color:var(--text-weak)]" />
+            ) : (
+              <Laptop className="text-[color:var(--text-weak)]" />
+            ),
+            machine: m,
+          }))
+      : [];
+    const modelItems: MentionItem[] =
+      q.length >= 2
+        ? cat.models
+            .filter((m) => m.enabled)
+            .map((m) => ({
+              key: `model:${m.providerID}/${m.modelID}`,
+              kind: "model" as const,
+              label: m.name,
+              search: `${m.name} ${m.modelID} ${m.providerID} ${m.id}`,
+              mention: `@${m.name}`,
+              hint: m.providerID,
+              icon: <Cpu className="text-[color:var(--text-interactive-base)]" />,
+              model: m,
+            }))
+        : [];
     const all: MentionItem[] = [
+      ...machineItems,
+      ...modelItems,
       ...files.map((entry) => ({
         key: entry.path,
         kind: "file" as const,
         label: entry.path,
         search: entry.path,
         mention: `@${entry.path}`,
+        hint: KIND_LABEL.file,
         icon:
           entry.type === "directory" ? (
             <Folder className="text-[color:var(--text-weak)]" />
@@ -209,6 +280,7 @@ export function FilePicker({ open, query, location, machine, onOpenChange, onPic
         label: agent.name,
         search: `${agent.name} ${agent.id}`,
         mention: `@${agent.name}`,
+        hint: KIND_LABEL.agent,
         icon: <Bot className="text-[color:var(--text-interactive-base)]" />,
         agent,
       })),
@@ -218,6 +290,7 @@ export function FilePicker({ open, query, location, machine, onOpenChange, onPic
         label: skill.name,
         search: `${skill.name} ${skill.id}`,
         mention: `@${skill.name}`,
+        hint: KIND_LABEL.skill,
         icon: <Sparkles className="text-[color:var(--text-interactive-base)]" />,
         skill,
       })),
@@ -227,6 +300,7 @@ export function FilePicker({ open, query, location, machine, onOpenChange, onPic
         label: resource.name,
         search: `${resource.name} ${resource.uri} ${resource.server}`,
         mention: `@${resource.uri}`,
+        hint: KIND_LABEL.mcp,
         icon: <Plug className="text-[color:var(--text-weak)]" />,
         resource,
       })),
@@ -236,6 +310,7 @@ export function FilePicker({ open, query, location, machine, onOpenChange, onPic
         label: reference.name,
         search: `${reference.name} ${reference.path}`,
         mention: `@${reference.name}`,
+        hint: KIND_LABEL.reference,
         icon: <BookMarked className="text-[color:var(--text-weak)]" />,
         reference,
       })),
@@ -253,7 +328,19 @@ export function FilePicker({ open, query, location, machine, onOpenChange, onPic
       .slice(0, MENTION_LIMIT)
       .map((row) => row.item);
     return ranked;
-  }, [files, cat, query, fileFrecency, globalFrecency]);
+  }, [files, cat, query, fileFrecency, globalFrecency, paired, self, machines]);
+
+  // Group the top rows by kind, best-ranked group first; each group keeps its
+  // ranked order inside the section.
+  const groups = useMemo(() => {
+    const byKind = new Map<MentionKind, MentionItem[]>();
+    for (const item of items) {
+      const list = byKind.get(item.kind);
+      if (list) list.push(item);
+      else byKind.set(item.kind, [item]);
+    }
+    return [...byKind.entries()];
+  }, [items]);
 
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
@@ -262,29 +349,36 @@ export function FilePicker({ open, query, location, machine, onOpenChange, onPic
         <Command>
           <CommandList>
             {items.length > 0 ? (
-              <CommandGroup heading="References">
-                {items.map((item) => (
-                  <CommandItem
-                    key={item.key}
-                    value={item.key}
-                    onSelect={() => {
-                      // Record the pick where it is observed — the same moment
-                      // v2's autocomplete records frecency. Files are scoped to
-                      // the project; global kinds share the no-directory bucket.
-                      recordFileUsage(item.kind === "file" ? resolvedLocation : undefined, item.key);
-                      onPick(toPick(item));
-                    }}
-                  >
-                    {item.icon}
-                    <span className="min-w-0 truncate font-mono text-[color:var(--text-strong)]">
-                      {item.label}
-                    </span>
-                    <span className="ml-auto shrink-0 pl-2 text-[10px] text-[color:var(--text-weaker)]">
-                      {KIND_LABEL[item.kind]}
-                    </span>
-                  </CommandItem>
-                ))}
-              </CommandGroup>
+              groups.map(([kind, rows]) => (
+                <CommandGroup
+                  key={kind}
+                  data-oc-mention-group={kind}
+                  heading={GROUP_LABEL[kind]}
+                >
+                  {rows.map((item) => (
+                    <CommandItem
+                      key={item.key}
+                      value={item.key}
+                      data-oc-mention-kind={item.kind}
+                      onSelect={() => {
+                        // Record the pick where it is observed — the same moment
+                        // v2's autocomplete records frecency. Files are scoped to
+                        // the project; global kinds share the no-directory bucket.
+                        recordFileUsage(item.kind === "file" ? resolvedLocation : undefined, item.key);
+                        onPick(toPick(item));
+                      }}
+                    >
+                      {item.icon}
+                      <span className="min-w-0 truncate font-mono text-[color:var(--text-strong)]">
+                        {item.label}
+                      </span>
+                      <span className="ml-auto shrink-0 pl-2 text-[10px] text-[color:var(--text-weaker)]">
+                        {item.hint}
+                      </span>
+                    </CommandItem>
+                  ))}
+                </CommandGroup>
+              ))
             ) : (
               // Own empty state: <CommandEmpty> keys off the internal query,
               // which this picker never uses (the filter is done above).

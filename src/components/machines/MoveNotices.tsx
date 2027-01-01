@@ -214,6 +214,7 @@ export function MoveNotices() {
       await startMove(m.sessionID, m.to, {
         continue: m.continue,
         ...(m.instruction !== undefined ? { instruction: m.instruction } : {}),
+        ...(m.limits ? { limits: m.limits } : {}),
       });
       closeMoves([m.moveID]);
     } catch (err) {

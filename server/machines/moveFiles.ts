@@ -53,6 +53,63 @@ export interface SkippedItem {
   reason: string;
 }
 
+/** Optional limits on the working files a move sends; all absent = no limit. */
+export interface MoveFileLimits {
+  /** Largest single file (bytes). */
+  maxFileBytes?: number;
+  /** Total bytes of working files sent with the move. */
+  maxTotalBytes?: number;
+  /** Leave image files on the source. */
+  excludeImages?: boolean;
+}
+
+export interface MoveLimitBudget {
+  remainingBytes?: number;
+}
+
+const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|gif|webp|avif|bmp|svg|tiff?|ico|heic|heif)$/i;
+
+export function isImageFilePath(path: string): boolean {
+  return IMAGE_FILE_EXT_RE.test(path);
+}
+
+export function formatLimitBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${Math.round((n / (1024 * 1024)) * 10) / 10} MB`;
+  return `${Math.round((n / (1024 * 1024 * 1024)) * 10) / 10} GB`;
+}
+
+export function createLimitBudget(limits: MoveFileLimits | undefined): MoveLimitBudget | undefined {
+  if (!limits) return undefined;
+  return limits.maxTotalBytes !== undefined ? { remainingBytes: limits.maxTotalBytes } : {};
+}
+
+/**
+ * Decide whether a regular file or symlink is left out by the move limits.
+ * Returns the report reason, or null after charging the shared byte budget.
+ */
+export function limitSkipReason(
+  path: string,
+  size: number,
+  limits: MoveFileLimits | undefined,
+  budget: MoveLimitBudget | undefined,
+): string | null {
+  if (!limits) return null;
+  if (limits.excludeImages && isImageFilePath(path)) return "image files left out";
+  if (limits.maxFileBytes !== undefined && size > limits.maxFileBytes) {
+    return `larger than the ${formatLimitBytes(limits.maxFileBytes)} single-file limit`;
+  }
+  if (budget?.remainingBytes !== undefined) {
+    if (size > budget.remainingBytes) {
+      const total = limits.maxTotalBytes !== undefined ? formatLimitBytes(limits.maxTotalBytes) : "configured";
+      return `over the ${total} total size limit`;
+    }
+    budget.remainingBytes -= size;
+  }
+  return null;
+}
+
 export interface ArchiveEntry {
   abs: string;
   /** POSIX path relative to the archive root. */
@@ -180,6 +237,10 @@ export interface WalkOptions {
   /** Whether `.env*` files may be archived (true only for encrypted links). */
   includeEnv?: boolean;
   signal?: AbortSignal;
+  /** Optional limits for working files left on the source. */
+  limits?: MoveFileLimits;
+  /** Shared byte budget across walkers of one move (created from limits when absent). */
+  budget?: MoveLimitBudget;
   /** Called for every entry the walker skips (complete report list). */
   onSkipped?: (item: SkippedItem) => void | Promise<void>;
   /** Optional progress callback with bytes of regular files seen so far. */
@@ -200,6 +261,8 @@ export async function* streamDirectoryForArchive(opts: WalkOptions): AsyncGenera
   const linkRoot = resolve(opts.linkRoot ?? opts.root);
   const includeEnv = opts.includeEnv !== false;
   const signal = opts.signal;
+  const limits = opts.limits;
+  const budget = opts.budget ?? createLimitBudget(limits);
   let seenEntries = 0;
   let totalBytes = 0;
   const reportSkip = async (path: string, reason: string): Promise<void> => {
@@ -239,6 +302,10 @@ export async function* streamDirectoryForArchive(opts: WalkOptions): AsyncGenera
           await reportSkip(childRel, "symlink escapes the moved directory");
           continue;
         }
+        if (limits?.excludeImages && isImageFilePath(childRel)) {
+          await reportSkip(childRel, "image files left out");
+          continue;
+        }
         yield { abs, name: childRel };
         seenEntries++;
         if (seenEntries % 128 === 0) await yieldEventLoop();
@@ -259,6 +326,11 @@ export async function* streamDirectoryForArchive(opts: WalkOptions): AsyncGenera
         await reportSkip(childRel, "needs an encrypted link");
         continue;
       }
+      const limitReason = limitSkipReason(childRel, st.size, limits, budget);
+      if (limitReason) {
+        await reportSkip(childRel, limitReason);
+        continue;
+      }
       totalBytes += st.size;
       await opts.onBytes?.(totalBytes);
       yield { abs, name: childRel };
@@ -274,6 +346,8 @@ export function walkDirectoryForArchive(opts: WalkOptions): WalkResult {
   const root = resolve(opts.root);
   const linkRoot = resolve(opts.linkRoot ?? opts.root);
   const includeEnv = opts.includeEnv !== false;
+  const limits = opts.limits;
+  const budget = opts.budget ?? createLimitBudget(limits);
   const entries: ArchiveEntry[] = [];
   const skipped: SkippedItem[] = [];
   let totalBytes = 0;
@@ -313,6 +387,10 @@ export function walkDirectoryForArchive(opts: WalkOptions): WalkResult {
           reportSkip(childRel, "symlink escapes the moved directory");
           continue;
         }
+        if (limits?.excludeImages && isImageFilePath(childRel)) {
+          reportSkip(childRel, "image files left out");
+          continue;
+        }
         entries.push({ abs, name: childRel });
         continue;
       }
@@ -327,6 +405,11 @@ export function walkDirectoryForArchive(opts: WalkOptions): WalkResult {
       }
       if (!includeEnv && (isSensitivePath(childRel) || isKeyLikePath(childRel))) {
         reportSkip(childRel, "needs an encrypted link");
+        continue;
+      }
+      const limitReason = limitSkipReason(childRel, st.size, limits, budget);
+      if (limitReason) {
+        reportSkip(childRel, limitReason);
         continue;
       }
       totalBytes += st.size;

@@ -58,6 +58,7 @@ interface Node {
   rawRequests: Array<{ to: string; path: string; body?: string }>;
   writes: number;
   engineWrites: number;
+  engineEvents?: boolean;
   engineHook?: (path: string, method: string, body: any, node: Node) => Promise<Response | "continue" | null>;
 }
 const nodes = new Map<string, Node>();
@@ -79,8 +80,12 @@ function addNode(id: string, opts: { seed?: (file: string) => void } = {}): Node
     shared: null as unknown as Node["shared"],
     accounts: null as unknown as Node["accounts"],
     peers: new Map(), creds: [], events: [], n: 0,
-    engineMode: "normal", slowMs: 300, failNextCreate: 0,
+    engineMode: "normal", slowMs: 300, failNextCreate: 0, engineEvents: true,
     engineCalls: [], keyRequests: [], rawRequests: [], writes: 0, engineWrites: 0,
+  };
+  const emitEngineEvent = (type: string, data: Record<string, unknown>): void => {
+    if (!node.engineEvents) return;
+    node.accounts?.onEngineEvent({ type, data });
   };
   const engineRequest = async (path: string, init: RequestInit = {}): Promise<Response> => {
     const method = (init.method ?? (init.body ? "POST" : "GET")).toUpperCase();
@@ -111,6 +116,8 @@ function addNode(id: string, opts: { seed?: (file: string) => void } = {}): Node
       const cred: Cred = { id: `cred_${node.id}_${++node.n}`, integrationID: iid, label: body.label || "key", active: true, value: { type: "key", key: body.key } };
       for (const c of node.creds) if (c.integrationID === iid) c.active = false;
       node.creds.push(cred);
+      emitEngineEvent("credential.updated", { integrationID: iid, credentialID: cred.id });
+      emitEngineEvent("credential.switched", { integrationID: iid, credentialID: cred.id });
       return Response.json({ data: cred });
     }
     if (path === "/api/credential" && method === "POST") {
@@ -124,6 +131,8 @@ function addNode(id: string, opts: { seed?: (file: string) => void } = {}): Node
         active: body.activate === true || !activeNow, value: body.value,
       };
       node.creds.push(cred);
+      emitEngineEvent("credential.updated", { integrationID: cred.integrationID, credentialID: cred.id });
+      if (cred.active) emitEngineEvent("credential.switched", { integrationID: cred.integrationID, credentialID: cred.id });
       return Response.json({ data: cred });
     }
     const act = /^\/api\/credential\/([^/]+)\/activate$/.exec(path);
@@ -131,6 +140,7 @@ function addNode(id: string, opts: { seed?: (file: string) => void } = {}): Node
       const cred = node.creds.find((c) => c.id === decodeURIComponent(act[1]!));
       if (!cred) return Response.json({ error: "missing" }, { status: 404 });
       for (const c of node.creds) if (c.integrationID === cred.integrationID) c.active = c.id === cred.id;
+      emitEngineEvent("credential.switched", { integrationID: cred.integrationID, credentialID: cred.id });
       return new Response(null, { status: 204 });
     }
     const one = /^\/api\/credential\/([^/]+)$/.exec(path);
@@ -1696,6 +1706,30 @@ async function quiet(label: string, involved: Node[], waitMs = 30_000): Promise<
         (await sharedOf(B)).items["accountactive.opencode-go"]?.value?.account === uOne, 6000);
       check("switch: already-active activation neither calls engine activate nor records an entry, so TUI switch to it is not swallowed",
         skippedActivate && toTwo && back, `skipped=${skippedActivate} toTwo=${toTwo} back=${back}`);
+    }
+    {
+      // Real engine behavior: creating the first key of a provider with activate:false
+      // still makes it active and emits credential.switched; connect/key activates the new key.
+      const A = addNode("mch_5SWF_A"); const B = addNode("mch_5SWF_B"); case5.push(A, B);
+      A.engineEvents = true; B.engineEvents = true;
+      await pairReady(A, B);
+      const uTwo = uidOf("opencode-go", KEY_TWO);
+      await addKey(A, KEY_ONE, "FS One"); await addKey(A, KEY_TWO, "FS Two");
+      const labelsOnBoth = await waitFor("FS labels on both machines", async () =>
+        (await accountsOf(A)).accounts.length === 2 && (await accountsOf(B)).accounts.length === 2, 6000);
+      const act = await activateAcct(A, uTwo);
+      const ok = await waitFor("FS second active on both", async () =>
+        A.creds.length === 2 && B.creds.length === 2 &&
+        activeKey(A) === KEY_TWO && activeKey(B) === KEY_TWO &&
+        (await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account === uTwo &&
+        (await sharedOf(B)).items["accountactive.opencode-go"]?.value?.account === uTwo, 6000);
+      await sleep(400);
+      const stayed = ok && activeKey(A) === KEY_TWO && activeKey(B) === KEY_TWO &&
+        (await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account === uTwo &&
+        (await sharedOf(B)).items["accountactive.opencode-go"]?.value?.account === uTwo;
+      check("switch: fresh pair, two keys added, second activated at once stays on the second (first-key auto-activation is ours)",
+        labelsOnBoth && act.status === 200 && stayed,
+        `labels=${labelsOnBoth} act=${act.status} A=${String(activeKey(A)).slice(-4)} B=${String(activeKey(B)).slice(-4)} shared=${(await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account === uTwo}`);
     }
   }
   // Pending ends on 204 even for the last key; a restored same credential id shows a leftover row.

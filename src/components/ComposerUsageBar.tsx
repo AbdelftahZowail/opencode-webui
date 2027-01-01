@@ -6,7 +6,7 @@
  * cached input, output (+ reasoning), the LATEST TURN's generation speed
  * (`tok/s` — the TUI's `session.tps` figure, see `turnTps`), total, the
  * cache-hit rate, session cost,
- * and — with a small quiet meter — the CURRENT context occupancy. The context
+ * and — with a small progress circle — the CURRENT context occupancy. The context
  * reading is the LAST assistant message's total tokens against the model's
  * context window, exactly the number the composer used to show inline; it is
  * never the sum of every step (that is what made the old per-turn bar read
@@ -161,16 +161,23 @@ export function ComposerUsageBar({
           }
         >
           {limit !== undefined && (
-            <span className="relative inline-block h-1 w-10 overflow-hidden rounded-full bg-[color:var(--surface-base-hover)]">
-              <span
-                className={`absolute inset-y-0 left-0 rounded-full ${
-                  nearLimit
-                    ? "bg-[color:var(--surface-warning-strong)]"
-                    : "bg-[color:var(--surface-brand-base)]"
-                }`}
-                style={{ width: `${Math.min(100, pct ?? 0)}%` }}
-              />
-            </span>
+            <svg viewBox="0 0 16 16" className="size-3.5 -rotate-90" fill="none" strokeWidth="2.5" aria-hidden="true">
+              <circle cx="8" cy="8" r="6" className="stroke-[color:var(--border-weak-base)]" />
+              {pct !== undefined && pct > 0 && (
+                <circle
+                  cx="8"
+                  cy="8"
+                  r="6"
+                  pathLength={100}
+                  strokeDasharray={`${Math.min(100, pct)} 100`}
+                  className={
+                    nearLimit
+                      ? "stroke-[color:var(--surface-warning-strong)]"
+                      : "stroke-[color:var(--surface-brand-base)]"
+                  }
+                />
+              )}
+            </svg>
           )}
           <span className="tabular-nums">
             {limit !== undefined
