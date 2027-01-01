@@ -199,8 +199,27 @@ function PartDecorations({
   return <div className="mt-1 flex flex-wrap items-center gap-1 text-xs text-[var(--text-weak)]">{nodes}</div>;
 }
 
-function formatClock(ms: number): string {
-  return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+/** Quiet message time: clock today, with the date on older days. */
+function formatMessageTime(ms: number): string {
+  const d = new Date(ms);
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return d.toLocaleString([], {
+    ...(d.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+/** Full local date and time for the timestamp hover title. */
+function formatFullTimestamp(ms: number): string {
+  return new Date(ms).toLocaleString([], { dateStyle: "full", timeStyle: "medium" });
 }
 
 async function copyText(text: string): Promise<boolean> {
@@ -432,12 +451,12 @@ function renderMessageBody(message: MessageInfo, compact: boolean, sessionID?: s
               </div>
             )}
             <div className="flex items-center justify-end gap-1.5 text-xs text-[var(--text-weak)]">
-              <FastTarget id="message.timestamp" time={message.time.created} />
               <User className="size-3.5" />
               You
             </div>
             {message.files && message.files.length > 0 && <UserFiles files={message.files} />}
             <Target id="message.userText" text={message.text} />
+            <MessageTime time={message.time.created} className="mt-1 flex justify-end" />
           </div>
         </div>
       );
@@ -457,6 +476,7 @@ function renderMessageBody(message: MessageInfo, compact: boolean, sessionID?: s
           message={message}
           compact={compact}
           showCopy={showCopy && hasText}
+          showTime={showCopy}
           copyText={copyText}
           turnTokens={turnTokens}
           sessionID={sessionID}
@@ -732,8 +752,26 @@ function TimestampIfWanted({ time }: { time: number }) {
   if (!show) return null;
   // The format consults the "format.timestamp" service — a value override
   // stays stale-proof where a forked component would rot.
-  const format = serviceFor<(ms: number) => string>("format.timestamp") ?? formatClock;
-  return <span className="font-mono text-[var(--text-weaker)]">{format(time)}</span>;
+  const format = serviceFor<(ms: number) => string>("format.timestamp") ?? formatMessageTime;
+  return (
+    <span
+      title={formatFullTimestamp(time)}
+      className="font-mono text-[10px] text-[var(--text-weaker)]"
+    >
+      {format(time)}
+    </span>
+  );
+}
+
+/** Quiet end-of-turn time slot; absent (no wrapper, no gap) when hidden. */
+function MessageTime({ time, className }: { time: number; className?: string }) {
+  const show = useTimestamps();
+  if (!show) return null;
+  return (
+    <div data-oc-message-time className={className}>
+      <FastTarget id="message.timestamp" time={time} />
+    </div>
+  );
 }
 
 /** Session cost badge, e.g. "$0.0234" — its own target per §5.3. */
@@ -906,6 +944,7 @@ function AssistantView({
   message,
   compact,
   showCopy,
+  showTime,
   copyText,
   turnTokens,
   sessionID,
@@ -913,11 +952,11 @@ function AssistantView({
   message: AssistantMessage;
   compact: boolean;
   showCopy?: boolean;
+  showTime?: boolean;
   copyText?: string;
   turnTokens?: TurnTokenStep[];
   sessionID?: string;
 }) {
-  const showTimestamps = useTimestamps();
   return (
     <Row align="left">
       <div className="group w-full min-w-0 space-y-2.5 text-sm leading-relaxed">
@@ -929,7 +968,6 @@ function AssistantView({
                 {formatModelRef(message.model)}
               </span>
             )}
-            {showTimestamps && <FastTarget id="message.timestamp" time={message.time.created} />}
             {message.cost !== undefined && message.cost > 0 && <FastTarget id="message.cost" cost={message.cost} />}
             {message.tokens && <FastTarget id="message.tokens" tokens={message.tokens} />}
             {message.finish && message.finish !== "stop" && (
@@ -971,10 +1009,16 @@ function AssistantView({
             );
           });
         })()}
-        {((showCopy && copyText) || (turnTokens && turnTokens.length > 0)) && (
+        {(showTime || (showCopy && copyText) || (turnTokens && turnTokens.length > 0)) && (
           <div className="flex flex-wrap items-center gap-2 pt-0.5">
             {turnTokens && turnTokens.length > 0 && <FastTarget id="turn.tokens" steps={turnTokens} />}
             {showCopy && copyText && <FastTarget id="message.copyButton" text={copyText} variant="assistant" />}
+            {showTime && (
+              <MessageTime
+                time={message.time.completed ?? message.time.created}
+                className="ml-auto"
+              />
+            )}
           </div>
         )}
       </div>

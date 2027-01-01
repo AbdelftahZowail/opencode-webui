@@ -6,11 +6,13 @@
  * cached input, output (+ reasoning), the LATEST TURN's generation speed
  * (`tok/s` — the TUI's `session.tps` figure, see `turnTps`), total, the
  * cache-hit rate, session cost,
- * and — with a small meter — the CURRENT context occupancy. The context
+ * and — with a small quiet meter — the CURRENT context occupancy. The context
  * reading is the LAST assistant message's total tokens against the model's
  * context window, exactly the number the composer used to show inline; it is
  * never the sum of every step (that is what made the old per-turn bar read
- * 100% while the composer read 35%).
+ * 100% while the composer read 35%). Context is shown as used/limit in a
+ * short token form (`300K/1M`); the percentage lives only in the hover title,
+ * and a missing model limit leaves just the used count (`300K`).
  *
  * There is deliberately NO system / tools / messages segmentation: the engine
  * (`src/api/types.ts` `TokenUsage`) exposes only `input`, `output`,
@@ -33,6 +35,18 @@ import { useCatalog } from "../lib/catalog";
 import type { AssistantMessage, MessageInfo, ModelInfo, ModelRef } from "../api/types";
 
 const EMPTY_MODELS: ModelInfo[] = [];
+
+/** Short context counts: 950, 12K, 300K, 1M, 1.2M. */
+function formatContextCount(n: number): string {
+  const unit = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(1));
+  if (n < 1000) return String(Math.round(n));
+  if (n < 1_000_000) {
+    const v = Math.round(n / 100) / 10;
+    if (v >= 1000) return `${unit(v / 1000)}M`;
+    return `${unit(v)}K`;
+  }
+  return `${unit(Math.round(n / 100_000) / 10)}M`;
+}
 
 /** Resolve a model's context window from the shared (prefetched) catalog. */
 function contextLimitFor(
@@ -91,6 +105,7 @@ export function ComposerUsageBar({
     contextTokens !== undefined && limit
       ? Math.round((contextTokens / limit) * 100)
       : undefined;
+  const nearLimit = pct !== undefined && pct >= 80;
 
   // Cache-hit rate: cached ÷ (new + cached), guarded against divide-by-zero.
   const promptTokens = usage.newTokens + usage.cachedTokens;
@@ -135,18 +150,33 @@ export function ComposerUsageBar({
       {cost !== undefined && (
         <span title="Cost reported for this session">${cost.toFixed(4)}</span>
       )}
-      {pct !== undefined && (
+      {contextTokens !== undefined && (
         <span
+          data-oc-composer-context
           className="inline-flex items-center gap-1"
-          title={`${pct}% of the model's context window in use (current context)`}
+          title={
+            pct !== undefined
+              ? `${pct}% of the model's context window in use (current context: ${formatContextCount(contextTokens)} of ${formatContextCount(limit!)} tokens)`
+              : `Current context: ${formatContextCount(contextTokens)} tokens (model context limit unknown)`
+          }
         >
-          <span className="relative inline-block h-1 w-10 overflow-hidden rounded-full bg-[color:var(--surface-base-hover)]">
-            <span
-              className="absolute inset-y-0 left-0 rounded-full bg-[color:var(--surface-brand-base)]"
-              style={{ width: `${Math.min(100, pct)}%` }}
-            />
+          {limit !== undefined && (
+            <span className="relative inline-block h-1 w-10 overflow-hidden rounded-full bg-[color:var(--surface-base-hover)]">
+              <span
+                className={`absolute inset-y-0 left-0 rounded-full ${
+                  nearLimit
+                    ? "bg-[color:var(--surface-warning-strong)]"
+                    : "bg-[color:var(--surface-brand-base)]"
+                }`}
+                style={{ width: `${Math.min(100, pct ?? 0)}%` }}
+              />
+            </span>
+          )}
+          <span className="tabular-nums">
+            {limit !== undefined
+              ? `${formatContextCount(contextTokens)}/${formatContextCount(limit)}`
+              : formatContextCount(contextTokens)}
           </span>
-          {pct}% ctx
         </span>
       )}
     </div>
