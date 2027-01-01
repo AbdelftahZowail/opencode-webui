@@ -35,6 +35,19 @@ import {
   resolveRequestMachine,
 } from "../lib/machines";
 
+export interface RemoteConfirmationInfo {
+  id: string;
+  action: "machine_invite" | "machine_join" | "machine_rename" | "machine_unpair";
+  summary: string;
+  machineId: string;
+  machineName: string;
+  sessionID: string;
+  chatTitle: string;
+  status: "pending";
+  createdAt: number;
+  expiresAt: number;
+}
+
 export type ForkBoundary =
   | { type: "before"; messageID: string }
   | { type: "through" };
@@ -1307,6 +1320,24 @@ const apiRaw = {
   /** Remove one saved permission. Returns 204. */
   permissionSavedDelete: (id: string) =>
     request<unknown>(`/api/permission/saved/${id}`, { method: "DELETE" }),
+
+  // proxy-held remote-agent confirmations (only the logged-in browser uses these)
+  remoteConfirmations: () =>
+    request<{ confirmations: RemoteConfirmationInfo[] }>(
+      "/api/webui/remote-agent/confirmations",
+      undefined,
+      { machine: null },
+    ),
+  replyRemoteConfirmation: (id: string, decision: "approve" | "deny") =>
+    request<{ ok: boolean }>(
+      `/api/webui/remote-agent/confirmations/${encodeURIComponent(id)}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ decision }),
+      },
+      { machine: null },
+    ),
 
   // forms
   /**

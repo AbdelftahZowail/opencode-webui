@@ -39,28 +39,7 @@ function bridgeFile() {
   if (typeof override === "string" && override.length > 0 && path.isAbsolute(override)) {
     return override;
   }
-  var dir = path.join(stateBase(), "opencode-webui");
-  var normal = path.join(dir, "move-agent.json");
-  try {
-    if (fs.existsSync(normal)) return normal;
-    var names = fs.readdirSync(dir);
-    var best = "";
-    var bestTime = -1;
-    for (var i = 0; i < names.length; i++) {
-      var name = names[i];
-      if (!/^move-agent\\.sandbox-\\d+\\.json$/.test(name)) continue;
-      var candidate = path.join(dir, name);
-      try {
-        var stat = fs.statSync(candidate);
-        if (stat.mtimeMs > bestTime) {
-          bestTime = stat.mtimeMs;
-          best = candidate;
-        }
-      } catch (statErr) {}
-    }
-    if (best) return best;
-  } catch (err) {}
-  return normal;
+  return path.join(stateBase(), "opencode-webui", "move-agent.json");
 }
 
 function readBridge() {
@@ -163,163 +142,111 @@ function hasBridge() {
   }
 }
 
-var CONFIG_PERMISSION_ACTIONS = ["machine_invite", "machine_join", "machine_rename", "machine_unpair"];
+var remoteSessions = {};
 
-async function askConfigPermission(api, context, action, resources, metadata) {
-  if (!api || !api.permission || typeof api.permission.assert !== "function") {
-    throw new Error("permission checks are unavailable");
-  }
-  var input = {
-    action: action,
-    resources: resources,
-    metadata: metadata || {},
-  };
-  if (context && context.sessionID) input.sessionID = context.sessionID;
-  if (context && typeof context.agent === "string" && context.agent) input.agent = context.agent;
-  await api.permission.assert(input);
+function uniqueCallId(context) {
+  var exact = context && (context.toolCallID || context.callID || context.id) ? String(context.toolCallID || context.callID || context.id) : "";
+  if (exact) return exact;
+  var base = context && (context.messageID || context.assistantMessageID) ? String(context.messageID || context.assistantMessageID) : "call";
+  return base + "-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
 }
 
-function inviteTarget(invite) {
-  try {
-    var parts = String(invite).split(".");
-    var parsed = JSON.parse(Buffer.from(parts[1] || "", "base64url").toString("utf8"));
-    var name = parsed && parsed.name ? String(parsed.name) : "a machine";
-    var id = parsed && parsed.id ? " (" + String(parsed.id) + ")" : "";
-    return name + id;
-  } catch (err) {
-    return "the machine in the invite";
-  }
-}
-
-function addConfigTools(tools, api) {
-  tools.add({
+var CONFIG_TOOL_DEFS = [
+  {
     name: "machine_invite",
-    description:
-      "Create a one-time pairing invite for this machine so another paired-machine setup can join it. Requires the user's visible approval through the permission question. Never changes the webui password or security settings.",
-    input: {
-      type: "object",
-      properties: {},
-      required: [],
-      additionalProperties: false,
-    },
-    output: OUTPUT_SCHEMA,
-    execute: async function (args, context) {
-      try {
-        await askConfigPermission(
-          api,
-          context,
-          "machine_invite",
-          ["create a pairing invite for this machine"],
-          { summary: "Create a one-time pairing invite for this webui machine" },
-        );
-        var data = await call("POST", "/api/webui/remote-agent/agent/config/invite", {}, context && context.signal);
-        var expires = data && typeof data.expiresAt === "number" ? new Date(data.expiresAt).toISOString() : "in 10 minutes";
-        return { output: "Pairing invite created. Give this invite code to the other machine: " + String(data.invite) + " (expires " + expires + ")." };
-      } catch (err) {
-        return { output: "Error: " + String(err && err.message ? err.message : err) };
-      }
-    },
-  });
-
-  tools.add({
+    description: "Create a one-time pairing invite for this machine so another paired-machine setup can join it. Requires the user's confirmation in the webui; never changes the webui password or security settings.",
+    properties: {},
+    required: [],
+    build: function () { return { params: {} }; },
+  },
+  {
     name: "machine_join",
-    description:
-      "Join another paired machine using its pairing invite code. Requires the user's visible approval through the permission question. Never changes the webui password or security settings.",
-    input: {
-      type: "object",
-      properties: {
-        invite: { type: "string", description: "Invite code from the other machine's machine_invite tool." },
-      },
-      required: ["invite"],
-      additionalProperties: false,
+    description: "Join another paired machine using its pairing invite code. Requires the user's confirmation in the webui; never changes the webui password or security settings.",
+    properties: { invite: { type: "string", description: "Invite code from the other machine's machine_invite tool." } },
+    required: ["invite"],
+    build: function (args) {
+      var invite = args && typeof args.invite === "string" ? args.invite.trim() : "";
+      return invite ? { params: { invite: invite } } : { error: "invite is required" };
     },
-    output: OUTPUT_SCHEMA,
-    execute: async function (args, context) {
-      try {
-        var invite = args && typeof args.invite === "string" ? args.invite.trim() : "";
-        if (!invite) return { output: "Error: invite is required" };
-        var target = inviteTarget(invite);
-        await askConfigPermission(
-          api,
-          context,
-          "machine_join",
-          ["join " + target],
-          { summary: "Pair this machine with " + target + " using the given invite" },
-        );
-        var data = await call("POST", "/api/webui/remote-agent/agent/config/join", { invite: invite }, context && context.signal);
-        var joined = data && data.machine && data.machine.name ? String(data.machine.name) : target;
-        return { output: "Joined " + joined + ". This machine and " + joined + " are now paired." };
-      } catch (err) {
-        return { output: "Error: " + String(err && err.message ? err.message : err) };
-      }
-    },
-  });
-
-  tools.add({
+  },
+  {
     name: "machine_rename",
-    description:
-      "Rename this machine in the paired-machines list. Requires the user's visible approval through the permission question. Never changes the webui password or security settings.",
-    input: {
-      type: "object",
-      properties: {
-        name: { type: "string", description: "New machine name (1-100 characters)." },
-      },
-      required: ["name"],
-      additionalProperties: false,
+    description: "Rename this machine in the paired-machines list. Requires the user's confirmation in the webui; never changes the webui password or security settings.",
+    properties: { name: { type: "string", description: "New machine name (1-100 characters)." } },
+    required: ["name"],
+    build: function (args) {
+      var name = args && typeof args.name === "string" ? args.name.trim() : "";
+      if (!name) return { error: "name is required" };
+      if (name.length > 100) return { error: "name must be 1-100 characters" };
+      return { params: { name: name } };
     },
-    output: OUTPUT_SCHEMA,
-    execute: async function (args, context) {
-      try {
-        var name = args && typeof args.name === "string" ? args.name.trim() : "";
-        if (!name) return { output: "Error: name is required" };
-        await askConfigPermission(
-          api,
-          context,
-          "machine_rename",
-          ["rename this machine to \\"" + name + "\\""],
-          { summary: "Rename this machine to " + name },
-        );
-        var data = await call("POST", "/api/webui/remote-agent/agent/config/rename", { name: name }, context && context.signal);
-        var renamed = data && data.self && data.self.name ? String(data.self.name) : name;
-        return { output: "Machine renamed to " + renamed + "." };
-      } catch (err) {
-        return { output: "Error: " + String(err && err.message ? err.message : err) };
-      }
-    },
-  });
-
-  tools.add({
+  },
+  {
     name: "machine_unpair",
-    description:
-      "Unpair a paired machine by id or name. Requires the user's visible approval through the permission question. Never changes the webui password or security settings.",
-    input: {
-      type: "object",
-      properties: {
-        machine: { type: "string", description: "Machine id or name to unpair." },
-      },
-      required: ["machine"],
-      additionalProperties: false,
+    description: "Unpair a paired machine by id or name. Requires the user's confirmation in the webui; never changes the webui password or security settings.",
+    properties: { machine: { type: "string", description: "Machine id or name to unpair." } },
+    required: ["machine"],
+    build: function (args) {
+      var machine = args && typeof args.machine === "string" ? args.machine.trim() : "";
+      return machine ? { params: { machine: machine } } : { error: "machine is required" };
     },
-    output: OUTPUT_SCHEMA,
-    execute: async function (args, context) {
-      try {
-        var machine = args && typeof args.machine === "string" ? args.machine.trim() : "";
-        if (!machine) return { output: "Error: machine is required" };
-        await askConfigPermission(
-          api,
-          context,
-          "machine_unpair",
-          ["unpair machine " + machine],
-          { summary: "Unpair " + machine + " from this machine" },
-        );
-        var data = await call("POST", "/api/webui/remote-agent/agent/config/unpair", { machine: machine }, context && context.signal);
-        var note = data && data.notified === true ? " The other side confirmed the unpair." : " Local access is removed; the other side will be told when reachable.";
-        return { output: "Unpaired " + machine + "." + note };
-      } catch (err) {
-        return { output: "Error: " + String(err && err.message ? err.message : err) };
-      }
-    },
-  });
+  },
+];
+
+function addConfigTools(tools) {
+  for (var i = 0; i < CONFIG_TOOL_DEFS.length; i++) {
+    (function (def) {
+      tools.add({
+        name: def.name,
+        description: def.description,
+        input: {
+          type: "object",
+          properties: def.properties,
+          required: def.required,
+          additionalProperties: false,
+        },
+        output: OUTPUT_SCHEMA,
+        execute: async function (args, context) {
+          try {
+            var built = def.build(args || {});
+            if (built.error) return { output: "Error: " + built.error };
+            var sessionID = context && (context.sessionID || context.sessionId) ? String(context.sessionID || context.sessionId) : "";
+            if (!sessionID) return { output: "Error: this action needs an open chat session for user confirmation" };
+            var asked = await call(
+              "POST",
+              "/api/webui/remote-agent/agent/confirm/ask",
+              { action: def.name, sessionID: sessionID, params: built.params },
+              context && context.signal,
+            );
+            var id = String(asked && asked.id ? asked.id : "");
+            if (!id) throw new Error("confirmation request was not created");
+            var outcome = null;
+            for (;;) {
+              outcome = await call(
+                "GET",
+                "/api/webui/remote-agent/agent/confirm/" + encodeURIComponent(id),
+                undefined,
+                context && context.signal,
+              );
+              if (!outcome || outcome.status !== "pending") break;
+              await new Promise(function (res) { setTimeout(res, 700); });
+            }
+            if (outcome.status === "approved") {
+              if (outcome.resultOk === false || outcome.ok === false) {
+                return { output: "Error: " + String(outcome.error || "the action failed after confirmation") };
+              }
+              return { output: String(outcome.output || "Approved.") };
+            }
+            if (outcome.status === "denied") return { output: "Error: the user denied the request" };
+            if (outcome.status === "expired") return { output: "Error: confirmation expired after 10 minutes" };
+            return { output: "Error: confirmation " + String(outcome.status || "failed") };
+          } catch (err) {
+            return { output: "Error: " + String(err && err.message ? err.message : err) };
+          }
+        },
+      });
+    })(CONFIG_TOOL_DEFS[i]);
+  }
 }
 
 function addSubagentMachine(tools) {
@@ -340,7 +267,7 @@ function addSubagentMachine(tools) {
       });
       tool.input = S.Struct(fields);
       tool.description = String(tool.description || "") +
-        "\\n\\nRemote helper: set machine (paired machine id, name or \\"auto\\") to run this subagent on that machine in a folder of the same project, using that machine's model, login and permissions. Use directory only when no matching project exists there; otherwise send the project first with session_move or machine_get_files. The model must exist and be logged in there or the start is refused. Follow up with the returned sessionID and do not start another copy while a machine is offline.";
+        "\\n\\nRemote helper: set machine (paired machine id, name or \\"auto\\") to run this subagent on that machine in a matching project folder with that machine's model and permissions. Use directory only when no matching project exists there; then follow up with the returned sessionID.";
       var originalExecute = tool.execute;
       tool.execute = async function (input, context) {
         var raw = {};
@@ -354,19 +281,8 @@ function addSubagentMachine(tools) {
         delete raw.machine;
         delete raw.directory;
         var contextSession = context && (context.sessionID || context.sessionId) ? String(context.sessionID || context.sessionId) : "";
-        var exactCall = context && (context.toolCallID || context.callID || context.id) ? String(context.toolCallID || context.callID || context.id) : "";
-        var fallbackCall = context && (context.messageID || context.assistantMessageID) ? String(context.messageID || context.assistantMessageID) : "call";
-        if (!exactCall) fallbackCall += "-" + Math.random().toString(36).slice(2);
-        var requestId = contextSession + ":" + (exactCall || fallbackCall);
-        var remoteFollow = false;
-        if (raw.sessionID && hasPairedMachines()) {
-          try {
-            var look = await call("GET", "/api/webui/remote-agent/agent/lookup?sessionID=" + encodeURIComponent(String(raw.sessionID)), undefined, context && context.signal);
-            remoteFollow = !!(look && look.found);
-          } catch (lookErr) {
-            remoteFollow = false;
-          }
-        }
+        var requestId = contextSession + ":" + uniqueCallId(context);
+        var remoteFollow = !!(raw.sessionID && remoteSessions[String(raw.sessionID)]);
         if (!machine && !remoteFollow) {
           return originalExecute(raw, context);
         }
@@ -384,18 +300,13 @@ function addSubagentMachine(tools) {
               context && context.signal,
             );
             var followText = fdata && typeof fdata.output === "string" ? fdata.output : "Follow-up sent to remote helper " + String(raw.sessionID) + ".";
+            var fstate = fdata && typeof fdata.state === "string" ? fdata.state : "running";
+            var fhelper = fdata && fdata.sessionID ? String(fdata.sessionID) : String(raw.sessionID);
+            remoteSessions[fhelper] = true;
             return {
-              output: {
-                sessionID: raw.sessionID,
-                status: "running",
-                output: followText,
-              },
+              output: { sessionID: fhelper, status: "running", output: followText },
               content: followText,
-              metadata: {
-                sessionID: raw.sessionID,
-                status: "running",
-                remote: true,
-              },
+              metadata: { sessionID: fhelper, status: "running", remote: true, state: fstate },
             };
           }
           var data = await call(
@@ -416,16 +327,18 @@ function addSubagentMachine(tools) {
           if (data && data.local) {
             return originalExecute(raw, context);
           }
+          var startedSession = String(data.sessionID);
+          remoteSessions[startedSession] = true;
           var startText = data && typeof data.output === "string" ? data.output : "Remote helper started on " + String(data.machineName) + ".";
           return {
             output: {
-              sessionID: data.sessionID,
+              sessionID: startedSession,
               status: "running",
               output: startText,
             },
             content: startText,
             metadata: {
-              sessionID: data.sessionID,
+              sessionID: startedSession,
               status: "running",
               machine: data.machineId,
               machineName: data.machineName,
@@ -442,57 +355,6 @@ function addSubagentMachine(tools) {
     console.warn("[opencode-webui-machines] could not add the remote machine option to subagent:", err && err.message ? err.message : err);
   }
 }
-
-async function installAskRules(api) {
-  if (!api || !api.agent || typeof api.agent.transform !== "function") return null;
-  try {
-    return await api.agent.transform(function (agents) {
-      var list = agents.list();
-      var ids = [];
-      for (var i = 0; i < list.length; i++) if (list[i] && list[i].id) ids.push(list[i].id);
-      for (var j = 0; j < ids.length; j++) {
-        var id = ids[j];
-        var current = agents.get(id);
-        if (!current) continue;
-        var perms = Array.isArray(current.permissions) ? current.permissions : [];
-        var need = [];
-        for (var a = 0; a < CONFIG_PERMISSION_ACTIONS.length; a++) {
-          var action = CONFIG_PERMISSION_ACTIONS[a];
-          var found = false;
-          for (var p = 0; p < perms.length; p++) {
-            var rule = perms[p];
-            if (rule && rule.action === action && rule.resource === "*" && rule.effect === "ask") {
-              found = true;
-              break;
-            }
-          }
-          if (!found) need.push({ action: action, resource: "*", effect: "ask" });
-        }
-        if (need.length === 0) continue;
-        (function (agentId, additions) {
-          agents.update(agentId, function (agent) {
-            var next = Array.isArray(agent.permissions) ? agent.permissions.slice() : [];
-            for (var n = 0; n < additions.length; n++) {
-              var add = additions[n];
-              var exists = false;
-              for (var q = 0; q < next.length; q++) {
-                if (next[q] && next[q].action === add.action && next[q].resource === add.resource && next[q].effect === add.effect) {
-                  exists = true;
-                  break;
-                }
-              }
-              if (!exists) next.push(add);
-            }
-            agent.permissions = next;
-          });
-        })(id, need);
-      }
-    });
-  } catch (err) {
-    return null;
-  }
-}
-
 
 ${MACHINE_NOTES_ENGINE_SOURCE}
 
@@ -611,7 +473,6 @@ async function setup(api) {
   if (!api || !api.tool || typeof api.tool.transform !== "function") return undefined;
   var stopped = false;
   var registration = null;
-  var agentPermissionRegistration = null;
   var active = false;
   var lastSignature = "";
   var applying = false;
@@ -637,7 +498,7 @@ async function setup(api) {
       if (bridge && !stopped) {
         var reg = await api.tool.transform(function (tools) {
           if (stopped || !hasBridge()) return;
-          addConfigTools(tools, api);
+          addConfigTools(tools);
           if (hasPairedMachines()) {
             addTools(tools);
             addSubagentMachine(tools);
@@ -664,7 +525,6 @@ async function setup(api) {
     }
   }
 
-  agentPermissionRegistration = await installAskRules(api);
   await applyPairing(true);
   await refreshNotesHint();
   // One timer for pairing and the dynamic notes hint (reuse the existing one).
@@ -683,11 +543,6 @@ async function setup(api) {
     active = false;
     if (old) {
       try { await old.dispose(); } catch (err) {}
-    }
-    var perm = agentPermissionRegistration;
-    agentPermissionRegistration = null;
-    if (perm && typeof perm.dispose === "function") {
-      try { await perm.dispose(); } catch (err) {}
     }
   };
 }

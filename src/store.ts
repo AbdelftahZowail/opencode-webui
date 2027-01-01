@@ -13,6 +13,7 @@ import {
   type PluginInfo,
   type PromptDelivery,
   type PromptFile,
+  type RemoteConfirmationInfo,
   type VcsBase,
   type WebuiNotices,
   type WebuiUpdateCheck,
@@ -147,11 +148,15 @@ export interface QueuedQuestion extends QuestionRequest {
   seq: number;
   channel?: "native" | "form";
 }
+export interface QueuedConfirmation extends RemoteConfirmationInfo {
+  seq: number;
+}
 
 export type PendingRequest =
   | { kind: "permission"; req: QueuedPermission }
   | { kind: "form"; req: QueuedForm }
-  | { kind: "question"; req: QueuedQuestion };
+  | { kind: "question"; req: QueuedQuestion }
+  | { kind: "confirmation"; req: QueuedConfirmation };
 
 let requestSeq = 0;
 const nextRequestSeq = () => ++requestSeq;
@@ -263,6 +268,7 @@ let pendingCache: {
   permissions: QueuedPermission[];
   forms: QueuedForm[];
   questions: QueuedQuestion[];
+  confirmations: QueuedConfirmation[];
   out: PendingRequest[];
 } | null = null;
 
@@ -271,19 +277,21 @@ export function pendingRequests(s: State): PendingRequest[] {
     pendingCache &&
     pendingCache.permissions === s.permissions &&
     pendingCache.forms === s.forms &&
-    pendingCache.questions === s.questions
+    pendingCache.questions === s.questions &&
+    pendingCache.confirmations === s.confirmations
   ) {
     return pendingCache.out;
   }
   const all: PendingRequest[] = [];
   for (const req of s.permissions) all.push({ kind: "permission", req });
   for (const req of s.questions) all.push({ kind: "question", req });
+  for (const req of s.confirmations) all.push({ kind: "confirmation", req });
   for (const req of s.forms) {
     if (isQuestionForm(req)) all.push({ kind: "question", req: questionFromForm(req) });
     else all.push({ kind: "form", req });
   }
   const out = all.sort((a, b) => a.req.seq - b.req.seq);
-  pendingCache = { permissions: s.permissions, forms: s.forms, questions: s.questions, out };
+  pendingCache = { permissions: s.permissions, forms: s.forms, questions: s.questions, confirmations: s.confirmations, out };
   return out;
 }
 
@@ -486,6 +494,7 @@ export interface State {
   permissions: QueuedPermission[];
   forms: QueuedForm[];
   questions: QueuedQuestion[];
+  confirmations: QueuedConfirmation[];
   currentSessionID: string | null;
   /**
    * Split view: panes[0] is ALWAYS the routed main surface; entries 1..n are
@@ -746,6 +755,7 @@ const initialState: State = {
   permissions: [],
   forms: [],
   questions: [],
+  confirmations: [],
   currentSessionID: null,
   panes: [{ id: MAIN_PANE, sessionID: null }],
   focusedPane: MAIN_PANE,
@@ -1236,6 +1246,11 @@ function applyMergedSessions(): void {
       ra && typeof ra === "object" && !Array.isArray(ra) && typeof ra.parentSessionID === "string"
         ? ra.parentSessionID
         : "";
+    const selfId = getMachinesSnapshot().self?.id ?? "";
+    const callerId = ra && typeof ra === "object" && !Array.isArray(ra) && typeof ra.callerId === "string" ? ra.callerId : "";
+    // Only a helper started BY THIS MACHINE may be nested under its parent
+    // chat; a paired peer cannot forge metadata to reparent a session here.
+    if (!selfId || callerId !== selfId) continue;
     if (!parentSessionID || parentSessionID === row.id || !grouped.has(parentSessionID)) continue;
     chosen[i] = { ...row, parentID: parentSessionID };
   }
@@ -1594,7 +1609,7 @@ async function doRefreshQueues() {
   );
   await ensureMachines();
   const targets: Array<{ key: string; machine: string | null }> = [{ key: "", machine: null }];
-  const [permsByTarget, formsByTarget, ...perSession] = await Promise.allSettled([
+  const [permsByTarget, formsByTarget, confirmationsSettled, ...perSession] = await Promise.allSettled([
     Promise.allSettled(
       targets.map(async (t) => ({
         target: t,
@@ -1607,6 +1622,7 @@ async function doRefreshQueues() {
         res: await withTimeout(api.pendingForms(t.machine), 10_000),
       })),
     ),
+    withTimeout(api.remoteConfirmations(), 10_000),
     ...[...mounted].map((sid) => withTimeout(api.sessionForms(sid), 10_000)),
   ]);
 
@@ -1722,7 +1738,7 @@ async function doRefreshQueues() {
     // `always` and never surfaced; the listing lags that reply, so do NOT
     // re-add it as a chip. Already-tracked rows still reconcile as usual.
     const admittable = autoAcceptPermissions()
-      ? fresh.filter((r) => state.permissions.some((p) => p.id === r.id))
+      ? fresh.filter((r) => state.permissions.some((p) => p.id === r.id) || machineOfSession(r.sessionID) !== null)
       : fresh;
     log("queue", `refresh perms tracked=${state.permissions.length} listed=${listed.length} settled=${settled.size}`);
     setState({
@@ -1799,6 +1815,10 @@ async function doRefreshQueues() {
       forms: unionById(state.forms, stillListed).filter((f) => !settled.has(f.id)),
     });
   } else console.warn("refreshQueues forms failed");
+  if (confirmationsSettled.status === "fulfilled") {
+    const listed = confirmationsSettled.value.confirmations ?? [];
+    setState({ confirmations: stampSeq(state.confirmations, listed) });
+  }
   // NOTE: questions are NOT fetched here — this engine version exposes no
   // question REST routes; they arrive as `form.created` events whose
   // metadata.kind is "question" (projected in pendingRequests() below), and
@@ -3914,6 +3934,10 @@ export function handleEvent(event: V2Event) {
   const { type, data } = event;
   // Machines layer sees every event first (machines.changed / move progress).
   handleMachineEvent({ type, data, machine: event.machine ?? null });
+  if (type === "remote.confirmation" || type === "webui.confirmation") {
+    void refreshQueues({ after: nowTick() });
+    return;
+  }
   if (type === "webui.move") {
     const step = (data as { step?: string }).step;
     if (
@@ -4458,7 +4482,7 @@ export function handleEvent(event: V2Event) {
       // R12 auto-accept: answer immediately (`always`) and never surface the
       // prompt. Fire-and-forget — the per-session listing reconciles a rare
       // failure, and a genuinely pending request then shows as usual.
-      if (autoAcceptPermissions() && data.id) {
+      if (autoAcceptPermissions() && data.id && !remoteMachine) {
         void api.replyPermission(data.sessionID, data.id, "always").catch((err) => {
           log("panel", `auto-accept permission FAILED ${data.id}:`, err instanceof Error ? err.message : String(err));
         });
@@ -7760,6 +7784,20 @@ export async function replyPermission(
   return true;
 }
 
+export async function replyConfirmation(
+  id: string,
+  decision: "approve" | "deny",
+): Promise<boolean> {
+  try {
+    await api.replyRemoteConfirmation(id, decision);
+  } catch (err) {
+    log("panel", `confirmation ${decision} FAILED ${id}:`, err instanceof Error ? err.message : String(err));
+    return false;
+  }
+  setState({ confirmations: state.confirmations.filter((c) => c.id !== id) });
+  return true;
+}
+
 export async function replyForm(
   formID: string,
   answer: Record<string, string | number | boolean | string[]>,
@@ -7852,6 +7890,7 @@ export async function rejectQuestion(requestID: string) {
 export function cancelPendingRequest(item: PendingRequest) {
   if (item.kind === "permission") void replyPermission(item.req.id, "reject");
   else if (item.kind === "question") void rejectQuestion(item.req.id);
+  else if (item.kind === "confirmation") void replyConfirmation(item.req.id, "deny");
   else void cancelForm(item.req.id);
 }
 

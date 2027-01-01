@@ -180,6 +180,9 @@ export function isDeniedOverLink(method: string, path: string): boolean {
   if (path === "/api/webui/update" && m === "POST") return true;
   if (path === "/api/webui/telemetry" && m === "PUT") return true;
   if (path === "/api/webui/machines" || path.startsWith("/api/webui/machines/")) return true;
+  if (path === "/api/webui/remote-agent/confirmations" || path.startsWith("/api/webui/remote-agent/confirmations/")) {
+    return true;
+  }
   return false;
 }
 
@@ -2190,9 +2193,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   async function selectAgentTarget(
     selectorRaw: string,
     by: string,
+    exclude?: Set<string>,
   ): Promise<
     | { ok: true; machineId: string; machineName: string; self: boolean; reservationId?: string }
-    | { ok: false; status: number; error: string }
+    | { ok: false; status: number; error: string; code?: string }
   > {
     const selector = selectorRaw.trim();
     if (!selector) return { ok: false, status: 400, error: "machine is required" };
@@ -2231,19 +2235,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       if (!chosen.online) {
         return { ok: false, status: 503, error: `machine ${chosen.name} is offline` };
       }
-      if (!chosen.self && !chosen.unknown && chosen.load) {
-        if (machineIsBusy(chosen.load, chosen.reservationCount ?? 0, "agent")) {
-          return {
-            ok: false,
-            status: 409,
-            error: `machine ${chosen.name} is busy for agents right now (memory, CPU or capacity limit reached)`,
-          };
-        }
-      }
-      if (chosen.self && chosen.load && machineIsBusy(chosen.load, chosen.reservationCount ?? 0, "agent")) {
+      if (chosen.load && machineIsBusy(chosen.load, chosen.reservationCount ?? 0, "agent")) {
         return {
           ok: false,
           status: 409,
+          code: "machine_busy",
           error: `machine ${chosen.name} is busy for agents right now (memory, CPU or capacity limit reached)`,
         };
       }
@@ -2258,9 +2254,14 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
 
     const ranked = rankMachines(rows.map(asCandidate), { for: "agent" });
+    let sawBusy = false;
     for (const r of ranked.ordered) {
+      if (exclude && exclude.has(r.id)) continue;
       if (!r.online || r.unknown || !r.load) continue;
-      if (machineIsBusy(r.load, r.reservationCount ?? 0, "agent")) continue;
+      if (machineIsBusy(r.load, r.reservationCount ?? 0, "agent")) {
+        sawBusy = true;
+        continue;
+      }
       const reservation = createAgentReservation(r.id, by);
       return {
         ok: true,
@@ -2270,7 +2271,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         reservationId: reservation.id,
       };
     }
-    return { ok: false, status: 409, error: "no machine has room for an agent right now" };
+    if (sawBusy) {
+      return { ok: false, status: 409, code: "no_room", error: "no machine has room for an agent right now" };
+    }
+    return { ok: false, status: 409, code: "exhausted", error: "no other machine is available for an agent" };
   }
 
   function selfLoadReport(selfSnap: MachineLoadSnapshot, now: number): {
@@ -2764,6 +2768,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     const peer = opts.peer;
     const path = url.pathname;
     const method = req.method.toUpperCase();
+    if (remoteAgents && path.startsWith("/api/webui/remote-agent/confirmations")) {
+      if (trusted || peer || req.headers.get("authorization")) {
+        return Response.json({ error: "user confirmation is only available in the logged-in browser" }, { status: 403 });
+      }
+      const res = await remoteAgents.handleBrowserRoute(req, url);
+      return res ?? Response.json({ error: "not found" }, { status: 404 });
+    }
     if (remoteAgents && url.pathname.startsWith("/api/webui/remote-agent/peer/")) {
       if (!peer) return Response.json({ error: "peer identity is required" }, { status: 403 });
       return remoteAgents.handlePeerRoute(req, url, peer);
@@ -3104,6 +3115,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   remoteAgents = createRemoteAgents({
     stateFile: deps.stateFile,
+    sandbox: deps.stateFile.includes("machines.sandbox-"),
+    port: deps.port,
+    emitEvent: (event) => deps.emitEvent(event),
     self: () => ({
       id: state.self.id,
       name: state.self.name,

@@ -786,8 +786,8 @@ the supplied instruction, or `Briefly say what was in flight, then continue.`
 shelf and preview plugins (and embedded in compiled binaries the same way).
 It watches `<state>/opencode-webui/machines.json` and the proxy bridge file.
 While the bridge exists it registers the connection tools (`machine_invite`,
-`machine_join`, `machine_rename`, `machine_unpair`, each behind a visible
-permission question; see "Remote agents"); once at least one machine is paired
+`machine_join`, `machine_rename`, `machine_unpair`, each requiring a visible
+browser confirmation held by the proxy; see "Remote agents"); once at least one machine is paired
 it also registers the paired-machine tools below, and when the last pair is
 removed those vanish again without an engine restart (the plugin re-registers
 its tool transform). A missing machines file counts as unpaired (no
@@ -810,9 +810,11 @@ it. While paired it registers:
   project wins unless busy, and for `files` a slow/relayed link counts
   against it. For `agent` many helpers fit: reservations do not make a
   machine busy, the project machine keeps winning until memory is low, CPU
-  reaches 90 %, or chats + subagents + reservations exceed the memory limit
-  (28 MB per active helper, measured from the engine v2.7.0, after keeping
-  the 1.5 GB free-memory floor); `build`/`browser`/`files` keep the stricter
+  reaches 90 %, or chats + subagents fill the memory limit (300 MB per active
+  helper — helpers run commands, builds and MCP servers — after keeping the
+  1.5 GB free-memory floor; reservations spread picks but do not count as
+  busy). A burst of starts waits in line for a free place instead of being
+  refused; `build`/`browser`/`files` keep the stricter
   rules. The tool text and output state the truth: agents mostly wait
   for the model, so many fit on a small machine; builds, tests and browsers
   fill a machine; account limits (Go, Claude) belong to the account, not the
@@ -854,14 +856,15 @@ it. While paired it registers:
   `/api/webui/move/agent/notes/hint`, refreshed by the plugin's existing
   pairing timer (no extra timer, even while unpaired).
 
-The plugin reads ONE bridge file, `<state>/opencode-webui/move-agent.json`
-(or `<state>/opencode-webui/move-agent.sandbox-<port>.json` in sandbox; a
-`0600` file rotated each proxy boot), and takes the loopback URL, the bearer
-token (`Authorization: Bearer`) and the `stateFile` naming the paired-state
-file from that proxy. It does not scan other instances' state files. For
-checks only, the plugin also honors the absolute-path environment variable
-`WEBUI_MOVE_AGENT_BRIDGE` (read only by the plugin, never by the proxy) to
-point a test engine at a sandbox bridge file; normal installs never set it.
+The plugin reads ONLY the literal bridge file
+`<state>/opencode-webui/move-agent.json` (a `0600` file rotated each proxy
+boot), or the absolute-path environment variable `WEBUI_MOVE_AGENT_BRIDGE`
+when it is explicitly set for a test engine (read only by the plugin, never by
+the proxy). It never scans `move-agent.sandbox-*.json` or any other instance's
+bridge/state file, so a normal engine cannot pick up a sandbox proxy's tools or
+pairing; the setup check covers both paths. From that file it takes the
+loopback URL, the bearer token (`Authorization: Bearer`) and the `stateFile`
+naming the paired-state file.
 It calls the agent routes
 under `/api/webui/move/agent/` — `machines`, `session-move`, `get-files`,
 `reservations/release`, `notes` and `notes/hint` — which
@@ -974,6 +977,8 @@ to a later change.
 - Offline composer: `data-oc-machine-offline` (container),
   `data-oc-machine-offline-line`, `data-oc-composer-input[disabled]`,
   `data-oc-composer-send[disabled]`.
+- Pending confirmation (config tools): `data-oc-confirmation-summary`,
+  `data-oc-confirmation-approve`, `data-oc-confirmation-deny`.
 - Move UI: `data-oc-move-menu`, `data-oc-move-to` (`= target machine id`),
   `data-oc-move-dialog`, `data-oc-move-target`, `data-oc-move-continue`,
   `data-oc-move-instruction`, `data-oc-move-start`, `data-oc-move-error`,
@@ -1007,8 +1012,11 @@ schema with `effect/Schema` after inspecting the running engine v2.7.0 tool):
 working folder on that machine when no matching project exists there). A
 transform is safe here because the engine replays transforms over built-in
 tools and accepts a replaced input schema, description and execute wrapper;
-the wrapper only changes calls that name a machine (or resume a remote helper)
-and passes every local call unchanged to the original execute. A separate
+the wrapper only changes calls that name a machine (or resume a remote helper
+it learned from an earlier remote start; the plugin keeps that id list itself,
+so local calls never make a loopback lookup) and passes every local call
+unchanged to the original execute. The description addition is at most two
+sentences. A separate
 `agent_start` would split one concept into two tools and lose the built-in
 subagent follow-up shape, so it is not used. Follow-up uses the built-in
 `sessionID` argument: when it names a remote helper owned by this machine, the
@@ -1018,12 +1026,15 @@ through the same route.
 
 With `machine: "auto"`, selection uses the same `rankMachines` rule as
 `machines_list` with `for: "agent"`, creates the same 3-minute reservation and
-releases it once the helper starts. A self pick just runs the original local
-subagent. A named machine must be paired; offline is a clear refusal for a
-start (a running helper instead waits). Before starting on X, X checks its own
-agent load against the Part 0 memory limit (`agentCapacity`, 28 MB per active
-helper after the 1.5 GB free-memory floor) and refuses or lets `auto` pick the
-next machine.
+releases it once the helper starts. Each remote candidate is preflighted
+(`/peer/preflight`): it must have the matching project (or an explicit
+directory), the resolved model, and the agent type; on a refusal `auto` takes
+the next candidate. A self pick just runs the original local subagent. A named
+machine must be paired; offline is a clear refusal for a start (a running
+helper instead waits). X checks its own agent capacity (`agentCapacity`, 300 MB
+per active helper after the 1.5 GB free-memory floor) and queues a start until
+a place is free instead of refusing a burst immediately; if the wait expires it
+returns a clear `machine_busy` refusal.
 
 ### Start and folder identity
 
@@ -1056,8 +1067,9 @@ model, X's own normal permissions (no rules copied from A), and metadata
 `webuiRemoteAgent` carrying the caller machine, parent session id, request id
 and description. X cannot set a foreign `parentID` on the engine, so the
 caller-side UI maps that metadata to the parent row when merging remote
-sessions; the helper then appears under its parent chat with X's machine mark
-and opens like any remote chat.
+sessions — ONLY when `callerId` is this machine (a paired peer cannot forge a
+helper nested under a foreign chat) — and the helper then appears under its
+parent chat with X's machine mark and opens like any remote chat.
 
 ### Result, durability and control
 
@@ -1072,27 +1084,83 @@ engine's `<background-result kind="subagent">` shape plus folder/machine/git
 lines) using a deterministic message id, which the engine deduplicates;
 the delivered flag is persisted only after acceptance. Records survive
 restarts of either proxy, link cuts and X being offline: the monitor backs
-off, reports `offline/waiting` (and notes it in the parent chat once), never
-starts a second helper elsewhere, and delivers the result once when the link
-returns. Follow-up messages (deterministic prompt ids), stop (`interrupt` on
-X), status and reading the last text are idempotent per caller/request id and
-work over the same link; the caller proxy exposes them to the tool surface
-and API.
+off, reports `offline/waiting` with a `resume: true` synthetic notice that is
+visible in an idle parent chat (`"Waiting for X …"`), never starts a second
+helper elsewhere, and delivers the result once when the link returns.
+
+Moving chats is handled through the durable move marks, not stale ids:
+
+- **Caller chat deleted:** the synthetic delivery gets 404, the turn is marked
+  terminal `parent_deleted`, no further delivery attempts happen, and the full
+  result stays readable through status/read (status says the calling chat was
+  deleted and shows the result text).
+- **Caller chat moved:** A sees the source `movedTo` mark (or the destination's
+  409) and delivers the result to the machine where the chat is now via the
+  paired `/peer/deliver` route, with the same deterministic message id, so it
+  lands exactly once on the destination and not on the source. If that machine
+  is not paired, the turn is terminal `parent_unlinked` and the status keeps
+  the result with a clear note.
+- **Helper chat moved:** status, result polling, follow-up and stop follow the
+  source's `movedTo` mark to the destination machine (including the caller's
+  own machine), adopting the moved helper there from its preserved
+  `webuiRemoteAgent` metadata. Status says where it is now (`moved from X to
+  Y`). If the destination machine is not paired with the caller, status says so
+  clearly and follow-up returns a clear refusal instead of hanging or leaving
+  a copy on the stale source.
+
+Result text is capped at 200 KB (the rest is replaced by a pointer to read the
+chat on the machine), peer responses and stored turn text are capped, and the
+state keeps bounded record and turn counts. Follow-up messages (deterministic
+prompt ids), stop (`interrupt` on X), status and reading the last text are
+idempotent per caller/request id and work over the same link; the caller proxy
+exposes them to the tool surface and API.
 
 Permissions and safety: only paired machines authenticate the peer routes.
 A remote helper runs with X's own agent/session permissions, never more, and
 its permission and question requests live on X's engine; the caller's
-existing remote pending queue already pulls them into the calling machine's
-pending list, where the machine badge names X. Remote depth is recorded on X:
-a local session may start a remote helper (level 1), a remote helper may start
-at most one more level (level 2), and a further remote start is refused.
-Local subagent children inherit the same effective level through the engine
-parent chain. Files stay on X's disk; fetching uses `machine_get_files` and
-nothing merges automatically.
+existing remote pending queue pulls them into the calling machine's pending
+list, where the machine badge names X. The page NEVER auto-answers a request
+that belongs to another machine — even with auto-accept enabled on A — and it
+still shows the remote request; X's own setting decides on X. Remote depth is
+recorded on X: a local session may start a remote helper (level 1), a remote
+helper may start at most one more level (level 2), and a further remote start
+is refused. Local subagent children inherit the same effective level through
+the engine parent chain. Files stay on X's disk; fetching uses
+`machine_get_files` and nothing merges automatically.
 
 Connection tools (`machine_invite`, `machine_join`, `machine_rename`,
-`machine_unpair`) call loopback proxy routes and never touch the password or
-security settings. Each asks through `api.permission.assert` using dedicated
-`machine_*` actions; the plugin appends `ask` rules for those actions to agent
-permission sets so the engine's visible permission question is always raised
-before the action, and a rejection performs nothing.
+`machine_unpair`) never touch the password or security settings. Each asks the
+local proxy to create a **pending confirmation** (what, which machine, which
+chat) held by the proxy, shown in the existing pending-requests panel; only a
+logged-in browser can approve or deny it. The agent's bridge token can only
+ask and read the outcome — it cannot list/decide browser confirmations, and
+the old direct config routes are gone. The confirmation expires after 10
+minutes. Neither auto-accept nor autopilot can answer it (it is not an engine
+permission request, and the plugin no longer calls `permission.assert` or
+appends ask rules). Honest boundary: programs of the same user can read and
+change files anyway — same-UID code can edit the state files or read the
+bridge token; this flow makes approval visible and explicit in the UI, not an
+OS security boundary.
+
+### Module split
+
+`server/machines/remoteAgents.ts` is now the caller-facing manager (start,
+follow-up, monitor, delivery, confirmations, routing). The pieces live in
+small shared modules:
+
+- `server/machines/engineRpc.ts` — local-engine REST helpers (`jsonInit`,
+  `readJsonObject`, `shortError`, `createEngineRpc`: request/json/sessionInfo/
+  messages/activeIds/agents/models/defaultModel/projectList). `move.ts` can
+  switch to `createEngineRpc(deps.localRequest, { internalHeader:
+  internalHeaderToken })` later for `engineRequest`/`engineJson`/
+  `jsonRequestInit`/`errorTextOf`/`engineSessionInfo`/`isSessionActive`/
+  `postSyntheticNote`.
+- `server/machines/peerRpc.ts` — paired-machine JSON calls with timeout, JSON
+  parse and offline-vs-transport classification; `move.ts`'s `peerJson` can
+  switch to `createPeerRpc(deps.peerFetch).postJson` later.
+- `server/machines/remoteAgentPeer.ts` — the receiving side (start/preflight,
+  status/follow-up/stop/deliver, moved-helper adoption).
+- `server/machines/remoteAgentState.ts` — durable state shapes, validators,
+  bounds/pruning, result cap and the read-only move-mark reader.
+- `server/machines/remoteAgentConfirm.ts` — the proxy-held config
+  confirmations (10-minute TTL, bounded records).
