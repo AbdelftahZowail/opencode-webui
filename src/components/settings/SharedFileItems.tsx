@@ -318,8 +318,9 @@ export function SharedFilesSettings() {
           data-oc-shared-files-compare
           className="rounded-md border border-[var(--surface-warning-base)] bg-[var(--surface-warning-weak)] px-2.5 py-1.5 text-[11px] text-[var(--surface-warning-strong)]"
         >
-          Compare mode — Git owns tracked paths here. Differences are shown and nothing is written for
-          tracked paths until you switch to the WebUI above.
+          Compare mode — Git owns tracked paths here. Changes from another machine are held back for
+          tracked paths until you switch to the WebUI above; your own switches in Settings › Extensions
+          keep working here as before.
         </p>
       )}
       {files.gitRepo && !files.replaceGit && (

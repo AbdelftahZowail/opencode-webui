@@ -114,6 +114,7 @@ async function pair(a: Proxy, b: Proxy, encrypted: boolean): Promise<{ idA: stri
 
 const A = await startProxy("a", freePort(), true);
 const B = await startProxy("b", freePort(), true);
+const C = await startProxy("c", freePort(), true);
 let pluginCleanup: any = null;
 const savedBridgeEnv = process.env.WEBUI_MOVE_AGENT_BRIDGE;
 function bridgeAuth(p: Proxy): { authorization: string } {
@@ -227,6 +228,144 @@ try {
   check("unencrypted hint says connect encrypted", String(hintPlain.body.output).includes("connect encrypted to see notes") && !String(hintPlain.body.output).includes("fast builds"));
   const peerPlain = await j(`${B.base}/api/webui/m/${idA}/api/webui/move/notes/owner`);
   check("unencrypted peer owner route refused", peerPlain.status === 403 && peerPlain.body.error === "connect encrypted to see notes");
+
+  // ---- Chain A - B - C: notes relay only when every hop is encrypted ----
+  await stopProxy("b");
+  await stopProxy("a");
+  await restartProxy("a", true);
+  await restartProxy("b", true);
+  const abEnc = await pollUntil(async () => {
+    const ma = await machines(A); const mb = await machines(B);
+    return ma.machines.find((m) => m.id === mb.self.id)?.online === true &&
+      ma.machines.find((m) => m.id === mb.self.id)?.encrypted === true &&
+      mb.machines.find((m) => m.id === ma.self.id)?.online === true &&
+      mb.machines.find((m) => m.id === ma.self.id)?.encrypted === true;
+  });
+  await pair(B, C, true);
+  await j(`${A.base}/api/webui/machines/self`, json("PATCH", { name: "alpha" }));
+  await j(`${B.base}/api/webui/machines/self`, json("PATCH", { name: "beta" }));
+  await j(`${C.base}/api/webui/machines/self`, json("PATCH", { name: "gamma" }));
+  const chainA = (await machines(A)).self.id;
+  const chainB = (await machines(B)).self.id;
+  const chainReady = await pollUntil(async () => {
+    const mc = await machines(C);
+    const row = mc.machines.find((m) => m.id === chainA);
+    const rowB = mc.machines.find((m) => m.id === chainB);
+    return abEnc && row?.via === chainB && row?.online === true && row?.everyHopEncrypted === true && rowB?.encrypted === true &&
+      (mc.machines.find((m) => m.id === chainB)?.name === "beta");
+  });
+  let authC = bridgeAuth(C);
+  const baseA = await j(`${A.base}/api/webui/machines/notes/${chainA}`);
+  r = await j(`${A.base}/api/webui/machines/notes/${chainA}`, json("PUT", { section: "Good for", text: "chain good build", baseVersion: baseA.body.version }));
+  const cRow = (await machines(C)).machines.find((m) => m.id === chainA);
+  check("chain list: relayed entry keeps encrypted false and adds everyHopEncrypted", chainReady && r.status === 200 && cRow?.via === chainB && cRow?.encrypted === false && cRow?.everyHopEncrypted === true, JSON.stringify(cRow));
+
+  const bChain = await j(`${B.base}/api/webui/machines/notes/${chainA}`);
+  const cChain = await j(`${C.base}/api/webui/machines/notes/${chainA}`);
+  check("B sees A directly; C reads A's note over encrypted B", bChain.status === 200 && bChain.body.encrypted === true && bChain.body.sections?.["Good for"] === "chain good build" &&
+    cChain.status === 200 && cChain.body.encrypted === false && cChain.body.everyHopEncrypted === true &&
+    cChain.body.via?.id === chainB && cChain.body.via?.name === "beta" && cChain.body.sections?.["Good for"] === "chain good build" && !!cChain.body.facts,
+    JSON.stringify({ b: bChain.body.encrypted, c: cChain.body.encrypted, hop: cChain.body.everyHopEncrypted, via: cChain.body.via, good: cChain.body.sections?.["Good for"] }));
+
+  const cAgentChain = await j(`${C.base}/api/webui/move/agent/notes?machine=${encodeURIComponent(chainA)}`, { headers: authC });
+  check("C agent note view shows 'via beta' and the note", cAgentChain.status === 200 && String(cAgentChain.body.output).includes("via beta") && String(cAgentChain.body.output).includes("chain good build") && !String(cAgentChain.body.output).includes("connect encrypted to see notes"), String(cAgentChain.body.output).slice(0, 160).replace(/\n/g, " | "));
+
+  r = await j(`${C.base}/api/webui/machines/notes/${chainA}`, json("PUT", { section: "Notes", text: "relay edit", baseVersion: cChain.body.version }));
+  const aAfterRelay = await j(`${A.base}/api/webui/machines/notes/${chainA}`);
+  check("editing over a relay is refused with a clear sentence", r.status === 403 && /relay/i.test(String(r.body.error)) && /refus/i.test(String(r.body.error)) && aAfterRelay.body.sections?.Notes !== "relay edit", `${r.status} ${String(r.body.error)}`);
+  r = await j(`${C.base}/api/webui/move/agent/notes`, { method: "POST", headers: { "content-type": "application/json", ...authC }, body: JSON.stringify({ action: "write", machine: chainA, section: "Notes", text: "relay agent edit", baseVersion: cChain.body.version, sessionID: "ses_check1234" }) });
+  check("agent edit over a relay is refused", r.status === 403 && /relay/i.test(String(r.body.error)) && /refus/i.test(String(r.body.error)), `${r.status} ${String(r.body.error)}`);
+
+  const hintChain = await j(`${C.base}/api/webui/move/agent/notes/hint`, { headers: authC });
+  const hintChainLines = String(hintChain.body.output ?? "").split("\n");
+  check("chain hint shows relayed Good for with via", hintChainLines.length <= 5 && String(hintChain.body.output).includes("via beta") && String(hintChain.body.output).includes("noted there: chain good build"), `${hintChainLines.length} lines: ${hintChainLines.join(" | ")}`);
+  const listChain = await j(`${C.base}/api/webui/move/agent/machines`, { headers: authC });
+  check("chain machines_list shows relayed Good for with via", listChain.status === 200 && String(listChain.body.output).includes("via beta") && String(listChain.body.output).includes("chain good build"), String(listChain.body.output).split("\n").find((l: string) => l.includes("chain good build")) ?? "");
+
+  // Fresh C (no saved peer copies): a slow relayed owner must not delay hint/machines_list.
+  await stopProxy("c");
+  rmSync(join(C.dir, "state", "opencode-webui", `machines.sandbox-${C.port}.notes.json`), { force: true });
+  await restartProxy("c", true);
+  authC = bridgeAuth(C);
+  const chainBack = await pollUntil(async () => {
+    const mc = await machines(C);
+    const row = mc.machines.find((m) => m.id === chainA);
+    const rowB = mc.machines.find((m) => m.id === chainB);
+    return rowB?.online === true && rowB?.encrypted === true && row?.via === chainB && row?.online === true && row?.everyHopEncrypted === true;
+  });
+  const aPid = proxies.get("a")!.proc.pid;
+  process.kill(aPid, "SIGSTOP");
+  let hintMs = 0;
+  let listMs = 0;
+  let hintFirst = "";
+  let listFirst = "";
+  try {
+    await sleep(200);
+    const th0 = Date.now();
+    const hSlow = await j(`${C.base}/api/webui/move/agent/notes/hint`, { headers: authC });
+    hintMs = Date.now() - th0;
+    hintFirst = String(hSlow.body.output ?? "");
+    const tl0 = Date.now();
+    const lSlow = await j(`${C.base}/api/webui/move/agent/machines`, { headers: authC });
+    listMs = Date.now() - tl0;
+    listFirst = String(lSlow.body.output ?? "");
+    await sleep(300);
+  } finally {
+    try { process.kill(aPid, "SIGCONT"); } catch { /* gone */ }
+  }
+  const nextHintHas = await pollUntil(async () => {
+    const h = await j(`${C.base}/api/webui/move/agent/notes/hint`, { headers: authC });
+    return String(h.body.output ?? "").includes("chain good build");
+  }, 8_000);
+  const nextListHas = await pollUntil(async () => {
+    const l = await j(`${C.base}/api/webui/move/agent/machines`, { headers: authC });
+    return String(l.body.output ?? "").includes("chain good build");
+  }, 8_000);
+  check("slow relayed machine does not delay hint/machines_list; first says not loaded yet, next has note",
+    chainBack && hintMs < 800 && listMs < 800 &&
+      hintFirst.includes("not loaded yet") && !hintFirst.includes("chain good build") &&
+      listFirst.includes("not loaded yet") && !listFirst.includes("chain good build") &&
+      nextHintHas && nextListHas,
+    `chainBack=${chainBack} hintMs=${hintMs} listMs=${listMs} hintHasNotLoaded=${hintFirst.includes("not loaded yet")} listHasNotLoaded=${listFirst.includes("not loaded yet")} nextHint=${nextHintHas} nextList=${nextListHas}`);
+
+  // Mixed chain (C-B unencrypted, A-B encrypted): as today.
+  await stopProxy("c");
+  await restartProxy("c", false);
+  authC = bridgeAuth(C);
+  const mixedOne = await pollUntil(async () => {
+    const mc = await machines(C);
+    const row = mc.machines.find((m) => m.id === chainA);
+    const rowB = mc.machines.find((m) => m.id === chainB);
+    return rowB?.online === true && rowB?.encrypted === false && row?.via === chainB && row?.everyHopEncrypted === false;
+  });
+  const mixedView = await j(`${C.base}/api/webui/machines/notes/${chainA}`);
+  r = await j(`${C.base}/api/webui/machines/notes/${chainA}`, json("PUT", { section: "Notes", text: "mixed edit", baseVersion: mixedView.body.version ?? 0 }));
+  const mixedHint = await j(`${C.base}/api/webui/move/agent/notes/hint`, { headers: authC });
+  check("mixed chain (C-B unencrypted): still 'connect encrypted', no relay edit", mixedOne && mixedView.status === 200 && mixedView.body.encrypted === false && mixedView.body.everyHopEncrypted === false && mixedView.body.unavailable === "connect encrypted to see notes" && mixedView.body.sections?.["Good for"] !== "chain good build" &&
+    r.status === 403 && r.body.error === "connect encrypted to see notes" && String(mixedHint.body.output).includes("connect encrypted to see notes") && !String(mixedHint.body.output).includes("chain good build"),
+    JSON.stringify({ mixedOne, hop: mixedView.body.everyHopEncrypted, un: mixedView.body.unavailable, put: r.status }));
+
+  // Mixed chain (A-B unencrypted, B-C encrypted): as today.
+  await stopProxy("c");
+  await stopProxy("b");
+  await restartProxy("b", false);
+  await restartProxy("c", true);
+  authC = bridgeAuth(C);
+  const mixedTwo = await pollUntil(async () => {
+    const mc = await machines(C);
+    const row = mc.machines.find((m) => m.id === chainA);
+    const rowB = mc.machines.find((m) => m.id === chainB);
+    const mb = await machines(B);
+    const rowBA = mb.machines.find((m) => m.id === chainA);
+    return rowB?.online === true && rowB?.encrypted === true && row?.via === chainB && row?.online === true && row?.everyHopEncrypted === false &&
+      rowBA?.online === true && rowBA?.encrypted === false;
+  });
+  const mixedView2 = await j(`${C.base}/api/webui/machines/notes/${chainA}`);
+  const bPlain = await j(`${B.base}/api/webui/machines/notes/${chainA}`);
+  r = await j(`${C.base}/api/webui/machines/notes/${chainA}`, json("PUT", { section: "Notes", text: "mixed edit 2", baseVersion: mixedView2.body.version ?? 0 }));
+  check("mixed chain (A-B unencrypted): still 'connect encrypted' on B and C", mixedTwo && mixedView2.body.everyHopEncrypted === false && mixedView2.body.unavailable === "connect encrypted to see notes" && mixedView2.body.sections?.["Good for"] !== "chain good build" &&
+    bPlain.body.encrypted === false && bPlain.body.unavailable === "connect encrypted to see notes" && r.status === 403 && r.body.error === "connect encrypted to see notes",
+    JSON.stringify({ mixedTwo, bEnc: bPlain.body.encrypted, hop: mixedView2.body.everyHopEncrypted, put: r.status }));
 } finally {
   if (pluginCleanup) { try { await Promise.resolve(pluginCleanup()); } catch { /* ignore */ } }
   if (savedBridgeEnv === undefined) delete process.env.WEBUI_MOVE_AGENT_BRIDGE;

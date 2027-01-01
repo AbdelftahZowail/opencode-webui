@@ -120,6 +120,8 @@ export interface FileItemsDeps extends FileItemsConfig {
   hasEncryptedPeer: () => boolean;
   /** The first-pairing choice with this machine has been made here. */
   isReviewed: (peerId: string) => boolean;
+  /** The other machine says it has made its first choice about this one. */
+  isPeerReviewedByThem: (peerId: string) => boolean;
   getItems: () => Record<string, SharedItem>;
   putItem: (id: string, value: unknown, opts?: { localOnly?: boolean }) => SharedItem;
   deleteItem: (id: string) => SharedItem;
@@ -750,6 +752,20 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
     const walk = await walkUnit(kind, name, folder ? dir : join(dir, singleFileName(kind, name)));
     if (walk.manifestUnreadable) throw new Error("unreadable extension manifest");
     if (fromPeer && walk.skipped.length > 0) throw new Error(`refused path in file item: ${walk.skipped[0]!.path}`);
+    if (fromPeer && folder) {
+      const expectedDirs = new Set<string>();
+      for (const file of value.files) {
+        let at = file.path;
+        while (at.includes("/")) {
+          at = at.slice(0, at.lastIndexOf("/"));
+          expectedDirs.add(at);
+        }
+      }
+      for (const d of walk.dirs) {
+        const rel = relative(dir, d).split(sep).join("/");
+        if (rel !== "" && !expectedDirs.has(rel)) throw new Error(`unexpected directory in archive: ${rel}`);
+      }
+    }
     const key = (files: FileItemEntry[]): string => files.map((f) => `${f.path}\0${f.size}\0${f.sha256}`).join("\n");
     if (key(walk.files) !== key(value.files)) throw new Error("archive does not match the file item");
     for (const file of value.files) {
@@ -796,7 +812,7 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
     }) ?? extId;
   }
 
-  async function applyEnabled(folderOrId: string): Promise<void> {
+  async function applyEnabled(folderOrId: string, remote = true): Promise<void> {
     const folder = folderOfExtension(folderOrId);
     const read = readExtensionManifest(join(roots.extension, folder));
     if (read.status === "unreadable") return;
@@ -812,7 +828,8 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
     // Nothing to write when the folder already says so.
     if ((manifest?.disabled === true) === !enabled) return;
     try {
-      await writeConfig(key, () => deps.applyExtensionEnabled?.(extId, enabled));
+      if (remote) await writeConfig(key, () => deps.applyExtensionEnabled?.(extId, enabled));
+      else await deps.applyExtensionEnabled?.(extId, enabled);
     } catch (err) {
       meta.error[key] = errText(err);
     }
@@ -885,6 +902,7 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
       return;
     }
     let lastError = "";
+    let choicePending = false;
     const saved = join(backupsRoot, id, value.hash, "unit");
     const sources = [
       ...(meta.backups[id]?.some((e) => e.hash === value.hash) && pathExists(saved) ? [null] : []),
@@ -898,7 +916,7 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
           if (peerId === null) {
             cpSync(saved, staged, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
           } else {
-            await downloadArchive(deps.peerRequest, peerId, id, value, join(tmp, "incoming.tar"));
+            await downloadArchive(deps.peerRequest, peerId, id, value, join(tmp, "incoming.tar"), deps.isReviewed(peerId));
             await extractTarSafely(join(tmp, "incoming.tar"), staged);
           }
           await verify(staged, value, peerId !== null);
@@ -907,9 +925,19 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
         clearRetry(id);
         return;
       } catch (err) {
+        // A 403 is the other side's first choice still missing: wait quietly, retry later.
+        if ((err as { status?: number }).status === 403 && peerId !== null) {
+          choicePending = true;
+          continue;
+        }
         // A broken backup is the real story; a peer's "not here" must not hide it.
         lastError = lastError.startsWith("backup: ") ? lastError : `${peerId === null ? "backup: " : ""}${errText(err)}`;
       }
+    }
+    if (choicePending && !lastError) {
+      delete meta.error[id];
+      scheduleRetry(id, senderId);
+      return;
     }
     meta.error[id] = lastError || "no online encrypted machine has this file item yet";
     scheduleRetry(id, senderId);
@@ -966,7 +994,10 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
         enqueueApply(id, senderId);
       } else {
         const enabled = parseExtEnabledItemId(id);
-        if (enabled) void queue(() => applyEnabled(enabled.extId).then(notifyRefresh));
+        if (enabled) {
+          const remote = senderId !== undefined;
+          void queue(() => applyEnabled(enabled.extId, remote).then(notifyRefresh));
+        }
       }
     }
   }
@@ -976,7 +1007,13 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
   async function handlePeerFile(senderId: string, url: URL): Promise<Response> {
     const refuse = (error: string, status: number): Response => Response.json({ error }, { status });
     try {
-      if (!linked(senderId)) return refuse("encrypted link and a first choice required", 403);
+      const info = deps.getPeerLinkInfo(senderId);
+      if (!info.known || !info.online || !info.encrypted) return refuse("encrypted link required", 403);
+      if (!deps.isReviewed(senderId)) return refuse("first choice required here", 403);
+      const statedReviewed = url.searchParams.get("reviewed") === "1";
+      if (!statedReviewed && !deps.isPeerReviewedByThem(senderId)) {
+        return refuse("first choice required on the other machine", 403);
+      }
       const id = url.searchParams.get("id") ?? "";
       const parsed = parseExtFileItemId(id);
       if (!parsed) return refuse("invalid file item id", 400);

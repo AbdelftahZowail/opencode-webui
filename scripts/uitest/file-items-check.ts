@@ -939,7 +939,7 @@ async function main(): Promise<void> {
     );
   }
 
-  // ---- 11. compare mode: no enabled write, no manifest rewrite -------------
+  // ---- 11. compare mode: local switch works, peer-driven change held back -
   {
     const net = makeNet();
     const bConfig = join(SCRATCH, "mch_GIT_EXT-config");
@@ -947,27 +947,54 @@ async function main(): Promise<void> {
     runGit(bConfig, ["init", "-q", "-b", "main"]);
     runGit(bConfig, ["config", "user.name", "File Items Check"]);
     runGit(bConfig, ["config", "user.email", "check@example.test"]);
-    const rawManifest = '{\n    "name": "Tracked",\n    "description": "kept bytes"\n}\n';
     const ext = join(bConfig, "webui-extensions", "tracked");
     mkdirSync(ext, { recursive: true });
-    writeFileSync(join(ext, "manifest.json"), rawManifest);
+    writeFileSync(join(ext, "manifest.json"), JSON.stringify({ id: "tracked", name: "Tracked" }, null, 2) + "\n");
     writeUnitFile(ext, "index.tsx", "export function activate() {}\n");
     runGit(bConfig, ["add", "-A"]);
     runGit(bConfig, ["commit", "-q", "-m", "base"]);
     const b = net.add("mch_GIT_EXT", {
       configDir: bConfig,
-      peers: scopedAct([{ id: "mch_A" }]),
-      reviewedPeers: [{ id: "mch_A" }],
+      peers: scopedAct([{ id: "mch_GIT_PEER" }]),
+      reviewedPeers: [{ id: "mch_GIT_PEER" }],
     });
+    const a = net.add("mch_GIT_PEER", {
+      peers: scopedAct([{ id: "mch_GIT_EXT" }]),
+      reviewedPeers: [{ id: "mch_GIT_EXT" }],
+    });
+    const aExt = join(a.extDir, "tracked");
+    writeUnitFile(aExt, "manifest.json", JSON.stringify({ id: "tracked", name: "Tracked" }, null, 2) + "\n");
+    writeUnitFile(aExt, "index.tsx", "export function activate() {}\n");
+    await scan(a);
     await scan(b);
+    // The user's own switch on this machine works in compare mode as on master.
     b.manager.recordExtensionEnabled("tracked", false);
-    await sleep(250);
+    await sleep(150);
+    const localOff = JSON.parse(readText(join(ext, "manifest.json")));
+    b.manager.recordExtensionEnabled("tracked", true);
+    await sleep(150);
+    const localOn = JSON.parse(readText(join(ext, "manifest.json")));
+    const bytesAfterLocal = readText(join(ext, "manifest.json"));
+    const callsAfterLocal = b.enabledCalls.length;
     check(
-      "compare mode: toggling an extension writes neither the callback nor the tracked manifest",
-      b.enabledCalls.length === 0 &&
-        readText(join(ext, "manifest.json")) === rawManifest &&
+      "compare mode: the user's own switch on this machine writes its manifest as on master",
+      localOff.disabled === true && localOn.disabled === undefined && callsAfterLocal === 2 &&
         (await snapshot(b)).files?.compareMode === true,
-      `calls=${JSON.stringify(b.enabledCalls)} bytes=${JSON.stringify(readText(join(ext, "manifest.json")))}`,
+      `off=${JSON.stringify(localOff)} on=${JSON.stringify(localOn)} calls=${callsAfterLocal}`,
+    );
+    // A switch made on the other machine changes nothing in B's config folder.
+    await sleep(20);
+    a.manager.recordExtensionEnabled("tracked", false);
+    await syncFrom(a, "mch_GIT_EXT");
+    await sleep(300);
+    const bSnap = await snapshot(b);
+    check(
+      "compare mode: a switch made on another machine changes nothing in the config folder here",
+      readText(join(ext, "manifest.json")) === bytesAfterLocal &&
+        b.enabledCalls.length === callsAfterLocal &&
+        bSnap.items["ext.enabled.tracked"]?.value === false &&
+        statusOf(bSnap, "extfile.extension.tracked")?.compareBlocked === true,
+      `sameBytes=${readText(join(ext, "manifest.json")) === bytesAfterLocal} calls=${b.enabledCalls.length} enabled=${bSnap.items["ext.enabled.tracked"]?.value}`,
     );
   }
 
@@ -985,29 +1012,43 @@ async function main(): Promise<void> {
     const tarPath = join(tarDir, "empty.tar");
     await writeTarFile(tarPath, [{ abs: payload, name: "payload.txt" }]);
     const bytes = readFileSync(tarPath);
+    const emptyDir = join(tarDir, "evil");
+    mkdirSync(emptyDir, { recursive: true });
+    const dirTar = join(tarDir, "dir.tar");
+    await writeTarFile(dirTar, [{ abs: emptyDir, name: "evil" }]);
+    const dirBytes = readFileSync(dirTar);
     b.peerFetch = async (_p, method, path) => {
       if (method !== "GET" || !path.includes("/peer/file")) return null;
+      if (path.includes(encodeURIComponent(skillId("emptydir")))) {
+        return new Response(dirBytes, { status: 200, headers: { "content-type": "application/x-tar" } });
+      }
       return new Response(bytes, { status: 200, headers: { "content-type": "application/x-tar" } });
     };
-    const value = {
+    const emptyValue = (name: string) => ({
       format: 1,
       kind: "skill",
-      name: "empty",
-      hash: sha256(JSON.stringify({ format: 1, kind: "skill", name: "empty", files: [] })),
+      name,
+      hash: sha256(JSON.stringify({ format: 1, kind: "skill", name, files: [] })),
       size: 0,
       files: [],
       skipped: [],
-    };
+    });
     await peerPost(b, "mch_EVIL3", "/api/webui/shared-settings/peer/items", {
       v: 1,
-      items: [wireItem(skillId("empty"), value, Date.now() + 7000, "mch_EVIL3")],
+      items: [
+        wireItem(skillId("empty"), emptyValue("empty"), Date.now() + 7000, "mch_EVIL3"),
+        wireItem(skillId("emptydir"), emptyValue("emptydir"), Date.now() + 7001, "mch_EVIL3"),
+      ],
     });
-    await sleep(400);
+    await sleep(500);
     const snap = await snapshot(b);
     check(
-      "empty-file manifest: an archive with unlisted files is refused, nothing reaches the folder",
-      !existsSync(join(b.configDir, "skills", "empty")) && !!statusOf(snap, skillId("empty"))?.error,
-      `err=${statusOf(snap, skillId("empty"))?.error}`,
+      "empty-file manifest: archives with unlisted files or an unlisted empty directory are refused",
+      !existsSync(join(b.configDir, "skills", "empty")) &&
+        !existsSync(join(b.configDir, "skills", "emptydir")) &&
+        !!statusOf(snap, skillId("empty"))?.error &&
+        !!statusOf(snap, skillId("emptydir"))?.error,
+      `fileErr=${statusOf(snap, skillId("empty"))?.error} dirErr=${statusOf(snap, skillId("emptydir"))?.error}`,
     );
     b.peerFetch = undefined;
   }
@@ -1021,16 +1062,33 @@ async function main(): Promise<void> {
     const snap = await snapshot(a);
     const stateDir = SCRATCH;
     const meta = existsSync(join(stateDir, "mch_ALONE.files.json"));
+    // A live unencrypted link never counts, even with a stale encrypted record.
+    const stale = net.add("mch_STALE", {
+      peers: [{ id: "mch_PEER", online: true, encrypted: false }],
+      reviewedPeers: [{ id: "mch_PEER", encrypted: true }],
+    });
+    writeUnitFile(join(stale.configDir, "skills", "local"), "SKILL.md", "alone\n");
+    const staleScan = await scan(stale);
+    // An offline peer whose last link was encrypted still counts.
+    const offline = net.add("mch_OFFLINE", {
+      peers: [{ id: "mch_PEER", online: false, encrypted: false }],
+      reviewedPeers: [{ id: "mch_PEER", encrypted: true }],
+    });
+    writeUnitFile(join(offline.configDir, "skills", "local"), "SKILL.md", "alone\n");
+    const offlineScan = await scan(offline);
     check(
-      "no paired encrypted machine: no scan result, no timer, no files state written",
+      "no paired encrypted machine: no scan result, no timer, no files state written; stale record does not count",
       res?.entries && Object.keys(res.entries).length === 0 &&
-        !Object.keys(snap.items).some((k) => k.startsWith("extfile.")) && !meta,
-      `entries=${Object.keys(res?.entries ?? {}).length} meta=${meta}`,
+        !Object.keys(snap.items).some((k) => k.startsWith("extfile.")) && !meta &&
+        Object.keys(staleScan?.entries ?? {}).length === 0 && !existsSync(join(stateDir, "mch_STALE.files.json")) &&
+        Object.keys(offlineScan?.entries ?? {}).length === 1,
+      `entries=${Object.keys(res?.entries ?? {}).length} meta=${meta} stale=${Object.keys(staleScan?.entries ?? {}).length} offline=${Object.keys(offlineScan?.entries ?? {}).length}`,
     );
   }
 
   // ---- 14. file content only after the first choice on both sides ----------
   {
+    // A (holder) reviews first; B has not chosen yet -> B gets no bytes.
     const net = makeNet();
     const a = net.add("mch_F1A", { peers: scopedAct([{ id: "mch_F1B" }]) });
     const b = net.add("mch_F1B", { peers: scopedAct([{ id: "mch_F1A" }]) });
@@ -1039,33 +1097,81 @@ async function main(): Promise<void> {
     await syncFrom(a, "mch_F1B");
     await pollUntil(async () => !!(await snapshot(b)).peers?.[0]?.pendingReview);
     const item = (await snapshot(a)).items[skillId("demo")];
-    const fetchAs = async (node: Node, enc = true) => {
-      const p = `/api/webui/shared-settings/peer/file?id=${encodeURIComponent(skillId("demo"))}&hash=${encodeURIComponent(item.value.hash)}`;
+    const fetchAs = async (node: Node, peerId: string, reviewed: boolean) => {
+      const p =
+        `/api/webui/shared-settings/peer/file?id=${encodeURIComponent(skillId("demo"))}` +
+        `&hash=${encodeURIComponent(item.value.hash)}${reviewed ? "&reviewed=1" : ""}`;
       const res = await node.manager.handleRequest(
         new Request("http://localhost" + p),
         new URL("http://localhost" + p),
-        { trusted: true, peer: { id: "mch_F1B", encrypted: enc } },
+        { trusted: true, peer: { id: peerId, encrypted: true } },
       );
       return res?.status ?? 0;
     };
-    const beforeReview = await fetchAs(a);
+    const neither = await fetchAs(a, "mch_F1B", false);
+    await localJson(a, "POST", "/api/webui/shared-settings/review", {
+      peerId: "mch_F1B",
+      defaultChoice: "newest",
+      decisions: [],
+    });
+    const onlyServingReviewed = await fetchAs(a, "mch_F1B", false);
+    check(
+      "file bytes: serving side reviewed but requester not -> refused",
+      neither === 403 && onlyServingReviewed === 403,
+      `neither=${neither} servingReviewed=${onlyServingReviewed}`,
+    );
+    // B makes its first choice; its first fetch states reviewed=1 and works
+    // before B's updated snapshot reaches A.
     await localJson(b, "POST", "/api/webui/shared-settings/review", {
       peerId: "mch_F1A",
       defaultChoice: "remote",
       decisions: [],
     });
-    const oneSide = await fetchAs(a);
-    await localJson(a, "POST", "/api/webui/shared-settings/review", {
-      peerId: "mch_F1B",
+    const gotAfterOwnChoice = await pollUntil(async () => {
+      const p = join(b.configDir, "skills", "demo", "SKILL.md");
+      return existsSync(p) && readText(p) === "file bytes\n";
+    });
+    const statedOnly = await fetchAs(a, "mch_F1B", true);
+    check(
+      "file bytes: requester's first fetch after its choice succeeds through the stated reviewed flag",
+      gotAfterOwnChoice && statedOnly === 200,
+      `applied=${gotAfterOwnChoice} stated=${statedOnly}`,
+    );
+
+    // Reverse: requester B reviews first; A (holder) has not -> refused,
+    // quietly retried (no error shown), then applied once A chooses.
+    const net2 = makeNet();
+    const a2 = net2.add("mch_F2A", { peers: scopedAct([{ id: "mch_F2B" }]) });
+    const b2 = net2.add("mch_F2B", { peers: scopedAct([{ id: "mch_F2A" }]) });
+    writeUnitFile(join(a2.configDir, "skills", "demo"), "SKILL.md", "reverse bytes\n");
+    await scan(a2);
+    await syncFrom(a2, "mch_F2B");
+    await pollUntil(async () => !!(await snapshot(b2)).peers?.[0]?.pendingReview);
+    await localJson(b2, "POST", "/api/webui/shared-settings/review", {
+      peerId: "mch_F2A",
       defaultChoice: "remote",
       decisions: [],
     });
-    await syncFrom(a, "mch_F1B");
-    const bothSides = await pollUntil(async () => (await fetchAs(a)) === 200, 2000);
+    await sleep(300);
+    const b2Before = await snapshot(b2);
+    const refusedQuietly =
+      !existsSync(join(b2.configDir, "skills", "demo")) &&
+      !statusOf(b2Before, skillId("demo"))?.error &&
+      (await fetchAs(a2, "mch_F2B", true)) === 403;
+    await localJson(a2, "POST", "/api/webui/shared-settings/review", {
+      peerId: "mch_F2B",
+      defaultChoice: "newest",
+      decisions: [],
+    });
+    const gotAfterBoth = await pollUntil(async () => {
+      const p = join(b2.configDir, "skills", "demo", "SKILL.md");
+      return existsSync(p) && readText(p) === "reverse bytes\n";
+    }, 3000);
+    const b2After = await snapshot(b2);
     check(
-      "file bytes are served only after the first choice on both sides",
-      beforeReview === 403 && oneSide === 403 && bothSides,
-      `before=${beforeReview} oneSide=${oneSide} both=${bothSides}`,
+      "file bytes: requester reviewed first is refused without an error, applied after the holder's choice",
+      refusedQuietly && gotAfterBoth && !statusOf(b2After, skillId("demo"))?.error,
+      `quiet=${refusedQuietly} applied=${gotAfterBoth} err=${statusOf(b2After, skillId("demo"))?.error}`,
     );
   }
 
