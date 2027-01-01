@@ -43,7 +43,12 @@ const ID = "opencode-webui-shelf";
 const FILE_PREFIX = "/api/shelf/file/";
 const PUBLIC_PREFIX = "/shared";
 const PAGE_PATH = "/shelf";
-const WEBUI_CONFIG = path.join(os.homedir(), ".config", "opencode", "webui", "config.json");
+function xdgConfigBase() {
+  var raw = process.env.XDG_CONFIG_HOME;
+  if (typeof raw === "string" && raw.length > 0 && path.isAbsolute(raw)) return raw;
+  return path.join(os.homedir(), ".config");
+}
+const WEBUI_CONFIG = path.join(xdgConfigBase(), "opencode", "webui", "config.json");
 const IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ico", ".svg"]);
 
 function envFirst() {

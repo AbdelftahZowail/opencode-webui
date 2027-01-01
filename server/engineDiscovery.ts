@@ -19,8 +19,8 @@
 import { Service } from "@opencode/client/service";
 import type { EngineEndpoint } from "./engineResolver";
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { xdgStateHome } from "./xdg";
 
 export type { EngineEndpoint };
 
@@ -49,7 +49,7 @@ export function isLocalEngineUrl(url: string): boolean {
 /** Spawn-free fallback: the registration file, if its pid is still alive. */
 export function registrationEndpoint(): EngineEndpoint | undefined {
   try {
-    const stateDir = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
+    const stateDir = xdgStateHome();
     const raw = readFileSync(join(stateDir, "opencode", "service.json"), "utf8");
     const info = JSON.parse(raw) as { url?: unknown; password?: unknown; pid?: unknown };
     if (typeof info.url !== "string" || info.url.length === 0) return undefined;

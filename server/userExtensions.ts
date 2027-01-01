@@ -25,10 +25,10 @@
  */
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, type Dirent } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { embeddedShippedExtensionsDir } from "./shippedExtensions";
+import { xdgConfigHome } from "./xdg";
 
 export type UIEntry = {
   id: string;
@@ -67,8 +67,7 @@ export function globalUserExtensionsDir(): string {
   // stay invisible to the main instance until copied out.
   const override = process.env.WEBUI_EXTENSION_DIR;
   if (override && override.length > 0) return override;
-  const base = process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
-  return join(base, "opencode", "webui-extensions");
+  return join(xdgConfigHome(), "opencode", "webui-extensions");
 }
 
 export function projectUserExtensionsDir(): string | null {

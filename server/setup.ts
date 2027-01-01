@@ -79,6 +79,7 @@ import {
   SHELF_ENGINE_PLUGIN_SOURCE,
 } from "./shelfEnginePlugin";
 import { runConfigCli } from "./config";
+import { xdgConfigHome, xdgPath, xdgStateHome } from "./xdg";
 
 export const SERVICE_NAME = "opencode-webui";
 const REPO_URL = "https://github.com/AbdelftahZowail/opencode-webui";
@@ -138,16 +139,15 @@ export interface SetupStatusInfo {
 // ---------------------------------------------------------------------------
 
 function stateDir(): string {
-  const base =
-    process.env.XDG_STATE_HOME ??
-    (process.platform === "win32"
-      ? process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local")
-      : join(homedir(), ".local", "state"));
-  return join(base, SERVICE_NAME);
+  const fallback =
+    process.platform === "win32"
+      ? xdgPath(process.env.LOCALAPPDATA, join(homedir(), "AppData", "Local"))
+      : join(homedir(), ".local", "state");
+  return join(xdgStateHome(fallback), SERVICE_NAME);
 }
 
 function configDir(): string {
-  return join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "opencode");
+  return join(xdgConfigHome(), "opencode");
 }
 
 function launchFilePath(): string {

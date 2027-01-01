@@ -16,8 +16,8 @@ import { fileURLToPath } from "node:url";
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { xdgConfigHome } from "./xdg";
 
 /** The skills this build ships, in install order (id = folder under skills/). */
 const SKILL_IDS = ["webui", "testkit"] as const;
@@ -28,8 +28,7 @@ function skillSource(id: string): string {
 }
 
 export function skillTargetPath(id: string = "webui"): string {
-  const base = process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
-  return join(base, "opencode", "skills", id, "SKILL.md");
+  return join(xdgConfigHome(), "opencode", "skills", id, "SKILL.md");
 }
 
 export type SkillSyncResult = {

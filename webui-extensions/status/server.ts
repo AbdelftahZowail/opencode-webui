@@ -103,8 +103,12 @@ function probeApprovalFor(rec: StatusRecord | undefined, probe: string | undefin
   return rec?.probeApprovals?.[parsed.command];
 }
 
+function xdgPath(value: string | undefined, fallback: string): string {
+  return typeof value === "string" && value.length > 0 && isAbsolute(value) ? value : fallback;
+}
+
 function stateRoot(): string {
-  const base = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
+  const base = xdgPath(process.env.XDG_STATE_HOME, join(homedir(), ".local", "state"));
   return join(base, "opencode-webui", "status");
 }
 function stateFile(): string {
@@ -279,7 +283,7 @@ function publicStatus(rec: StatusRecord): Record<string, unknown> {
 
 function engineServiceInfo(): { url: string; password?: string } | null {
   try {
-    const stateBase = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
+    const stateBase = xdgPath(process.env.XDG_STATE_HOME, join(homedir(), ".local", "state"));
     const parsed = JSON.parse(readFileSync(join(stateBase, "opencode", "service.json"), "utf8")) as {
       url?: unknown;
       password?: unknown;

@@ -19,9 +19,14 @@ const SYSTEM_HINT =
 
 const RESULT_SCHEMA = { type: "object", properties: {}, additionalProperties: true };
 
+function stateBase() {
+  const raw = process.env.XDG_STATE_HOME;
+  if (typeof raw === "string" && raw.length > 0 && path.isAbsolute(raw)) return raw;
+  return path.join(os.homedir(), ".local", "state");
+}
+
 function stateDir() {
-  const base = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
-  return path.join(base, "opencode-webui", "status");
+  return path.join(stateBase(), "opencode-webui", "status");
 }
 
 function pidAlive(pid) {

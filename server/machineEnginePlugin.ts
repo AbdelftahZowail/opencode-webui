@@ -25,9 +25,14 @@ const path = require("node:path");
 const ID = "opencode-webui-machines";
 const OUTPUT_SCHEMA = { type: "object", properties: { output: { type: "string" } }, additionalProperties: true };
 
+function stateBase() {
+  var raw = process.env.XDG_STATE_HOME;
+  if (typeof raw === "string" && raw.length > 0 && path.isAbsolute(raw)) return raw;
+  return path.join(os.homedir(), ".local", "state");
+}
+
 function agentFile() {
-  var base = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
-  return path.join(base, "opencode-webui", "move-agent.json");
+  return path.join(stateBase(), "opencode-webui", "move-agent.json");
 }
 
 function agentInfo() {
@@ -45,8 +50,7 @@ function agentInfo() {
 // not there yet, keep the tools available rather than hiding them on a read
 // error.
 function hasPairedMachines() {
-  var base = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
-  var file = path.join(base, "opencode-webui", "machines.json");
+  var file = path.join(stateBase(), "opencode-webui", "machines.json");
   try {
     var parsed = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!parsed || typeof parsed !== "object") return true;

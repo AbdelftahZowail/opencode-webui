@@ -49,8 +49,8 @@
  */
 
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { xdgStateHome } from "../xdg";
 import type { ExtEngine } from "./types";
 
 export const ENGINE_USERNAME = "opencode";
@@ -61,8 +61,7 @@ function nonEmpty(value: string | undefined): string | undefined {
 }
 
 function serviceFilePath(): string {
-  const state = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
-  return join(state, "opencode", "service.json");
+  return join(xdgStateHome(), "opencode", "service.json");
 }
 
 /** Raw registration-file read. Never throws — absent/corrupt = null. */

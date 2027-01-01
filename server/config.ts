@@ -25,9 +25,9 @@
 
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { isLoopbackHostname, isWildcardHostname, hostnameOf } from "./auth";
+import { xdgConfigHome } from "./xdg";
 
 export type AuthMode = "password" | "none";
 
@@ -101,7 +101,7 @@ export const ENV_KEYS: Record<keyof WebuiConfig, string | null> = {
 // ---------------------------------------------------------------------------
 
 function configBaseDir(): string {
-  return join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "opencode", "webui");
+  return join(xdgConfigHome(), "opencode", "webui");
 }
 
 export function configPath(): string {
