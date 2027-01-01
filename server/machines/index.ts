@@ -433,11 +433,18 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     encrypted: boolean,
   ): Link {
     const old = linksByPeer.get(peerId);
-    const link = new Link({ role, peerId, socket, handlers: linkHandlers, encrypted });
+    const peer = state.peers[peerId];
+    const link = new Link({
+      role,
+      peerId,
+      socket,
+      handlers: linkHandlers,
+      encrypted,
+      secretTag: peer?.secret ?? "",
+    });
     linksByPeer.set(peerId, link);
     link.start();
     if (old && old !== link) old.close(4000, "replaced");
-    const peer = state.peers[peerId];
     if (peer) {
       applyPeerInfo(peer, info);
       peer.encrypted = encrypted;
@@ -503,6 +510,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       return;
     }
     if (t === "unpair") {
+      if (linksByPeer.get(link.peerId) !== link) return;
+      const peer = state.peers[link.peerId];
+      if (!peer || !link.secretTag || link.secretTag !== peer.secret) return;
       removePeer(link.peerId, false);
       return;
     }
@@ -1507,6 +1517,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       platform: null,
       home: null,
     };
+    const oldLink = linksByPeer.get(id);
+    if (oldLink) {
+      linksByPeer.delete(id);
+      oldLink.close(4002, "re-paired");
+    }
     state.peers[id] = peer;
     delete state.revocations[id];
     save();
@@ -1661,13 +1676,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           platform: existing?.platform ?? null,
           home: existing?.home ?? null,
         };
-        state.peers[peer.id] = peer;
-        delete state.revocations[peer.id];
-        save();
         if (oldLink) {
           linksByPeer.delete(peer.id);
           oldLink.close(4002, "re-paired");
         }
+        state.peers[peer.id] = peer;
+        delete state.revocations[peer.id];
+        save();
         notifyChanged();
         startDial(peer.id);
         return Response.json({ ok: true, machine: { id: peer.id, name: peer.name } });

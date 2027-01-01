@@ -98,6 +98,8 @@ export interface LinkOptions {
   handlers: LinkHandlers;
   /** Authenticated transport classification stored on this connection. */
   encrypted?: boolean;
+  /** Shared-secret generation this link authenticated with. */
+  secretTag?: string;
 }
 
 class FlowReceiver {
@@ -236,6 +238,8 @@ export class Link {
   readonly role: "client" | "server";
   /** Transport classification authenticated for this specific link. */
   readonly encrypted: boolean;
+  /** Shared-secret generation authenticated for this specific link. */
+  readonly secretTag: string;
   private readonly socket: LinkSocket;
   private readonly handlers: LinkHandlers;
   private readonly streams = new Map<number, StreamState>();
@@ -251,6 +255,7 @@ export class Link {
     this.role = opts.role;
     this.peerId = opts.peerId;
     this.encrypted = opts.encrypted === true;
+    this.secretTag = opts.secretTag ?? "";
     this.socket = opts.socket;
     this.handlers = opts.handlers;
     this.nextSid = opts.role === "client" ? 1 : 2;
