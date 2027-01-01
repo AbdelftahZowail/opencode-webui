@@ -213,7 +213,9 @@ export async function gitCanonicalRemote(repo: string): Promise<string | null> {
   if (names.length === 0) return null;
   const ordered = names.includes("origin") ? ["origin", ...names.filter((n) => n !== "origin")] : names.slice().sort();
   for (const name of ordered) {
-    const r = await gitRun(["remote", "get-url", name], { cwd: repo, allowFail: true });
+    // Read the configured URL directly: plumbing config output is not rewritten
+    // by user url.*.insteadOf rules (which git remote get-url applies).
+    const r = await gitRun(["config", "--get", `remote.${name}.url`], { cwd: repo, allowFail: true });
     if (r.code !== 0) continue;
     const norm = normalizeRemoteUrl(trimText(r));
     if (norm) return norm;
@@ -392,6 +394,101 @@ function moveEnv(tempObjects: string, sourceObjects: string): Record<string, str
   };
 }
 
+/** Bundle creation may run long on a big history; fail only when progress stops. */
+const BUNDLE_NO_PROGRESS_TIMEOUT_MS = 180_000;
+
+async function gitBundleCreateWithProgress(
+  bundlePath: string,
+  revs: string[],
+  opts: { cwd: string; env: Record<string, string>; signal?: AbortSignal },
+): Promise<void> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined) env[k] = v;
+  }
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  Object.assign(env, GIT_BASE_ENV, opts.env);
+  const args = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "log.showSignature=false",
+    "bundle",
+    "create",
+    "--progress",
+    bundlePath,
+    ...revs,
+  ];
+  let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
+  try {
+    proc = Bun.spawn(["git", ...args], {
+      cwd: opts.cwd,
+      env,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (err) {
+    throw new Error(`git bundle create could not start: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  let lastProgress = Date.now();
+  let stalled = false;
+  let aborted = false;
+  const timer = setInterval(() => {
+    if (opts.signal?.aborted) {
+      aborted = true;
+      try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+      return;
+    }
+    if (Date.now() - lastProgress >= BUNDLE_NO_PROGRESS_TIMEOUT_MS) {
+      stalled = true;
+      try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+    }
+  }, 1000);
+  timer.unref?.();
+  const drain = async (stream: ReadableStream<Uint8Array>, progress: boolean): Promise<string> => {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let out = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          if (progress) lastProgress = Date.now();
+          if (out.length < 65_536) out += decoder.decode(value, { stream: true }).slice(0, 65_536 - out.length);
+        }
+      }
+      if (out.length < 65_536) out += decoder.decode();
+    } finally {
+      await reader.cancel().catch(() => undefined);
+    }
+    return out;
+  };
+  let stderrText = "";
+  let code = 1;
+  try {
+    const [err, _out, exitCode] = await Promise.all([
+      drain(proc.stderr, true),
+      drain(proc.stdout, false),
+      proc.exited,
+    ]);
+    stderrText = err;
+    code = exitCode;
+  } finally {
+    clearInterval(timer);
+  }
+  if (aborted) throw new Error("aborted");
+  if (stalled) {
+    throw new Error(`git bundle create timed out: no progress for ${Math.round(BUNDLE_NO_PROGRESS_TIMEOUT_MS / 1000)}s`);
+  }
+  if (code !== 0) {
+    throw new Error(`git bundle create failed (${code}): ${stderrText.trim().slice(0, 300)}`);
+  }
+}
+
 export async function isShallowRepository(repoRoot: string): Promise<boolean> {
   const r = await gitRun(["rev-parse", "--is-shallow-repository"], { cwd: repoRoot, allowFail: true });
   return r.code === 0 && trimText(r) === "true";
@@ -551,7 +648,7 @@ export async function buildGitSnapshot(
 
   const prereqs = await computeBundlePrerequisites(repoRoot, destinationKnownShas);
   const modesResult = await gitRun(
-    ["diff-tree", "-r", "--no-renames", "--name-only", "-z", sourceHead, workCommit],
+    ["diff-tree", "-r", "--no-renames", "--name-only", "-z", "--no-ext-diff", "--no-textconv", sourceHead, workCommit],
     { cwd: repoRoot, env: baseEnv },
   );
   const workModes: Record<string, number> = {};
@@ -592,13 +689,10 @@ export async function buildGitSnapshot(
   const revs: string[] = ["HEAD"];
   if (prereqs.length > 0) revs.push("--not", ...prereqs);
   const bundlePath = join(tempDir, "repo.bundle");
-  await gitRun(["bundle", "create", bundlePath, ...revs], {
+  await gitBundleCreateWithProgress(bundlePath, revs, {
     cwd: tempDir,
     env: bundleEnv,
-    timeoutMs: 180_000,
-    // Keep the bundle pack self-contained (no thin delta against prerequisite
-    // objects, which could otherwise be appended back by fetch --fix-thin).
-    config: { "pack.window": "0", "pack.depth": "0" },
+    signal: opts.signal,
   });
   const bundleBytes = statSync(bundlePath).size;
   return {
@@ -626,43 +720,80 @@ async function findSensitivePathsInCommits(
   prerequisites: string[],
   opts: { signal?: AbortSignal; env?: Record<string, string> } = {},
 ): Promise<string[]> {
-  const args = [
-    "-c",
-    "core.hooksPath=/dev/null",
-    "log",
-    "-m",
-    "--root",
-    "--no-renames",
-    "--diff-filter=d",
-    "--name-only",
-    "-z",
-    "--format=",
-    ...tips,
-  ];
-  if (prerequisites.length > 0) args.push("--not", ...prerequisites);
   const env: Record<string, string> = { ...process.env } as Record<string, string>;
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
   delete env.GIT_INDEX_FILE;
+  delete env.GIT_EXTERNAL_DIFF;
+  delete env.GIT_DIFF_OPTS;
   Object.assign(env, opts.env ?? {}, {
     GIT_TERMINAL_PROMPT: "0",
     GIT_OPTIONAL_LOCKS: "0",
     LC_ALL: "C",
     GIT_CONFIG_NOSYSTEM: "0",
   });
-  const proc = Bun.spawn(["git", ...args], {
-    cwd: repoRoot,
-    env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const common = ["-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"];
+  const revArgs = [...common, "rev-list", ...tips];
+  if (prerequisites.length > 0) revArgs.push("--not", ...prerequisites);
+  const diffArgs = [
+    ...common,
+    "diff-tree",
+    "--stdin",
+    "-r",
+    "-m",
+    "--root",
+    "--no-renames",
+    "--diff-filter=d",
+    "--no-commit-id",
+    "--name-only",
+    "-z",
+    "--no-ext-diff",
+    "--no-textconv",
+  ];
+  let revProc: Bun.Subprocess<"ignore", "pipe", "pipe">;
+  try {
+    revProc = Bun.spawn(["git", ...revArgs], {
+      cwd: repoRoot,
+      env,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (err) {
+    throw new Error(
+      `could not inspect repository history for the unencrypted move: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const spawnDiffTree = () =>
+    Bun.spawn(["git", ...diffArgs], {
+      cwd: repoRoot,
+      env,
+      stdin: revProc.stdout,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  let diffProc: ReturnType<typeof spawnDiffTree>;
+  try {
+    diffProc = spawnDiffTree();
+  } catch (err) {
+    try { revProc.kill("SIGKILL"); } catch { /* ignore */ }
+    await revProc.exited.catch(() => undefined);
+    throw new Error(
+      `could not inspect repository history for the unencrypted move: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const revErrPromise = new Response(revProc.stderr).text().catch(() => "");
+  const diffErrPromise = new Response(diffProc.stderr).text().catch(() => "");
+  const killBoth = (): void => {
+    try { revProc.kill("SIGKILL"); } catch { /* ignore */ }
+    try { diffProc.kill("SIGKILL"); } catch { /* ignore */ }
+  };
   const found: string[] = [];
   const seen = new Set<string>();
   let buffer = "";
   let pathCount = 0;
   let stopped = false;
-  const reader = proc.stdout.getReader();
+  const reader = diffProc.stdout.getReader();
   const decoder = new TextDecoder();
   const checkPath = (path: string): boolean => {
     if (!path || !isSensitivePath(path) || seen.has(path)) return false;
@@ -673,7 +804,7 @@ async function findSensitivePathsInCommits(
   try {
     for (;;) {
       if (opts.signal?.aborted) {
-        try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+        killBoth();
         throw new Error("aborted");
       }
       const { done, value } = await reader.read();
@@ -687,8 +818,7 @@ async function findSensitivePathsInCommits(
           if (++pathCount % 512 === 0) await yieldEventLoop();
           if (checkPath(path)) {
             stopped = true;
-            try { proc.kill("SIGKILL"); } catch { /* ignore */ }
-            await reader.cancel().catch(() => undefined);
+            killBoth();
             break;
           }
         }
@@ -700,20 +830,30 @@ async function findSensitivePathsInCommits(
       buffer += decoder.decode();
       if (buffer && checkPath(buffer)) stopped = true;
     }
+  } catch (err) {
+    killBoth();
+    await Promise.allSettled([revProc.exited, diffProc.exited]);
+    throw err;
   } finally {
-    try { await reader.cancel(); } catch { /* ignore */ }
+    await reader.cancel().catch(() => undefined);
   }
   if (stopped) {
-    await proc.exited.catch(() => undefined);
+    await Promise.allSettled([revProc.exited, diffProc.exited]);
+    await Promise.allSettled([revErrPromise, diffErrPromise]);
     return found;
   }
-  const [errText, code] = await Promise.all([
-    new Response(proc.stderr).text().catch(() => ""),
-    proc.exited,
+  const [revCode, diffCode, revErr, diffErr] = await Promise.all([
+    revProc.exited,
+    diffProc.exited,
+    revErrPromise,
+    diffErrPromise,
   ]);
-  if (code !== 0) {
+  if (revCode !== 0 || diffCode !== 0) {
+    const details: string[] = [];
+    if (revCode !== 0) details.push(`rev-list exit ${revCode}: ${revErr.trim().slice(0, 200)}`);
+    if (diffCode !== 0) details.push(`diff-tree exit ${diffCode}: ${diffErr.trim().slice(0, 200)}`);
     throw new Error(
-      `could not inspect repository history for the unencrypted move: ${errText.trim().slice(0, 300) || `git exit ${code}`}`,
+      `could not inspect repository history for the unencrypted move: ${details.join("; ") || "git failed"}`,
     );
   }
   return found;
@@ -1669,8 +1809,17 @@ export async function inspectDestinationRepo(repoRoot: string): Promise<RepoInsp
     const head = await gitHead(realRoot);
     if (!head) return null;
     const status = await gitRun(
-      ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"],
-      { cwd: realRoot, allowFail: true },
+      ["status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"],
+      {
+        cwd: realRoot,
+        allowFail: true,
+        config: {
+          "status.renames": "false",
+          "diff.renames": "false",
+          "core.fsmonitor": "false",
+          "status.showUntrackedFiles": "all",
+        },
+      },
     );
     const clean = status.code === 0 && trimText(status) === "";
     return {
@@ -1700,7 +1849,11 @@ export async function inspectBranchRef(repo: string, branch: string | null): Pro
   const head = existsR.code === 0 && headR.code === 0 ? trimText(headR) : null;
   let checkedOut = (await gitBranch(repo)) === branch;
   if (!checkedOut) {
-    const wl = await gitRun(["worktree", "list", "--porcelain"], { cwd: repo, allowFail: true });
+    const wl = await gitRun(["worktree", "list", "--porcelain"], {
+      cwd: repo,
+      allowFail: true,
+      config: { "core.quotePath": "false" },
+    });
     if (wl.code === 0) {
       checkedOut = text(wl)
         .split("\n")
@@ -1785,16 +1938,27 @@ export async function generateUncommittedPatch(
       "git",
       "-c",
       "core.hooksPath=/dev/null",
+      "-c",
+      "log.showSignature=false",
       "diff",
       "--binary",
       "--no-renames",
       "--full-index",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
       baseHead,
       workCommit,
     ],
     {
       cwd: repoCwd,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" },
+      env: (() => {
+        const env: Record<string, string> = { ...process.env } as Record<string, string>;
+        delete env.GIT_EXTERNAL_DIFF;
+        delete env.GIT_DIFF_OPTS;
+        return { ...env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C", GIT_CONFIG_NOSYSTEM: "0" };
+      })(),
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
