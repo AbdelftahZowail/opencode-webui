@@ -321,6 +321,10 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
   const state = join(tmp, "state");
   const stateFile = join(state, "opencode-webui", "machines.json");
   mkdirSync(dirname(stateFile), { recursive: true });
+  writeFileSync(
+    join(dirname(stateFile), "move-agent.json"),
+    JSON.stringify({ url: "http://127.0.0.1:1", token: "test", stateFile: "machines.json" }),
+  );
   const load = () => {
     const mod: { exports: { id?: string; setup?: (api: unknown) => Promise<void> } } = { exports: {} };
     if (parses) {
