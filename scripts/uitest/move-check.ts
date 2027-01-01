@@ -29,7 +29,12 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createRequire } from "node:module";
 import { MACHINE_ENGINE_PLUGIN_SOURCE } from "../../server/machineEnginePlugin";
-import { MOVE_PROTOCOL_VERSION } from "../../server/machines/move";
+import {
+  MOVE_PROTOCOL_VERSION,
+  createMoves,
+  type MoveAuthedOpts,
+  type MovesManager,
+} from "../../server/machines/move";
 import { chooseNewBranchName, parseIncomingRemotes, sanitizeMoveRemoteUrl } from "../../server/machines/moveGit";
 import { describeMove } from "../../src/lib/moveCard";
 
@@ -195,6 +200,7 @@ class FakeMoveEngine {
   sessions = new Map<string, FakeSession>();
   projects = new Set<string>();
   active = new Set<string>();
+  deletions: string[] = [];
   prompts = new Map<string, string[]>();
   synthetics = new Map<string, string[]>();
   failImportIds = new Set<string>();
@@ -363,6 +369,7 @@ class FakeMoveEngine {
         return Response.json({ data: s.info });
       }
       if (!sub && method === "DELETE") {
+        this.deletions.push(id);
         const del = (sid: string): void => {
           for (const [cid, c] of [...this.sessions.entries()]) {
             if (c.info.parentID === sid) del(cid);
@@ -3185,6 +3192,253 @@ async function run(): Promise<void> {
         `oldStage=${existsSync(oldStage)} incoming=${Object.keys(after.incoming).join(",")} step=${String(oldRec?.step ?? "")} err=${String(oldRec?.error ?? "")}`,
       );
     }
+  }
+
+  // ---- Scenario 6f (R17): upload-only retirement, live uploads, disk ------
+  {
+    const directBaseMsgs = [
+      { id: "msg_a", type: "user", text: "hello", time: { created: 1 } },
+      { id: "msg_b", type: "assistant", text: "hi", time: { created: 2 } },
+    ];
+    const directExtraMsgs = [
+      ...directBaseMsgs,
+      { id: "msg_extra", type: "user", text: "dest extra", time: { created: 3 } },
+    ];
+    interface DirectCtx {
+      base: string;
+      home: string;
+      eng: FakeMoveEngine;
+      manager: MovesManager;
+      movesPath: string;
+    }
+    const directRaw = async (
+      manager: MovesManager,
+      path: string,
+      init?: RequestInit,
+      opts: MoveAuthedOpts = { trusted: true },
+    ): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const url = new URL("http://127.0.0.1" + path);
+      const res = await manager.handleAuthedRoute(new Request(url, init), url, null, opts);
+      const text = res ? await res.text() : "";
+      let parsed: unknown = {};
+      try {
+        parsed = text ? JSON.parse(text) : {};
+      } catch {
+        parsed = { text };
+      }
+      return {
+        status: res?.status ?? 0,
+        body: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {},
+      };
+    };
+    const directPlan = (ctx: DirectCtx, moveID: string, sessionID: string, fromId = "mA") =>
+      directRaw(
+        ctx.manager,
+        "/api/webui/move/dest/plan",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            protocolVersion: MOVE_PROTOCOL_VERSION,
+            moveID,
+            sessionID,
+            from: { id: fromId, name: fromId },
+            by: "user",
+            continue: false,
+            sourceHome: "/src",
+            sessionDir: "/src",
+            sessionRelHome: null,
+            noFiles: true,
+            estimatedBytes: 10,
+            git: null,
+            repoChoice: null,
+          }),
+        },
+        { peer: { id: fromId, encrypted: true } },
+      );
+    const directUpload = async (
+      ctx: DirectCtx,
+      moveID: string,
+      name: string,
+      data: string | Uint8Array,
+    ): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const url = new URL(
+        `http://127.0.0.1/api/webui/move/dest/stage?moveID=${encodeURIComponent(moveID)}&name=${encodeURIComponent(name)}`,
+      );
+      const res = await ctx.manager.handleAuthedRoute(
+        new Request(url, {
+          method: "POST",
+          headers: { "content-type": "application/octet-stream" },
+          body: data as BodyInit,
+        }),
+        url,
+        null,
+        { peer: { id: "mA", encrypted: true } },
+      );
+      const body = res ? ((await res.json().catch(() => ({}))) as Record<string, unknown>) : {};
+      return { status: res?.status ?? 0, body };
+    };
+    const directUploadSession = async (ctx: DirectCtx, moveID: string, sessionID: string): Promise<void> => {
+      const sessionsJson = {
+        version: 2,
+        sessions: [
+          {
+            info: { id: sessionID, title: "chat", location: { directory: "/src" }, time: { created: 1, updated: 2 } },
+            messagesFile: "sess-0.messages.json",
+          },
+        ],
+      };
+      const a = await directUpload(ctx, moveID, "sessions.json", JSON.stringify(sessionsJson));
+      const b = await directUpload(ctx, moveID, "sess-0.messages.json", JSON.stringify(directBaseMsgs));
+      if (a.status !== 200 || b.status !== 200) {
+        throw new Error(`direct upload session failed: ${a.status}/${b.status}`);
+      }
+    };
+    const directImport = (ctx: DirectCtx, moveID: string) =>
+      directRaw(
+        ctx.manager,
+        "/api/webui/move/dest/import-session",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ moveID }),
+        },
+        { peer: { id: "mA", encrypted: true } },
+      );
+    const readDirectMoves = (ctx: DirectCtx): { moves: Array<Record<string, unknown>>; incoming: Record<string, unknown> } =>
+      JSON.parse(readFileSync(ctx.movesPath, "utf8")) as {
+        moves: Array<Record<string, unknown>>;
+        incoming: Record<string, unknown>;
+      };
+    let directPort = 49_100;
+    const withDirect = async (name: string, fn: (ctx: DirectCtx) => Promise<void>): Promise<void> => {
+      const base = mkdtempSync(join(SCRATCH, `direct-${name}-`));
+      const home = join(base, "home");
+      mkdirSync(join(home, "work"), { recursive: true });
+      const port = directPort++;
+      const prevState = process.env.XDG_STATE_HOME;
+      process.env.XDG_STATE_HOME = join(base, "state");
+      const stateRoot = join(base, "state", "opencode-webui");
+      mkdirSync(stateRoot, { recursive: true });
+      const movesPath = join(stateRoot, `moves.sandbox-${port}.json`);
+      writeFileSync(movesPath, JSON.stringify({ version: 1, moves: [], incoming: {}, departures: {} }));
+      writeFileSync(join(stateRoot, `moved.sandbox-${port}.json`), JSON.stringify({ version: 1, marks: {} }));
+      const eng = new FakeMoveEngine(`direct-${name}`);
+      const manager = createMoves({
+        sandbox: true,
+        port,
+        self: () => ({ id: "mB", name: "B", home }),
+        machineList: () => ({
+          self: { id: "mB", name: "B", version: "1", platform: "linux", home },
+          machines: [{ id: "mA", name: "A" }],
+        }),
+        machineEncrypted: () => true,
+        localRequest: (path, init) => fetch(eng.url + path, init),
+        peerFetch: async () => new Response("{}"),
+        emitEvent: () => undefined,
+      });
+      try {
+        await fn({ base, home, eng, manager, movesPath });
+      } finally {
+        eng.stop();
+        try {
+          rmSync(base, { recursive: true, force: true });
+        } catch {
+          /* ignore */
+        }
+        if (prevState === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevState;
+      }
+    };
+
+    // R17 retireImported: a new plan must leave an already imported chat alone.
+    await withDirect("retire-imported", async (ctx) => {
+      const sid = "ses_r17_retire_imported";
+      const oldID = "mov_R17RETIREOLD1";
+      const newID = "mov_R17RETIRENEW1";
+      const p1 = await directPlan(ctx, oldID, sid);
+      await directUploadSession(ctx, oldID, sid);
+      const imp1 = await directImport(ctx, oldID);
+      ctx.eng.appendMessage(sid, {
+        id: "msg_user_after_import",
+        type: "user",
+        text: "USER ADDED AFTER IMPORT",
+        time: { created: 9 },
+      });
+      const plan2 = await directPlan(ctx, newID, sid);
+      const afterPlan = readDirectMoves(ctx);
+      const oldRecAfterPlan = afterPlan.moves.find((m) => m.moveID === oldID);
+      const messageStillThereAfterPlan = ctx.eng
+        .cloneMessages(sid)
+        .some((m) => String(m.text ?? "") === "USER ADDED AFTER IMPORT");
+      // Let the new move import too; the changed copy must be kept as an older copy.
+      await directUploadSession(ctx, newID, sid);
+      const imp2 = await directImport(ctx, newID);
+      const messageSurvived = [...ctx.eng.sessions.entries()].some(([, sess]) =>
+        sess.messages.some((m) => String(m.text ?? "") === "USER ADDED AFTER IMPORT"),
+      );
+      check(
+        "R17 retireImported: new plan leaves an imported chat alone and its post-import message survives",
+        p1.status === 200 &&
+          imp1.status === 200 &&
+          plan2.status === 200 &&
+          afterPlan.incoming[oldID] !== undefined &&
+          oldRecAfterPlan?.step !== "failed" &&
+          messageStillThereAfterPlan &&
+          imp2.status === 200 &&
+          messageSurvived,
+        `p1=${p1.status} imp1=${imp1.status}/${String(imp1.body.error ?? "")} plan2=${plan2.status} oldIncoming=${afterPlan.incoming[oldID] !== undefined} oldStep=${String(oldRecAfterPlan?.step ?? "")} msgPlan=${messageStillThereAfterPlan} imp2=${imp2.status}/${String(imp2.body.error ?? "")} msgFinal=${messageSurvived}`,
+      );
+    });
+
+    // R17 twoConcurrent: refuse a new plan while an older import is running.
+    await withDirect("two-concurrent", async (ctx) => {
+      const sid = "ses_r17_two_concurrent";
+      const oldID = "mov_R17TWOCONCUR1";
+      const newID = "mov_R17TWOCONCUR2";
+      ctx.eng.createSession(sid, ctx.home);
+      const sess = ctx.eng.sessions.get(sid)!;
+      sess.info.title = "chat";
+      sess.messages = JSON.parse(JSON.stringify(directExtraMsgs)) as Array<Record<string, unknown>>;
+      const p1 = await directPlan(ctx, oldID, sid);
+      await directUploadSession(ctx, oldID, sid);
+      ctx.eng.forkHold = true;
+      ctx.eng.forkReached = false;
+      const oldImportP = directImport(ctx, oldID);
+      const reached = await pollUntil(() => ctx.eng.forkReached, 20_000, 20);
+      ctx.eng.appendMessage(sid, {
+        id: "msg_user_during_old_import",
+        type: "user",
+        text: "USER MSG DURING OLD IMPORT",
+        time: { created: 7 },
+      });
+      let plan2: { status: number; body: Record<string, unknown> };
+      try {
+        plan2 = await directPlan(ctx, newID, sid);
+      } finally {
+        ctx.eng.releaseHeldFork();
+      }
+      const oldImport = await oldImportP;
+      const duringState = readDirectMoves(ctx);
+      const live = ctx.eng.cloneMessages(sid);
+      const kept = live.some((m) => m.id === "msg_user_during_old_import");
+      const deletedSid = ctx.eng.deletions.includes(sid);
+      check(
+        "R17 twoConcurrent: new plan during a running import is refused 409 and the message during it survives",
+        p1.status === 200 &&
+          reached &&
+          plan2.status === 409 &&
+          /import.*finished|still importing/i.test(String(plan2.body.error ?? "")) &&
+          duringState.incoming[oldID] !== undefined &&
+          oldImport.status === 409 &&
+          kept &&
+          !deletedSid &&
+          ctx.eng.hasSession(sid),
+        `p1=${p1.status} reached=${reached} plan2=${plan2.status}/${String(plan2.body.error ?? "")} oldIncoming=${duringState.incoming[oldID] !== undefined} oldImport=${oldImport.status}/${String(oldImport.body.error ?? "")} kept=${kept} deleted=${deletedSid} live=${JSON.stringify(live)}`,
+      );
+    });
+
+
   }
 
   // ---- Scenario 6c: interrupted card shows leftAt visibly ----------------

@@ -556,9 +556,15 @@ renames only a complete staging file, so a half-written result is never used).
 An upload never continues across a restart: at destination start all
 `.part-*` files of our exact staging naming are removed at once (folders and
 other files are not touched). A new move of the same chat from the same source
-retires the older unfinished record there (staging removed, incoming entry
-gone, record `failed`), and a record still waiting for a source that stays
-silent for 24 hours is retired the same way.
+retires the older record there only while it is purely in the upload phase (no
+live transfer or active move, and nothing applied, imported, backed up, forked,
+or journaled as reuse/worktree/created root/lock): its own staging folder is
+removed, its incoming entry is gone, and the record becomes `failed`. Anything
+beyond the upload phase is left untouched and the new move goes through the
+older-copy routine; while an older import of the same chat is running, the new
+plan is refused with `409` until that import finishes. A record still waiting
+for a source that stays silent for 24 hours is retired the same way, and a live
+upload is never retired by the clock.
 
 ### Steps and failure cleanup
 
@@ -790,7 +796,10 @@ When the session directory is inside a git repository:
   incoming moves stay for a source retry; partial `.part-*` upload files are
   removed at start, an empty staging folder is removed and recreated on
   demand, a new move of the same chat from the same source retires the older
-  unfinished record, and a source silent for 24 hours is retired. A move that later finishes `done` clears
+  record only while it is purely in the upload phase (staging removed, record
+  failed), a source silent for 24 hours is retired the same way, and a live
+  upload or import is never retired. A new plan during a running older import
+  of the same chat is refused with `409` until it finishes. A move that later finishes `done` clears
   its old `error` and `reason`. Move
   records carry an optional `reason` field: `interrupted` (stopped by a proxy
   restart), `refused` (a deliberate precondition refusal), or `error` (any

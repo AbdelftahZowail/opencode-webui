@@ -927,6 +927,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
   const marksFile: MarksFile = loadMarksFile(marksFilePath(deps.sandbox, deps.port));
   const incomingMap = movesFile.incoming as Record<string, IncomingRecord>;
   const activeMoves = new Map<string, ActiveMove>();
+  // In-memory liveness only: retirement never decides an upload or import is
+  // stale by the clock.
+  const liveTransfers = new Map<string, number>();
+  const liveImports = new Set<string>();
   // A session is reserved synchronously before the first await in startMove so
   // concurrent moves/bring-backs cannot both pass the active check.
   const moveReservations = new Map<string, string>();
@@ -3122,18 +3126,27 @@ export function createMoves(deps: MoveDeps): MovesManager {
       return Response.json({ error: "invalid move plan payload" }, { status: 400 });
     }
     if (incomingMap[moveID]) return Response.json({ error: "move already planned" }, { status: 409 });
+    for (const [oldID, oldRaw] of Object.entries(incomingMap)) {
+      const old = oldRaw as IncomingRecord;
+      if (!old || old.sessionID !== sessionID) continue;
+      if (!liveImports.has(oldID)) continue;
+      return Response.json(
+        {
+          error: `an earlier move${old.fromName ? ` from ${old.fromName}` : ""} is still importing this chat on the destination; try again when that import has finished`,
+        },
+        { status: 409 },
+      );
+    }
+    let retiredUpload = false;
     for (const [oldID, oldRaw] of [...Object.entries(incomingMap)]) {
       if (oldID === moveID) continue;
       const old = oldRaw as IncomingRecord;
       if (!old || old.sessionID !== sessionID || old.fromId !== fromId) continue;
-      await cleanupIncoming(
-        old,
-        "superseded by a newer move of this chat from the same machine",
-        true,
-        false,
-        "interrupted",
-      );
+      if (!incomingCanRetire(oldID, old)) continue;
+      retireUploadRecord(oldID, old, "superseded by a newer move of this chat from the same machine", Date.now());
+      retiredUpload = true;
     }
+    if (retiredUpload) saveMoves();
     const self = deps.self();
     const destHome = self.home;
     const list = deps.machineList();
@@ -5131,6 +5144,46 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
   const INCOMING_SILENT_RETENTION_MS = 24 * 60 * 60 * 1000;
 
+  /** Strict upload/plan phase only: anything past it is never retired by this path. */
+  function incomingCanRetire(moveID: string, incoming: IncomingRecord | null | undefined): boolean {
+    if (!incoming) return false;
+    const j = incoming.journal;
+    if (!j) return false;
+    if (activeMoves.has(moveID)) return false;
+    if ((liveTransfers.get(moveID) ?? 0) > 0) return false;
+    if (liveImports.has(moveID)) return false;
+    if (
+      incomingHasAppliedState(j) ||
+      j.imported ||
+      j.createdRootTemp ||
+      j.createdRootInode ||
+      j.createdPathsFile ||
+      j.createdDirInodes !== undefined ||
+      j.indexLock ||
+      j.tempRef ||
+      (Array.isArray(j.tempFiles) && j.tempFiles.length > 0) ||
+      incoming.backupPath ||
+      (incoming.olderCopies && incoming.olderCopies.length > 0)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  /** Retire a purely upload-phase record: own staging folder + record only; never engine/restore. */
+  function retireUploadRecord(moveID: string, incoming: IncomingRecord, message: string, now: number): void {
+    const note = removeOwnStagingDir(moveID, incoming);
+    releaseImportGates(moveID);
+    delete incomingMap[moveID];
+    const rec = findMoveRecord(moveID);
+    if (rec && rec.step !== "done") {
+      rec.step = "failed";
+      rec.reason = "interrupted";
+      appendRecordNote(rec, note ? `${message}; ${note}` : message);
+      rec.updatedAt = now;
+    }
+  }
+
   function incomingHasAppliedState(j: Journal): boolean {
     return (
       !!j.applied ||
@@ -5230,25 +5283,18 @@ export function createMoves(deps: MoveDeps): MovesManager {
     let changed = false;
     for (const [moveID, raw] of Object.entries(incomingMap)) {
       const incoming = raw as IncomingRecord;
-      if (!incoming || activeMoves.has(moveID)) continue;
-      const j = incoming.journal;
-      if (!j || incomingHasAppliedState(j)) continue;
+      if (!incomingCanRetire(moveID, incoming)) continue;
       const rec = findMoveRecord(moveID);
       const created = typeof incoming.createdAt === "number" ? incoming.createdAt : 0;
       const updated = rec && typeof rec.updatedAt === "number" ? rec.updatedAt : 0;
       const last = Math.max(created, updated);
       if (now - last < INCOMING_SILENT_RETENTION_MS) continue;
-      const note = removeOwnStagingDir(moveID, incoming);
-      releaseImportGates(moveID);
-      releaseIndexLock(j.indexLock);
-      j.indexLock = undefined;
-      delete incomingMap[moveID];
-      if (rec && rec.step !== "done") {
-        rec.step = "failed";
-        rec.reason = "interrupted";
-        appendRecordNote(rec, note ?? `source stayed silent for 24 hours; unfinished upload staging removed (${moveID})`);
-        rec.updatedAt = now;
-      }
+      retireUploadRecord(
+        moveID,
+        incoming,
+        `source stayed silent for 24 hours; unfinished upload staging removed (${moveID})`,
+        now,
+      );
       changed = true;
     }
     if (changed) saveMoves();
@@ -6760,6 +6806,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
   async function handleDestImport(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
     const body = preBody ?? (await readJsonBody(req));
+    const moveID = typeof body.moveID === "string" ? body.moveID : "";
+    if (!incomingMap[moveID]) return Response.json({ error: "unknown move" }, { status: 404 });
+    liveImports.add(moveID);
+    try {
+      return await handleDestImportRun(body);
+    } finally {
+      liveImports.delete(moveID);
+    }
+  }
+
+  async function handleDestImportRun(body: Record<string, unknown>): Promise<Response> {
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const incoming = incomingMap[moveID];
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
