@@ -11,7 +11,7 @@
  * managers; no server, engine, live config or user state is touched.
  */
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSharedSettings } from "../../server/sharedSettings/sync";
@@ -27,6 +27,12 @@ import * as contract from "../../server/sharedSettings/contract";
 import { hasPairedSharedPeer } from "../../src/lib/sharedSettings";
 
 const SCRATCH = mkdtempSync(join(tmpdir(), "webui-shared-settings-check-"));
+const ASK_USER_MANIFEST = JSON.parse(
+  readFileSync(join(import.meta.dir, "../../webui-extensions/ask-user/manifest.json"), "utf8"),
+) as { settings?: unknown };
+let testExtensionManifests: ReadonlyArray<{ id?: unknown; settings?: unknown }> = [
+  { id: "ask-user", settings: ASK_USER_MANIFEST.settings ?? [] },
+];
 let passed = 0;
 let failed = 0;
 const failures: string[] = [];
@@ -76,6 +82,7 @@ function makeNet() {
       reviewedPeers?: string[];
       state?: SharedState;
       peerRequest?: (peerId: string, method: string, path: string, body?: string) => Promise<Response>;
+      extensionManifests?: () => ReadonlyArray<{ id?: unknown; settings?: unknown }>;
     } = {},
   ): Node {
     const file = opts.file ?? join(SCRATCH, `${id}.json`);
@@ -135,6 +142,7 @@ function makeNet() {
         return handled ?? Response.json({ error: "not found" }, { status: 404 });
       },
       emitEvent: (e) => node.events.push(e),
+      extensionManifests: opts.extensionManifests ?? (() => testExtensionManifests),
     });
     node.manager = manager;
     nodes.set(id, node);
@@ -329,19 +337,61 @@ async function main(): Promise<void> {
       snap2.items["pref.diffWrap"]?.value === false && snap2.items["pref.diffWrap"]?.localOnly === true,
     );
 
-    // Manifest secret hint registered from browser seed covers non-heuristic keys.
+    // Extension manifests known on the proxy: a secret field is local-only even
+    // with a non-heuristic key; a non-secret field is shared; an extension the
+    // proxy does not know is refused as unknown here (not stored, not hinted).
+    const unknownExtId = "ext.unknowncheck.settings.flag";
+    const unknownNode = net.add("mch_UNKNOWN_EXT", {
+      peers: [{ id: "mch_HOSTILE" }],
+      reviewedPeers: ["mch_HOSTILE"],
+      extensionManifests: () => [],
+    });
+    const unknownRes = await peerPost(unknownNode, "mch_HOSTILE", "/api/webui/shared-settings/peer/items", {
+      v: 1,
+      items: [wire(unknownExtId, "remote-value", now + 2099)],
+    });
+    check(
+      "Later1: peer value for an extension whose manifest is unknown here is answered unknown and not stored",
+      unknownRes.status === 200 &&
+        Array.isArray(unknownRes.body.unknown) &&
+        unknownRes.body.unknown.includes(unknownExtId) &&
+        !(await snapshot(unknownNode)).items[unknownExtId],
+      `unknown=${JSON.stringify(unknownRes.body.unknown)}`,
+    );
+
     const hintId = "ext.foo.settings.oddName";
-    const hinted = net.add("mch_HINT", { peers: [{ id: "mch_HOSTILE" }], reviewedPeers: ["mch_HOSTILE"] });
-    await localJson(hinted, "POST", "/api/webui/shared-settings/seed", { items: {}, localOnly: [hintId] });
+    const sharedExtId = "ext.foo.settings.color";
+    const fooManifest = {
+      id: "foo",
+      settings: [
+        { key: "oddName", type: "string", secret: true },
+        { key: "color", type: "string" },
+      ],
+    };
+    const hinted = net.add("mch_HINT", {
+      peers: [{ id: "mch_HOSTILE" }],
+      reviewedPeers: ["mch_HOSTILE"],
+      extensionManifests: () => [fooManifest],
+    });
+    await localJson(hinted, "POST", "/api/webui/shared-settings/seed", {
+      items: { [hintId]: "local-secret", [sharedExtId]: "blue" },
+      localOnly: [],
+    });
+    const hintedSeed = await snapshot(hinted);
     await peerPost(
       hinted,
       "mch_HOSTILE",
       "/api/webui/shared-settings/peer/items",
-      { v: 1, items: [wire(hintId, "remote-value", now + 2100)] },
+      { v: 1, items: [wire(hintId, "remote-value", now + 2100), wire(sharedExtId, "red", now + 2101)] },
     );
+    const hintedAfter = await snapshot(hinted);
     check(
-      "F1: manifest secret hint from browser prevents incoming creation of that field",
-      !(await snapshot(hinted)).items[hintId],
+      "F1/Later1: proxy manifest makes a secret field local-only; declared non-secret field is shared",
+      hintedSeed.items[hintId]?.localOnly === true &&
+        hintedSeed.items[hintId]?.value === "local-secret" &&
+        hintedAfter.items[hintId]?.value === "local-secret" &&
+        hintedAfter.items[sharedExtId]?.value === "red",
+      `secret=${JSON.stringify(hintedAfter.items[hintId]?.value)} color=${JSON.stringify(hintedAfter.items[sharedExtId]?.value)}`,
     );
 
     // First-pairing global default must not apply absent auto-accept; explicit item choice may.
@@ -418,7 +468,17 @@ async function main(): Promise<void> {
     );
 
     // Budget checked before memory changes: oversized known batch fails cleanly.
-    const budget = net.add("mch_BUDGET", { reviewedPeers: ["mch_HOSTILE"] });
+    const budgetManifest = {
+      id: "foo",
+      settings: [
+        ...["ok0", "ok1", "ok2"].map((key) => ({ key, type: "string" })),
+        ...Array.from({ length: 20 }, (_, i) => ({ key: `over${i}`, type: "string" })),
+      ],
+    };
+    const budget = net.add("mch_BUDGET", {
+      reviewedPeers: ["mch_HOSTILE"],
+      extensionManifests: () => [budgetManifest],
+    });
     const big = (prefix: string, count: number) =>
       Array.from({ length: count }, (_, i) => wire(`ext.foo.settings.${prefix}${i}`, "B".repeat(60000), now + 500 + i));
     const fit = await peerPost(budget, "mch_HOSTILE", "/api/webui/shared-settings/peer/items", {
@@ -569,41 +629,189 @@ async function main(): Promise<void> {
       Object.keys(emptyLoaded.items).length === 0 && /unreadable/i.test(noBakNotice) && existsSync(noBak),
     );
 
-    // Seed asks peers before seeding and a pending peer value blocks the stale mirror.
+    // B1 missing main: take the last-good copy; never overwrite .bak with empty.
+    const missingMain = join(SCRATCH, "missing-main.json");
+    const mainState = emptySharedState();
+    mainState.items["theme.id"] = {
+      v: 1,
+      rev: { n: now, by: "mch_MAIN" },
+      origin: "mch_MAIN",
+      updatedAt: now,
+      value: "saved",
+      deleted: false,
+      localOnly: true,
+      backups: [
+        { value: "older", deleted: false, origin: "mch_MAIN", rev: { n: now - 1, by: "mch_MAIN" }, updatedAt: now - 1 },
+      ],
+      known: {},
+    };
+    saveSharedState(missingMain, mainState);
+    const missingBak = lastGoodSharedSettingsPath(missingMain);
+    const goodBakText = readFileSync(missingBak, "utf8");
+    rmSync(missingMain);
+    const restoredMissing = loadSharedState(missingMain);
+    const restoredBakAfter = readFileSync(missingBak, "utf8");
+    check(
+      "B1: missing main takes .bak and keeps the good backup, localOnly and backups",
+      restoredMissing.items["theme.id"]?.value === "saved" &&
+        restoredMissing.items["theme.id"]?.localOnly === true &&
+        restoredMissing.items["theme.id"]?.backups?.[0]?.value === "older" &&
+        /missing/i.test(restoredMissing.notice ?? "") &&
+        existsSync(missingMain) &&
+        readFileSync(missingMain, "utf8").includes("saved") &&
+        restoredBakAfter === goodBakText,
+      `notice=${restoredMissing.notice}`,
+    );
+
+    // B1 failed save during recovery leaves main missing: the next start must
+    // still find the good .bak and restore it (the same load path as above).
+    const failedSave = join(SCRATCH, "failed-recovery.json");
+    saveSharedState(failedSave, mainState);
+    rmSync(failedSave);
+    const retry = loadSharedState(failedSave);
+    check(
+      "B1: next start after a failed recovery save still finds the good copy",
+      retry.items["theme.id"]?.value === "saved" &&
+        readFileSync(lastGoodSharedSettingsPath(failedSave), "utf8").includes("saved"),
+    );
+
+    // B1 damaged .bak is kept aside too, never overwritten in place.
+    const bothBad = join(SCRATCH, "both-bad.json");
+    const bothBadBak = lastGoodSharedSettingsPath(bothBad);
+    writeFileSync(bothBad, "{ broken main");
+    writeFileSync(bothBadBak, "{ broken backup");
+    const bothBadState = loadSharedState(bothBad);
+    const corruptNames = readdirSync(SCRATCH).filter((n) => n.startsWith("both-bad.json"));
+    const mainCorrupt = corruptNames.find((n) => /\.json\.corrupt-\d+/.test(n));
+    const bakCorrupt = corruptNames.find((n) => /\.json\.bak\.corrupt-\d+/.test(n));
+    check(
+      "B1: damaged main and damaged .bak are both kept aside and settings start empty",
+      Object.keys(bothBadState.items).length === 0 &&
+        !!mainCorrupt &&
+        !!bakCorrupt &&
+        readFileSync(join(SCRATCH, mainCorrupt), "utf8") === "{ broken main" &&
+        readFileSync(join(SCRATCH, bakCorrupt), "utf8") === "{ broken backup",
+      `corrupt=${JSON.stringify(corruptNames)}`,
+    );
+
+    // Missing main with damaged .bak moves the damaged copy aside too.
+    const missingBadBak = join(SCRATCH, "missing-badbak.json");
+    writeFileSync(lastGoodSharedSettingsPath(missingBadBak), "{ broken backup only");
+    const missingBadState = loadSharedState(missingBadBak);
+    const badBakCorrupt = readdirSync(SCRATCH).find((n) => n.startsWith("missing-badbak.json.bak.corrupt-"));
+    check(
+      "B1: missing main with damaged .bak keeps the damaged copy aside",
+      Object.keys(missingBadState.items).length === 0 &&
+        !!badBakCorrupt &&
+        readFileSync(join(SCRATCH, badBakCorrupt), "utf8") === "{ broken backup only",
+      `corrupt=${String(badBakCorrupt)}`,
+    );
+  }
+
+  // ---- 4b. B2: browser seed has the lowest revision (n = 0) ---------------
+  {
     const net = makeNet();
-    let seedPeerCalls = 0;
-    const seeder = net.add("mch_SEEDBOOT", {
-      peers: [{ id: "mch_REMOTE", online: true, encrypted: true, name: "remote" }],
-      peerRequest: async (_peerId, _method, _path, body) => {
-        seedPeerCalls++;
-        const sent = JSON.parse(body ?? "{}") as Record<string, unknown>;
-        return Response.json({
-          v: 1,
-          items: [wire("theme.id", "from-peer", now + 100, "mch_REMOTE")],
-          reviewed: typeof sent.reviewed === "boolean" ? sent.reviewed : false,
-        });
-      },
+    const seededPeerState = (peerId: string): SharedState => {
+      const st = emptySharedState();
+      st.peers[peerId] = { reviewed: true, lastSyncAt: null, status: "ok", dirty: false, encrypted: true };
+      return st;
+    };
+    const a = net.add("mch_SEEDA", {
+      state: seededPeerState("mch_SEEDB"),
+      peers: [{ id: "mch_SEEDB", name: "mch_SEEDB", online: false, encrypted: true }],
     });
-    const seedRes = await localJson(seeder, "POST", "/api/webui/shared-settings/seed", {
-      items: { "theme.id": "stale-browser" },
+    const b = net.add("mch_SEEDB", {
+      state: seededPeerState("mch_SEEDA"),
+      peers: [{ id: "mch_SEEDA", name: "mch_SEEDA", online: false, encrypted: true }],
+    });
+    const seedA = await localJson(a, "POST", "/api/webui/shared-settings/seed", {
+      items: { "theme.id": "red" },
       localOnly: [],
     });
-    const seedSnap = await snapshot(seeder);
+    const seedB = await localJson(b, "POST", "/api/webui/shared-settings/seed", {
+      items: { "theme.id": "blue" },
+      localOnly: [],
+    });
+    const snapSeedA = await snapshot(a);
+    const snapSeedB = await snapshot(b);
+    const wireSeedA = { id: "theme.id", ...snapSeedA.items["theme.id"] };
+    const wireSeedB = { id: "theme.id", ...snapSeedB.items["theme.id"] };
+    await peerPost(b, "mch_SEEDA", "/api/webui/shared-settings/peer/items", {
+      v: 1,
+      items: [{ ...wireSeedA }],
+    });
+    await peerPost(a, "mch_SEEDB", "/api/webui/shared-settings/peer/items", {
+      v: 1,
+      items: [{ ...wireSeedB }],
+    });
+    const afterSeedsA = await snapshot(a);
+    const afterSeedsB = await snapshot(b);
     check(
-      "F4: seed asks the paired peers first and does not seed stale mirror over a pending peer value",
-      seedPeerCalls >= 1 &&
-        !(seedRes.body.created ?? []).includes("theme.id") &&
-        !seedSnap.items["theme.id"],
-      `peerCalls=${seedPeerCalls} created=${JSON.stringify(seedRes.body.created)} theme=${JSON.stringify(seedSnap.items["theme.id"])}`,
+      "B2: seeded values get revision n=0 and two seeds never overwrite each other",
+      seedA.body.created?.includes("theme.id") &&
+        seedB.body.created?.includes("theme.id") &&
+        snapSeedA.items["theme.id"]?.rev?.n === 0 &&
+        snapSeedB.items["theme.id"]?.rev?.n === 0 &&
+        afterSeedsA.items["theme.id"]?.value === "red" &&
+        afterSeedsB.items["theme.id"]?.value === "blue" &&
+        afterSeedsA.items["theme.id"]?.known?.mch_SEEDB?.value === "blue" &&
+        afterSeedsB.items["theme.id"]?.known?.mch_SEEDA?.value === "red",
+      `createdA=${JSON.stringify(seedA.body.created)} createdB=${JSON.stringify(seedB.body.created)} A=${afterSeedsA.items["theme.id"]?.value}/${afterSeedsA.items["theme.id"]?.rev?.n} knownA=${JSON.stringify(afterSeedsA.items["theme.id"]?.known)} B=${afterSeedsB.items["theme.id"]?.value}/${afterSeedsB.items["theme.id"]?.rev?.n} knownB=${JSON.stringify(afterSeedsB.items["theme.id"]?.known)}`,
     );
-    const reviewRes = await localJson(seeder, "POST", "/api/webui/shared-settings/review", {
-      peerId: "mch_REMOTE",
+
+    // Any real value (n > 0) wins over a seed whenever it arrives.
+    const putReal = await localJson(a, "PUT", "/api/webui/shared-settings/item/theme.id", { value: "green" });
+    const realItem = (await snapshot(a)).items["theme.id"];
+    await peerPost(b, "mch_SEEDA", "/api/webui/shared-settings/peer/items", {
+      v: 1,
+      items: [{ id: "theme.id", ...realItem }],
+    });
+    const afterReal = await snapshot(b);
+    check(
+      "B2: a real value wins over a seed whenever it arrives",
+      putReal.status === 200 &&
+        realItem.rev.n > 0 &&
+        afterReal.items["theme.id"]?.value === "green" &&
+        afterReal.items["theme.id"]?.rev?.n === realItem.rev.n &&
+        afterReal.items["theme.id"]?.rev?.by === "mch_SEEDA",
+      `put=${putReal.status} realA=${JSON.stringify({v:realItem.value,n:realItem.rev.n,by:realItem.rev.by})} B=${JSON.stringify({v:afterReal.items["theme.id"]?.value,n:afterReal.items["theme.id"]?.rev?.n,by:afterReal.items["theme.id"]?.rev?.by})}`,
+    );
+
+    // Pairing choice decides between two seeds without promoting the seed.
+    const choiceState = emptySharedState();
+    choiceState.peers["mch_SEEDOTHER"] = {
+      reviewed: false,
+      lastSyncAt: null,
+      status: "ok",
+      dirty: false,
+      encrypted: true,
+    };
+    const choiceNode = net.add("mch_SEEDCHOICE", {
+      state: choiceState,
+      peers: [{ id: "mch_SEEDOTHER", name: "mch_SEEDOTHER", online: false, encrypted: true }],
+      extensionManifests: () => testExtensionManifests,
+    });
+    await localJson(choiceNode, "POST", "/api/webui/shared-settings/seed", {
+      items: { "theme.id": "local-seed" },
+      localOnly: [],
+    });
+    await peerPost(choiceNode, "mch_SEEDOTHER", "/api/webui/shared-settings/peer/sync", {
+      v: 1,
+      items: [wire("theme.id", "remote-seed", 0, "mch_SEEDOTHER")],
+      reviewed: false,
+    });
+    const choiceRes = await localJson(choiceNode, "POST", "/api/webui/shared-settings/review", {
+      peerId: "mch_SEEDOTHER",
       decisions: [],
       defaultChoice: "remote",
     });
+    const afterChoice = await snapshot(choiceNode);
     check(
-      "F4: after review the peer's value wins instead of the stale seed",
-      reviewRes.status === 200 && (await snapshot(seeder)).items["theme.id"]?.value === "from-peer",
+      "B2: pairing choice picks a seed but keeps revision n=0 so a real value still wins",
+      choiceRes.status === 200 &&
+        afterChoice.items["theme.id"]?.value === "remote-seed" &&
+        afterChoice.items["theme.id"]?.rev?.n === 0,
+      `status=${choiceRes.status} value=${afterChoice.items["theme.id"]?.value} n=${afterChoice.items["theme.id"]?.rev?.n}`,
     );
   }
 

@@ -30,12 +30,14 @@ users don't pay for `bunx` on every start and the webui comes up with OpenCode.
     the renderer is core (which also accepts the `live-*` aliases), the hint is
     what makes it used.
   - `opencode-webui-machines/` — the machine tools plugin
-    (`server/machineEnginePlugin.ts`): `machines_list`, `session_move` and
-    `machine_get_files` over the move agent bridge. It is always installed and
-    reads only `<state>/opencode-webui/move-agent.json`; that bridge names the
-    state file of the same proxy (normally `machines.json`; a sandbox writes
+    (`server/machineEnginePlugin.ts`): `machines_list`, `session_move`,
+    `machine_get_files` and `machine_notes` over the move agent bridge, plus
+    the machine-notes system hint (pushed only while machines are paired). It
+    is always installed and reads only
+    `<state>/opencode-webui/move-agent.json`; that bridge names the state file
+    of the same proxy (normally `machines.json`; a sandbox writes
     `move-agent.sandbox-<port>.json` naming `machines.sandbox-<port>.json` and
-    never touches the normal bridge). It registers its three tools when at
+    never touches the normal bridge). It registers its four tools when at
     least one machine is paired in that one state file and unregisters them
     when the last pair is removed, live without an engine restart. A missing or
     broken bridge or state file counts as unpaired (no tools); a broken file
@@ -66,8 +68,9 @@ users don't pay for `bunx` on every start and the webui comes up with OpenCode.
   command. The binary embeds `dist/`, the agent skills **and** the shipped
   `webui-extensions/` folders (materialized into a private temp directory on
   first lookup), so the frontend, the extension manifest, and the shipped
-  extensions work with no app directory beside the executable — `ask-user` and
-  `status` have proxy strata, while `report` is browser/manifest only. The
+  extensions work with no app directory beside the executable — `ask-user`,
+  `status` and `complaints` have proxy strata, while `report` is
+  browser/manifest only. The
   binary also embeds `package.json` so its version is the real one. Setup,
   pairing, remote sessions, a session move, the machines engine plugin and
   uninstall are verified by running the binary in an isolated HOME/XDG tree.

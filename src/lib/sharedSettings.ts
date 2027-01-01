@@ -112,10 +112,12 @@ export {
   extEnabledItemId,
   extFileItemId,
   extSharedItemId,
+  isSharedItemId,
   looksSecretOrPathKey,
   parseExtEnabledItemId,
   parseExtFileItemId,
   parseExtItemId as parseExtSharedItemId,
+  registerSharedExtensionSchema,
   validateSharedItemValue,
 } from "../../server/sharedSettings/contract";
 

@@ -27,6 +27,7 @@ import {
   isJsonValue,
   isSharedIdShape,
   isSharedItemId,
+  setSharedExtensionSchemas,
   validateSharedItemValue,
   valueBytes,
 } from "./contract";
@@ -68,6 +69,8 @@ export interface SharedSettingsDeps {
   emitEvent: (event: { type: string; data?: unknown }) => void;
   /** When present, file items (step 2) are scanned and materialized. */
   fileConfig?: FileItemsConfig;
+  /** Extension manifests the proxy already knows (folder discovery). */
+  extensionManifests?: () => ReadonlyArray<{ id?: unknown; settings?: unknown }>;
 }
 
 export interface SharedReviewDecision {
@@ -129,6 +132,15 @@ function peerErrorResponse(err: unknown): Response {
 }
 
 export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsManager {
+  function refreshExtensionSchemas(): void {
+    if (!deps.extensionManifests) return;
+    try {
+      setSharedExtensionSchemas(deps.extensionManifests());
+    } catch {
+      /* keep the previous manifest knowledge */
+    }
+  }
+  refreshExtensionSchemas();
   let state: SharedState = loadSharedState(deps.stateFile);
   {
     const draft = cloneState(state);
@@ -149,7 +161,6 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   const dirtyIds = new Map<string, Set<string>>();
   const inFlightSync = new Map<string, Promise<boolean>>();
   const peerEpochs = new Map<string, number>();
-  const peersAsked = new Set<string>();
   let disposed = false;
   let fileItems: FileItemsManager | null = null;
 
@@ -336,7 +347,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     const selfId = deps.selfId();
     let third: { n: number; updatedAt: number } | null = null;
     const consider = (by: string, n: number, updatedAt: number): void => {
-      if (!by || by === selfId || by === senderId) return;
+      if (!by || by === selfId || by === senderId || n <= 0) return;
       if (!third || updatedAt > third.updatedAt || (updatedAt === third.updatedAt && n > third.n)) {
         third = { n, updatedAt };
       }
@@ -556,10 +567,10 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     return item;
   }
 
-  async function seed(
+  function seed(
     items: Record<string, unknown>,
     localOnlyHints: string[] = [],
-  ): Promise<{ items: Record<string, Record<string, unknown>>; created: string[] }> {
+  ): { items: Record<string, Record<string, unknown>>; created: string[] } {
     const knownHints = new Set(state.localOnlyHints);
     const newHints = localOnlyHints.filter((raw) => typeof raw === "string" && isSharedItemId(raw) && !knownHints.has(raw));
     if (newHints.length > 0) {
@@ -569,34 +580,22 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
         draft.localOnlyHints = [...hintSet].sort();
       });
     }
-    // Ask every direct peer before seeding from a browser mirror.
-    for (const peer of deps.listDirectPeers()) {
-      if (peersAsked.has(peer.id)) continue;
-      try {
-        await syncPeerFull(peer.id);
-      } catch {
-        /* peer failure must not block local seed */
-      }
-      peersAsked.add(peer.id);
-    }
+    // A value seeded from a browser is not a user change: it gets the lowest
+    // revision (n = 0), so any real value from any machine wins whenever it
+    // arrives, and two seeds never overwrite each other.
     const result = commit((draft) => {
-      const blocked = new Set<string>();
-      for (const rec of Object.values(draft.peers)) {
-        for (const item of rec.pendingReview?.items ?? []) blocked.add(item.id);
-      }
       const created: string[] = [];
       const shared: string[] = [];
       for (const [id, value] of Object.entries(items)) {
         if (!isSharedItemId(id)) continue;
-        if (hasOwn(draft.items, id) || blocked.has(id)) continue;
+        if (hasOwn(draft.items, id)) continue;
         if (!isJsonValue(value) || valueBytes(value) > MAX_SHARED_ITEM_BYTES) continue;
         if (!validateSharedItemValue(id, value)) continue;
-        const rev = nextLocalRev(draft);
         const now = Date.now();
         const localOnly = defaultLocalOnlyForItem(id, draft.localOnlyHints);
         const item: SharedItem = {
           v: 1,
-          rev,
+          rev: { n: 0, by: deps.selfId() },
           origin: deps.selfId(),
           updatedAt: now,
           deleted: false,
@@ -1185,8 +1184,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       if (rec.status === "unsupported") rec.status = "ok";
     });
     emitChanged([], peerId);
-    const p = syncPeerFull(peerId);
-    void p.finally(() => peersAsked.add(peerId));
+    void syncPeerFull(peerId);
   }
 
   function onPeerClose(peerId: string): void {
@@ -1267,7 +1265,10 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   });
 
   return {
-    handleRequest: routes.handleRequest,
+    handleRequest: async (req, url, opts) => {
+      refreshExtensionSchemas();
+      return routes.handleRequest(req, url, opts);
+    },
     onPeerLink,
     onPeerClose,
     onPeerRemoved,

@@ -49,6 +49,11 @@
  * (the fence-renderer seam, collection `markdown.codeBlock`). No existing key
  * changed shape; code written against v2 keeps working unchanged.
  *
+ * v4: additive — store facade actions `setHighlightMessage(sessionID,
+ * messageID, query?)` and `prepareNewChat(text)` (opens a free draft with the
+ * text in the composer, never sends). No existing key changed shape; code
+ * written against v3 keeps working unchanged.
+ *
  * Server-stratum routes (`/api/webui/ext/<id>/…`) need no helper: same-origin
  * `fetch` from the page carries the session cookie, so plain `fetch` IS the
  * one method (documented, not wrapped).
@@ -82,7 +87,7 @@ import type {
 export type { CodeBlockRenderContext, CodeBlockRendererContribution };
 
 /** Extension API contract version. Bump on any key/shape change + note. */
-export const EXT_API_VERSION = 3;
+export const EXT_API_VERSION = 4;
 
 export interface ExtensionApi {
   version: number;

@@ -18,7 +18,8 @@
  *      `shelf_remove` + the shelf system hint), the preview plugin (the
  *      tilde-fence inline-preview system hint — hint-only, no tools) and the
  *      machine tools plugin (`machines_list` / `session_move` /
- *      `machine_get_files`, silent until a machine is paired);
+ *      `machine_get_files` / `machine_notes`, silent until a machine is
+ *      paired);
  *   3. `launch.json` in the state dir — the stable handoff the plugin reads;
  *   4. a pidfile so `stop` / `restart` / `update` can find the running server.
  *
@@ -656,8 +657,8 @@ function installManagedPluginDir(
  * Install the webui's OWN managed engine plugins: the lifecycle plugin
  * (starts the proxy), the shelf plugin (shelf_* tools + system hint), the
  * preview plugin (the ~~~ inline-preview system hint) and the machine tools
- * plugin (machines_list / session_move / machine_get_files, silent until a
- * machine is paired). Separate marker-gated dirs, engine-discovered at boot;
+ * plugin (machines_list / session_move / machine_get_files / machine_notes,
+ * silent until a machine is paired). Separate marker-gated dirs, engine-discovered at boot;
  * never touches a dir we don't own.
  */
 function installPlugin(version: string): InstallResult {

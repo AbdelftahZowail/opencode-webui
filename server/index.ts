@@ -2046,6 +2046,7 @@ sharedSettings = createSharedSettings({
       if (result.ok) await checkExtensionManifest(true);
     },
   },
+  extensionManifests: () => discoverUserUIEntries(),
 });
 readState = createReadState({ stateFile: readStatePath(SANDBOX(), PROXY_PORT) });
 sessionFlags = createSessionFlags({ stateFile: sessionFlagsPath(SANDBOX(), PROXY_PORT) });
