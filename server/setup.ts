@@ -51,6 +51,7 @@ import {
   readFileSync,
   readlinkSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -484,6 +485,57 @@ function machinePluginDir(): string {
   return join(configDir(), "plugins", MACHINE_ENGINE_PLUGIN_ID);
 }
 
+interface ManagedMarker {
+  managed?: unknown;
+  managedBy?: unknown;
+  version?: unknown;
+}
+
+function managedMarkerContent(version: string): string {
+  return JSON.stringify({ managed: true, managedBy: SERVICE_NAME, version }, null, 2) + "\n";
+}
+
+/** True when dir exists as a real directory (never a symlink to another folder). */
+function isRealDir(dir: string): boolean {
+  try {
+    const st = lstatSync(dir);
+    return st.isDirectory() && !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/** True when path is absent or a regular non-symlink file. */
+function isRegularFileOrAbsent(file: string): boolean {
+  try {
+    const st = lstatSync(file);
+    return st.isFile() && !st.isSymbolicLink();
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "ENOENT";
+  }
+}
+
+/** Read the marker only when it is a regular file whose content names us. */
+function readManagedMarker(dir: string): ManagedMarker | null {
+  if (!isRealDir(dir)) return null;
+  const marker = join(dir, PLUGIN_MARKER);
+  try {
+    const st = lstatSync(marker);
+    if (!st.isFile() || st.isSymbolicLink()) return null;
+    const parsed: unknown = JSON.parse(readFileSync(marker, "utf8"));
+    if (!parsed || typeof parsed !== "object") return null;
+    const rec = parsed as ManagedMarker;
+    if (rec.managed !== true || rec.managedBy !== SERVICE_NAME) return null;
+    return rec;
+  } catch {
+    return null;
+  }
+}
+
+function isManagedPluginDir(dir: string): boolean {
+  return readManagedMarker(dir) !== null;
+}
+
 /** Install one marker-gated managed engine-plugin dir (contents compared byte-for-byte). */
 function installManagedPluginDir(
   dir: string,
@@ -491,14 +543,29 @@ function installManagedPluginDir(
   pkgSource: string,
   version: string,
 ): InstallResult {
+  const index = join(dir, "index.js");
+  const pkg = join(dir, "package.json");
   const marker = join(dir, PLUGIN_MARKER);
   try {
-    if (existsSync(dir) && !existsSync(marker)) {
+    let exists = false;
+    try {
+      const st = lstatSync(dir);
+      exists = true;
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        return { path: dir, changed: false, detail: `left ${dir} untouched (not a regular directory)` };
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        return { path: dir, changed: false, detail: `could not inspect ${dir}: ${errorText(err)}` };
+      }
+    }
+    if (exists && !isManagedPluginDir(dir)) {
       return { path: dir, changed: false, detail: `left ${dir} untouched (not managed by us)` };
     }
-    const index = join(dir, "index.js");
-    const pkg = join(dir, "package.json");
-    const markerContent = JSON.stringify({ managed: true, version }, null, 2) + "\n";
+    if (!isRegularFileOrAbsent(index) || !isRegularFileOrAbsent(pkg)) {
+      return { path: dir, changed: false, detail: `left ${dir} untouched (symlinked file)` };
+    }
+    const markerContent = managedMarkerContent(version);
     const unchanged =
       existsSync(index) &&
       readFileSync(index, "utf8") === indexSource &&
@@ -507,7 +574,10 @@ function installManagedPluginDir(
       existsSync(marker) &&
       readFileSync(marker, "utf8") === markerContent;
     if (unchanged) return { path: dir, changed: false };
-    mkdirSync(dir, { recursive: true });
+    if (!exists) mkdirSync(dir, { recursive: true });
+    if (!isRealDir(dir)) {
+      return { path: dir, changed: false, detail: `left ${dir} untouched (not a regular directory)` };
+    }
     writeFileSync(index, indexSource);
     writeFileSync(pkg, pkgSource);
     writeFileSync(marker, markerContent);
@@ -865,13 +935,57 @@ export function uninstallSetup(): UninstallResult {
     }
   }
   for (const dir of [pluginDir(), shelfPluginDir(), previewPluginDir(), machinePluginDir()]) {
-    if (existsSync(join(dir, PLUGIN_MARKER))) {
-      try {
-        rmSync(dir, { recursive: true, force: true });
-        removed.push(dir);
-      } catch (err) {
-        problems.push(errorText(err));
+    try {
+      const st = lstatSync(dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        problems.push(`left ${dir} untouched (not a regular directory)`);
+        continue;
       }
+    } catch {
+      continue; // absent
+    }
+    const marker = readManagedMarker(dir);
+    if (!marker) {
+      let markerExists = false;
+      try {
+        markerExists = lstatSync(join(dir, PLUGIN_MARKER)).isFile();
+      } catch {
+        /* no marker */
+      }
+      if (markerExists) problems.push(`left ${dir} untouched (not managed by us)`);
+      continue;
+    }
+    const wrote = new Set(["index.js", "package.json", PLUGIN_MARKER]);
+    let leftUnrelated = false;
+    try {
+      for (const name of wrote) {
+        const file = join(dir, name);
+        try {
+          const fst = lstatSync(file);
+          if (fst.isSymbolicLink() || !fst.isFile()) {
+            leftUnrelated = true;
+            continue;
+          }
+          rmSync(file, { force: true });
+          removed.push(file);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+        }
+      }
+      const remaining = readdirSync(dir);
+      if (remaining.length === 0) {
+        rmdirSync(dir);
+        // Replace the individual file entries in the report with the removed dir,
+        // matching the historical "removed <plugin dir>" summary.
+        for (const file of [...removed]) {
+          if (dirname(file) === dir) removed.splice(removed.indexOf(file), 1);
+        }
+        removed.push(dir);
+      } else if (leftUnrelated || remaining.some((n) => !wrote.has(n))) {
+        problems.push(`left ${dir} (kept files we did not write: ${remaining.join(", ")})`);
+      }
+    } catch (err) {
+      problems.push(errorText(err));
     }
   }
   try {
@@ -904,7 +1018,7 @@ export function setupStatus(): SetupStatusInfo {
     wrapperOnPath: wrapper !== null ? pathHasDir(dirname(wrapper)) : false,
     plugin,
     pluginPresent: [plugin, shelfPluginDir(), previewPluginDir(), machinePluginDir()].every((dir) =>
-      existsSync(join(dir, PLUGIN_MARKER)),
+      isManagedPluginDir(dir),
     ),
     launch: launchFile ? { cmd: launchFile.cmd, display: launchFile.display } : null,
     declined: marker.declined === true,
