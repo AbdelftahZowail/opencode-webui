@@ -1603,7 +1603,11 @@ async function run(): Promise<void> {
     const repoA3 = join(A.home, "work", "reuserollback");
     const repoB3 = join(B.home, "work", "reuserollback");
     initRepo(repoA3);
-    writeFileSync(join(repoA3, "tracked.txt"), "base\n");
+    // Unique base content: destinations match repositories by root commit and
+    // remote, so a base commit identical to reuse_fallback's (created in the
+    // same second) would be matched to reusefallback and moved into a worktree
+    // there instead of creating reuserollback.
+    writeFileSync(join(repoA3, "tracked.txt"), "base reuserollback\n");
     writeFileSync(join(repoA3, ".gitignore"), ".env\n");
     commitAll(repoA3, "base");
     writeFileSync(join(repoA3, "tracked.txt"), "dirty A3\n");
