@@ -1974,6 +1974,60 @@ export async function gitBlobSha256(repoRoot: string, sha: string): Promise<stri
   return hash.digest("hex");
 }
 
+/** Stream a git blob into an already-open destination handle (no fsync here). */
+export async function gitWriteBlobToHandle(
+  repoRoot: string,
+  sha: string,
+  destFh: Awaited<ReturnType<typeof open>>,
+  opts: { signal?: AbortSignal } = {},
+): Promise<number> {
+  let proc: Bun.Subprocess<"ignore", "pipe", "pipe"> | null = null;
+  let total = 0;
+  try {
+    proc = Bun.spawn(["git", "-c", "core.hooksPath=/dev/null", "cat-file", "blob", sha], {
+      cwd: repoRoot,
+      env: buildGitEnv(),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const reader = proc.stdout.getReader();
+    for (;;) {
+      if (opts.signal?.aborted) {
+        try {
+          proc.kill();
+        } catch {
+          /* ignore */
+        }
+        throw new Error("aborted");
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      let off = 0;
+      while (off < value.byteLength) {
+        const res = await destFh.write(value, off, value.byteLength - off);
+        if (res.bytesWritten <= 0) throw new Error("could not write git blob");
+        off += res.bytesWritten;
+      }
+      total += value.byteLength;
+      await yieldEventLoop();
+    }
+    const [code, err] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+    if (code !== 0) throw new Error(`git cat-file blob failed (${code}): ${err.trim().slice(0, 200)}`);
+    return total;
+  } catch (err) {
+    if (proc) {
+      try {
+        proc.kill();
+      } catch {
+        /* ignore */
+      }
+    }
+    throw err;
+  }
+}
+
 export async function gitStreamBlobToFile(
   repoRoot: string,
   sha: string,

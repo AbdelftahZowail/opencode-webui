@@ -76,6 +76,10 @@ export interface SyncTempHooks {
   discardTemp?: (tempPath: string) => void;
   /** Called after the temp path was renamed into its target. */
   afterTemp?: (tempPath: string) => void;
+  /** Batch variants: record many temp paths / inodes durably in one journal write. */
+  beforeTemps?: (tempPaths: string[]) => void;
+  createdTemps?: (entries: Array<{ path: string; dev: number; ino: number }>) => void;
+  afterTemps?: (tempPaths: string[]) => void;
 }
 
 const MAX_TEMP_ATTEMPTS = 32;

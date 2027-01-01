@@ -403,7 +403,14 @@ recorded device+inode still matches. A name that already exists is never
 deleted: the helper retries with a new random generated name. Only names in
 the exact generated form `.webui-move-tmp-<tag>-<16 hex>.tmp` are treated as
 move temps (walkers, snapshots, git staging and unexpected-file checks); any
-other name sharing the prefix is an ordinary user file and travels. Boot
+other name sharing the prefix is an ordinary user file and travels. A new
+non-git folder is written into its temp folder without per-file fsync, then
+one filesystem sync (`sync -f`; else all files fsynced in parallel batches)
+runs before its final rename. Existing-checkout writes (git blobs, copied
+ignored files, atomic ignored-tar extraction) record the batch of temp paths
+and inodes durably first, fsync the temp files in parallel batches before any
+rename, then rename the batch; a crash leaves only complete old/new files and
+boot recovery removes the recorded temps. Boot
 recovery and cleanup remove a recorded temp file only when it has the exact
 generated name for that move id: a regular file with a recorded device+inode
 must match that inode, and without one only an empty regular file is removed

@@ -366,6 +366,157 @@ export async function hashFile(abs: string, opts: { signal?: AbortSignal; onByte
 }
 
 /** Streaming copy with optional hash and exact final mode (constant memory). */
+async function runParallelPool<T>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (items.length === 0) return;
+  let next = 0;
+  let firstError: unknown = null;
+  const workers = Array.from({ length: Math.min(Math.max(1, concurrency), items.length) }, async () => {
+    for (;;) {
+      if (firstError) return;
+      if (signal?.aborted) {
+        if (!firstError) firstError = new Error("aborted");
+        return;
+      }
+      const i = next++;
+      if (i >= items.length) return;
+      try {
+        await fn(items[i]!);
+      } catch (err) {
+        if (!firstError) firstError = err;
+        return;
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (firstError) throw firstError;
+}
+
+/** Fsync many files in parallel batches (bounded concurrency, constant memory). */
+export async function fsyncPathsInParallel(
+  paths: string[],
+  opts: { concurrency?: number; signal?: AbortSignal } = {},
+): Promise<void> {
+  await runParallelPool(
+    paths,
+    opts.concurrency ?? 32,
+    async (path) => {
+      const fh = await open(path, "r");
+      try {
+        await fh.sync();
+      } finally {
+        await fh.close().catch(() => undefined);
+      }
+    },
+    opts.signal,
+  );
+}
+
+async function collectTreeEntriesForSync(root: string, signal?: AbortSignal): Promise<{ files: string[]; dirs: string[] }> {
+  const files: string[] = [];
+  const dirs: string[] = [];
+  const visit = async (dir: string): Promise<void> => {
+    if (signal?.aborted) throw new Error("aborted");
+    dirs.push(dir);
+    let list;
+    try {
+      list = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of list) {
+      if (signal?.aborted) throw new Error("aborted");
+      const abs = join(dir, ent.name);
+      let st;
+      try {
+        st = await lstat(abs);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) await visit(abs);
+      else if (st.isFile()) files.push(abs);
+      await yieldEventLoop();
+    }
+  };
+  await visit(resolve(root));
+  return { files, dirs };
+}
+
+/** Fsync every regular file (and directory metadata best effort) in parallel batches. */
+export async function fsyncTreeInParallel(root: string, signal?: AbortSignal): Promise<void> {
+  const { files, dirs } = await collectTreeEntriesForSync(root, signal);
+  await fsyncPathsInParallel(files, { concurrency: 64, signal });
+  // Directory fsyncs are best effort (some platforms refuse opening dirs).
+  for (const dir of dirs) {
+    try {
+      const fh = await open(dir, "r");
+      try {
+        await fh.sync();
+      } finally {
+        await fh.close().catch(() => undefined);
+      }
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
+/**
+ * Make a finished tree durable before its final rename: one filesystem sync
+ * (`sync -f`) when available, otherwise fsync all files in parallel batches.
+ */
+export async function syncTreeDurable(root: string, signal?: AbortSignal): Promise<"sync-f" | "batch"> {
+  if (signal?.aborted) throw new Error("aborted");
+  try {
+    const proc = Bun.spawn(["sync", "-f", resolve(root)], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const code = await proc.exited;
+    if (code === 0) return "sync-f";
+  } catch {
+    /* fall back to batched fsync */
+  }
+  await fsyncTreeInParallel(root, signal);
+  return "batch";
+}
+
+/** Stream a source file into an already-open destination handle (constant memory). */
+export async function copyFileIntoHandle(
+  srcAbs: string,
+  destFh: Awaited<ReturnType<typeof open>>,
+  opts: { signal?: AbortSignal; onBytes?: (n: number) => void } = {},
+): Promise<number> {
+  const srcFh = await open(srcAbs, "r");
+  const buf = new Uint8Array(1024 * 1024);
+  let total = 0;
+  try {
+    for (;;) {
+      throwIfAborted(opts.signal);
+      const { bytesRead } = await srcFh.read(buf, 0, buf.length, null);
+      if (bytesRead <= 0) break;
+      let written = 0;
+      while (written < bytesRead) {
+        const res = await destFh.write(buf, written, bytesRead - written, null);
+        if (res.bytesWritten <= 0) throw new Error("could not write file copy");
+        written += res.bytesWritten;
+      }
+      total += bytesRead;
+      opts.onBytes?.(total);
+      await yieldEventLoop();
+    }
+  } finally {
+    await srcFh.close().catch(() => undefined);
+  }
+  return total;
+}
+
 export async function copyFileStreaming(
   src: string,
   dest: string,
@@ -985,6 +1136,10 @@ export interface ExtractAtomicOptions {
   /** Called when a temp attempt is abandoned (never deletes a file). */
   discardTemp?: (tempPath: string) => void;
   afterTemp?: (tempPath: string) => void;
+  /** Batch journal hooks for atomic file batches (one durable write per batch). */
+  beforeTemps?: (tempPaths: string[]) => void;
+  createdTemps?: (entries: Array<{ path: string; dev: number; ino: number }>) => void;
+  afterTemps?: (tempPaths: string[]) => void;
 }
 
 export interface ExtractOptions {
@@ -992,6 +1147,14 @@ export interface ExtractOptions {
   onBytes?: (bytes: number) => void;
   /** Write into a user checkout through sibling temp entries + rename. */
   atomic?: ExtractAtomicOptions;
+  /**
+   * Durability mode for extracted regular files: "per-file" fsyncs each file,
+   * "batch" (default) fsyncs in parallel batches before renames (or at the
+   * end for non-atomic extraction), "none" leaves syncing to the caller.
+   */
+  sync?: "per-file" | "batch" | "none";
+  /** Files held per atomic fsync+rename batch (default 128). */
+  batchSize?: number;
 }
 
 /**
@@ -1072,6 +1235,161 @@ export async function extractTarSafely(
   let longLink: string | null = null;
   let pax: { path?: string; linkpath?: string; size?: number } | null = null;
   let entries = 0;
+  const syncMode = opts.sync ?? "batch";
+  const batchSize = Math.max(1, opts.batchSize ?? 128);
+  const nonAtomicBatchFiles: string[] = [];
+  interface PendingFile {
+    rel: string;
+    dest: string;
+    fileMode: number;
+    archiveMode: number;
+    size: number;
+    typeflag: string;
+    dataPos: number;
+    sparseRealSize: number;
+    sparseMap: SparseExtent[] | null;
+  }
+  const pendingFiles: PendingFile[] = [];
+  interface OpenPending {
+    item: PendingFile;
+    temp: string;
+    fh: Awaited<ReturnType<typeof open>> | null;
+    dev: number;
+    ino: number;
+    created: boolean;
+    closed: boolean;
+  }
+  const flushPendingFiles = async (): Promise<void> => {
+    if (pendingFiles.length === 0) return;
+    const batch = pendingFiles.splice(0, pendingFiles.length);
+    const atomic = opts.atomic;
+    if (!atomic) return;
+    const opened: OpenPending[] = batch.map((item) => ({
+      item,
+      temp: "",
+      fh: null,
+      dev: 0,
+      ino: 0,
+      created: false,
+      closed: false,
+    }));
+    try {
+      for (const e of opened) {
+        if (opts.signal?.aborted) throw new Error("aborted");
+        e.temp = moveTempPathFor(e.item.dest, atomic.moveID);
+      }
+      if (atomic.beforeTemps) atomic.beforeTemps(opened.map((e) => e.temp));
+      else for (const e of opened) atomic.beforeTemp(e.temp);
+      for (const e of opened) {
+        if (opts.signal?.aborted) throw new Error("aborted");
+        if (pathExists(e.item.dest)) throw new Error(`refusing to overwrite existing path: ${e.item.rel}`);
+        for (let attempt = 0; ; attempt++) {
+          try {
+            e.fh = await open(e.temp, "wx", e.item.fileMode);
+            break;
+          } catch (err) {
+            atomic.discardTemp?.(e.temp);
+            if (isExistsError(err) && attempt + 1 < MAX_TEMP_ATTEMPTS) {
+              e.temp = moveTempPathFor(e.item.dest, atomic.moveID);
+              atomic.beforeTemp(e.temp);
+              continue;
+            }
+            throw err;
+          }
+        }
+        const st = await e.fh.stat();
+        e.dev = st.dev;
+        e.ino = st.ino;
+        e.created = true;
+      }
+      const createdEntries = opened.map((e) => ({ path: e.temp, dev: e.dev, ino: e.ino }));
+      if (atomic.createdTemps) atomic.createdTemps(createdEntries);
+      else for (const en of createdEntries) atomic.createdTemp?.(en.path, en.dev, en.ino);
+      const chunk = new Uint8Array(1024 * 1024);
+      for (const e of opened) {
+        const fh = e.fh!;
+        if (e.item.typeflag === "S") {
+          const map = e.item.sparseMap ?? [];
+          const mapBytes = map.reduce((sum, ex) => sum + ex.length, 0);
+          if (mapBytes !== e.item.size) throw new Error("invalid sparse tar entry size");
+          await fh.truncate(e.item.sparseRealSize);
+          let readPos = e.item.dataPos;
+          for (const extent of map) {
+            let extRemaining = extent.length;
+            let extPos = extent.offset;
+            while (extRemaining > 0) {
+              throwIfAborted(opts.signal);
+              const chunkSize = Math.min(chunk.length, extRemaining);
+              const { bytesRead } = await handle.read(chunk, 0, chunkSize, readPos);
+              if (bytesRead <= 0) throw new Error("truncated tar entry data");
+              let written = 0;
+              while (written < bytesRead) {
+                const res = await fh.write(chunk, written, bytesRead - written, extPos + written);
+                if (res.bytesWritten <= 0) throw new Error("could not write extracted file");
+                written += res.bytesWritten;
+              }
+              readPos += bytesRead;
+              extPos += bytesRead;
+              extRemaining -= bytesRead;
+              totalBytes += bytesRead;
+              opts.onBytes?.(totalBytes);
+              await yieldEventLoop();
+            }
+          }
+        } else {
+          let remaining = e.item.size;
+          let readPos = e.item.dataPos;
+          while (remaining > 0) {
+            throwIfAborted(opts.signal);
+            const chunkSize = Math.min(chunk.length, remaining);
+            const { bytesRead } = await handle.read(chunk, 0, chunkSize, readPos);
+            if (bytesRead <= 0) throw new Error("truncated tar entry data");
+            let written = 0;
+            while (written < bytesRead) {
+              const res = await fh.write(chunk, written, bytesRead - written);
+              if (res.bytesWritten <= 0) throw new Error("could not write extracted file");
+              written += res.bytesWritten;
+            }
+            readPos += bytesRead;
+            remaining -= bytesRead;
+            totalBytes += bytesRead;
+            opts.onBytes?.(totalBytes);
+            await yieldEventLoop();
+          }
+        }
+        chmodSync(e.temp, e.item.archiveMode);
+        if (syncMode === "per-file") await fh.sync();
+      }
+      for (const e of opened) {
+        await e.fh!.close();
+        e.closed = true;
+      }
+      if (syncMode === "batch") {
+        await fsyncPathsInParallel(opened.map((e) => e.temp), { concurrency: 32, signal: opts.signal });
+      }
+      const renamed: string[] = [];
+      for (const e of opened) {
+        if (pathExists(e.item.dest)) throw new Error(`refusing to overwrite existing path: ${e.item.rel}`);
+        renameSync(e.temp, e.item.dest);
+        e.created = false;
+        renamed.push(e.temp);
+        created.push(e.item.dest);
+        entries++;
+      }
+      if (atomic.afterTemps) atomic.afterTemps(renamed);
+      else for (const temp of renamed) atomic.afterTemp?.(temp);
+    } catch (err) {
+      for (const e of opened) {
+        if (e.fh && !e.closed) await e.fh.close().catch(() => undefined);
+        if (e.created) {
+          if (removeOwnedTempSync(e.temp, e.dev, e.ino)) atomic.discardTemp?.(e.temp);
+        } else if (e.temp) {
+          atomic.discardTemp?.(e.temp);
+        }
+      }
+      throw err;
+    }
+  };
   try {
     for (;;) {
       throwIfAborted(opts.signal);
@@ -1258,6 +1576,25 @@ export async function extractTarSafely(
       if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
       await ensureParents(rel);
       const fileMode = (mode & 0o777) || 0o644;
+      if (opts.atomic && syncMode !== "per-file") {
+        const dataPos = position;
+        await skipData(size);
+        pendingFiles.push({
+          rel,
+          dest,
+          fileMode,
+          archiveMode: (mode & 0o7777) || 0o644,
+          size,
+          typeflag,
+          dataPos,
+          sparseRealSize,
+          sparseMap,
+        });
+        entries++;
+        if (pendingFiles.length >= batchSize) await flushPendingFiles();
+        if (entries % 64 === 0) await yieldEventLoop();
+        continue;
+      }
       let tempPath = "";
       let fh: Awaited<ReturnType<typeof open>>;
       if (opts.atomic) {
@@ -1342,13 +1679,15 @@ export async function extractTarSafely(
         if (pad) position += pad;
         if (position > fileSize) throw new Error("truncated tar padding");
         chmodSync(opts.atomic ? tempPath : dest, (mode & 0o7777) || 0o644);
-        await fh.sync();
+        if (syncMode === "per-file") await fh.sync();
         await fh.close();
         finalized = true;
         if (opts.atomic) {
           if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
           renameSync(tempPath, dest);
           tempCreated = false;
+        } else if (syncMode === "batch") {
+          nonAtomicBatchFiles.push(dest);
         }
         created.push(dest);
       } catch (err) {
@@ -1361,6 +1700,10 @@ export async function extractTarSafely(
       if (opts.atomic) opts.atomic.afterTemp?.(tempPath);
       entries++;
       if (entries % 64 === 0) await yieldEventLoop();
+    }
+    await flushPendingFiles();
+    if (!opts.atomic && syncMode === "batch" && nonAtomicBatchFiles.length > 0) {
+      await fsyncPathsInParallel(nonAtomicBatchFiles, { concurrency: 64, signal: opts.signal });
     }
   } catch (err) {
     await handle.close().catch(() => undefined);

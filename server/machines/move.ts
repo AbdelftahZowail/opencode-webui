@@ -32,9 +32,11 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isLoopbackHost, readBodyLimited } from "./transport";
 import {
+  copyFileIntoHandle,
   copyFileStreaming,
   estimateTreeBytes,
   extractTarSafely,
+  fsyncPathsInParallel,
   hashFile,
   isInside,
   isKeyLikePath,
@@ -42,6 +44,7 @@ import {
   removeCreated,
   safeRelativePath,
   streamDirectoryForArchive,
+  syncTreeDurable,
   writeTarFile,
   yieldEventLoop,
 } from "./moveFiles";
@@ -81,6 +84,7 @@ import {
   gitRepoRoot,
   gitRun,
   gitStreamBlobToFile,
+  gitWriteBlobToHandle,
   hasUnsupportedReuseCheckout,
   loadDepartureRecord,
   streamGitExtras,
@@ -925,12 +929,47 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (idx >= 0) j.tempFiles.splice(idx, 1);
   }
 
+  function recordJournalTemps(j: Journal, tempPaths: string[]): void {
+    if (!Array.isArray(j.tempFiles)) j.tempFiles = [];
+    for (const tempPath of tempPaths) j.tempFiles.push({ path: tempPath });
+    saveMoves();
+  }
+
+  function markJournalTempsCreated(j: Journal, entries: Array<{ path: string; dev: number; ino: number }>): void {
+    if (!Array.isArray(j.tempFiles)) j.tempFiles = [];
+    for (const entry of entries) {
+      const idx = findJournalTempIndex(j.tempFiles, entry.path);
+      const prev = idx >= 0 ? tempEntryOf(j.tempFiles[idx]) : null;
+      const rec = {
+        path: entry.path,
+        dev: entry.dev,
+        ino: entry.ino,
+        ...(prev && typeof prev.link === "string" ? { link: prev.link } : {}),
+      };
+      if (idx >= 0) j.tempFiles[idx] = rec;
+      else j.tempFiles.push(rec);
+    }
+    saveMoves();
+  }
+
+  function forgetJournalTemps(j: Journal, tempPaths: string[]): void {
+    if (!Array.isArray(j.tempFiles)) return;
+    const set = new Set(tempPaths);
+    j.tempFiles = j.tempFiles.filter((entry) => {
+      const rec = tempEntryOf(entry);
+      return !rec || !set.has(rec.path);
+    });
+  }
+
   function journalTempHooks(j: Journal): SyncTempHooks {
     return {
       beforeTemp: (tempPath, linkTarget) => recordJournalTemp(j, tempPath, linkTarget),
       createdTemp: (tempPath, dev, ino) => markJournalTempCreated(j, tempPath, dev, ino),
       discardTemp: (tempPath) => discardJournalTemp(j, tempPath),
       afterTemp: (tempPath) => forgetJournalTemp(j, tempPath),
+      beforeTemps: (tempPaths) => recordJournalTemps(j, tempPaths),
+      createdTemps: (entries) => markJournalTempsCreated(j, entries),
+      afterTemps: (tempPaths) => forgetJournalTemps(j, tempPaths),
     };
   }
 
@@ -938,17 +977,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     recordJournalTemp(incoming.journal, tempPath, linkTarget);
   }
 
-  function markIncomingTempCreated(incoming: IncomingRecord, tempPath: string, dev: number, ino: number): void {
-    markJournalTempCreated(incoming.journal, tempPath, dev, ino);
-  }
 
-  function discardIncomingTemp(incoming: IncomingRecord, tempPath: string): void {
-    discardJournalTemp(incoming.journal, tempPath);
-  }
 
-  function forgetIncomingTemp(incoming: IncomingRecord, tempPath: string): void {
-    forgetJournalTemp(incoming.journal, tempPath);
-  }
 
   function incomingTempHooks(incoming: IncomingRecord): SyncTempHooks {
     return journalTempHooks(incoming.journal);
@@ -3210,7 +3240,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const dirs: ReuseDirItem[] = [];
     if (stageHasIgnored(stageDir)) {
       extractDir = mkdtempSync(join(stageDir, "reuse-ignored-"));
-      const extractedIgnored = await extractTarSafely(join(stageDir, "ignored.tar"), extractDir);
+      const extractedIgnored = await extractTarSafely(join(stageDir, "ignored.tar"), extractDir, { sync: "none" });
       const explicitDirs = new Set(extractedIgnored.explicitDirs);
       const found: Array<{ path: string; abs: string; kind: "file" | "symlink"; mode: number; link?: string }> = [];
       const visit = (dirRel: string, dirAbs: string): void => {
@@ -4146,77 +4176,125 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  async function writeGitBlobAtomic(
-    incoming: IncomingRecord,
-    gitRepo: string,
-    sha: string,
-    abs: string,
-    mode: number,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    for (let attempt = 0; ; attempt++) {
-      const temp = moveTempPathFor(abs, incoming.moveID);
-      recordIncomingTemp(incoming, temp);
-      let created = false;
-      let dev = 0;
-      let ino = 0;
-      try {
-        await gitStreamBlobToFile(gitRepo, sha, temp, mode, {
-          signal,
-          onCreated: (d, i) => {
-            created = true;
-            dev = d;
-            ino = i;
-            markIncomingTempCreated(incoming, temp, d, i);
-          },
-        });
-        renameSync(temp, abs);
-        created = false;
-        forgetIncomingTemp(incoming, temp);
-        return;
-      } catch (err) {
-        if (created) removeOwnedTempSync(temp, dev, ino);
-        discardIncomingTemp(incoming, temp);
-        if (!created && isTempExistsError(err) && attempt + 1 < MAX_TEMP_FILE_ATTEMPTS) continue;
-        throw err;
-      }
-    }
-  }
+  /** Batches atomic checkout writes: journal + fsync in batches, then rename. */
+  class IncomingFileBatch {
+    private pending: Array<{
+      abs: string;
+      mode: number;
+      temp: string;
+      source: { kind: "git"; repo: string; sha: string } | { kind: "copy"; srcAbs: string };
+    }> = [];
 
-  async function copyExtractedFileAtomic(
-    incoming: IncomingRecord,
-    srcAbs: string,
-    abs: string,
-    mode: number,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    for (let attempt = 0; ; attempt++) {
-      const temp = moveTempPathFor(abs, incoming.moveID);
-      recordIncomingTemp(incoming, temp);
-      let created = false;
-      let dev = 0;
-      let ino = 0;
+    constructor(
+      private readonly incoming: IncomingRecord,
+      private readonly signal?: AbortSignal,
+      private readonly chunkSize = 128,
+    ) {}
+
+    async addGit(repo: string, sha: string, abs: string, mode: number): Promise<void> {
+      await this.enqueue(abs, mode, { kind: "git", repo, sha });
+    }
+
+    async addCopy(srcAbs: string, abs: string, mode: number): Promise<void> {
+      await this.enqueue(abs, mode, { kind: "copy", srcAbs });
+    }
+
+    private async enqueue(
+      abs: string,
+      mode: number,
+      source: { kind: "git"; repo: string; sha: string } | { kind: "copy"; srcAbs: string },
+    ): Promise<void> {
+      if (this.signal?.aborted) throw new Error("aborted");
+      this.pending.push({
+        abs,
+        mode,
+        temp: moveTempPathFor(abs, this.incoming.moveID),
+        source,
+      });
+      if (this.pending.length >= this.chunkSize) await this.flush();
+      else await yieldEventLoop();
+    }
+
+    async flush(): Promise<void> {
+      if (this.pending.length === 0) return;
+      const batch = this.pending.splice(0, this.pending.length);
+      const j = this.incoming.journal;
+      const allTemps = new Set(batch.map((b) => b.temp));
+      interface Opened {
+        item: (typeof batch)[number];
+        fh: Awaited<ReturnType<typeof open>> | null;
+        dev: number;
+        ino: number;
+        created: boolean;
+        closed: boolean;
+      }
+      const opened: Opened[] = batch.map((item) => ({
+        item,
+        fh: null,
+        dev: 0,
+        ino: 0,
+        created: false,
+        closed: false,
+      }));
       try {
-        await copyFileStreaming(srcAbs, temp, {
-          mode,
-          signal,
-          fsync: true,
-          exclusive: true,
-          onCreated: (d, i) => {
-            created = true;
-            dev = d;
-            ino = i;
-            markIncomingTempCreated(incoming, temp, d, i);
-          },
-        });
-        renameSync(temp, abs);
-        created = false;
-        forgetIncomingTemp(incoming, temp);
-        return;
+        recordJournalTemps(j, [...allTemps]);
+        for (const e of opened) {
+          if (this.signal?.aborted) throw new Error("aborted");
+          for (let attempt = 0; ; attempt++) {
+            try {
+              e.fh = await open(e.item.temp, "wx", e.item.mode);
+              break;
+            } catch (err) {
+              discardJournalTemp(j, e.item.temp);
+              if (isTempExistsError(err) && attempt + 1 < MAX_TEMP_FILE_ATTEMPTS) {
+                e.item.temp = moveTempPathFor(e.item.abs, this.incoming.moveID);
+                allTemps.add(e.item.temp);
+                recordIncomingTemp(this.incoming, e.item.temp);
+                continue;
+              }
+              throw err;
+            }
+          }
+          const st = await e.fh.stat();
+          e.dev = st.dev;
+          e.ino = st.ino;
+          e.created = true;
+        }
+        markJournalTempsCreated(
+          j,
+          opened.map((e) => ({ path: e.item.temp, dev: e.dev, ino: e.ino })),
+        );
+        for (const e of opened) {
+          if (this.signal?.aborted) throw new Error("aborted");
+          if (e.item.source.kind === "git") {
+            await gitWriteBlobToHandle(e.item.source.repo, e.item.source.sha, e.fh!, { signal: this.signal });
+          } else {
+            await copyFileIntoHandle(e.item.source.srcAbs, e.fh!, { signal: this.signal });
+          }
+          chmodSync(e.item.temp, e.item.mode);
+        }
+        for (const e of opened) {
+          await e.fh!.close();
+          e.closed = true;
+          e.fh = null;
+        }
+        await fsyncPathsInParallel([...allTemps], { concurrency: 32, signal: this.signal });
+        for (const e of opened) {
+          if (pathExists(e.item.abs) && lstatSync(e.item.abs).isDirectory()) {
+            throw new Error(`checkout target is a directory: ${e.item.abs}`);
+          }
+          renameSync(e.item.temp, e.item.abs);
+          e.created = false;
+        }
+        forgetJournalTemps(j, [...allTemps]);
+        saveMoves();
       } catch (err) {
-        if (created) removeOwnedTempSync(temp, dev, ino);
-        discardIncomingTemp(incoming, temp);
-        if (!created && isTempExistsError(err) && attempt + 1 < MAX_TEMP_FILE_ATTEMPTS) continue;
+        for (const e of opened) {
+          if (e.fh && !e.closed) await e.fh.close().catch(() => undefined);
+          if (e.created && removeOwnedTempSync(e.item.temp, e.dev, e.ino)) e.created = false;
+        }
+        forgetJournalTemps(j, [...allTemps]);
+        saveMoves();
         throw err;
       }
     }
@@ -4235,6 +4313,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     signal?: AbortSignal,
   ): Promise<void> {
     const entries = await gitListTreeEntries(sourceRepo, commit);
+    const batch = new IncomingFileBatch(incoming, signal);
     let count = 0;
     for (const ent of entries) {
       if (ent.type !== "blob") continue;
@@ -4260,12 +4339,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
       } else if (ent.mode === "100644" || ent.mode === "100755") {
         const mode =
           typeof modes[norm] === "number" ? modes[norm]! : ent.mode === "100755" ? 0o755 : 0o644;
-        await writeGitBlobAtomic(incoming, sourceRepo, ent.sha, abs, mode, signal);
+        await batch.addGit(sourceRepo, ent.sha, abs, mode);
       } else {
         throw new Error(`unsupported checkout mode ${ent.mode} for ${norm}`);
       }
       if (++count % 20 === 0) await yieldEventLoop();
     }
+    await batch.flush();
   }
 
   async function materializeDiffAtomic(
@@ -4287,6 +4367,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const workRes = await gitRun(["ls-tree", "-r", "-z", workCommit], { cwd: repoRoot, allowFail: true });
     const origTree = origRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(origRes.stdout)) : new Map();
     const workTree = workRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(workRes.stdout)) : new Map();
+    const batch = new IncomingFileBatch(incoming, signal);
     let count = 0;
     for (const rel of paths) {
       const norm = safeRelativePath(rel);
@@ -4313,7 +4394,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         } else {
           const mode =
             typeof modes[norm] === "number" ? modes[norm]! : expected.mode === "100755" ? 0o755 : 0o644;
-          await writeGitBlobAtomic(incoming, repoRoot, expected.oid, abs, mode, signal);
+          await batch.addGit(repoRoot, expected.oid, abs, mode);
         }
       } else {
         let st: ReturnType<typeof lstatSync>;
@@ -4341,6 +4422,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       if (++count % 20 === 0) await yieldEventLoop();
     }
+    await batch.flush();
   }
 
   async function applyGitFiles(
@@ -4662,9 +4744,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const halfAt = Math.max(1, Math.ceil(totalOps / 2));
         let opsDone = 0;
         let halfDone = false;
+        const fileBatch = new IncomingFileBatch(incoming, gitSignal);
         const afterOp = async (): Promise<void> => {
           opsDone++;
           if (!halfDone && opsDone >= halfAt) {
+            await fileBatch.flush();
             halfDone = true;
             await reuseHook("half-write");
           }
@@ -4692,7 +4776,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
                 : item.gitMode === "100755"
                   ? 0o755
                   : 0o644;
-            await writeGitBlobAtomic(incoming, repoRoot, item.sha, abs, mode, gitSignal);
+            await fileBatch.addGit(repoRoot, item.sha, abs, mode);
           } else {
             const content = await gitReadBlob(repoRoot, item.sha);
             const link = new TextDecoder().decode(content);
@@ -4719,12 +4803,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
             await assertBackupFor(item.path);
           }
           if (item.kind === "file") {
-            await copyExtractedFileAtomic(incoming, item.srcAbs, abs, item.mode & 0o777, gitSignal);
+            await fileBatch.addCopy(item.srcAbs, abs, item.mode & 0o777);
           } else {
             writeSymlinkAtomic(incoming, abs, item.link ?? "");
           }
           await afterOp();
         }
+        await fileBatch.flush();
         for (const dir of reusePlan.dirs) {
           const abs = resolve(repoRoot, dir.path);
           if (!isInside(repoRoot, abs) || abs === repoRoot) throw new Error(`unsafe reuse directory ${dir.path}`);
@@ -4971,7 +5056,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         saveMoves();
         const tarPath = j.stageDir ? join(j.stageDir, "non-git.tar") : "";
         if (tarPath && existsSync(tarPath)) {
-          const extracted = await extractTarSafely(tarPath, tempDir, { signal: req.signal });
+          const extracted = await extractTarSafely(tarPath, tempDir, { signal: req.signal, sync: "none" });
           const manifestPath = join(j.stageDir!, "created-non-git.ndjson");
           await recordCreatedPaths(target, extracted.created, manifestPath, tempDir);
           j.createdManifestPath = manifestPath;
@@ -4981,6 +5066,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
           j.createdRoot = target;
           saveMoves();
         }
+        // One filesystem sync covers the whole new folder before its rename.
+        await syncTreeDurable(tempDir, req.signal);
         if (pathExists(target)) throw new Error("destination directory already exists");
         renameSync(tempDir, target);
         j.createdRootTemp = undefined;
