@@ -373,8 +373,8 @@ matches; a path the user changed meanwhile is never overwritten or deleted, and
 fast-forward rollback is content/mode-checked the same way. Before a
 fast-forward apply, the original mode is recorded for every path in the
 incoming modes list; rollback restores a mode-only change when the current
-mode still equals the applied mode. Protocol version
-is `1`.
+mode still equals the applied mode. Move protocol version is `2` (independent of the link protocol
+version).
 
 Lists that permit deletion or overwrite — the not-sent list, departure
 record/modes file, ignored-sent extras list, reuse backup manifest and recorded

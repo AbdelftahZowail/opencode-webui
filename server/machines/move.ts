@@ -31,7 +31,6 @@ import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isLoopbackHost, readBodyLimited } from "./transport";
-import { PROTOCOL_VERSION } from "./constants";
 import {
   copyFileStreaming,
   estimateTreeBytes,
@@ -110,6 +109,8 @@ import {
   type SentFileRecord,
 } from "./moveState";
 
+
+export const MOVE_PROTOCOL_VERSION = 2;
 
 export interface MoveMachine {
   id: string;
@@ -1912,7 +1913,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         by: rec.by,
         continue: rec.continue,
         ...(rec.instruction !== undefined ? { instruction: rec.instruction } : {}),
-        protocolVersion: PROTOCOL_VERSION,
+        protocolVersion: MOVE_PROTOCOL_VERSION,
         sourceHome,
         sessionDir: sourceSessionDir,
         sessionRelHome,
@@ -1934,6 +1935,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const pre = await peerJson(active, rec.to, "/api/webui/move/dest/preflight", basePayload);
       checkCancel(active);
       if (!pre.ok) throw new Error(pre.error || "destination preflight failed");
+      if (pre.body.protocolVersion !== MOVE_PROTOCOL_VERSION) {
+        throw new Error(
+          `move protocol version mismatch: source ${MOVE_PROTOCOL_VERSION} vs destination ${String(pre.body.protocolVersion)}`,
+        );
+      }
       const destHome = typeof pre.body.destinationHome === "string" ? pre.body.destinationHome : "";
       if (typeof pre.body.freeBytes === "number" && pre.body.freeBytes < destNeeded) {
         throw new Error(
@@ -1997,6 +2003,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
       });
       checkCancel(active);
       if (!planRes.ok) throw new Error(planRes.error || "destination plan failed");
+      if (planRes.body.protocolVersion !== MOVE_PROTOCOL_VERSION) {
+        throw new Error(
+          `move protocol version mismatch: source ${MOVE_PROTOCOL_VERSION} vs destination ${String(planRes.body.protocolVersion)}`,
+        );
+      }
       const plannedTarget = planRes.body.targetSessionDir;
       if (typeof plannedTarget !== "string" || !plannedTarget.startsWith("/")) {
         throw new Error("destination returned an invalid target directory");
@@ -2155,9 +2166,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
   async function handleDestPreflight(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
     const body = preBody ?? (await readJsonBody(req));
     const protocol = body.protocolVersion;
-    if (protocol !== PROTOCOL_VERSION) {
+    if (protocol !== MOVE_PROTOCOL_VERSION) {
       return Response.json(
-        { error: `protocol version mismatch: source ${String(protocol)} vs destination ${PROTOCOL_VERSION}` },
+        { error: `move protocol version mismatch: source ${String(protocol)} vs destination ${MOVE_PROTOCOL_VERSION}` },
         { status: 409 },
       );
     }
@@ -2251,7 +2262,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
     return Response.json({
       ok: true,
-      protocolVersion: PROTOCOL_VERSION,
+      protocolVersion: MOVE_PROTOCOL_VERSION,
       freeBytes,
       destinationHome: destHome,
       candidates,
@@ -2260,6 +2271,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
   async function handleDestPlan(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
     const body = preBody ?? (await readJsonBody(req));
+    if (body.protocolVersion !== MOVE_PROTOCOL_VERSION) {
+      return Response.json(
+        {
+          error: `move protocol version mismatch: source ${String(body.protocolVersion)} vs destination ${MOVE_PROTOCOL_VERSION}`,
+        },
+        { status: 409 },
+      );
+    }
     const moveID = typeof body.moveID === "string" ? body.moveID : "";
     const sessionID = typeof body.sessionID === "string" ? body.sessionID : "";
     const fromRaw = body.from && typeof body.from === "object" ? (body.from as Record<string, unknown>) : null;
@@ -2540,7 +2559,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
     return Response.json({
       ok: true,
-      protocolVersion: PROTOCOL_VERSION,
+      protocolVersion: MOVE_PROTOCOL_VERSION,
       targetSessionDir,
       destinationHome: destHome,
       repo: {
