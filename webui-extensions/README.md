@@ -323,6 +323,19 @@ stays local), and the proxy reads the manifest too and refuses settings for an
 extension whose manifest it does not know. `ask-user`'s `webhookUrl` is marked
 this way and also looks like an address, so it stays "Only this machine".
 
+**`sharedKv`** — a proxy-stratum extension can list its KV keys that should
+be shared between paired machines as opaque server-held secrets:
+`"sharedKv": ["key.groq", "key.openai"]`. They become shared items
+`extkv.<extId>.<key>`: writes/deletes through `ctx.kv` update the shared
+store, incoming values are written back to the extension's KV, an existing
+stored key is picked up on start, "Only this machine" applies per item, and
+removing a key removes it on paired machines with the usual backup restore.
+Values travel only over encrypted direct links and never appear in the
+browser snapshot, events or backup list (only `set` / `same` / `different`,
+shown as dots); an extension's undeclared KV keys stay local. `groq-voice`
+shares `key.groq` and `key.openai`; `key.other` stays local because its
+address is local, and `GROQ_API_KEY` is never shared.
+
 When an extension folder is shared between the user's paired machines, its
 `manifest.json` `disabled` flag travels as the separate `ext.enabled.<id>`
 setting, while `config.json`, state files, `.env*` and key files stay on the

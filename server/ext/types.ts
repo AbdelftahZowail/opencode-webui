@@ -115,6 +115,8 @@ export interface ExtPoller {
 export interface ServerExtensionModule {
   routes?: ExtRoute[];
   middleware?: ExtMiddleware;
+  /** Called once when the module loads (migrations/initial sync). */
+  onStart?: (ctx: ExtServerContext) => void | Promise<void>;
   /** Tap into the always-on engine event subscription (headless). */
   onEvent?: (evt: ExtEngineEvent, ctx: ExtServerContext) => void | Promise<void>;
   /** Always-on ticks that survive closed tabs. */

@@ -12,9 +12,11 @@
  *   groq    https://api.groq.com/openai/v1  whisper-large-v3   (default)
  *   openai  https://api.openai.com/v1       gpt-transcribe
  *   other   user address + model            whisper-1 (key optional — local servers)
- * Groq keeps the legacy KV slot `apiKey` as a fallback, so the key stored by
- * the earlier version keeps working with no action. `GROQ_API_KEY` on the
- * proxy still overrides the Groq key.
+ * Groq/OpenAI keys are shared items between paired machines (`sharedKv` in
+ * the manifest: opaque server-held secrets, encrypted direct links only, never
+ * sent to a browser). The legacy KV slot `apiKey` is migrated into `key.groq`
+ * on start with no action, then removed. `GROQ_API_KEY` on the proxy still
+ * overrides the Groq key and is never shared.
  *
  * Security: a key is NEVER returned to a client (`GET key` reports only
  * `{ set, source }`), never logged, never written to a recording/sidecar, and
@@ -62,7 +64,6 @@ interface ProviderSpec {
   baseUrl: string;
   defaultModel: string;
   keyKv: string;
-  legacyKeyKv?: string;
   envKey?: string;
 }
 
@@ -74,7 +75,6 @@ const PROVIDERS: Record<ProviderId, ProviderSpec> = {
     baseUrl: "https://api.groq.com/openai/v1",
     defaultModel: "whisper-large-v3",
     keyKv: "key.groq",
-    legacyKeyKv: "apiKey",
     envKey: "GROQ_API_KEY",
   },
   openai: {
@@ -95,6 +95,7 @@ const PROVIDERS: Record<ProviderId, ProviderSpec> = {
 const PROVIDER_IDS: ProviderId[] = ["groq", "openai", "other"];
 const KV_PROVIDER = "provider";
 const KV_OTHER_BASE = "otherBaseUrl";
+const LEGACY_GROQ_KEY = "apiKey";
 const modelKv = (p: ProviderId): string => `model.${p}`;
 
 // Recordings store
@@ -166,12 +167,7 @@ function effectiveKey(ctx: any, provider: ProviderId): KeyInfo {
     if (env !== "") return { key: env, source: "env" };
   }
   const stored = ctx.kv.get(spec.keyKv) as string | undefined;
-  let key = typeof stored === "string" ? stored.trim() : "";
-  // Legacy single-provider slot: the Groq key stored by the earlier version.
-  if (key === "" && spec.legacyKeyKv) {
-    const legacy = ctx.kv.get(spec.legacyKeyKv) as string | undefined;
-    key = typeof legacy === "string" ? legacy.trim() : "";
-  }
+  const key = typeof stored === "string" ? stored.trim() : "";
   return { key, source: key === "" ? "none" : "store" };
 }
 
@@ -568,6 +564,15 @@ function asRecord(value: unknown): Record<string, unknown> {
 }
 
 export default {
+  onStart: async (ctx: any) => {
+    const legacy = ctx.kv.get(LEGACY_GROQ_KEY);
+    if (typeof legacy !== "string" || legacy.trim() === "") return;
+    const current = ctx.kv.get(PROVIDERS.groq.keyKv);
+    if (typeof current !== "string" || current.trim() === "") {
+      await ctx.kv.set(PROVIDERS.groq.keyKv, legacy.trim());
+    }
+    if (ctx.kv.all()[LEGACY_GROQ_KEY] !== undefined) await ctx.kv.del(LEGACY_GROQ_KEY);
+  },
   routes: [
     {
       method: "GET",
@@ -655,8 +660,6 @@ export default {
         if (key === "") return json({ error: "empty-key" }, 400);
         if (key.length > 4096 || /[\u0000-\u001f\u007f]/.test(key)) return json({ error: "bad-key" }, 400);
         await ctx.kv.set(PROVIDERS[provider].keyKv, key);
-        // Keep the legacy Groq slot in sync so older copies still see the key.
-        if (PROVIDERS[provider].legacyKeyKv) await ctx.kv.set(PROVIDERS[provider].legacyKeyKv as string, key);
         return json({ ...statusPayload({ key, source: "store" }), provider });
       },
     },
@@ -668,7 +671,6 @@ export default {
         const provider = parseProvider(url.searchParams.get("provider")) ?? activeProvider(ctx);
         if (effectiveKey(ctx, provider).source === "env") return json({ error: "env-override" }, 409);
         await ctx.kv.del(PROVIDERS[provider].keyKv);
-        if (PROVIDERS[provider].legacyKeyKv) await ctx.kv.del(PROVIDERS[provider].legacyKeyKv as string);
         return json({ set: false, source: "none", provider });
       },
     },

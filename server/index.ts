@@ -103,6 +103,8 @@ import {
   startExtModules,
 } from "./ext/registry";
 import { resolveEngineOverride } from "./ext/engine";
+import { kvFor } from "./ext/kv";
+import { setSharedKvHooks, sharedKvDeclarations } from "./ext/sharedKv";
 import {
   createMachines,
   isDeniedOverLink,
@@ -2109,7 +2111,21 @@ sharedSettings = createSharedSettings({
     configDir: opencodeConfigDir,
     isModelAvailable: engineModelAvailable,
   },
+  extKv: {
+    declarations: () => sharedKvDeclarations(),
+    get: (extId, key) => kvFor(extId).get(key),
+    set: async (extId, key, value) => {
+      await kvFor(extId).set(key, value);
+    },
+    del: async (extId, key) => {
+      await kvFor(extId).del(key);
+    },
+  },
   peerItemAllowed: (peerId, id) => !isAccountItemId(id) || (accounts?.allowSharedAccountItemsFrom(peerId) ?? false),
+});
+setSharedKvHooks({
+  onDeclared: (extId) => sharedSettings?.syncExtKvDeclaration(extId),
+  onChanged: (extId, key) => sharedSettings?.recordExtKvChange(extId, key),
 });
 async function accountsEngineRequest(path: string, init: RequestInit = {}): Promise<Response> {
   const ep = await serviceEndpoint();

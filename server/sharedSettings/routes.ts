@@ -23,7 +23,8 @@ export interface SharedSettingsRoutesTarget {
   deleteItem: (id: string, opts?: { localOnly?: boolean }) => SharedItem;
   setLocalOnly: (id: string, localOnly: boolean) => SharedItem;
   restoreBackup: (id: string, backupIndex: number) => SharedItem;
-  itemView: (item: SharedItem) => Record<string, unknown>;
+  itemView: (item: SharedItem, id?: string) => Record<string, unknown>;
+  useKnownValue?: (id: string, peerId: string) => SharedItem;
   handlePeerSync: (senderId: string, body: unknown) => Response | Promise<Response>;
   handlePeerItems: (senderId: string, body: unknown) => Response | Promise<Response>;
   handlePeerFile?: (senderId: string, url: URL) => Response | Promise<Response>;
@@ -222,7 +223,7 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
         if (!b || typeof b.peerId !== "string") return Response.json({ error: "peerId required" }, { status: 400 });
         return Response.json(await target.review(b.peerId, b.decisions, b.defaultChoice));
       }
-      const itemMatch = /^\/api\/webui\/shared-settings\/item\/([^/]+)(?:\/(local-only|restore))?$/.exec(path);
+      const itemMatch = /^\/api\/webui\/shared-settings\/item\/([^/]+)(?:\/(local-only|restore|use-known))?$/.exec(path);
       if (itemMatch) {
         let id: string;
         try {
@@ -248,11 +249,11 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
           }
           const localOnly = typeof b.localOnly === "boolean" ? b.localOnly : undefined;
           const item = target.putItem(id, b.value, localOnly !== undefined ? { localOnly } : {});
-          return Response.json({ ok: true, item: target.itemView(item) });
+          return Response.json({ ok: true, item: target.itemView(item, id) });
         }
         if (!action && method === "DELETE") {
           const item = target.deleteItem(id);
-          return Response.json({ ok: true, item: target.itemView(item) });
+          return Response.json({ ok: true, item: target.itemView(item, id) });
         }
         if (action === "local-only" && method === "PUT") {
           const body = await readJsonLimited(req, 16 * 1024);
@@ -262,7 +263,18 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
             return Response.json({ error: "localOnly boolean required" }, { status: 400 });
           }
           const item = target.setLocalOnly(id, b.localOnly);
-          return Response.json({ ok: true, item: target.itemView(item) });
+          return Response.json({ ok: true, item: target.itemView(item, id) });
+        }
+        if (action === "use-known" && method === "POST") {
+          if (!target.useKnownValue) return Response.json({ error: "not found" }, { status: 404 });
+          const body = await readJsonLimited(req, 16 * 1024);
+          if (!body.ok) return body.response;
+          const b = body.value && typeof body.value === "object" ? (body.value as Record<string, unknown>) : null;
+          if (!b || typeof b.peerId !== "string") {
+            return Response.json({ error: "peerId required" }, { status: 400 });
+          }
+          const item = target.useKnownValue(id, b.peerId);
+          return Response.json({ ok: true, item: target.itemView(item, id) });
         }
         if (action === "restore" && method === "POST") {
           const body = await readJsonLimited(req, 16 * 1024);
@@ -272,7 +284,7 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
             return Response.json({ error: "backupIndex number required" }, { status: 400 });
           }
           const item = target.restoreBackup(id, b.backupIndex);
-          return Response.json({ ok: true, item: target.itemView(item) });
+          return Response.json({ ok: true, item: target.itemView(item, id) });
         }
         return Response.json({ error: "method not allowed" }, { status: 405 });
       }
