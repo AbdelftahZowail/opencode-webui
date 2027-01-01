@@ -41,7 +41,8 @@ users don't pay for `bunx` on every start and the webui comes up with OpenCode.
     file needs a restart to pick up the new plugin version (never done
     automatically).
   This is the documented exception to "the webui never installs engine plugins"
-  (see `engine-payload-convention.md` §2).
+  (see `engine-payload-convention.md` §2). Downgrading to 3.4.2 leaves the new
+  folder behind: remove it with `rm -rf ~/.config/opencode/plugins/opencode-webui-machines`.
 - **Handoff**: each boot writes `launch.json` in the state dir (argv + port +
   version) — the stable thing the plugin and `restart` read; plus `webui.pid`
   so `stop`/`restart`/`update` can find the server (verified pid before signal).
