@@ -455,6 +455,7 @@ const LOCAL_WEBUI_PREFIXES = [
   "/api/webui/config",
   "/api/webui/status",
   "/api/webui/machines",
+  "/api/webui/remote-agent",
   "/api/webui/extensions",
   "/api/webui/read-state",
   "/api/webui/session-flags",

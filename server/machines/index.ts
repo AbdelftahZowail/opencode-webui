@@ -29,6 +29,7 @@ import {
   cachedLoadEnvelope,
   createLoadSampler,
   formatMachineLine,
+  machineIsBusy,
   parseLoadPurpose,
   rankMachines,
   sanitizeLoadSnapshot,
@@ -41,6 +42,8 @@ import {
   type RankCandidate,
 } from "./load";
 import { createMoves, type MovesManager } from "./move";
+import { createRemoteAgents, type RemoteAgentsManager } from "./remoteAgents";
+
 import { createNotesManager, remoteChangedBy, type NotesManager } from "./notes";
 import {
   Link,
@@ -188,6 +191,9 @@ export function isDeniedOverLink(method: string, path: string): boolean {
   if (path === "/api/webui/update" && m === "POST") return true;
   if (path === "/api/webui/telemetry" && m === "PUT") return true;
   if (path === "/api/webui/machines" || path.startsWith("/api/webui/machines/")) return true;
+  if (path === "/api/webui/remote-agent/confirmations" || path.startsWith("/api/webui/remote-agent/confirmations/")) {
+    return true;
+  }
   if (
     (path === "/api/webui/shared-settings" || path.startsWith("/api/webui/shared-settings/")) &&
     !path.startsWith("/api/webui/shared-settings/peer/")
@@ -343,6 +349,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   let disposed = false;
   let lastMachinesJSON = "";
   let moves: MovesManager | null = null;
+  let remoteAgents: RemoteAgentsManager | null = null;
 
   const selfInfo = () => {
     return {
@@ -359,6 +366,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   }
 
   function notifyChanged(): void {
+    remoteAgents?.sync();
     const json = JSON.stringify(listPayload());
     if (json === lastMachinesJSON) return;
     lastMachinesJSON = json;
@@ -2204,6 +2212,116 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     return released;
   }
 
+  function releaseLocalReservationById(id: string): void {
+    if (localReservations.delete(id)) broadcastReservations();
+  }
+
+  function createAgentReservation(machineId: string, by: string): LoadReservation {
+    const now = Date.now();
+    const created: LoadReservation = {
+      id: "rsv_" + randomBytes(9).toString("base64url"),
+      machine: machineId,
+      by: by.slice(0, 160) || "agent",
+      purpose: "agent",
+      createdAt: now,
+      expiresAt: now + RESERVATION_TTL_MS,
+    };
+    localReservations.set(created.id, created);
+    if (localReservations.size > 200) {
+      const oldest = [...localReservations.values()].sort((a, b) => a.createdAt - b.createdAt)[0];
+      if (oldest) localReservations.delete(oldest.id);
+    }
+    broadcastReservations();
+    return created;
+  }
+
+  async function selectAgentTarget(
+    selectorRaw: string,
+    by: string,
+    exclude?: Set<string>,
+  ): Promise<
+    | { ok: true; machineId: string; machineName: string; self: boolean; reservationId?: string }
+    | { ok: false; status: number; error: string; code?: string }
+  > {
+    const selector = selectorRaw.trim();
+    if (!selector) return { ok: false, status: 400, error: "machine is required" };
+    const report = (await loadReport("agent")) as {
+      self: Record<string, unknown>;
+      machines: Array<Record<string, unknown>>;
+    };
+    const rows = [report.self, ...report.machines];
+    const asCandidate = (m: Record<string, unknown>): RankCandidate => ({
+      id: String(m.id),
+      name: String(m.name ?? m.id),
+      online: m.online === true,
+      self: m.self === true,
+      encrypted: m.encrypted === true,
+      load: (m.load ?? null) as MachineLoadSnapshot | null,
+      ageMs: typeof m.ageMs === "number" ? m.ageMs : null,
+      stale: m.stale === true,
+      unknown: m.unknown === true,
+      reservationCount: typeof m.reservationCount === "number" ? m.reservationCount : 0,
+      hasProject: m.self === true,
+      linkSlow: linkIsSlow(String(m.id), m.via),
+    });
+
+    if (selector !== "auto") {
+      const lower = selector.toLowerCase();
+      const matches = rows.filter(
+        (r) => String(r.id) === selector || String(r.name ?? "").toLowerCase() === lower,
+      );
+      if (matches.length === 0) {
+        return { ok: false, status: 404, error: `unknown or unpaired machine: ${selector}` };
+      }
+      if (matches.length > 1) {
+        return { ok: false, status: 409, error: `machine name "${selector}" is ambiguous; use its id` };
+      }
+      const chosen = asCandidate(matches[0]!);
+      if (!chosen.online) {
+        return { ok: false, status: 503, error: `machine ${chosen.name} is offline` };
+      }
+      if (chosen.load && machineIsBusy(chosen.load, chosen.reservationCount ?? 0, "agent")) {
+        return {
+          ok: false,
+          status: 409,
+          code: "machine_busy",
+          error: `machine ${chosen.name} is busy for agents right now (memory, CPU or capacity limit reached)`,
+        };
+      }
+      const reservation = createAgentReservation(chosen.id, by);
+      return {
+        ok: true,
+        machineId: chosen.id,
+        machineName: chosen.name,
+        self: chosen.self === true,
+        reservationId: reservation.id,
+      };
+    }
+
+    const ranked = rankMachines(rows.map(asCandidate), { for: "agent" });
+    let sawBusy = false;
+    for (const r of ranked.ordered) {
+      if (exclude && exclude.has(r.id)) continue;
+      if (!r.online || r.unknown || !r.load) continue;
+      if (machineIsBusy(r.load, r.reservationCount ?? 0, "agent")) {
+        sawBusy = true;
+        continue;
+      }
+      const reservation = createAgentReservation(r.id, by);
+      return {
+        ok: true,
+        machineId: r.id,
+        machineName: r.name,
+        self: r.self === true,
+        reservationId: reservation.id,
+      };
+    }
+    if (sawBusy) {
+      return { ok: false, status: 409, code: "no_room", error: "no machine has room for an agent right now" };
+    }
+    return { ok: false, status: 409, code: "exhausted", error: "no other machine is available for an agent" };
+  }
+
   function selfLoadReport(selfSnap: MachineLoadSnapshot, now: number): {
     id: string;
     name: string;
@@ -2648,6 +2766,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       const released = releaseLocalReservations(sessionID.slice(0, 160));
       return Response.json({ ok: true, released });
     }
+    if (remoteAgents && url.pathname.startsWith("/api/webui/remote-agent/agent/")) {
+      const denied = verifyAgentRequest(req, srv);
+      if (denied) return denied;
+      return remoteAgents.handleAgentRoute(req, url);
+    }
     if (url.pathname === "/api/webui/move/agent/notes/hint") {
       const denied = verifyAgentRequest(req, srv);
       if (denied) return denied;
@@ -2760,6 +2883,17 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     const peer = opts.peer;
     const path = url.pathname;
     const method = req.method.toUpperCase();
+    if (remoteAgents && path.startsWith("/api/webui/remote-agent/confirmations")) {
+      if (trusted || peer || req.headers.get("authorization")) {
+        return Response.json({ error: "user confirmation is only available in the logged-in browser" }, { status: 403 });
+      }
+      const res = await remoteAgents.handleBrowserRoute(req, url);
+      return res ?? Response.json({ error: "not found" }, { status: 404 });
+    }
+    if (remoteAgents && url.pathname.startsWith("/api/webui/remote-agent/peer/")) {
+      if (!peer) return Response.json({ error: "peer identity is required" }, { status: 403 });
+      return remoteAgents.handlePeerRoute(req, url, peer);
+    }
     if (path === "/api/webui/move/notes/owner") {
       if (!peer || typeof peer.id !== "string" || peer.id.length === 0) {
         return Response.json({ error: "peer identity is required" }, { status: 403 });
@@ -3076,10 +3210,12 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function onBrowserClientsChanged(): void {
     reconcileRemoteSubs();
+    remoteAgents?.replayPendingConfirmation();
   }
 
   function setServer(srv: BunServer): void {
     server = srv;
+    remoteAgents?.start();
   }
 
   moves = createMoves({
@@ -3097,6 +3233,64 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     localRequest,
     peerFetch,
     emitEvent: (event) => deps.emitEvent(event),
+  });
+
+  remoteAgents = createRemoteAgents({
+    stateFile: deps.stateFile,
+    sandbox: deps.stateFile.includes("machines.sandbox-"),
+    port: deps.port,
+    emitEvent: (event) => deps.emitEvent(event),
+    self: () => ({
+      id: state.self.id,
+      name: state.self.name,
+      home: deps.selfInfo.home,
+      version: deps.selfInfo.version,
+      platform: deps.selfInfo.platform,
+    }),
+    machineList: () => listPayload(),
+    peerFetch,
+    localRequest,
+    selectAgentTarget,
+    releaseReservation: releaseLocalReservationById,
+    localLoad: () => loadSampler.getLocalLoad(true),
+    reservationCount: () => allActiveReservations().filter((r) => r.machine === state.self.id).length,
+    configInvite: (req, url) => handleInvite(req, url),
+    configJoin: async (invite) => {
+      const req = new Request("http://localhost/api/webui/machines/join", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ invite }),
+      });
+      return handleJoin(req);
+    },
+    configRename: async (name) => {
+      const req = new Request("http://localhost/api/webui/machines/self", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      return handlePatchSelf(req);
+    },
+    configUnpair: async (machine) => {
+      const raw = machine.trim();
+      const row = listPayload().machines.find(
+        (m) => String(m.id) === raw || String(m.name ?? "").toLowerCase() === raw.toLowerCase(),
+      );
+      const id = row ? String(row.id) : /^mch_/.test(raw) ? raw : "";
+      if (!id) return Response.json({ error: `unknown machine: ${raw}` }, { status: 404 });
+      if (id === state.self.id) return Response.json({ error: "cannot unpair self" }, { status: 400 });
+      if (state.peers[id]) {
+        const result = await removePeer(id, true);
+        return Response.json({ ok: true, notified: result.notified });
+      }
+      if (relayedMachines().has(id)) {
+        return Response.json(
+          { error: "machine is reached through a relay; unpair it on the relay machine" },
+          { status: 409 },
+        );
+      }
+      return Response.json({ error: `unknown machine: ${raw}` }, { status: 404 });
+    },
   });
 
   pruneExpiredRevocations();

@@ -956,6 +956,7 @@ function ForeignPendingChip() {
 /** What a session is blocked on, for the chip's tooltip. */
 function waitingOn(kinds: Set<string>): string {
   if (kinds.has("permission")) return "needs permission";
+  if (kinds.has("confirmation")) return "needs confirmation";
   if (kinds.has("question")) return "asked a question";
   if (kinds.has("form")) return "needs input";
   return "waiting";
