@@ -53,8 +53,6 @@
  * Groq key stored by the earlier version carries over with no action.
  */
 
-import { setDraftTextFor } from "../../src/lib/draftStore";
-
 // The ONE extension API surface, read off the bridge the page installs at
 // boot (re-ensured by the runtime loader before every bundle import).
 const ext = window.__opencodeUI;
@@ -554,25 +552,6 @@ async function testProviderKey(provider: ProviderId): Promise<KeyTest> {
   }
 }
 
-// ---------- draft append through the composer draft store ----------
-// The live path is the `appendDraft` rich prop on the `composer.sendActions`
-// target (it updates the draft store and refocuses). Without a mounted
-// composer for the session, the draft store is still the live source of truth
-// the next mounted composer renders from — never a direct localStorage write.
-function appendDraftText(sessionID: string, text: string): boolean {
-  const clean = text.trim();
-  if (!sessionID || !clean) return false;
-  try {
-    setDraftTextFor(sessionID, (prev) => {
-      const base = prev.replace(/\s+$/, "");
-      return base === "" ? clean : `${base} ${clean}`;
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 // ---------- voice settings section (Settings › Extensions) ----------
 // Rendered inline in the Extensions tab via the "settings" collection — NOT
 // a dialog in the composer. Provider, model, address (Other) and one key per
@@ -1045,7 +1024,9 @@ function deliverTranscript(sessionID: string, text: string): boolean {
       /* fall through to the draft store */
     }
   }
-  return appendDraftText(sessionID, clean);
+  // Without a mounted composer for the session, the public store facade's
+  // appendDraft updates the same draft store the next mounted composer reads.
+  return ext.store.appendDraft(sessionID, clean);
 }
 
 /** Release recorder + mic + timer; leaves voicePhase for the caller to set. */
@@ -1285,7 +1266,7 @@ function GroqVoiceCluster({
     if (voiceConfig === null) void refreshVoiceConfig();
     // The inserter nudges the MOUNTED composer via its `appendDraft` rich
     // prop (which updates the draft store and refocuses); deliverTranscript
-    // only falls back to setDraftTextFor when no mounted inserter takes it,
+    // only falls back to store.appendDraft when no mounted inserter takes it,
     // so a live insert can't double-append.
     const detach = attachInserter(sessionID, (text) => {
       const append = appendRef.current;

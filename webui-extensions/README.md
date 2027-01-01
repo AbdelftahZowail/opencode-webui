@@ -67,8 +67,9 @@ extension code is not sandboxed (same model as host plugins).
 > disposal, scheduler access, the event bus, the curated store facade,
 > declared settings, thin slots, manifest `requires` diagnostics, peer
 > composition, the code-block renderer seam (R14), and additive facade actions
-> `setHighlightMessage` / `prepareNewChat` (v4, used by Complaints). The
-> contract below is what that work converged on — write to it.
+> `setHighlightMessage` / `prepareNewChat` / `appendDraft` (v4, used by
+> Complaints and Voice input). The contract below is what that work converged
+> on — write to it.
 
 ## Choosing a stratum (framing rule)
 
@@ -277,7 +278,9 @@ explicitly unsupported, as `advanced.store`):
   `selectSession`, `navigateFocused`, `newSession`, `materializeDraft`,
   `setHighlightMessage(sessionID, messageID, query?)`, `prepareNewChat(text)`
   (opens a free draft with the prepared text in the composer, never sends),
-  `replyPermission`, `replyForm`, `replyQuestion`, `rejectQuestion`,
+  `appendDraft(sessionID, text)` (space-joins onto that session's draft
+  through the draft store, whether or not its composer is mounted; returns
+  false for empty text), `replyPermission`, `replyForm`, `replyQuestion`, `rejectQuestion`,
   `interrupt`, `switchAgent`, `switchModel`, `renameSession`,
   `compactSession`, `undoSession`, `redoSession`, `activateSkill`
 

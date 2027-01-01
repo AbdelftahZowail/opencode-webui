@@ -15,7 +15,7 @@
 
 import * as store from "../store";
 import type { State } from "../store";
-import { setDraftText } from "./draftStore";
+import { setDraftText, setDraftTextFor } from "./draftStore";
 
 /** Same shallow-equality contract as the store's `useStore` selector cache. */
 function shallowEqual(a: unknown, b: unknown): boolean {
@@ -90,6 +90,20 @@ export const storeFacade = {
   prepareNewChat: (text: string): void => {
     store.startDraftSession(null);
     setDraftText(store.DRAFT_SESSION_ID, text);
+  },
+  /** Space-join `text` onto a session's draft; works whether or not its composer is mounted. */
+  appendDraft: (sessionID: string, text: string): boolean => {
+    const clean = text.trim();
+    if (!sessionID || !clean) return false;
+    try {
+      setDraftTextFor(sessionID, (prev) => {
+        const base = prev.replace(/\s+$/, "");
+        return base === "" ? clean : `${base} ${clean}`;
+      });
+      return true;
+    } catch {
+      return false;
+    }
   },
   replyPermission: store.replyPermission,
   replyForm: store.replyForm,
