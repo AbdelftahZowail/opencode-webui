@@ -138,13 +138,15 @@ export interface MoveDeps {
   emitEvent: (event: { type: string; data?: unknown }) => void;
 }
 
-type TempFileJournalEntry = string | { path: string; dev?: number; ino?: number };
+type TempFileJournalEntry = string | { path: string; dev?: number; ino?: number; link?: string };
 
 interface Journal {
   stageDir?: string;
   stagedFiles: string[];
   stagedBytes?: number;
   createdRoot?: string;
+  /** Sibling temp folder for a non-git target: path recorded before mkdir, dev+ino after. */
+  createdRootTemp?: { path: string; dev?: number; ino?: number };
   createdRepo?: { path: string; preexistedEmpty: boolean; sourceHead?: string; workCommit?: string };
   tempRef?: { repoRoot: string; ref: string };
   ff?: {
@@ -664,7 +666,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
     writeJsonAtomic(marksFilePath(deps.sandbox, deps.port), marksFile);
   }
 
-  function tempEntryOf(entry: TempFileJournalEntry | null | undefined): { path: string; dev?: number; ino?: number } | null {
+  function tempEntryOf(
+    entry: TempFileJournalEntry | null | undefined,
+  ): { path: string; dev?: number; ino?: number; link?: string } | null {
     if (typeof entry === "string") return { path: entry };
     if (entry && typeof entry === "object" && typeof entry.path === "string") return entry;
     return null;
@@ -677,9 +681,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return -1;
   }
 
-  function recordJournalTemp(j: Journal, tempPath: string): void {
+  function recordJournalTemp(j: Journal, tempPath: string, linkTarget?: string): void {
     if (!Array.isArray(j.tempFiles)) j.tempFiles = [];
-    j.tempFiles.push({ path: tempPath });
+    j.tempFiles.push({ path: tempPath, ...(linkTarget !== undefined ? { link: linkTarget } : {}) });
     // Durable journal write before the temp file is created or any target is touched.
     saveMoves();
   }
@@ -687,7 +691,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
   function markJournalTempCreated(j: Journal, tempPath: string, dev: number, ino: number): void {
     if (!Array.isArray(j.tempFiles)) j.tempFiles = [];
     const idx = findJournalTempIndex(j.tempFiles, tempPath);
-    const rec = { path: tempPath, dev, ino };
+    const prev = idx >= 0 ? tempEntryOf(j.tempFiles[idx]) : null;
+    const rec = {
+      path: tempPath,
+      dev,
+      ino,
+      ...(prev && typeof prev.link === "string" ? { link: prev.link } : {}),
+    };
     if (idx >= 0) j.tempFiles[idx] = rec;
     else j.tempFiles.push(rec);
     saveMoves();
@@ -709,15 +719,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
   function journalTempHooks(j: Journal): SyncTempHooks {
     return {
-      beforeTemp: (tempPath) => recordJournalTemp(j, tempPath),
+      beforeTemp: (tempPath, linkTarget) => recordJournalTemp(j, tempPath, linkTarget),
       createdTemp: (tempPath, dev, ino) => markJournalTempCreated(j, tempPath, dev, ino),
       discardTemp: (tempPath) => discardJournalTemp(j, tempPath),
       afterTemp: (tempPath) => forgetJournalTemp(j, tempPath),
     };
   }
 
-  function recordIncomingTemp(incoming: IncomingRecord, tempPath: string): void {
-    recordJournalTemp(incoming.journal, tempPath);
+  function recordIncomingTemp(incoming: IncomingRecord, tempPath: string, linkTarget?: string): void {
+    recordJournalTemp(incoming.journal, tempPath, linkTarget);
   }
 
   function markIncomingTempCreated(incoming: IncomingRecord, tempPath: string, dev: number, ino: number): void {
@@ -747,12 +757,56 @@ export function createMoves(deps: MoveDeps): MovesManager {
     } catch {
       return false;
     }
-    if (st.isDirectory() && !st.isSymbolicLink()) return false;
-    if (!st.isFile() && !st.isSymbolicLink()) return false;
-    if (typeof rec.dev === "number" && st.dev !== rec.dev) return false;
-    if (typeof rec.ino === "number" && st.ino !== rec.ino) return false;
+    const hasDev = typeof rec.dev === "number";
+    const hasIno = typeof rec.ino === "number";
+    if (st.isSymbolicLink()) {
+      // A symlink is ours only when the target recorded before creation still matches.
+      if (typeof rec.link !== "string") return false;
+      let actual = "";
+      try {
+        actual = readlinkSync(p);
+      } catch {
+        return false;
+      }
+      if (actual !== rec.link) return false;
+      if (hasDev && st.dev !== rec.dev) return false;
+      if (hasIno && st.ino !== rec.ino) return false;
+      if (hasDev !== hasIno) return false;
+    } else if (st.isFile()) {
+      if (hasDev || hasIno) {
+        // Inode is recorded before the first byte; when present it must match.
+        if (!hasDev || !hasIno || st.dev !== rec.dev || st.ino !== rec.ino) return false;
+      } else if (st.size !== 0) {
+        // Crash before the inode record: only an empty file is certainly ours.
+        return false;
+      }
+    } else {
+      return false;
+    }
     try {
       unlinkSync(p);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function removeRecordedTempDir(
+    moveID: string,
+    rec: { path?: string; dev?: number; ino?: number } | null | undefined,
+  ): boolean {
+    if (!rec || typeof rec.path !== "string" || !isMoveTempPathForMove(rec.path, moveID)) return false;
+    if (typeof rec.dev !== "number" || typeof rec.ino !== "number") return false;
+    let st;
+    try {
+      st = lstatSync(rec.path);
+    } catch {
+      return false;
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    if (st.dev !== rec.dev || st.ino !== rec.ino) return false;
+    try {
+      rmSync(rec.path, { recursive: true });
       return true;
     } catch {
       return false;
@@ -3612,6 +3666,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
         j.tempFiles = [];
         touched = true;
       }
+      if (incoming.plan.fileKind === "non-git" && j.createdRootTemp) {
+        removeRecordedTempDir(moveID, j.createdRootTemp);
+        j.createdRootTemp = undefined;
+        touched = true;
+      }
       if (!j.reuse) continue;
       try {
         const manifest = readReuseManifest(j.reuse.backupDir);
@@ -4539,23 +4598,46 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const parent = dirname(target);
         if (!isInside(deps.self().home, target)) throw new Error("destination path escapes home");
         mkdirSync(parent, { recursive: true });
-        mkdirSync(target, { mode: 0o755 });
-        incoming.journal.createdRoot = target;
+        const j = incoming.journal;
+        // Extract into a sibling generated temp folder, then rename it into
+        // place when complete so a half-filled target never has the final name.
+        let tempDir = "";
+        for (let attempt = 0; ; attempt++) {
+          tempDir = moveTempPathFor(target, incoming.moveID);
+          j.createdRootTemp = { path: tempDir };
+          saveMoves();
+          try {
+            mkdirSync(tempDir, { mode: 0o755 });
+            break;
+          } catch (err) {
+            j.createdRootTemp = undefined;
+            saveMoves();
+            if (isTempExistsError(err) && attempt + 1 < MAX_TEMP_FILE_ATTEMPTS) continue;
+            throw err;
+          }
+        }
+        const tempStat = lstatSync(tempDir);
+        if (!tempStat.isDirectory() || tempStat.isSymbolicLink()) {
+          throw new Error("move temp folder is not a directory");
+        }
+        j.createdRootTemp = { path: tempDir, dev: tempStat.dev, ino: tempStat.ino };
         saveMoves();
-        const tarPath = incoming.journal.stageDir ? join(incoming.journal.stageDir, "non-git.tar") : "";
+        const tarPath = j.stageDir ? join(j.stageDir, "non-git.tar") : "";
         if (tarPath && existsSync(tarPath)) {
-          const extracted = await extractTarSafely(tarPath, target, {
-            signal: req.signal,
-            atomic: {
-              moveID: incoming.moveID,
-              ...incomingTempHooks(incoming),
-            },
-          });
-          const manifestPath = join(incoming.journal.stageDir!, "created-non-git.ndjson");
-          await recordCreatedPaths(target, extracted.created, manifestPath);
-          incoming.journal.createdManifestPath = manifestPath;
+          const extracted = await extractTarSafely(tarPath, tempDir, { signal: req.signal });
+          const manifestPath = join(j.stageDir!, "created-non-git.ndjson");
+          await recordCreatedPaths(target, extracted.created, manifestPath, tempDir);
+          j.createdManifestPath = manifestPath;
+          j.createdRoot = target;
+          saveMoves();
+        } else {
+          j.createdRoot = target;
           saveMoves();
         }
+        if (pathExists(target)) throw new Error("destination directory already exists");
+        renameSync(tempDir, target);
+        j.createdRootTemp = undefined;
+        saveMoves();
         if (rec) updateMove(rec, { step: "files", progress: 50 });
         return Response.json({ ok: true, targetSessionDir: target });
       }
@@ -4912,14 +4994,20 @@ export function createMoves(deps: MoveDeps): MovesManager {
     link?: string;
   }
 
-  async function recordCreatedPaths(root: string, created: string[], manifestPath: string): Promise<void> {
+  async function recordCreatedPaths(
+    root: string,
+    created: string[],
+    manifestPath: string,
+    sourceRoot = root,
+  ): Promise<void> {
     const rootAbs = resolve(root);
+    const sourceAbs = resolve(sourceRoot);
     const writer = await LineWriter.create(manifestPath);
     let count = 0;
     try {
       await writer.writeLine(JSON.stringify({ kind: "meta", root: rootAbs }));
       for (const abs of created) {
-        const why = (abs === rootAbs ? "" : abs.startsWith(rootAbs + "/") ? abs.slice(rootAbs.length + 1) : null);
+        const why = (abs === sourceAbs ? "" : abs.startsWith(sourceAbs + "/") ? abs.slice(sourceAbs.length + 1) : null);
         if (why === null || why === "") continue;
         let st;
         try {
@@ -5299,6 +5387,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
       saveMarks();
     }
     const j = incoming.journal;
+    if (incoming.plan.fileKind === "non-git" && j.createdRootTemp) {
+      removeRecordedTempDir(moveID, j.createdRootTemp);
+      j.createdRootTemp = undefined;
+    }
     if (incoming.plan.fileKind === "non-git" && j.createdRoot) {
       if (j.createdManifestPath && existsSync(j.createdManifestPath)) {
         await removeRecordedCreated(j.createdManifestPath).catch(() => undefined);

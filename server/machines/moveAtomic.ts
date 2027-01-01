@@ -68,8 +68,8 @@ export function removeOwnedTempSync(temp: string, dev: number, ino: number): boo
 }
 
 export interface SyncTempHooks {
-  /** Called before the temp path is created (record it durably first). */
-  beforeTemp: (tempPath: string) => void;
+  /** Called before the temp path is created (record it durably first); linkTarget is set for symlinks. */
+  beforeTemp: (tempPath: string, linkTarget?: string) => void;
   /** Called after an exclusive create succeeded, with the created inode. */
   createdTemp?: (tempPath: string, dev: number, ino: number) => void;
   /** Called when a temp attempt is abandoned (journal record removed, never deletes a file). */
@@ -206,7 +206,7 @@ export function symlinkAtomicSync(
 ): void {
   for (let attempt = 0; ; attempt++) {
     const temp = moveTempPathFor(destAbs, moveID);
-    hooks.beforeTemp(temp);
+    hooks.beforeTemp(temp, target);
     try {
       symlinkSync(target, temp);
     } catch (err) {
