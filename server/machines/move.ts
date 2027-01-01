@@ -184,6 +184,11 @@ interface IndexLockInfo {
   ino?: number;
 }
 
+interface RepoOwnership {
+  worktrees: string[];
+  refs: Record<string, string>;
+}
+
 interface Journal {
   stageDir?: string;
   stagedFiles: string[];
@@ -199,6 +204,7 @@ interface Journal {
     sourceHead?: string;
     workCommit?: string;
     stagedTree?: string;
+    branch?: string;
     createdInode?: { dev: number; ino: number };
   };
   /** Inodes of session directories this move created. */
@@ -225,6 +231,7 @@ interface Journal {
     sourceHead?: string;
     workCommit?: string;
     stagedTree?: string;
+    repoBefore?: RepoOwnership;
   };
   worktree?: { repoRoot: string; path: string };
   createdPaths: string[];
@@ -3716,6 +3723,67 @@ export function createMoves(deps: MoveDeps): MovesManager {
     };
   }
 
+  function captureRepoOwnership(repoRoot: string): RepoOwnership {
+    const refs: Record<string, string> = {};
+    const r = gitSync(["for-each-ref", "--format=%(refname) %(objectname)"], repoRoot);
+    if (r.code === 0) {
+      for (const line of new TextDecoder().decode(r.stdout).split("\n")) {
+        const t = line.trim();
+        if (!t) continue;
+        const sp = t.indexOf(" ");
+        if (sp <= 0) continue;
+        refs[t.slice(0, sp)] = t.slice(sp + 1).trim();
+      }
+    }
+    const worktrees: string[] = [];
+    const w = gitSync(["worktree", "list", "--porcelain"], repoRoot);
+    if (w.code === 0) {
+      for (const line of new TextDecoder().decode(w.stdout).split("\n")) {
+        if (line.startsWith("worktree ")) worktrees.push(resolve(line.slice(9).trim()));
+      }
+    }
+    worktrees.sort();
+    return { worktrees, refs };
+  }
+
+  function refsDiffer(a: Record<string, string>, b: Record<string, string>): boolean {
+    const ak = Object.keys(a).sort();
+    const bk = Object.keys(b).sort();
+    if (ak.length !== bk.length) return true;
+    for (let i = 0; i < ak.length; i++) {
+      if (ak[i] !== bk[i] || a[ak[i]!] !== b[bk[i]!]) return true;
+    }
+    return false;
+  }
+
+  function worktreeRepoForeignState(attempt: NonNullable<Journal["worktreeAttempt"]>, repoRoot: string, wtPath: string): string | null {
+    const before = attempt.repoBefore;
+    if (!before) return "repository ownership was not recorded";
+    const cur = captureRepoOwnership(repoRoot);
+    const expectedRefs: Record<string, string> = { ...before.refs };
+    if (attempt.branchCreated && attempt.branch && attempt.sourceHead) {
+      expectedRefs[`refs/heads/${attempt.branch}`] = attempt.sourceHead;
+    }
+    if (refsDiffer(cur.refs, expectedRefs)) return "repository has another branch, ref, stash or commit";
+    const expectedWorktrees = existsSync(wtPath) ? [...new Set([...before.worktrees, resolve(wtPath)])].sort() : before.worktrees.slice();
+    if (cur.worktrees.length !== expectedWorktrees.length || cur.worktrees.some((p, i) => p !== expectedWorktrees[i])) {
+      return "repository has another worktree";
+    }
+    return null;
+  }
+
+  function createdRepoForeignState(created: NonNullable<Journal["createdRepo"]>, incoming: IncomingRecord): string | null {
+    const branch = created.branch ?? (incoming.plan.sourceBranch || "move");
+    if (!created.sourceHead) return "repository ownership was not recorded";
+    const cur = captureRepoOwnership(created.path);
+    const expectedRef = `refs/heads/${branch}`;
+    for (const [name, oid] of Object.entries(cur.refs)) {
+      if (name !== expectedRef || oid !== created.sourceHead) return "repository has another branch, ref, stash or commit";
+    }
+    if (cur.worktrees.some((p) => p !== resolve(created.path))) return "repository has another worktree";
+    return null;
+  }
+
   function pruneMoveBackups(): void {
     const root = moveBackupsRoot();
     if (!existsSync(root)) return;
@@ -5170,6 +5238,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
       return { removed: false, reason: "folder inode changed" };
     }
     if (!created.preexistedEmpty && !created.createdInode) return { removed: false, reason: "folder provenance unknown" };
+    const foreign = createdRepoForeignState(created, incoming);
+    if (foreign) return { removed: false, reason: foreign };
     const head = gitSync(["rev-parse", "HEAD"], created.path);
     if (head.code !== 0 || new TextDecoder().decode(head.stdout).trim() !== created.sourceHead) {
       return { removed: false, reason: "HEAD changed" };
@@ -5227,6 +5297,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
       return wtPath
         ? leave(`superseded by newer move ${incoming.supersededBy}`)
         : { note: `worktree rollback skipped (superseded by newer move ${incoming.supersededBy})` };
+    }
+    const foreign = worktreeRepoForeignState(attempt, repoRoot, wtPath);
+    if (foreign) {
+      return wtPath ? leave(foreign) : { note: `worktree rollback left repository at ${repoRoot} (${foreign})` };
     }
     // Only refs this move created are removed, and only while they still
     // point at the source commit; an existing branch is never advanced or
@@ -6136,6 +6210,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const worktreePath = plan.worktreePath ?? "";
       if (!worktreePath || pathExists(worktreePath)) throw new Error("worktree target already exists");
       if (!plan.branchAction) throw new Error("missing branch action");
+      const repoBefore = captureRepoOwnership(repoRoot);
       const tempRef = await fetchBundleToTempRef(repoRoot, bundlePath, incoming.moveID);
       j.tempRef = { repoRoot, ref: tempRef };
       saveMoves();
@@ -6154,6 +6229,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         sourceHead,
         workCommit,
         stagedTree,
+        repoBefore,
       };
       j.worktreeAttempt = attempt;
       saveMoves();
@@ -6556,7 +6632,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
       j.createdRepo = { path: target, preexistedEmpty, sourceHead, workCommit, stagedTree };
       saveMoves();
       if (!existed) touchedDirs.add(dirname(target));
-      await initRepoFromBundle(target, bundlePath, sourceHead, plan.sourceBranch ?? null);
+      const createdInit = await initRepoFromBundle(target, bundlePath, sourceHead, plan.sourceBranch ?? null);
+      j.createdRepo.branch = createdInit.branch;
+      saveMoves();
       await applyMoveRemotes(target, incomingRemotes);
       if (!preexistedEmpty) {
         try {
@@ -7873,16 +7951,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const attempt = j.worktreeAttempt;
         const repoRoot = attempt?.repoRoot ?? j.worktree?.repoRoot ?? incoming.plan.repoRoot ?? "";
         const wtPath = attempt?.path ?? j.worktree?.path ?? "";
-        const leaveWorktree = wtPath
-          ? await hasUnexpectedCheckoutFiles(
-              wtPath,
-              attempt?.sourceHead ?? incoming.plan.sourceHead ?? undefined,
-              attempt?.workCommit,
-              j.createdManifestPath,
-              incoming.plan.targetSessionDir,
-            ).catch(() => true)
-          : false;
-        if (leaveWorktree && wtPath) leftAtPath = wtPath;
+        const ownershipProblem = attempt && wtPath ? worktreeRepoForeignState(attempt, repoRoot, wtPath) : wtPath ? "repository ownership was not recorded" : null;
+        const leaveWorktree =
+          !!ownershipProblem ||
+          !wtPath ||
+          (await hasUnexpectedCheckoutFiles(
+            wtPath,
+            attempt?.sourceHead ?? incoming.plan.sourceHead ?? undefined,
+            attempt?.workCommit,
+            j.createdManifestPath,
+            incoming.plan.targetSessionDir,
+          ).catch(() => true));
+        if (leaveWorktree && wtPath) {
+          leftAtPath = wtPath;
+          if (ownershipProblem) {
+            const note = `worktree at ${wtPath} left (${ownershipProblem})`;
+            error = error ? `${error}; ${note}` : note;
+          }
+        }
         if (wtPath && !leaveWorktree) {
           if (existsSync(wtPath)) makeTreeDirsWritable(wtPath);
           if (repoRoot) {
@@ -7907,13 +7993,20 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       if (j.createdRepo) {
         const root = j.createdRepo.path;
-        const leaveRepo = await hasUnexpectedCheckoutFiles(
-          root,
-          j.createdRepo.sourceHead,
-          j.createdRepo.workCommit,
-          j.createdManifestPath,
-          incoming.plan.targetSessionDir,
-        ).catch(() => true);
+        const repoProblem = createdRepoForeignState(j.createdRepo, incoming);
+        const leaveRepo =
+          !!repoProblem ||
+          (await hasUnexpectedCheckoutFiles(
+            root,
+            j.createdRepo.sourceHead,
+            j.createdRepo.workCommit,
+            j.createdManifestPath,
+            incoming.plan.targetSessionDir,
+          ).catch(() => true));
+        if (repoProblem) {
+          const note = `repository at ${root} left (${repoProblem})`;
+          error = error ? `${error}; ${note}` : note;
+        }
         if (!leaveRepo) {
           makeTreeDirsWritable(root);
           if (j.createdRepo.preexistedEmpty) {

@@ -42,10 +42,14 @@ import {
   buildGitSnapshot,
   chooseNewBranchName,
   estimateCommittedHeadBytes,
+  collectMoveRemotes,
+  inspectSourceGit,
   parseIncomingRemotes,
   sanitizeMoveRemoteUrl,
+  streamGitExtras,
+  writeDepartureRecordFile,
 } from "../../server/machines/moveGit";
-import { estimateTreeBytes } from "../../server/machines/moveFiles";
+import { estimateTreeBytes, writeTarFile } from "../../server/machines/moveFiles";
 import { describeMove } from "../../src/lib/moveCard";
 
 const ROOT = join(import.meta.dir, "..", "..");
@@ -3427,6 +3431,144 @@ async function run(): Promise<void> {
         },
         { peer: { id: "mA", encrypted: true } },
       );
+    interface GitFixture {
+      srcHome: string;
+      srcRepo: string;
+      snapshot: Awaited<ReturnType<typeof buildGitSnapshot>>;
+      upDir: string;
+      rootCommit: string;
+      sourceHead: string;
+      remote: string;
+      remoteExpanded: string | null;
+      remotes: Awaited<ReturnType<typeof collectMoveRemotes>>["remotes"];
+      srcInfo: Awaited<ReturnType<typeof inspectSourceGit>>;
+    }
+    const setupGitFixture = async (ctx: DirectCtx): Promise<GitFixture> => {
+      const srcHome = join(ctx.base, "src", "home");
+      const srcRepo = join(srcHome, "work", "app");
+      mkdirSync(srcRepo, { recursive: true });
+      initRepo(srcRepo);
+      writeFileSync(join(srcRepo, "tracked.txt"), "base\n");
+      commitAll(srcRepo, "base");
+      const rootCommit = runGit(srcRepo, ["rev-parse", "HEAD"]);
+      writeFileSync(join(srcRepo, "tracked.txt"), "source change\n");
+      writeFileSync(join(srcRepo, "new.txt"), "new\n");
+      commitAll(srcRepo, "source");
+      const sourceHead = runGit(srcRepo, ["rev-parse", "HEAD"]);
+      const srcInfo = await inspectSourceGit(srcRepo, srcHome);
+      if (!srcInfo) throw new Error("fixture source git inspection failed");
+      const collectedRemotes = await collectMoveRemotes(srcRepo);
+      const snapDir = join(ctx.base, "snap");
+      mkdirSync(snapDir);
+      const snapshot = await buildGitSnapshot(srcRepo, snapDir, [], { encrypted: true });
+      const upDir = join(ctx.base, "up");
+      mkdirSync(upDir);
+      writeFileSync(join(upDir, "repo.bundle"), readFileSync(snapshot.bundlePath));
+      const ignoredNames: string[] = [];
+      for await (const e of streamGitExtras(srcRepo, true, {})) {
+        if (!lstatSync(e.abs).isDirectory()) ignoredNames.push(e.name);
+      }
+      await writeTarFile(join(upDir, "ignored.tar"), streamGitExtras(srcRepo, true, {}));
+      await writeDepartureRecordFile(
+        srcRepo,
+        "placeholder",
+        "",
+        { head: snapshot.sourceHead, branch: snapshot.sourceBranch, stagedTree: snapshot.stagedTree, workTree: snapshot.workTree },
+        ignoredNames,
+        join(upDir, "modes.jsonl"),
+      );
+      writeFileSync(
+        join(upDir, "ignored-present.jsonl"),
+        JSON.stringify({ kind: "meta", version: 2, complete: true }) + "\n" + JSON.stringify({ kind: "end", count: 0 }) + "\n",
+      );
+      return {
+        srcHome,
+        srcRepo,
+        snapshot,
+        upDir,
+        rootCommit,
+        sourceHead,
+        remote: srcInfo.remote ?? "",
+        remoteExpanded: srcInfo.remoteExpanded ?? null,
+        remotes: collectedRemotes.remotes,
+        srcInfo,
+      };
+    };
+    const directPlanGit = (
+      ctx: DirectCtx,
+      fixture: GitFixture,
+      moveID: string,
+      sessionID: string,
+      repoChoice: Record<string, unknown>,
+      fromId = "mA",
+    ) =>
+      directRaw(
+        ctx.manager,
+        "/api/webui/move/dest/plan",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            protocolVersion: MOVE_PROTOCOL_VERSION,
+            moveID,
+            sessionID,
+            from: { id: fromId, name: fromId },
+            by: "user",
+            continue: false,
+            sourceHome: fixture.srcHome,
+            sessionDir: fixture.srcRepo,
+            sessionRelHome: "work/app",
+            sessionRelInRepo: "",
+            noFiles: false,
+            estimatedBytes: 1000,
+            git: {
+              repoRelHome: "work/app",
+              sessionRelInRepo: "",
+              rootCommit: fixture.rootCommit,
+              remote: fixture.remote,
+              remoteExpanded: fixture.remoteExpanded,
+              branch: "main",
+              head: fixture.sourceHead,
+            },
+            repoChoice,
+          }),
+        },
+        { peer: { id: fromId, encrypted: true } },
+      );
+    const directApplyGit = (ctx: DirectCtx, fixture: GitFixture, moveID: string) => {
+      const snap = fixture.snapshot;
+      return directRaw(
+        ctx.manager,
+        "/api/webui/move/dest/apply-files",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            moveID,
+            git: {
+              sourceHead: snap.sourceHead,
+              sourceBranch: snap.sourceBranch,
+              workCommit: snap.workCommit,
+              stagedTree: snap.stagedTree,
+              stagedCommit: snap.stagedCommit,
+              hasIgnored: true,
+              modesFile: "modes.jsonl",
+              hasIgnoredPresent: true,
+              hasReport: false,
+              ...(fixture.remotes.length > 0 ? { remotes: fixture.remotes } : {}),
+            },
+          }),
+        },
+        { peer: { id: "mA", encrypted: true } },
+      );
+    };
+    const uploadGitFixture = async (ctx: DirectCtx, fixture: GitFixture, moveID: string): Promise<void> => {
+      for (const name of ["repo.bundle", "modes.jsonl", "ignored.tar", "ignored-present.jsonl"]) {
+        const r = await directUpload(ctx, moveID, name, readFileSync(join(fixture.upDir, name)));
+        if (r.status !== 200) throw new Error(`upload ${name} failed: ${r.status}`);
+      }
+    };
+
     // R17 retireImported: a new plan must leave an already imported chat alone.
     await withDirect("retire-imported", async (ctx) => {
       const sid = "ses_r17_retire_imported";
@@ -3851,6 +3993,211 @@ async function run(): Promise<void> {
         writeFileSync(movesPath, JSON.stringify({ version: 1, moves: [rec], incoming: { [oldID]: incoming }, departures: {} }));
       },
     );
+
+    // R18 git-restart: old applied created repo + new worktree must survive old boot.
+    await withDirect("r18-git-restart", async (ctx) => {
+      const f = await setupGitFixture(ctx);
+      const sid = "ses_r18_git_restart";
+      const oldID = "mov_R18GITOLD001";
+      const newID = "mov_R18GITNEW001";
+      const destRepo = join(ctx.home, "work", "app");
+      const pOld = await directPlanGit(ctx, f, oldID, sid, {
+        kind: "create",
+        repoRelHome: "work/app",
+        sessionRelInRepo: "",
+        sourceBranch: "main",
+      });
+      if (pOld.status === 200) await uploadGitFixture(ctx, f, oldID);
+      const aOld = pOld.status === 200 ? await directApplyGit(ctx, f, oldID) : { status: 0, body: {} };
+      const pNew = await directPlanGit(ctx, f, newID, sid, {
+        kind: "existing",
+        repoRoot: destRepo,
+        branchAction: "new-branch",
+        expectedBranchRefHead: f.sourceHead,
+      });
+      const repoInfo = (pNew.body.repo && typeof pNew.body.repo === "object" ? (pNew.body.repo as Record<string, unknown>) : {}) as Record<string, unknown>;
+      const worktreePath = String(repoInfo.worktreePath ?? "");
+      const afterPlan = readDirectMoves(ctx);
+      const oldIncAfterPlan = afterPlan.incoming[oldID] as { supersededBy?: string } | undefined;
+      let impNew = { status: 0, body: {} as Record<string, unknown> };
+      let finNew = { status: 0, body: {} as Record<string, unknown> };
+      if (pNew.status === 200) {
+        await uploadGitFixture(ctx, f, newID);
+        await directApplyGit(ctx, f, newID);
+        await directUploadSession(ctx, newID, sid);
+        impNew = await directImport(ctx, newID);
+        await directMark(ctx, newID, sid);
+        finNew = await directFinish(ctx, newID);
+        ctx.eng.appendMessage(sid, { id: "msg_r18_later", type: "user", text: "LATER MESSAGE", time: { created: 9 } });
+      }
+      const st = readDirectMoves(ctx);
+      const oldIncRaw = st.incoming[oldID] as Record<string, unknown> | undefined;
+      if (oldIncRaw) {
+        oldIncRaw.ownerPid = 4_000_000;
+        oldIncRaw.ownerStart = "1";
+      }
+      const oldRecRaw = st.moves.find((m) => m.moveID === oldID);
+      if (oldRecRaw) {
+        oldRecRaw.ownerPid = 4_000_000;
+        oldRecRaw.ownerStart = "1";
+      }
+      writeFileSync(ctx.movesPath, JSON.stringify(st));
+      const mgr2 = makeDirectManager(ctx.home, ctx.eng, ctx.port);
+      void mgr2;
+      const final = readDirectMoves(ctx);
+      const oldRecFinal = final.moves.find((m) => m.moveID === oldID) as Record<string, unknown> | undefined;
+      const head = worktreePath ? runGit(worktreePath, ["rev-parse", "HEAD"], true) : "";
+      check(
+        "R18 git-restart: old superseded repo survives boot and the new worktree stays valid",
+        pOld.status === 200 &&
+          aOld.status === 200 &&
+          oldIncAfterPlan?.supersededBy === newID &&
+          pNew.status === 200 &&
+          impNew.status === 200 &&
+          finNew.status === 200 &&
+          existsSync(destRepo) &&
+          worktreePath !== "" &&
+          existsSync(worktreePath) &&
+          head === f.sourceHead &&
+          final.incoming[oldID] === undefined &&
+          String(oldRecFinal?.error ?? "").includes("superseded by newer move") &&
+          String(oldRecFinal?.error ?? "").includes("left repository at") &&
+          oldRecFinal?.leftAt === destRepo &&
+          ctx.eng.cloneMessages(sid).some((m) => m.text === "LATER MESSAGE"),
+        `pOld=${pOld.status} aOld=${aOld.status}/${String(aOld.body.error ?? "")} sup=${String(oldIncAfterPlan?.supersededBy ?? "")} pNew=${pNew.status}/${String(pNew.body.error ?? "")} imp=${impNew.status}/${String(impNew.body.error ?? "")} fin=${finNew.status} repo=${existsSync(destRepo)} wt=${worktreePath}/${existsSync(worktreePath)} head=${head === f.sourceHead} oldIncoming=${final.incoming[oldID] !== undefined} rec=${String(oldRecFinal?.error ?? "")} leftAt=${String(oldRecFinal?.leftAt ?? "")}`,
+      );
+    });
+
+    // R18 second net: another chat's worktree in the old created repo blocks deletion.
+    await withDirect("r18-net-created", async (ctx) => {
+      const f = await setupGitFixture(ctx);
+      const destRepo = join(ctx.home, "work", "app");
+      const oldID = "mov_R18NETCROLD";
+      const newID = "mov_R18NETCRNEW";
+      const sidOld = "ses_r18_net_old";
+      const sidOther = "ses_r18_net_other";
+      const pOld = await directPlanGit(ctx, f, oldID, sidOld, {
+        kind: "create",
+        repoRelHome: "work/app",
+        sessionRelInRepo: "",
+        sourceBranch: "main",
+      });
+      if (pOld.status === 200) await uploadGitFixture(ctx, f, oldID);
+      const aOld = pOld.status === 200 ? await directApplyGit(ctx, f, oldID) : { status: 0, body: {} };
+      const pOther = await directPlanGit(ctx, f, newID, sidOther, {
+        kind: "existing",
+        repoRoot: destRepo,
+        branchAction: "new-branch",
+        expectedBranchRefHead: f.sourceHead,
+      });
+      const repoInfo = (pOther.body.repo && typeof pOther.body.repo === "object" ? (pOther.body.repo as Record<string, unknown>) : {}) as Record<string, unknown>;
+      const otherWt = String(repoInfo.worktreePath ?? "");
+      if (pOther.status === 200) {
+        await uploadGitFixture(ctx, f, newID);
+        await directApplyGit(ctx, f, newID);
+        await directFinish(ctx, newID);
+      }
+      const st = readDirectMoves(ctx);
+      const oldIncRaw = st.incoming[oldID] as Record<string, unknown> | undefined;
+      if (oldIncRaw) {
+        oldIncRaw.ownerPid = 4_000_000;
+        oldIncRaw.ownerStart = "1";
+      }
+      const oldRecRaw = st.moves.find((m) => m.moveID === oldID);
+      if (oldRecRaw) {
+        oldRecRaw.ownerPid = 4_000_000;
+        oldRecRaw.ownerStart = "1";
+      }
+      writeFileSync(ctx.movesPath, JSON.stringify(st));
+      const mgr2 = makeDirectManager(ctx.home, ctx.eng, ctx.port);
+      void mgr2;
+      const final = readDirectMoves(ctx);
+      const oldRecFinal = final.moves.find((m) => m.moveID === oldID) as Record<string, unknown> | undefined;
+      const otherHead = otherWt ? runGit(otherWt, ["rev-parse", "HEAD"], true) : "";
+      check(
+        "R18 second net: created repo with another chat's worktree is left with leftAt",
+        pOld.status === 200 &&
+          aOld.status === 200 &&
+          pOther.status === 200 &&
+          otherWt !== "" &&
+          existsSync(destRepo) &&
+          existsSync(otherWt) &&
+          otherHead === f.sourceHead &&
+          final.incoming[oldID] === undefined &&
+          oldRecFinal?.leftAt === destRepo &&
+          /repository left at .*another/.test(String(oldRecFinal?.error ?? "")),
+        `pOld=${pOld.status} aOld=${aOld.status} pOther=${pOther.status}/${String(pOther.body.error ?? "")} repo=${existsSync(destRepo)} wt=${otherWt}/${existsSync(otherWt)} head=${otherHead === f.sourceHead} rec=${String(oldRecFinal?.error ?? "")} leftAt=${String(oldRecFinal?.leftAt ?? "")}`,
+      );
+    });
+
+    // R18 second net: old worktree cleanup leaves the repo when another worktree/ref exists.
+    await withDirect("r18-net-worktree", async (ctx) => {
+      const f = await setupGitFixture(ctx);
+      const destRepo = join(ctx.home, "work", "app");
+      cloneAtBase(destRepo, f.srcRepo, f.rootCommit);
+      const oldID = "mov_R18NETWTOLD";
+      const newID = "mov_R18NETWTNEW";
+      const sidOld = "ses_r18_net_wt_old";
+      const sidOther = "ses_r18_net_wt_other";
+      const pOld = await directPlanGit(ctx, f, oldID, sidOld, {
+        kind: "existing",
+        repoRoot: destRepo,
+        branchAction: "new-branch",
+        expectedBranchRefHead: f.sourceHead,
+      });
+      const oldRepoInfo = (pOld.body.repo && typeof pOld.body.repo === "object" ? (pOld.body.repo as Record<string, unknown>) : {}) as Record<string, unknown>;
+      const oldWt = String(oldRepoInfo.worktreePath ?? "");
+      if (pOld.status === 200) {
+        await uploadGitFixture(ctx, f, oldID);
+        await directApplyGit(ctx, f, oldID);
+      }
+      const pOther = await directPlanGit(ctx, f, newID, sidOther, {
+        kind: "existing",
+        repoRoot: destRepo,
+        branchAction: "new-branch",
+        expectedBranchRefHead: f.sourceHead,
+      });
+      const otherRepoInfo = (pOther.body.repo && typeof pOther.body.repo === "object" ? (pOther.body.repo as Record<string, unknown>) : {}) as Record<string, unknown>;
+      const otherWt = String(otherRepoInfo.worktreePath ?? "");
+      if (pOther.status === 200) {
+        await uploadGitFixture(ctx, f, newID);
+        await directApplyGit(ctx, f, newID);
+        await directFinish(ctx, newID);
+      }
+      const st = readDirectMoves(ctx);
+      const oldIncRaw = st.incoming[oldID] as Record<string, unknown> | undefined;
+      if (oldIncRaw) {
+        oldIncRaw.ownerPid = 4_000_000;
+        oldIncRaw.ownerStart = "1";
+      }
+      const oldRecRaw = st.moves.find((m) => m.moveID === oldID);
+      if (oldRecRaw) {
+        oldRecRaw.ownerPid = 4_000_000;
+        oldRecRaw.ownerStart = "1";
+      }
+      writeFileSync(ctx.movesPath, JSON.stringify(st));
+      const mgr2 = makeDirectManager(ctx.home, ctx.eng, ctx.port);
+      void mgr2;
+      const final = readDirectMoves(ctx);
+      const oldRecFinal = final.moves.find((m) => m.moveID === oldID) as Record<string, unknown> | undefined;
+      const oldHead = oldWt ? runGit(oldWt, ["rev-parse", "HEAD"], true) : "";
+      const otherHead = otherWt ? runGit(otherWt, ["rev-parse", "HEAD"], true) : "";
+      check(
+        "R18 second net: worktree cleanup leaves both worktrees when another worktree/ref exists",
+        pOld.status === 200 &&
+          pOther.status === 200 &&
+          oldWt !== "" &&
+          otherWt !== "" &&
+          existsSync(oldWt) &&
+          existsSync(otherWt) &&
+          oldHead === f.sourceHead &&
+          otherHead === f.sourceHead &&
+          final.incoming[oldID] === undefined &&
+          oldRecFinal?.leftAt === oldWt &&
+          /another branch, ref, stash or commit|another worktree/.test(String(oldRecFinal?.error ?? "")),
+        `pOld=${pOld.status}/${String(pOld.body.error ?? "")} pOther=${pOther.status}/${String(pOther.body.error ?? "")} oldWt=${oldWt}/${existsSync(oldWt)} otherWt=${otherWt}/${existsSync(otherWt)} oldHead=${oldHead === f.sourceHead} otherHead=${otherHead === f.sourceHead} rec=${String(oldRecFinal?.error ?? "")} leftAt=${String(oldRecFinal?.leftAt ?? "")}`,
+      );
+    });
 
     // R18 phases: superseded old records + boot/direct cleanup preserve the new chat.
     {
