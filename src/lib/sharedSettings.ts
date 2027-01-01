@@ -17,8 +17,13 @@
 
 import { useSyncExternalStore } from "react";
 import { subscribeEvents } from "./eventBus";
+import {
+  SHARED_ITEM_V,
+  defaultLocalOnlyForItem,
+  validateSharedItemValue,
+} from "../../server/sharedSettings/contract";
 
-export type SharedApplyStatus = "incompatible" | "missing-extension" | "missing-theme";
+export type SharedApplyStatus = "incompatible" | "missing-extension" | "missing-theme" | "newer-version";
 
 export interface SharedRev {
   n: number;
@@ -83,6 +88,7 @@ export interface SharedSettingsSnapshot {
   items: Record<string, SharedItemView>;
   peers: SharedPeerView[];
   compat: Record<string, SharedApplyStatus>;
+  notice?: string | null;
 }
 
 export interface SharedStoreAdapter {
@@ -96,83 +102,17 @@ export interface SharedStoreAdapter {
   applyItem(itemId: string, item: SharedItemView): SharedApplyStatus | void;
 }
 
-// ---- item-id knowledge (mirrors server/sharedSettings/registry.ts) -----------
+// ---- shared item contract (same module the proxy imports) -----------------
 
-const FIXED_IDS = new Set<string>([
-  "pref.showReasoning",
-  "pref.showToolDetails",
-  "pref.showTimestamps",
-  "pref.streamMode",
-  "pref.autoAcceptPermissions",
-  "pref.permissionFullscreen",
-  "pref.diffWrap",
-  "pref.attention.enabled",
-  "pref.attention.notifications",
-  "pref.attention.sound",
-  "pref.attention.volume",
-  "theme.id",
-  "theme.mode",
-  "sidebar.layout",
-  "sidebar.autoSettleDays",
-]);
-
-const EXT_ITEM_RE = /^ext\.([A-Za-z0-9_-]+)\.settings\.([A-Za-z0-9_.-]+)$/;
-
-export function parseExtSharedItemId(id: string): { extId: string; key: string } | null {
-  const m = EXT_ITEM_RE.exec(id);
-  if (!m) return null;
-  return { extId: m[1]!, key: m[2]! };
-}
-
-export function extSharedItemId(extId: string, key: string): string {
-  return `ext.${extId}.settings.${key}`;
-}
-
-const SECRET_WORD_RE =
-  /(?:^|[._-])(secret|secrets|token|tokens|key|keys|apikey|api_key|api-key|password|passwd|credential|credentials|private|privatekey|auth)(?:[._-]|$)/i;
-const SECRET_SUBSTR_RE = /(?:secret|token|password|passwd|credential|apikey|api_key|privatekey)/i;
-const PATH_WORD_RE =
-  /(?:^|[._-])(path|paths|dir|dirs|directory|directories|folder|folders|root|cwd|workspace|home|file|files|filename|filepath)(?:[._-]|$)/i;
-
-/** True when an extension setting key looks like a secret, path or key. */
-export function looksSecretOrPathKey(key: string): boolean {
-  const k = key.trim();
-  if (!k) return false;
-  return SECRET_WORD_RE.test(k) || SECRET_SUBSTR_RE.test(k) || PATH_WORD_RE.test(k.toLowerCase());
-}
+export {
+  extSharedItemId,
+  looksSecretOrPathKey,
+  parseExtItemId as parseExtSharedItemId,
+  validateSharedItemValue,
+} from "../../server/sharedSettings/contract";
 
 export function sharedItemStartsLocalOnly(id: string): boolean {
-  if (id === "pref.autoAcceptPermissions") return true;
-  const ext = parseExtSharedItemId(id);
-  return ext ? looksSecretOrPathKey(ext.key) : false;
-}
-
-export function validateSharedItemValue(id: string, value: unknown): boolean {
-  if (id === "pref.showReasoning" || id === "pref.showToolDetails" || id === "pref.showTimestamps") {
-    return typeof value === "boolean";
-  }
-  if (id === "pref.autoAcceptPermissions" || id === "pref.permissionFullscreen" || id === "pref.diffWrap") {
-    return typeof value === "boolean";
-  }
-  if (id === "pref.streamMode") return value === "full" || value === "relaxed" || value === "off";
-  if (id === "pref.attention.enabled" || id === "pref.attention.notifications" || id === "pref.attention.sound") {
-    return typeof value === "boolean";
-  }
-  if (id === "pref.attention.volume") {
-    return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
-  }
-  if (id === "theme.id") return typeof value === "string" && value.length > 0 && value.length <= 200;
-  if (id === "theme.mode") return value === "dark" || value === "light" || value === "system";
-  if (id === "sidebar.layout") return value === "sessions" || value === "workspaces";
-  if (id === "sidebar.autoSettleDays") return value === null || value === 7 || value === 14 || value === 30;
-  if (parseExtSharedItemId(id)) {
-    return (
-      typeof value === "boolean" ||
-      typeof value === "number" ||
-      typeof value === "string"
-    );
-  }
-  return FIXED_IDS.has(id);
+  return defaultLocalOnlyForItem(id);
 }
 
 export function formatSharedValue(id: string, value: unknown, deleted = false): string {
@@ -283,7 +223,7 @@ export function useSharedCompat(id: string): SharedApplyStatus | null {
 }
 
 export function hasPairedSharedPeer(snap: SharedSettingsSnapshot = snapshot): boolean {
-  return snap.peers.some((p) => p.status !== "unencrypted");
+  return snap.peers.some((p) => p.encrypted === true);
 }
 
 // ---- HTTP -------------------------------------------------------------------
@@ -337,6 +277,10 @@ function applyItemsToAdapters(
   try {
     for (const [id, item] of Object.entries(items)) {
       if (filter && !filter(id)) continue;
+      if ((item.v ?? SHARED_ITEM_V) > SHARED_ITEM_V) {
+        compat[id] = "newer-version";
+        continue;
+      }
       const adapter = adapterFor(id);
       if (!adapter) continue;
       try {
@@ -527,6 +471,7 @@ function ingestSnapshot(raw: unknown): void {
     items,
     peers,
     compat,
+    notice: typeof r.notice === "string" && r.notice.length > 0 ? r.notice : null,
   });
 }
 
@@ -582,16 +527,6 @@ async function seedNow(opts?: { extId?: string }): Promise<unknown> {
   return res;
 }
 
-/** Seed missing proxy items from localStorage and apply the proxy's values. */
-export function seedSharedSettings(): Promise<void> {
-  if (!started) return Promise.resolve();
-  return seedNow()
-    .then(() => refreshSharedSettings())
-    .catch((err) => {
-      setError(errorText(err));
-    });
-}
-
 /**
  * Called by extSettings whenever a manifest schema is registered/changed:
  * re-apply stored server values to the now-schema-aware adapter, and seed any
@@ -604,8 +539,8 @@ export function notifySharedExtensionSchema(extId: string): void {
     if (bootPromise) await bootPromise;
     const prefix = `ext.${extId}.settings.`;
     reapplySharedItems((id) => id.startsWith(prefix));
-    const { items } = collectSeedAll({ extId });
-    if (Object.keys(items).length === 0) return;
+    const { items, hints } = collectSeedAll({ extId });
+    if (Object.keys(items).length === 0 && hints.length === 0) return;
     await seedNow({ extId });
   };
   void run().catch((err) => {
@@ -625,6 +560,7 @@ export function startSharedSettings(): void {
     void refreshSharedSettings();
   });
   bootPromise = (async () => {
+    await refreshSharedSettings();
     try {
       await seedNow();
     } catch (err) {
