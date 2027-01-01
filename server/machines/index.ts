@@ -362,6 +362,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   }
 
   function notifyChanged(): void {
+    remoteAgents?.sync();
     const json = JSON.stringify(listPayload());
     if (json === lastMachinesJSON) return;
     lastMachinesJSON = json;
@@ -3166,6 +3167,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function onBrowserClientsChanged(): void {
     reconcileRemoteSubs();
+    remoteAgents?.replayPendingConfirmation();
   }
 
   function setServer(srv: BunServer): void {

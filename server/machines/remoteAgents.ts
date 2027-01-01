@@ -16,7 +16,7 @@ import {
   type EngineRpc,
 } from "./engineRpc";
 import { createPeerRpc, type PeerJsonResult } from "./peerRpc";
-import { CONFIG_ACTIONS, createConfirmations, type ConfirmationRecord, type ConfirmOutcome } from "./remoteAgentConfirm";
+import { CONFIG_ACTIONS, ConfirmationLimitError, createConfirmations, type ConfirmationRecord, type ConfirmOutcome } from "./remoteAgentConfirm";
 import { createRemoteAgentPeer, type PeerCore } from "./remoteAgentPeer";
 import {
   capResultText,
@@ -28,7 +28,6 @@ import {
   loadState,
   MAX_BODY_BYTES,
   MAX_PROMPT_CHARS,
-  MAX_RESULT_CHARS,
   MONITOR_INTERVAL_MS,
   parseModelSpec,
   pruneState,
@@ -51,6 +50,8 @@ export interface RemoteAgentsManager {
   handlePeerRoute: (req: Request, url: URL, peer: { id: string; encrypted: boolean }) => Promise<Response>;
   handleBrowserRoute: (req: Request, url: URL) => Promise<Response | null>;
   start: () => void;
+  sync: () => void;
+  replayPendingConfirmation: () => void;
   dispose: () => void;
 }
 
@@ -1070,7 +1071,7 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     if (turn.state === "interrupted") lines.push("Stopped: the remote helper was interrupted.");
     if (turn.state === "completed") {
       const raw = turn.finalText && turn.finalText.length > 0 ? turn.finalText : "(no final text)";
-      lines.push(raw.length > MAX_RESULT_CHARS ? capResultText(raw, rec.machineName, rec.remoteSessionID) : raw);
+      lines.push(capResultText(raw, rec.machineName, rec.remoteSessionID));
     } else {
       lines.push(turn.error || turn.finalText || "remote helper failed");
     }
@@ -1401,10 +1402,7 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     if (action === "machine_unpair") {
       const raw = (params.machine || "").trim();
       if (!raw) return null;
-      const list = deps.machineList();
-      const row = list.machines.find(
-        (m) => String(m.id) === raw || String(m.name ?? "").toLowerCase() === raw.toLowerCase(),
-      );
+      const row = deps.machineList().machines.find((m) => String(m.id) === raw || String(m.name ?? "").toLowerCase() === raw.toLowerCase());
       const label = row ? String(row.name ?? raw) + " (" + String(row.id) + ")" : raw;
       return "Unpair " + label + " from this machine";
     }
@@ -1437,22 +1435,31 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     } else if (action === "machine_unpair") {
       const machine = str(rawParams.machine, 200);
       if (!machine) return Response.json({ error: "machine is required" }, { status: 400 });
-      params.machine = machine;
+      const row = deps.machineList().machines.find((m) =>
+        String(m.id) === machine || String(m.name ?? "").toLowerCase() === machine.toLowerCase());
+      if (!row) return Response.json({ error: "unknown paired machine: " + machine }, { status: 400 });
+      params.machine = String(row.id);
     }
     const summary = confirmationSummary(action, params);
     if (!summary) return Response.json({ error: "invalid confirmation parameters" }, { status: 400 });
     const info = await engine.sessionInfo(sessionID);
     const chatTitle = info && typeof info.title === "string" ? info.title : "";
     const self = deps.self();
-    const rec = confirmations.ask({
-      action: action as ConfirmationRecord["action"],
-      params,
-      summary,
-      machineId: self.id,
-      machineName: self.name,
-      sessionID,
-      chatTitle,
-    });
+    let rec: ConfirmationRecord;
+    try {
+      rec = confirmations.ask({
+        action: action as ConfirmationRecord["action"],
+        params,
+        summary,
+        machineId: self.id,
+        machineName: self.name,
+        sessionID,
+        chatTitle,
+      });
+    } catch (err) {
+      if (!(err instanceof ConfirmationLimitError)) throw err;
+      return Response.json({ error: err.message, code: err.code }, { status: err.status });
+    }
     return Response.json({
       ok: true,
       id: rec.id,
@@ -1471,6 +1478,9 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     if (!rec) return Response.json({ error: "unknown confirmation" }, { status: 404 });
     if (rec.status === "pending" || (rec.status === "approved" && rec.executing)) {
       return Response.json({ ok: true, id: rec.id, status: "pending", expiresAt: rec.expiresAt });
+    }
+    if (rec.status === "unclear") {
+      return Response.json({ ok: false, id: rec.id, status: "unclear", error: "unclear, please check whether the action was carried out" }, { status: 409 });
     }
     if (rec.status === "expired") {
       return Response.json(
@@ -1670,6 +1680,30 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     return Response.json(result.body, { status: result.status });
   }
 
+  async function notifyUnclearConfirmations(): Promise<void> {
+    for (const rec of confirmations.listUnclear()) {
+      if (!rec.sessionID) continue;
+      const text = "Confirmation unclear, please check: \"" + rec.summary + "\" was interrupted by a restart; it was not run again and will not be retried.";
+      await engine.json("/api/session/" + encodeURIComponent(rec.sessionID) + "/synthetic", jsonInit("POST", {
+        id: deterministicMsgId("u", deps.self().id, rec.id), text, description: "Confirmation unclear",
+        metadata: { source: "webui-remote-confirmation", id: rec.id }, resume: true,
+      }));
+    }
+  }
+
+  function sync(): void {
+    if (disposed) return;
+    const paired = deps.machineList().machines.length > 0;
+    if (!paired) {
+      if (timer) { clearInterval(timer); timer = null; }
+      return;
+    }
+    if (!started || timer) return;
+    timer = setInterval(() => { void tick(); }, MONITOR_INTERVAL_MS);
+    timer.unref?.();
+    void tick();
+  }
+
   function start(): void {
     if (started || disposed) return;
     started = true;
@@ -1677,11 +1711,13 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
       const rec = state.inbound[key];
       if (rec) inboundBySession.set(rec.sessionID, key);
     }
-    timer = setInterval(() => {
-      void tick();
-    }, MONITOR_INTERVAL_MS);
-    timer.unref?.();
-    void tick();
+    void notifyUnclearConfirmations();
+    sync();
+  }
+
+  function replayPendingConfirmation(): void {
+    const pending = confirmations.listPending();
+    if (pending.length > 0) deps.emitEvent?.({ type: "remote.confirmation", data: { id: pending[0]!.id, status: "pending", replay: true } });
   }
 
   function dispose(): void {
@@ -1690,5 +1726,5 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     timer = null;
   }
 
-  return { handleAgentRoute, handlePeerRoute, handleBrowserRoute, start, dispose };
+  return { handleAgentRoute, handlePeerRoute, handleBrowserRoute, start, sync, replayPendingConfirmation, dispose };
 }

@@ -1555,6 +1555,10 @@ subscribeMoved(() => {
 });
 
 const refreshQueuesRead = new CoalescedRead(() => doRefreshQueues());
+// Remote confirmations are event driven: the page only asks the proxy for the
+// list after a remote.confirmation event and stops once the list is empty.
+let remoteConfirmationsWanted = false;
+let remoteConfirmationsGen = 0;
 
 function mergeQueueRows<T extends { id: string }>(
   current: (T & { seq: number })[],
@@ -1609,6 +1613,8 @@ async function doRefreshQueues() {
   );
   await ensureMachines();
   const targets: Array<{ key: string; machine: string | null }> = [{ key: "", machine: null }];
+  const wantConfirmations = remoteConfirmationsWanted || state.confirmations.length > 0;
+  const confirmationsGen = remoteConfirmationsGen;
   const [permsByTarget, formsByTarget, confirmationsSettled, ...perSession] = await Promise.allSettled([
     Promise.allSettled(
       targets.map(async (t) => ({
@@ -1622,7 +1628,9 @@ async function doRefreshQueues() {
         res: await withTimeout(api.pendingForms(t.machine), 10_000),
       })),
     ),
-    withTimeout(api.remoteConfirmations(), 10_000),
+    wantConfirmations
+      ? withTimeout(api.remoteConfirmations(), 10_000)
+      : Promise.resolve({ confirmations: [] as RemoteConfirmationInfo[] }),
     ...[...mounted].map((sid) => withTimeout(api.sessionForms(sid), 10_000)),
   ]);
 
@@ -1817,7 +1825,10 @@ async function doRefreshQueues() {
   } else console.warn("refreshQueues forms failed");
   if (confirmationsSettled.status === "fulfilled") {
     const listed = confirmationsSettled.value.confirmations ?? [];
-    setState({ confirmations: stampSeq(state.confirmations, listed) });
+    if (wantConfirmations && confirmationsGen === remoteConfirmationsGen) remoteConfirmationsWanted = listed.length > 0;
+    if (listed.length > 0 || state.confirmations.length > 0) {
+      setState({ confirmations: stampSeq(state.confirmations, listed) });
+    }
   }
   // NOTE: questions are NOT fetched here — this engine version exposes no
   // question REST routes; they arrive as `form.created` events whose
@@ -3934,7 +3945,18 @@ export function handleEvent(event: V2Event) {
   const { type, data } = event;
   // Machines layer sees every event first (machines.changed / move progress).
   handleMachineEvent({ type, data, machine: event.machine ?? null });
-  if (type === "remote.confirmation" || type === "webui.confirmation") {
+  if (type === "remote.confirmation") {
+    const status = (data as { status?: unknown } | undefined)?.status;
+    if (status === "pending" || status === undefined || state.confirmations.length > 0) {
+      remoteConfirmationsWanted = true;
+      remoteConfirmationsGen++;
+    }
+    if (remoteConfirmationsWanted) void refreshQueues({ after: nowTick() });
+    return;
+  }
+  if (type === "webui.confirmation") {
+    remoteConfirmationsWanted = true;
+    remoteConfirmationsGen++;
     void refreshQueues({ after: nowTick() });
     return;
   }
@@ -7794,7 +7816,9 @@ export async function replyConfirmation(
     log("panel", `confirmation ${decision} FAILED ${id}:`, err instanceof Error ? err.message : String(err));
     return false;
   }
-  setState({ confirmations: state.confirmations.filter((c) => c.id !== id) });
+  const left = state.confirmations.filter((c) => c.id !== id);
+  if (left.length === 0) remoteConfirmationsWanted = false;
+  setState({ confirmations: left });
   return true;
 }
 

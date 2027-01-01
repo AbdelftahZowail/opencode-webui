@@ -11,6 +11,9 @@ import { dirname, join } from "node:path";
 import { writeJsonAtomic } from "./moveState";
 
 export const CONFIRM_TTL_MS = 10 * 60 * 1000;
+export const MAX_OPEN_PER_CHAT = 10;
+export const MAX_OPEN_TOTAL = 30;
+export const UNCLEAR_ERROR = "unclear, please check whether the action was carried out";
 export const CONFIG_ACTIONS = ["machine_invite", "machine_join", "machine_rename", "machine_unpair"] as const;
 export type ConfigAction = (typeof CONFIG_ACTIONS)[number];
 
@@ -23,7 +26,7 @@ export interface ConfirmationRecord {
   machineName: string;
   sessionID: string;
   chatTitle: string;
-  status: "pending" | "approved" | "denied" | "expired";
+  status: "pending" | "approved" | "denied" | "expired" | "unclear";
   executing?: boolean;
   ok?: boolean;
   output?: string;
@@ -49,10 +52,16 @@ export interface ConfirmationPublic {
 
 export type ConfirmOutcome = { ok: true; output: string; data?: unknown } | { ok: false; error: string };
 
+export class ConfirmationLimitError extends Error {
+  readonly status = 429;
+  readonly code = "confirmation_limit";
+}
+
 export interface Confirmations {
   ask: (input: Omit<ConfirmationRecord, "id" | "status" | "createdAt" | "expiresAt">) => ConfirmationRecord;
   get: (id: string) => ConfirmationRecord | null;
   listPending: () => ConfirmationPublic[];
+  listUnclear: () => ConfirmationRecord[];
   decide: (
     id: string,
     decision: "approve" | "deny",
@@ -66,7 +75,7 @@ function confirmPathFor(stateFile: string): string {
   return join(dirname(stateFile), base.replace(/^machines/, "remote-agent-confirmations"));
 }
 
-function loadRecords(path: string): Record<string, ConfirmationRecord> {
+function loadRecords(path: string): { records: Record<string, ConfirmationRecord>; changed: boolean } {
   let parsed: unknown = null;
   try {
     if (existsSync(path)) parsed = JSON.parse(readFileSync(path, "utf8"));
@@ -78,43 +87,58 @@ function loadRecords(path: string): Record<string, ConfirmationRecord> {
     ? (root.records as Record<string, unknown>)
     : {};
   const out: Record<string, ConfirmationRecord> = {};
+  const rs = (v: unknown) => (typeof v === "string" ? v : "");
+  let changed = false;
   for (const raw of Object.values(recs)) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
     const r = raw as Record<string, unknown>;
     if (typeof r.id !== "string" || !(CONFIG_ACTIONS as readonly string[]).includes(String(r.action))) continue;
-    const status = r.status === "approved" || r.status === "denied" || r.status === "expired" ? r.status : "pending";
+    let status: ConfirmationRecord["status"] =
+      r.status === "approved" || r.status === "denied" || r.status === "expired" || r.status === "unclear" ? r.status : "pending";
+    if (status === "approved" && r.executing === true) { status = "unclear"; changed = true; }
+    const error = status === "unclear" ? UNCLEAR_ERROR : rs(r.error);
     out[r.id] = {
       id: r.id,
       action: r.action as ConfigAction,
       params: r.params && typeof r.params === "object" && !Array.isArray(r.params)
         ? Object.fromEntries(Object.entries(r.params as Record<string, unknown>).filter(([, v]) => typeof v === "string").map(([k, v]) => [k, String(v)]))
         : {},
-      summary: typeof r.summary === "string" ? r.summary : "",
-      machineId: typeof r.machineId === "string" ? r.machineId : "",
-      machineName: typeof r.machineName === "string" ? r.machineName : "",
-      sessionID: typeof r.sessionID === "string" ? r.sessionID : "",
-      chatTitle: typeof r.chatTitle === "string" ? r.chatTitle : "",
+      summary: rs(r.summary), machineId: rs(r.machineId), machineName: rs(r.machineName),
+      sessionID: rs(r.sessionID), chatTitle: rs(r.chatTitle),
       status,
-      ...(r.executing === true ? { executing: true } : {}),
+      ...(status !== "unclear" && r.executing === true ? { executing: true } : {}),
       ...(typeof r.ok === "boolean" ? { ok: r.ok } : {}),
       ...(typeof r.output === "string" ? { output: r.output } : {}),
-      ...(typeof r.error === "string" ? { error: r.error } : {}),
+      ...(error ? { error } : {}),
       ...(r.data !== undefined ? { data: r.data } : {}),
       createdAt: typeof r.createdAt === "number" ? r.createdAt : Date.now(),
       expiresAt: typeof r.expiresAt === "number" ? r.expiresAt : Date.now() + CONFIRM_TTL_MS,
       ...(typeof r.decidedAt === "number" ? { decidedAt: r.decidedAt } : {}),
     };
   }
-  return out;
+  return { records: out, changed };
 }
 
 export function createConfirmations(stateFile: string, emit?: (event: { type: string; data?: unknown }) => void): Confirmations {
   const path = confirmPathFor(stateFile);
-  const records = loadRecords(path);
+  const loaded = loadRecords(path);
+  const records = loaded.records;
   const MAX_KEPT = 300;
 
   function save(): void {
     writeJsonAtomic(path, { version: 1, records });
+  }
+
+  if (loaded.changed) save();
+
+  function isOpen(rec: ConfirmationRecord): boolean {
+    return rec.status === "pending" || (rec.status === "approved" && rec.executing === true);
+  }
+
+  function sameRequest(rec: ConfirmationRecord, input: Omit<ConfirmationRecord, "id" | "status" | "createdAt" | "expiresAt">): boolean {
+    const keys = Object.keys(input.params);
+    return rec.sessionID === input.sessionID && rec.action === input.action &&
+      keys.length === Object.keys(rec.params).length && keys.every((k) => rec.params[k] === input.params[k]);
   }
 
   function expireDue(): boolean {
@@ -135,30 +159,27 @@ export function createConfirmations(stateFile: string, emit?: (event: { type: st
     expireDue();
     const all = Object.values(records);
     if (all.length <= MAX_KEPT) return;
-    const removable = all
-      .filter((r) => r.status !== "pending" && !r.executing)
-      .sort((a, b) => a.createdAt - b.createdAt);
+    const removable = all.filter((r) => r.status !== "pending" && !r.executing).sort((a, b) => a.createdAt - b.createdAt);
     for (const r of removable.slice(0, all.length - MAX_KEPT)) delete records[r.id];
     save();
   }
 
   function publicOf(rec: ConfirmationRecord): ConfirmationPublic {
-    return {
-      id: rec.id,
-      action: rec.action,
-      summary: rec.summary,
-      machineId: rec.machineId,
-      machineName: rec.machineName,
-      sessionID: rec.sessionID,
-      chatTitle: rec.chatTitle,
-      status: "pending",
-      createdAt: rec.createdAt,
-      expiresAt: rec.expiresAt,
-    };
+    const { id, action, summary, machineId, machineName, sessionID, chatTitle, createdAt, expiresAt } = rec;
+    return { id, action, summary, machineId, machineName, sessionID, chatTitle, status: "pending", createdAt, expiresAt };
   }
 
   function ask(input: Omit<ConfirmationRecord, "id" | "status" | "createdAt" | "expiresAt">): ConfirmationRecord {
     expireDue();
+    const existing = Object.values(records).find((r) => r.status === "pending" && sameRequest(r, input));
+    if (existing) return existing;
+    const open = Object.values(records).filter(isOpen);
+    if (open.filter((r) => r.sessionID === input.sessionID).length >= MAX_OPEN_PER_CHAT) {
+      throw new ConfirmationLimitError("too many open confirmations for this chat (max " + MAX_OPEN_PER_CHAT + "); resolve or deny existing requests first");
+    }
+    if (open.length >= MAX_OPEN_TOTAL) {
+      throw new ConfirmationLimitError("too many open confirmations (max " + MAX_OPEN_TOTAL + " in total); resolve or deny existing requests first");
+    }
     const now = Date.now();
     const rec: ConfirmationRecord = {
       ...input,
@@ -182,10 +203,11 @@ export function createConfirmations(stateFile: string, emit?: (event: { type: st
 
   function listPending(): ConfirmationPublic[] {
     expireDue();
-    return Object.values(records)
-      .filter((r) => r.status === "pending")
-      .sort((a, b) => a.createdAt - b.createdAt)
-      .map(publicOf);
+    return Object.values(records).filter((r) => r.status === "pending").sort((a, b) => a.createdAt - b.createdAt).map(publicOf);
+  }
+
+  function listUnclear(): ConfirmationRecord[] {
+    return Object.values(records).filter((r) => r.status === "unclear");
   }
 
   async function decide(
@@ -195,6 +217,7 @@ export function createConfirmations(stateFile: string, emit?: (event: { type: st
   ): Promise<{ ok: true; record: ConfirmationRecord } | { ok: false; status: number; error: string }> {
     const rec = get(id);
     if (!rec) return { ok: false, status: 404, error: "unknown confirmation" };
+    if (rec.status === "unclear") return { ok: false, status: 409, error: UNCLEAR_ERROR };
     if (rec.status === "expired") return { ok: false, status: 410, error: "confirmation expired after 10 minutes" };
     if (rec.status !== "pending") return { ok: true, record: rec };
     const now = Date.now();
@@ -229,5 +252,5 @@ export function createConfirmations(stateFile: string, emit?: (event: { type: st
   }
 
   prune();
-  return { ask, get, listPending, decide, prune };
+  return { ask, get, listPending, listUnclear, decide, prune };
 }

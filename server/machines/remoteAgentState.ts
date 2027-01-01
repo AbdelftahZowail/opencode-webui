@@ -224,37 +224,23 @@ export function parseModelSpec(raw: unknown): ModelSpec | null {
 }
 
 export function capResultText(raw: string, machineName: string, sessionID?: string | null): string {
-  const marker = "\n\n[Result truncated at 200 KB";
-  const existing = raw.indexOf(marker);
-  if (existing >= 0 && existing <= MAX_RESULT_CHARS) return raw;
-  if (raw.length <= MAX_RESULT_CHARS) return raw;
-  const where = sessionID ? machineName + " (session " + sessionID + ")" : machineName;
-  return raw.slice(0, MAX_RESULT_CHARS) + marker + " — read the chat on " + where + ".]";
-}
-
-function safeHomeRelative(rel: string | null): string | null {
-  if (rel === null) return null;
-  if (rel === "") return "";
-  if (isAbsolute(rel) || rel.length > 1000) return null;
-  const parts = rel.split(/[\\/]+/);
-  if (parts.some((p) => p === ".." || p.length === 0)) return null;
-  return parts.join("/");
+  if (Buffer.byteLength(raw, "utf8") <= MAX_RESULT_CHARS) return raw;
+  const suffix = "\n\n[Result truncated at 200 KB — read the chat on " + (sessionID ? machineName + " (session " + sessionID + ")" : machineName) + ".]";
+  const buf = Buffer.from(raw, "utf8");
+  let cut = Math.max(0, MAX_RESULT_CHARS - Buffer.byteLength(suffix, "utf8"));
+  while (cut > 0 && (buf[cut]! & 0xc0) === 0x80) cut--;
+  return buf.subarray(0, cut).toString("utf8") + suffix;
 }
 
 export function validProjectIdentity(raw: unknown): ProjectIdentity | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
-  const rootCommit = typeof r.rootCommit === "string" && /^[0-9a-f]{40,64}$/i.test(r.rootCommit) ? r.rootCommit : null;
-  const remote = typeof r.remote === "string" ? r.remote.slice(0, 2000) : null;
-  const remoteExpanded = typeof r.remoteExpanded === "string" ? r.remoteExpanded.slice(0, 2000) : null;
-  const repoRelHome = typeof r.repoRelHome === "string" ? r.repoRelHome.slice(0, 1000) : null;
-  const sessionRelInRepo =
-    typeof r.sessionRelInRepo === "string" ? r.sessionRelInRepo.slice(0, 1000) : null;
-  return { rootCommit, remote, remoteExpanded, repoRelHome, sessionRelInRepo };
-}
-
-export function safeSessionSubpath(rel: string | null): string | null {
-  return safeHomeRelative(rel);
+  const s = (v: unknown, max: number) => (typeof v === "string" ? v.slice(0, max) : null);
+  return {
+    rootCommit: typeof r.rootCommit === "string" && /^[0-9a-f]{40,64}$/i.test(r.rootCommit) ? r.rootCommit : null,
+    remote: s(r.remote, 2000), remoteExpanded: s(r.remoteExpanded, 2000),
+    repoRelHome: s(r.repoRelHome, 1000), sessionRelInRepo: s(r.sessionRelInRepo, 1000),
+  };
 }
 
 function validOutbound(raw: unknown): OutboundRecord | null {

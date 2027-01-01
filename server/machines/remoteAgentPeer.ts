@@ -7,8 +7,9 @@
 
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { jsonInit, shortError, str, type EngineRpc } from "./engineRpc";
+import { jsonInit, shortError, sleep, str, unwrapData, type EngineRpc } from "./engineRpc";
 import { machineIsBusy } from "./load";
+import { safeRelativePath } from "./moveFiles";
 import { gitBranch, gitRepoRoot, gitRun, inspectDestinationRepo, listKnownProjectDirs, remoteIdentitiesEqual } from "./moveGit";
 import type { MoveMark } from "./moveState";
 import {
@@ -17,15 +18,12 @@ import {
   deterministicSessionId,
   formatModel,
   parseModelSpec,
-  safeSessionSubpath,
   type GitState,
   type InboundRecord,
   type InboundTurn,
   type RemoteAgentsDeps,
   type RemoteAgentsState,
 } from "./remoteAgentState";
-import { sleep } from "./engineRpc";
-
 export interface PeerResult {
   status: number;
   body: Record<string, unknown>;
@@ -50,6 +48,7 @@ export interface PeerContext {
 }
 
 const START_QUEUE_TIMEOUT_MS = 30_000;
+const MAX_STATUS_PAGES = 10;
 
 function movedToOf(data: unknown): string {
   if (!data || typeof data !== "object" || Array.isArray(data)) return "";
@@ -169,7 +168,7 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
     }
 
     const dirs = await listKnownProjectDirs(async () => engine.projectList());
-    const rel = safeSessionSubpath(repoRelHome);
+    const rel = repoRelHome === null ? null : safeRelativePath(repoRelHome, { allowEmpty: true });
     if (rel !== null) dirs.push(join(self.home, rel));
     const seen = new Set<string>();
     const candidates: Array<{ repoRoot: string; rootCommit: string | null; remote: string | null; remoteExpanded: string | null }> = [];
@@ -211,7 +210,7 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
       };
     }
     let folder = chosen.repoRoot;
-    const sub = safeSessionSubpath(sessionRelInRepo);
+    const sub = sessionRelInRepo === null ? null : safeRelativePath(sessionRelInRepo, { allowEmpty: true });
     if (sub) {
       const candidate = resolve(chosen.repoRoot, sub);
       if (candidate.startsWith(chosen.repoRoot + "/") && existsSync(candidate)) {
@@ -334,6 +333,8 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
       }
       return { ok: false, result: jsonResult(502, { error: shortError(res) }) };
     }
+    const posted = unwrapData(res.data) as Record<string, unknown> | null;
+    if (posted && typeof posted.id === "string" && /^msg_/.test(posted.id)) turn.promptMessageId = posted.id;
     turn.posted = true;
     delete turn.promptText;
     rec.updatedAt = Date.now();
@@ -696,7 +697,17 @@ export function createRemoteAgentPeer(ctx: PeerContext): PeerCore {
     if (!info) return jsonResult(404, { error: "remote helper session not found on " + selfName() });
     const activeIds = await engine.activeIds();
     const active = activeIds.has(rec.sessionID);
-    const messages = await engine.messages(rec.sessionID);
+    const promptIds = new Set(Object.values(rec.turns).filter((turn) => !turn.finalState).map((turn) => turn.promptMessageId));
+    const messages: Array<Record<string, unknown>> = [];
+    let cursor: string | null = null;
+    for (let pageNo = 0; pageNo < MAX_STATUS_PAGES; pageNo++) {
+      const page = await engine.messagePage(rec.sessionID, pageNo === 0 ? null : cursor);
+      if (!page.ok) break;
+      messages.unshift(...page.messages.slice().reverse());
+      for (const m of page.messages) if (typeof m.id === "string") promptIds.delete(m.id);
+      cursor = page.next;
+      if (promptIds.size === 0 || !cursor || page.messages.length === 0) break;
+    }
     const outcome = typeof info.outcome === "string" ? info.outcome : undefined;
     let lastText = "";
     let lastAssistantId = "";

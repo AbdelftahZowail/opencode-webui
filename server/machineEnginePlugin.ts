@@ -134,14 +134,6 @@ function outputOf(data) {
   return JSON.stringify(data);
 }
 
-function hasBridge() {
-  try {
-    return !!readBridge();
-  } catch (err) {
-    return false;
-  }
-}
-
 var remoteSessions = {};
 
 function uniqueCallId(context) {
@@ -472,77 +464,24 @@ function addTools(tools) {
 async function setup(api) {
   if (!api || !api.tool || typeof api.tool.transform !== "function") return undefined;
   var stopped = false;
-  var registration = null;
-  var active = false;
-  var lastSignature = "";
-  var applying = false;
-  var pending = false;
-  var notesHintCleanup = await installNotesHint(api);
-
-  async function applyPairing(force) {
-    if (stopped) return;
-    if (applying) { pending = true; return; }
-    applying = true;
-    try {
-      var bridge = hasBridge();
-      var paired = hasPairedMachines();
-      var signature = (bridge ? "b" : "-") + (paired ? "p" : "-");
-      if (!force && signature === lastSignature && active === bridge) return;
-      lastSignature = signature;
-      var old = registration;
-      registration = null;
-      active = false;
-      if (old) {
-        try { await old.dispose(); } catch (err) {}
-      }
-      if (bridge && !stopped) {
-        var reg = await api.tool.transform(function (tools) {
-          if (stopped || !hasBridge()) return;
-          addConfigTools(tools);
-          if (hasPairedMachines()) {
-            addTools(tools);
-            addSubagentMachine(tools);
-          }
-        });
-        if (stopped) {
-          if (reg && typeof reg.dispose === "function") {
-            try { await reg.dispose(); } catch (err) {}
-          }
-          return;
-        }
-        // Cleanup may have claimed another registration while we awaited.
-        if (registration && registration !== reg) {
-          try { await registration.dispose(); } catch (err) {}
-        }
-        registration = reg;
-        active = true;
-      }
-    } catch (err) {
-      active = false;
-    } finally {
-      applying = false;
-      if (pending) { pending = false; applyPairing(false).catch(function () {}); }
-    }
-  }
-
-  await applyPairing(true);
+  await installNotesHint(api);
   await refreshNotesHint();
-  // One timer for pairing and the dynamic notes hint (reuse the existing one).
-  var timer = setInterval(function () {
-    applyPairing(false).catch(function () {});
+  // No timer: the transform runs on every tool listing and looks once at the
+  // bridge/state then, so paired tools appear and vanish with pairing.
+  var reg = await api.tool.transform(function (tools) {
     if (stopped) return;
+    try { if (!readBridge()) return; } catch (err) { return; }
+    addConfigTools(tools);
+    if (hasPairedMachines()) {
+      addTools(tools);
+      addSubagentMachine(tools);
+    }
     void refreshNotesHint();
-  }, 750);
-  if (timer && typeof timer.unref === "function") timer.unref();
+  });
   return async function cleanup() {
     stopped = true;
-    if (notesHintCleanup) notesHintCleanup();
-    if (timer) clearInterval(timer);
-    var old = registration;
-    registration = null;
-    active = false;
-    if (old) {
-      try { await old.dispose(); } catch (err) {}
+    if (reg && typeof reg.dispose === "function") {
+      try { await reg.dispose(); } catch (err) {}
     }
   };
 }

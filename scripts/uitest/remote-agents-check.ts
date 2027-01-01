@@ -22,6 +22,8 @@ import {
 } from "../../server/machineEnginePlugin";
 import { AGENT_MEMORY_COST_BYTES } from "../../server/machines/load";
 import { CONFIRM_TTL_MS, createConfirmations } from "../../server/machines/remoteAgentConfirm";
+import { createRemoteAgentPeer } from "../../server/machines/remoteAgentPeer";
+import { capResultText, MAX_RESULT_CHARS } from "../../server/machines/remoteAgentState";
 
 const EVIDENCE_DIR = process.env.REMOTE_AGENTS_EVIDENCE ?? join(ROOT, ".uitest-remote-agents");
 const SCRATCH = `/tmp/opencode/webui-remote-agents-check-${process.pid}`;
@@ -335,13 +337,12 @@ const procB = fakeProc(B_ROOT, "2202009 kB");
 try {
   mkdirSync(EVIDENCE_DIR, { recursive: true, mode: 0o700 });
   // Source contract checks (B2/B3/short).
-  check(
-    "plugin: no sandbox bridge scan, no permission.assert/installAskRules, no lookup route",
+  check("plugin: no sandbox bridge scan, no permission.assert/installAskRules, no lookup route, no timer",
     !MACHINE_ENGINE_PLUGIN_SOURCE.includes("sandbox-") &&
       !MACHINE_ENGINE_PLUGIN_SOURCE.includes("permission.assert") &&
       !MACHINE_ENGINE_PLUGIN_SOURCE.includes("installAskRules") &&
-      !MACHINE_ENGINE_PLUGIN_SOURCE.includes("/agent/lookup"),
-  );
+      !MACHINE_ENGINE_PLUGIN_SOURCE.includes("/agent/lookup") &&
+      !MACHINE_ENGINE_PLUGIN_SOURCE.includes("setInterval"),);
   check("capacity: helper cost is 300 MB", AGENT_MEMORY_COST_BYTES === 300 * 1024 * 1024, String(AGENT_MEMORY_COST_BYTES));
   // Confirmation expiry unit (10 min, expired cannot be approved).
   {
@@ -366,15 +367,78 @@ try {
     const reloaded = createConfirmations(file);
     const got = reloaded.get(rec.id);
     const decided = await reloaded.decide(rec.id, "approve", async () => ({ ok: true, output: "nope" }));
-    check(
-      "confirmations: TTL is 10 minutes and expired ones cannot be approved",
+    check("confirmations: TTL is 10 minutes and expired ones cannot be approved",
       CONFIRM_TTL_MS === 10 * 60 * 1000 &&
         got?.status === "expired" &&
         reloaded.listPending().length === 0 &&
         !decided.ok &&
         decided.status === 410,
-      `ttl=${CONFIRM_TTL_MS} got=${String(got?.status)}`,
-    );
+      `ttl=${CONFIRM_TTL_MS} got=${String(got?.status)}`,);
+  }
+  // Result cap unit: bytes, UTF-8 safe, no marker bypass.
+  {
+    const outs = [capResultText("A".repeat(MAX_RESULT_CHARS + 500), "X", "ses_x"), capResultText("😀".repeat(100000), "X", "ses_x"), capResultText("汉".repeat(150000), "X", "ses_x"), capResultText("head\n\n[Result truncated at 200 KB" + "Z".repeat(300000), "X", "ses_x")];
+    check("cap: UTF-8 bytes <= 200 KiB, UTF-8 safe, no marker bypass",
+      outs.every((o) => Buffer.byteLength(o, "utf8") <= MAX_RESULT_CHARS && o.includes("Result truncated at 200 KB") && o.includes("read the chat on X") && !o.includes("\uFFFD")),
+      outs.map((o) => Buffer.byteLength(o, "utf8")).join(","));
+  }
+  // Confirmation rules unit: crash unclear, limits 10/chat + 30 total, same open request dedupes.
+  {
+    const dir = join(SCRATCH, "confirm-rules");
+    mkdirSync(dir, { recursive: true });
+    const store = createConfirmations(join(dir, "machines.json"));
+    const mk = (sessionID: string, name: string) => ({ action: "machine_rename" as const, params: { name }, summary: "Rename this machine to " + name, machineId: "mch_A", machineName: "A", sessionID, chatTitle: "c" });
+    const first = store.ask(mk("ses_a", "N0")), again = store.ask(mk("ses_a", "N0"));
+    let perChatRefusal = "";
+    for (let i = 1; i <= 10; i++) { try { store.ask(mk("ses_a", "N" + i)); } catch (err) { perChatRefusal = String((err as { message?: string }).message ?? err); } }
+    for (const sid of ["ses_b", "ses_c"]) for (let i = 0; i < 10; i++) store.ask(mk(sid, "T" + sid + "-" + i));
+    let totalRefusal = "";
+    try { store.ask(mk("ses_d", "D0")); } catch (err) { totalRefusal = String((err as { message?: string }).message ?? err); }
+    check("confirmations: same open request returns existing; max 10 per chat and 30 total with clear refusal",
+      first.id === again.id && store.listPending().length === 30 && perChatRefusal.includes("max 10") && totalRefusal.includes("max 30"),
+      `same=${first.id === again.id} pending=${store.listPending().length} chat=${perChatRefusal.slice(0, 40)} total=${totalRefusal.slice(0, 40)}`);
+    const crashDir = join(SCRATCH, "confirm-crash");
+    mkdirSync(crashDir, { recursive: true });
+    const crashFile = join(crashDir, "machines.json"), crashJson = join(crashDir, "remote-agent-confirmations.json");
+    const rec = createConfirmations(crashFile).ask(mk("ses_x", "Stuck"));
+    const saved = JSON.parse(readFileSync(crashJson, "utf8")) as { records: Record<string, { status: string; executing?: boolean; expiresAt: number }> };
+    Object.assign(saved.records[rec.id]!, { status: "approved", executing: true, expiresAt: Date.now() - 1000 });
+    writeFileSync(crashJson, JSON.stringify(saved));
+    const reloaded = createConfirmations(crashFile), got = reloaded.get(rec.id);
+    let executed = 0;
+    const replay = await reloaded.decide(rec.id, "approve", async () => { executed++; return { ok: true, output: "ran" }; });
+    check("confirmations: crash during approval reloads as unclear, never pending, never runs again",
+      got?.status === "unclear" && got?.executing !== true && String(got?.error).includes("unclear, please check") &&
+        reloaded.listPending().length === 0 && reloaded.listUnclear().length === 1 && !replay.ok && replay.status === 409 && executed === 0,
+      `status=${String(got?.status)} pending=${reloaded.listPending().length} executed=${executed}`);
+  }
+  // L1 unit: >250 messages, newest-backwards cursors, complete window; cut window never finalizes.
+  {
+    const asc = Array.from({ length: 260 }, (_, i) => ({ id: i === 0 ? "msg_prompt" : "msg_" + i, type: i === 1 || i === 259 ? "assistant" : "user", ...(i === 1 ? { text: "EARLY" } : i === 259 ? { text: "FINAL" } : { text: "fill" }) }));
+    let pages = 0, cut = false;
+    const mkRec = (requestId: string, promptMessageId: string, sessionID: string) => ({ requestId, callerId: "mch_C", sessionID, agent: "general", description: "d", model: "m", folder: "/tmp", parentRemoteLevel: 0, remoteLevel: 1, turns: { start: { promptMessageId, posted: true, createdAt: 1 } }, createdAt: 1, updatedAt: 1 });
+    const state = { version: 1 as const, outbound: {}, inbound: { "mch_C:req1": mkRec("req1", "msg_prompt", "ses_long"), "mch_C:req2": mkRec("req2", "msg_never", "ses_cut") } };
+    const peer = createRemoteAgentPeer({
+      deps: { self: () => ({ id: "mch_X", name: "X", home: "/tmp" }) } as never,
+      engine: {
+        sessionInfo: async (sid: string) => ({ id: sid }), activeIds: async () => new Set<string>(),
+        messagePage: async (_sid: string, cursor?: string | null) => {
+          pages++;
+          if (cut) return { ok: true, messages: asc.slice(-200).reverse(), next: null };
+          const end = cursor ? Number(cursor) : asc.length, start = Math.max(0, end - 200);
+          return { ok: true, messages: asc.slice(start, end).reverse(), next: start > 0 ? String(start) : null };
+        },
+      } as never,
+      state: state as never, save: () => {}, inboundBySession: new Map(), markOf: () => null,
+    });
+    const full = await peer.status("mch_C", { callerId: "mch_C", requestId: "req1", helperSessionID: "ses_long", turns: ["start"] });
+    const turn1 = (full.body.turns as Json).start as Json, fullPages = pages;
+    cut = true;
+    const truncated = await peer.status("mch_C", { callerId: "mch_C", requestId: "req2", helperSessionID: "ses_cut", turns: ["start"] });
+    const turn2 = (truncated.body.turns as Json).start as Json;
+    check("L1: newest-backwards pages past 200 messages to prompt; final text from complete window; cut window stays running",
+      full.status === 200 && fullPages === 2 && turn1.state === "completed" && turn1.finalText === "FINAL" && turn2.state === "running",
+      `pages=${fullPages} final=${String(turn1.finalText)} cut=${String(turn2.state)}`);
   }
   // Bounded records unit.
   {
@@ -509,8 +573,7 @@ try {
       : undefined;
   const mainChild = childByRequest(await remoteSessionList(b), `${mainID}:call_remote_1`);
   const mainChildID = String(mainChild?.id ?? "");
-  check(
-    "normal subagent tool with machine started helper on X in same project folder",
+  check("normal subagent tool with machine started helper on X in same project folder",
     mainDone &&
       mainResults.length === 1 &&
       mainResultText.includes("B_CHILD_ONE_DONE") &&
@@ -519,10 +582,8 @@ try {
       mainResultText.includes("Git: branch main, 0 changed file(s)") &&
       String(startToolMeta?.sessionID ?? "") === mainChildID &&
       mainChildID.startsWith("ses_"),
-    `child=${mainChildID} results=${mainResults.length} meta=${JSON.stringify(startToolMeta)}`,
-  );
-  check(
-    "remote helper has parent metadata and no foreign parentID",
+    `child=${mainChildID} results=${mainResults.length} meta=${JSON.stringify(startToolMeta)}`,);
+  check("remote helper has parent metadata and no foreign parentID",
     !!mainChild &&
       mainChild.parentID === undefined &&
       (() => {
@@ -530,8 +591,7 @@ try {
         const ra = meta && typeof meta === "object" ? (meta.webuiRemoteAgent as Json | undefined) : undefined;
         return ra?.parentSessionID === mainID && ra?.callerId === idA;
       })(),
-    JSON.stringify(mainChild?.metadata ?? null).slice(0, 260),
-  );
+    JSON.stringify(mainChild?.metadata ?? null).slice(0, 260),);
 
   // ---- 2. Follow-up via subagent sessionID (plugin knows it is remote) ------
   for (const turn of A_SCRIPT.turns) {
@@ -548,15 +608,13 @@ try {
   const followResults = remoteResults(followExp.messages);
   const followResult = followResults.find((m) => String(m.text ?? "").includes("B_CHILD_FOLLOWUP_DONE"));
   const followChildMsgs = mainChildID ? await messageList(b, mainChildID) : [];
-  check(
-    "follow-up through the tool reaches the remote helper and result arrives once",
+  check("follow-up through the tool reaches the remote helper and result arrives once",
     followDone &&
       followResults.length === 2 &&
       !!followResult &&
       JSON.stringify(followChildMsgs).includes("Second task") &&
       JSON.stringify(followChildMsgs).includes("B_CHILD_FOLLOWUP_DONE"),
-    `results=${followResults.length}`,
-  );
+    `results=${followResults.length}`,);
 
   // ---- 3. B2 confirmation: tool waits for logged-in browser, not permission --
   const configSession = await a.client.createSession({ location: { directory: repoA }, title: "config gate" });
@@ -575,27 +633,21 @@ try {
   const confirmID = String(pendingConfirm?.id ?? "");
   const permsNow = (await a.client.sessionPermissions(configID)) as Array<Record<string, unknown>>;
   const nameWaiting = String(((await j(`${a.proxy.url}/api/webui/machines`)).body.self as Json | undefined)?.name ?? "");
-  check(
-    "machine_rename is a proxy-held pending confirmation with what/machine/chat, no engine permission, no rename yet",
+  check("machine_rename is a proxy-held pending confirmation with what/machine/chat, no engine permission, no rename yet",
     pendingListed &&
       !!confirmID &&
       confirmations.some((c) => c.machineId === idA && c.machineName === beforeName && c.chatTitle === "config gate") &&
       !permsNow.some((p) => String(p.action ?? "").startsWith("machine_")) &&
       nameWaiting === beforeName &&
       typeof pendingConfirm?.expiresAt === "number",
-    `id=${confirmID} pending=${confirmations.length} perms=${permsNow.length}`,
-  );
+    `id=${confirmID} pending=${confirmations.length} perms=${permsNow.length}`,);
   // Agent token can only ask/read: it cannot list or decide browser confirmations.
   const tokenList = await agentCall(A_ROOT, a.proxy.port, "GET", "/api/webui/remote-agent/confirmations");
-  const tokenConfirm = await agentCall(A_ROOT, a.proxy.port, "POST", `/api/webui/remote-agent/confirmations/${encodeURIComponent(confirmID)}`, {
-    decision: "approve",
-  });
+  const tokenConfirm = await agentCall(A_ROOT, a.proxy.port, "POST", `/api/webui/remote-agent/confirmations/${encodeURIComponent(confirmID)}`, { decision: "approve", });
   const oldConfigRoute = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/config/rename", { name: "OldRoute" });
-  check(
-    "agent token cannot list/confirm via the browser route and old config routes are gone",
+  check("agent token cannot list/confirm via the browser route and old config routes are gone",
     tokenList.status === 403 && tokenConfirm.status === 403 && oldConfigRoute.status === 404,
-    `list=${tokenList.status} confirm=${tokenConfirm.status} old=${oldConfigRoute.status}`,
-  );
+    `list=${tokenList.status} confirm=${tokenConfirm.status} old=${oldConfigRoute.status}`,);
 
   // ---- Browser look: helper row + confirmation (desktop and phone) ---------
   let shots: string[] = [];
@@ -612,11 +664,9 @@ try {
     shots.push(desktopShot);
     const desktopText = await a.ui.bodyText();
     const helperRowVisible = desktopText.includes("child one (@general subagent)") || desktopText.includes("child one");
-    check(
-      "browser desktop: confirmation panel and helper row visible",
+    check("browser desktop: confirmation panel and helper row visible",
       desktopText.includes("Rename this machine to A-CONFIRMED-NAME") && helperRowVisible,
-      `helperRow=${helperRowVisible}`,
-    );
+      `helperRow=${helperRowVisible}`,);
     // Forged remote metadata must not reparent under a foreign/local chat.
     const forged = await b.client.createSession({ location: { directory: repoB }, title: "FORGED_CHILD" });
     const forgedID = String(forged.id);
@@ -682,22 +732,25 @@ try {
   }, 25_000, 250);
   const renamed = String(((await j(`${a.proxy.url}/api/webui/machines`)).body.self as Json | undefined)?.name ?? "");
   check("approved machine_rename runs once and renames this machine", cfgDone && renamed === "A-CONFIRMED-NAME", `name=${renamed}`);
-  // Deny path via direct ask (browser route only; agent token cannot decide).
+  // Deny path via direct ask by name: the machine id is fixed at ask time.
+  const bName = String(((await j(`${b.proxy.url}/api/webui/machines`)).body.self as Json | undefined)?.name ?? "");
   const askDeny = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/confirm/ask", {
     action: "machine_unpair",
     sessionID: configID,
-    params: { machine: idB },
+    params: { machine: bName },
   });
+  const denyRecs = JSON.parse(readFileSync(join(A_ROOT, "state", "opencode-webui", `remote-agent-confirmations.sandbox-${a.proxy.port}.json`), "utf8")) as {
+    records: Record<string, { params?: { machine?: string } }>;
+  };
+  const fixedId = denyRecs.records[String(askDeny.body.id ?? "")]?.params?.machine === idB;
   const parseDeny = await agentCall(A_ROOT, a.proxy.port, "GET", `/api/webui/remote-agent/agent/confirm/${encodeURIComponent(String(askDeny.body.id ?? ""))}`);
   const denyPending = parseDeny.status === 200 && parseDeny.body.status === "pending";
   const denyDecide = await post(`${a.proxy.url}/api/webui/remote-agent/confirmations/${encodeURIComponent(String(askDeny.body.id ?? ""))}`, { decision: "deny" });
   const parseDenied = await agentCall(A_ROOT, a.proxy.port, "GET", `/api/webui/remote-agent/agent/confirm/${encodeURIComponent(String(askDeny.body.id ?? ""))}`);
   const stillPaired = ((await j(`${a.proxy.url}/api/webui/machines`)).body.machines as Array<Record<string, unknown>> | undefined)?.some((m) => m.id === idB);
-  check(
-    "denied confirmation does not unpair and the agent reads the denial",
-    denyPending && denyDecide.status === 200 && parseDenied.status === 403 && parseDenied.body.status === "denied" && !!stillPaired,
-    `decide=${denyDecide.status} agent=${parseDenied.status}:${String(parseDenied.body.status)}`,
-  );
+  check("denied confirmation does not unpair and the agent reads the denial",
+    denyPending && fixedId && denyDecide.status === 200 && parseDenied.status === 403 && parseDenied.body.status === "denied" && !!stillPaired,
+    `decide=${denyDecide.status} agent=${parseDenied.status}:${String(parseDenied.body.status)} fixedId=${fixedId}`,);
 
   // ---- 3b. Local subagent on a paired machine still uses the local path ----
   const localParent = await a.client.createSession({ location: { directory: repoA }, title: "local parent" });
@@ -716,11 +769,9 @@ try {
     .find((c) => c.type === "tool" && c.name === "subagent");
   const localToolText = JSON.stringify(localTool ?? {});
   const bAfter = (await remoteSessionList(b)).length;
-  check(
-    "local subagent call creates a local child with parentID, no remote metadata, no touch on B",
+  check("local subagent call creates a local child with parentID, no remote metadata, no touch on B",
     !!localChildRow && bAfter === bBefore && !localToolText.includes('"remote":true'),
-    `child=${String(localChildRow?.id ?? "")} bDelta=${bAfter - bBefore}`,
-  );
+    `child=${String(localChildRow?.id ?? "")} bDelta=${bAfter - bBefore}`,);
 
   // ---- 4. B1: remote permission not auto-accepted, and shown in the page ----
   if (browserOK) {
@@ -752,11 +803,9 @@ try {
     const stillPending = listB.some((p) => p.id === permID);
     const repliedEv = b.client.events.all().filter((e) => e.type === "permission.replied" && JSON.stringify(e.data ?? {}).includes(permID));
     const savedB = await j(`${b.proxy.url}/api/permission/saved`);
-    check(
-      "B1: page shows remote permission and auto-accept ON at A does NOT answer it (X decides)",
+    check("B1: page shows remote permission and auto-accept ON at A does NOT answer it (X decides)",
       shown && stillPending && repliedEv.length === 0 && !JSON.stringify(savedB.body).includes("AUTO_REMOTE_ON"),
-      `shown=${shown} pending=${stillPending} replied=${repliedEv.length}`,
-    );
+      `shown=${shown} pending=${stillPending} replied=${repliedEv.length}`,);
     if (permID) {
       await post(`${b.proxy.url}/api/session/${encodeURIComponent(permSID)}/permission/${permID}/reply`, { decision: "reject", message: null });
     }
@@ -768,12 +817,8 @@ try {
   const idemParent = await a.client.createSession({ location: { directory: repoA }, title: "idem parent" });
   const idemID = String(idemParent.id);
   const idemReq = "idem-request-1";
-  const idemStart1 = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", {
-    sessionID: idemID, requestId: idemReq, machine: idB, agent: "general", description: "idem child", prompt: "Idempotent task", model: "mock/scripted",
-  });
-  const idemStart2 = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", {
-    sessionID: idemID, requestId: idemReq, machine: idB, agent: "general", description: "idem child", prompt: "Idempotent task", model: "mock/scripted",
-  });
+  const idemStart1 = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", { sessionID: idemID, requestId: idemReq, machine: idB, agent: "general", description: "idem child", prompt: "Idempotent task", model: "mock/scripted", });
+  const idemStart2 = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", { sessionID: idemID, requestId: idemReq, machine: idB, agent: "general", description: "idem child", prompt: "Idempotent task", model: "mock/scripted", });
   const idemChildID = String(idemStart1.body.sessionID ?? "");
   const idemResult = await pollUntil(async () => {
     const exp = await getExport(a, idemID);
@@ -782,43 +827,31 @@ try {
   const idemChildMsgs = idemChildID ? await messageList(b, idemChildID) : [];
   const idemUserPrompts = idemChildMsgs.filter((m) => m.type === "user").length;
   const idemBMatches = (await remoteSessionList(b)).filter((s) => JSON.stringify(s.metadata ?? {}).includes(idemReq)).length;
-  check(
-    "same request id twice returns the same helper session and starts/prompts only once",
+  check("same request id twice returns the same helper session and starts/prompts only once",
     idemStart1.status === 200 && idemStart2.status === 200 && !!idemChildID &&
       idemStart2.body.sessionID === idemStart1.body.sessionID && idemBMatches === 1 && idemUserPrompts === 1 &&
       idemResult && remoteResults((await getExport(a, idemID)).messages).length === 1,
-    `sessions=${idemBMatches} prompts=${idemUserPrompts}`,
-  );
+    `sessions=${idemBMatches} prompts=${idemUserPrompts}`,);
   const missParent = await a.client.createSession({ location: { directory: repoA }, title: "missing model parent" });
   const sessionsBeforeMiss = (await remoteSessionList(b)).length;
-  const missRes = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", {
-    sessionID: String(missParent.id), requestId: "missing-model-request-1", machine: idB, agent: "general", description: "missing model child", prompt: "Should not start", model: "mock/does-not-exist",
-  });
+  const missRes = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", { sessionID: String(missParent.id), requestId: "missing-model-request-1", machine: idB, agent: "general", description: "missing model child", prompt: "Should not start", model: "mock/does-not-exist", });
   const sessionsAfterMiss = (await remoteSessionList(b)).length;
   const missError = String(missRes.body.error ?? "");
-  check(
-    "missing model is refused before start with X's available models",
+  check("missing model is refused before start with X's available models",
     missRes.status === 409 && missError.includes("mock/does-not-exist") && missError.includes("mock/scripted") && sessionsAfterMiss === sessionsBeforeMiss,
-    `status=${missRes.status}`,
-  );
+    `status=${missRes.status}`,);
   const noProjectDir = join(A_ROOT, "work", "plain");
   mkdirSync(noProjectDir, { recursive: true });
   const plainParent = await a.client.createSession({ location: { directory: noProjectDir }, title: "plain parent" });
-  const plainRes = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", {
-    sessionID: String(plainParent.id), requestId: "no-directory-request-1", machine: idB, agent: "general", description: "plain child", prompt: "Should not start without a directory", model: "mock/scripted",
-  });
-  check(
-    "folder is never guessed: non-git parent without directory is refused",
+  const plainRes = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", { sessionID: String(plainParent.id), requestId: "no-directory-request-1", machine: idB, agent: "general", description: "plain child", prompt: "Should not start without a directory", model: "mock/scripted", });
+  check("folder is never guessed: non-git parent without directory is refused",
     plainRes.status === 409 && String(plainRes.body.code ?? "") === "folder_required",
-    `code=${String(plainRes.body.code)}`,
-  );
+    `code=${String(plainRes.body.code)}`,);
 
   // ---- 6. Result cap 200 KB ---------------------------------------------------
   const capParent = await a.client.createSession({ location: { directory: repoA }, title: "cap parent" });
   const capID = String(capParent.id);
-  const capStart = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", {
-    sessionID: capID, requestId: "cap-request-1", machine: idB, agent: "general", description: "cap child", prompt: "long answer", model: "mock/scripted",
-  });
+  const capStart = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", { sessionID: capID, requestId: "cap-request-1", machine: idB, agent: "general", description: "cap child", prompt: "long answer", model: "mock/scripted", });
   const capChildID = String(capStart.body.sessionID ?? "");
   const capDelivered = await pollUntil(async () => {
     const exp = await getExport(a, capID);
@@ -829,20 +862,16 @@ try {
   const capText = typeof capMsg?.text === "string" ? (capMsg.text as string) : "";
   const capStatus = await agentCall(A_ROOT, a.proxy.port, "GET", `/api/webui/remote-agent/agent/status?sessionID=${encodeURIComponent(capChildID)}`);
   const capFinal = String((((capStatus.body.helper as Json | undefined)?.turns as Array<Record<string, unknown>> | undefined)?.[0]?.finalText) ?? "");
-  check(
-    "huge result is capped at 200 KB with read-the-chat-on-X pointer",
+  check("huge result is capped at 200 KB with read-the-chat-on-X pointer",
     capDelivered && capText.includes("Result truncated at 200 KB") && capText.includes("read the chat on") &&
       capText.includes("laptop") && capText.length < 200 * 1024 + 800 &&
       capFinal.length <= 200 * 1024 + 300 && capFinal.includes("Result truncated at 200 KB"),
-    `len=${capText.length} final=${capFinal.length}`,
-  );
+    `len=${capText.length} final=${capFinal.length}`,);
 
   // ---- 7. Stop -----------------------------------------------------------------
   const stopParent = await a.client.createSession({ location: { directory: repoA }, title: "stop parent" });
   const stopParentID = String(stopParent.id);
-  const stopStart = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", {
-    sessionID: stopParentID, requestId: "stop-request-1", machine: idB, agent: "general", description: "slow stop child", prompt: "Stop me", model: "mock/scripted",
-  });
+  const stopStart = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", { sessionID: stopParentID, requestId: "stop-request-1", machine: idB, agent: "general", description: "slow stop child", prompt: "Stop me", model: "mock/scripted", });
   const stopChildID = String(stopStart.body.sessionID ?? "");
   const stopActive = await pollUntil(async () => {
     const act = await j(`${b.proxy.url}/api/session/active`);
@@ -857,20 +886,16 @@ try {
     });
   }, 20_000, 200);
   const stopActiveAfter = await j(`${b.proxy.url}/api/session/active`);
-  check(
-    "stop interrupts the remote helper and result arrives once",
+  check("stop interrupts the remote helper and result arrives once",
     stopStart.status === 200 && stopActive && stopCall.status === 200 && stopCall.body.ok === true &&
       stopSettled && remoteResults((await getExport(a, stopParentID)).messages).length === 1 &&
       typeof (stopActiveAfter.body.data as Json | undefined)?.[stopChildID] === "undefined",
-    `results=${remoteResults((await getExport(a, stopParentID)).messages).length}`,
-  );
+    `results=${remoteResults((await getExport(a, stopParentID)).messages).length}`,);
 
   // ---- 8. Caller deleted: end, status keeps result, no more attempts ---------
   const delParent = await a.client.createSession({ location: { directory: repoA }, title: "caller delete parent" });
   const delParentID = String(delParent.id);
-  const delStart = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", {
-    sessionID: delParentID, requestId: "delete-parent-1", machine: idB, agent: "general", description: "delete caller helper", prompt: "long delete task", model: "mock/scripted",
-  });
+  const delStart = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", { sessionID: delParentID, requestId: "delete-parent-1", machine: idB, agent: "general", description: "delete caller helper", prompt: "long delete task", model: "mock/scripted", });
   const delChildID = String(delStart.body.sessionID ?? "");
   await pollUntil(async () => {
     const act = await j(`${b.proxy.url}/api/session/active`);
@@ -884,21 +909,17 @@ try {
   const delExp = await getExport(a, delParentID);
   const delStatus2 = await agentCall(A_ROOT, a.proxy.port, "GET", `/api/webui/remote-agent/agent/status?sessionID=${encodeURIComponent(delChildID)}`);
   const delOutput = String(delStatus.body.output ?? "");
-  check(
-    "B4 caller deleted: terminal, result readable via status, no retries",
+  check("B4 caller deleted: terminal, result readable via status, no retries",
     del.status === 204 && delExp.status === 404 && delTurn?.state === "completed" && delTurn?.delivered === false &&
       delTurn?.delivery === "parent_deleted" && delOutput.includes("B_DELETE_DONE") &&
       delOutput.includes("calling chat was deleted") &&
       JSON.stringify((delStatus2.body.helper as Json).turns) === JSON.stringify((delStatus.body.helper as Json).turns),
-    `state=${String(delTurn?.state)} delivery=${String(delTurn?.delivery)}`,
-  );
+    `state=${String(delTurn?.state)} delivery=${String(delTurn?.delivery)}`,);
 
   // ---- 9. Caller moved: deliver to the destination exactly once -------------
   const moveParent = await a.client.createSession({ location: { directory: repoA }, title: "caller move parent" });
   const moveParentID = String(moveParent.id);
-  const moveStart = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", {
-    sessionID: moveParentID, requestId: "move-parent-1", machine: idB, agent: "general", description: "move caller helper", prompt: "long move task", model: "mock/scripted",
-  });
+  const moveStart = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", { sessionID: moveParentID, requestId: "move-parent-1", machine: idB, agent: "general", description: "move caller helper", prompt: "long move task", model: "mock/scripted", });
   const moveChildID = String(moveStart.body.sessionID ?? "");
   await pollUntil(async () => {
     const act = await j(`${b.proxy.url}/api/session/active`);
@@ -917,19 +938,15 @@ try {
   const srcExp = await getExport(a, moveParentID);
   const destResults = remoteResults(destExp.messages).filter((m) => String(m.text ?? "").includes("B_MOVE_CALLER_DONE"));
   const srcResults = remoteResults(srcExp.messages).filter((m) => String(m.text ?? "").includes("B_MOVE_CALLER_DONE"));
-  check(
-    "B4 caller moved: result delivered to the machine where the chat is now, exactly once",
+  check("B4 caller moved: result delivered to the machine where the chat is now, exactly once",
     moveReq.status === 200 && moveDone && moveTurn?.delivered === true && moveTurn?.deliveredTo === idB &&
       destResults.length === 1 && srcResults.length === 0,
-    `deliveredTo=${String(moveTurn?.deliveredTo)} dest=${destResults.length} src=${srcResults.length}`,
-  );
+    `deliveredTo=${String(moveTurn?.deliveredTo)} dest=${destResults.length} src=${srcResults.length}`,);
 
   // ---- 10. Helper moved to caller: status/follow-up follow the mark ---------
   const hmParent = await a.client.createSession({ location: { directory: repoA }, title: "helper move parent" });
   const hmParentID = String(hmParent.id);
-  const hmStart = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", {
-    sessionID: hmParentID, requestId: "helper-move-1", machine: idB, agent: "general", description: "movable helper", prompt: "first task", model: "mock/scripted",
-  });
+  const hmStart = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", { sessionID: hmParentID, requestId: "helper-move-1", machine: idB, agent: "general", description: "movable helper", prompt: "first task", model: "mock/scripted", });
   const hmChildID = String(hmStart.body.sessionID ?? "");
   const hmFirst = await pollUntil(async () => JSON.stringify((await getExport(a, hmParentID)).messages).includes("B_HELPER_FIRST_DONE"), 20_000, 200);
   const hmMove = await post(`${b.proxy.url}/api/webui/machines/move`, { sessionID: hmChildID, to: idA, continue: false });
@@ -941,9 +958,7 @@ try {
   const hmStatus = await agentCall(A_ROOT, a.proxy.port, "GET", `/api/webui/remote-agent/agent/status?sessionID=${encodeURIComponent(hmChildID)}`);
   const hmHelper = (hmStatus.body.helper ?? {}) as Json;
   const hmOutput = String(hmStatus.body.output ?? "");
-  const hmFollow = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/followup", {
-    parentSessionID: hmParentID, helperSessionID: hmChildID, text: "FOLLOWUP_AFTER_MOVE",
-  });
+  const hmFollow = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/followup", { parentSessionID: hmParentID, helperSessionID: hmChildID, text: "FOLLOWUP_AFTER_MOVE", });
   const hmDestPrompt = await pollUntil(async () => JSON.stringify((await getExport(a, hmChildID)).messages).includes("FOLLOWUP_AFTER_MOVE"), 12_000, 200);
   const hmParentResult = await pollUntil(async () => {
     const exp = await getExport(a, hmParentID);
@@ -953,22 +968,18 @@ try {
   }, 15_000, 200);
   const hmSourceMsgs = JSON.stringify((await getExport(b, hmChildID)).messages);
   const hmDestMsgs = await getExport(a, hmChildID);
-  check(
-    "B5 helper moved: status says where it is now; follow-up reaches the destination and result arrives",
+  check("B5 helper moved: status says where it is now; follow-up reaches the destination and result arrives",
     hmMove.status === 200 && hmFirst && hmMoved && hmStatus.status === 200 &&
       hmHelper.machineId === idA && hmHelper.movedFromMachineId === idB &&
       hmOutput.includes("moved from") && hmFollow.status === 200 &&
       hmDestPrompt && hmParentResult && assistantTexts(hmDestMsgs.messages).includes("A_HELPER_MOVED_DONE") &&
       !hmSourceMsgs.includes("FOLLOWUP_AFTER_MOVE"),
-    `machine=${String(hmHelper.machineId)} from=${String(hmHelper.movedFromMachineId)}`,
-  );
+    `machine=${String(hmHelper.machineId)} from=${String(hmHelper.movedFromMachineId)}`,);
 
   // ---- 11. Helper moved to a machine not paired with the caller -------------
   const upParent = await a.client.createSession({ location: { directory: repoA }, title: "unpaired move parent" });
   const upParentID = String(upParent.id);
-  const upStart = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", {
-    sessionID: upParentID, requestId: "helper-unpaired-1", machine: idB, agent: "general", description: "unpaired helper", prompt: "unpaired task", model: "mock/scripted",
-  });
+  const upStart = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", { sessionID: upParentID, requestId: "helper-unpaired-1", machine: idB, agent: "general", description: "unpaired helper", prompt: "unpaired task", model: "mock/scripted", });
   const upChildID = String(upStart.body.sessionID ?? "");
   await pollUntil(async () => JSON.stringify((await getExport(a, upParentID)).messages).includes("B_UNPAIRED_DONE"), 20_000, 200);
   // Runtime mark fixture: the helper's source machine says it moved to a machine
@@ -985,31 +996,23 @@ try {
   writeFileSync(movedFileB, JSON.stringify(movedState));
   const upStatus = await agentCall(A_ROOT, a.proxy.port, "GET", `/api/webui/remote-agent/agent/status?sessionID=${encodeURIComponent(upChildID)}`);
   const upOutput = String(upStatus.body.output ?? "");
-  const upFollow = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/followup", {
-    parentSessionID: upParentID, helperSessionID: upChildID, text: "cannot follow",
-  });
+  const upFollow = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/followup", { parentSessionID: upParentID, helperSessionID: upChildID, text: "cannot follow", });
   const upErr = String(upFollow.body.error ?? upFollow.body.output ?? "");
-  check(
-    "B5 helper moved to a machine not paired with the caller: clear message on status and follow-up",
+  check("B5 helper moved to a machine not paired with the caller: clear message on status and follow-up",
     upStatus.status === 200 && upOutput.includes(fakeDest) && upOutput.includes("not paired with this machine") &&
       upFollow.status === 409 && upErr.includes("not paired with this machine"),
-    `status=${upStatus.status} follow=${upFollow.status}`,
-  );
+    `status=${upStatus.status} follow=${upFollow.status}`,);
 
   // ---- 12. Auto: preflight project/model on candidates, mine + fallback -----
   const autoParent = await a.client.createSession({ location: { directory: repoA }, title: "auto parent" });
   const autoID = String(autoParent.id);
-  const autoRes = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", {
-    sessionID: autoID, requestId: "auto-ok-1", machine: "auto", agent: "general", description: "auto child", prompt: "auto task", model: "mock/scripted",
-  });
+  const autoRes = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", { sessionID: autoID, requestId: "auto-ok-1", machine: "auto", agent: "general", description: "auto child", prompt: "auto task", model: "mock/scripted", });
   const autoChildID = String(autoRes.body.sessionID ?? "");
   const autoDone = await pollUntil(async () => JSON.stringify((await getExport(a, autoID)).messages).includes("B_AUTO_DONE"), 25_000, 250);
-  check(
-    "auto: skips the busy caller machine, preflights the project/model and starts on the peer",
+  check("auto: skips the busy caller machine, preflights the project/model and starts on the peer",
     autoRes.status === 200 && autoRes.body.local === false && String(autoRes.body.machineId ?? "") === idB &&
       autoDone && !!autoChildID,
-    `status=${autoRes.status} machine=${String(autoRes.body.machineId)}`,
-  );
+    `status=${autoRes.status} machine=${String(autoRes.body.machineId)}`,);
   const noMatch = join(A_ROOT, "work", "nomatch");
   initRepo(noMatch, "https://example.test/org/nomatch.git");
   writeFileSync(join(noMatch, "n.txt"), "x\n");
@@ -1017,16 +1020,12 @@ try {
   runGit(noMatch, ["commit", "-q", "-m", "x"]);
   const autoBadParent = await a.client.createSession({ location: { directory: noMatch }, title: "auto missing project" });
   const sessionsBeforeAutoBad = (await remoteSessionList(b)).length;
-  const autoBad = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", {
-    sessionID: String(autoBadParent.id), requestId: "auto-missing-project-1", machine: "auto", agent: "general", description: "auto bad", prompt: "auto task", model: "mock/scripted",
-  });
+  const autoBad = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/start", { sessionID: String(autoBadParent.id), requestId: "auto-missing-project-1", machine: "auto", agent: "general", description: "auto bad", prompt: "auto task", model: "mock/scripted", });
   const sessionsAfterAutoBad = (await remoteSessionList(b)).length;
-  check(
-    "auto: preflight refusal (no matching project) is returned clearly and starts no helper",
+  check("auto: preflight refusal (no matching project) is returned clearly and starts no helper",
     autoBad.status === 409 && String(autoBad.body.code ?? "") === "project_not_found" &&
       String(autoBad.body.error ?? "").includes("no matching project") && sessionsAfterAutoBad === sessionsBeforeAutoBad,
-    `status=${autoBad.status} code=${String(autoBad.body.code)}`,
-  );
+    `status=${autoBad.status} code=${String(autoBad.body.code)}`,);
 
   // ---- 13. Burst starts wait in line (capacity 2 at 300 MB/helper) ----------
   const burstParent = await a.client.createSession({ location: { directory: repoA }, title: "burst parent" });
@@ -1040,12 +1039,10 @@ try {
     ),
   );
   const burstSessions = (await remoteSessionList(b)).filter((s) => JSON.stringify(s.metadata ?? {}).includes("burst-"));
-  check(
-    "burst of starts waits in line instead of being refused (4/4 admitted, no machine_busy)",
+  check("burst of starts waits in line instead of being refused (4/4 admitted, no machine_busy)",
     starts.every((r) => r.status === 200 && r.body.ok === true && String(r.body.sessionID ?? "").startsWith("ses_")) &&
       starts.every((r) => String(r.body.code ?? "") !== "machine_busy") && burstSessions.length === 4,
-    `statuses=${starts.map((r) => r.status).join(",")} created=${burstSessions.length}`,
-  );
+    `statuses=${starts.map((r) => r.status).join(",")} created=${burstSessions.length}`,);
   const burstDone = await pollUntil(async () => {
     const exp = await getExport(a, burstID);
     return remoteResults(exp.messages).filter((m) => String(m.text ?? "").includes("B_BURST_DONE")).length >= 4;
@@ -1067,7 +1064,21 @@ try {
   }, 15_000, 100);
   await stopPid(a.proxy.pid);
   await sleep(400);
+  // Simulate a proxy crash while a confirmation was executing; restart must mark it unclear and tell the chat.
+  const crashId = "rcf_crashcheck00000000001";
+  const crashFile = join(A_ROOT, "state", "opencode-webui", `remote-agent-confirmations.sandbox-${a.proxy.port}.json`);
+  let crashStore: { version: number; records: Record<string, unknown> } = { version: 1, records: {} };
+  try { crashStore = JSON.parse(readFileSync(crashFile, "utf8")); } catch { /* fresh */ }
+  crashStore.records[crashId] = { id: crashId, action: "machine_rename", params: { name: "SHOULD_NOT_RENAME" }, summary: "Rename this machine to SHOULD_NOT_RENAME", machineId: idA, machineName: "A", sessionID: configID, chatTitle: "config gate", status: "approved", executing: true, createdAt: Date.now() - 5000, expiresAt: Date.now() - 1000, decidedAt: Date.now() - 4000 };
+  writeFileSync(crashFile, JSON.stringify(crashStore));
   await spawnProxyFor(a, A_ROOT, procA);
+  const crashAgent = await agentCall(A_ROOT, a.proxy.port, "GET", `/api/webui/remote-agent/agent/confirm/${crashId}`);
+  const crashDecide = await post(`${a.proxy.url}/api/webui/remote-agent/confirmations/${crashId}`, { decision: "approve" });
+  const crashNoticed = await pollUntil(async () => JSON.stringify((await getExport(a, configID)).messages).includes("unclear, please check"), 10_000, 200);
+  const crashName = String(((await j(`${a.proxy.url}/api/webui/machines`)).body.self as Json | undefined)?.name ?? "");
+  check("crash during approval: restarted proxy answers unclear, gives the chat a line, and never runs the action",
+    crashAgent.status === 409 && crashAgent.body.status === "unclear" && String(crashAgent.body.error ?? "").includes("unclear, please check") && crashDecide.status === 409 && crashNoticed && crashName === "A-CONFIRMED-NAME",
+    `agent=${crashAgent.status}:${String(crashAgent.body.status)} line=${crashNoticed} name=${crashName}`);
   const killADone = await pollUntil(async () => {
     const exp = await getExport(a, killAParentID);
     return remoteResults(exp.messages).some((m) => String(m.text ?? "").includes("B_BURST_DONE"));
@@ -1112,12 +1123,10 @@ try {
   await sleep(1200);
   const killBResults = remoteResults((await getExport(a, killBParentID)).messages).filter((m) => String(m.text ?? "").includes("B_BURST_DONE"));
   const killBChildren = (await remoteSessionList(b)).filter((s) => JSON.stringify(s.metadata ?? {}).includes("kill-b-request-1"));
-  check(
-    "kill B proxy: offline wait notice is visible in the idle chat; no duplicate; result once on return",
+  check("kill B proxy: offline wait notice is visible in the idle chat; no duplicate; result once on return",
     killBStart.status === 200 && offlineSeen && waitingVisible && linkBack && killBDone &&
       killBResults.length === 1 && killBChildren.length === 1,
-    `offline=${offlineSeen} notice=${waitingVisible} results=${killBResults.length} children=${killBChildren.length}`,
-  );
+    `offline=${offlineSeen} notice=${waitingVisible} results=${killBResults.length} children=${killBChildren.length}`,);
 
   // ---- 17. Omitted agent uses X's default (brother patch must not hardcode build)
   const defParent = await a.client.createSession({ location: { directory: repoA }, title: "default agent parent" });
@@ -1125,11 +1134,9 @@ try {
     sessionID: String(defParent.id), requestId: "default-agent-1", machine: idB,
     description: "default agent child", prompt: "default agent task", model: "mock/scripted",
   });
-  check(
-    "remote start without an agent argument uses X's default agent",
+  check("remote start without an agent argument uses X's default agent",
     defStart.status === 200 && String(defStart.body.sessionID ?? "").startsWith("ses_") && String(defStart.body.machineId ?? "") === idB,
-    `status=${defStart.status}`,
-  );
+    `status=${defStart.status}`,);
 
   console.log(`\nEVIDENCE=${EVIDENCE_DIR} shots=${shots.length}`);
 } catch (err) {

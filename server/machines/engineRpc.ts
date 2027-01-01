@@ -82,7 +82,7 @@ export interface EngineRpc {
   request: (path: string, init?: RequestInit) => Promise<Response>;
   json: (path: string, init?: RequestInit) => Promise<EngineJsonResult>;
   sessionInfo: (sessionID: string) => Promise<Record<string, unknown> | null>;
-  messages: (sessionID: string, limit?: number) => Promise<Array<Record<string, unknown>>>;
+  messagePage: (sessionID: string, cursor?: string | null) => Promise<{ ok: boolean; messages: Array<Record<string, unknown>>; next: string | null }>;
   activeIds: () => Promise<Set<string>>;
   agents: (folder?: string | null) => Promise<Array<{ id: string; name: string }>>;
   models: (
@@ -126,15 +126,15 @@ export function createEngineRpc(
       : null;
   }
 
-  async function messages(sessionID: string, limit = 100): Promise<Array<Record<string, unknown>>> {
-    const res = await json(
-      "/api/session/" + encodeURIComponent(sessionID) + "/message?limit=" + limit + "&order=asc",
-    );
-    if (!res.ok) return [];
-    const list = unwrapData(res.data);
-    return Array.isArray(list)
-      ? list.filter((m): m is Record<string, unknown> => !!m && typeof m === "object" && !Array.isArray(m))
-      : [];
+  async function messagePage(sessionID: string, cursor?: string | null): Promise<{ ok: boolean; messages: Array<Record<string, unknown>>; next: string | null }> {
+    const qs = "limit=200" + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "&order=desc");
+    const res = await json("/api/session/" + encodeURIComponent(sessionID) + "/message?" + qs);
+    if (!res.ok) return { ok: false, messages: [], next: null };
+    const raw = res.data && typeof res.data === "object" && !Array.isArray(res.data) ? (res.data as Record<string, unknown>) : {};
+    const list = unwrapData(raw);
+    const cur = raw.cursor && typeof raw.cursor === "object" && !Array.isArray(raw.cursor) ? (raw.cursor as Record<string, unknown>) : {};
+    const messages = Array.isArray(list) ? list.filter((m): m is Record<string, unknown> => !!m && typeof m === "object" && !Array.isArray(m)) : [];
+    return { ok: true, messages, next: typeof cur.next === "string" && cur.next ? cur.next : null };
   }
 
   async function activeIds(): Promise<Set<string>> {
@@ -219,5 +219,5 @@ export function createEngineRpc(
     return res.ok ? res.data : [];
   }
 
-  return { request, json, sessionInfo, messages, activeIds, agents, models, defaultModel, projectList };
+  return { request, json, sessionInfo, messagePage, activeIds, agents, models, defaultModel, projectList };
 }

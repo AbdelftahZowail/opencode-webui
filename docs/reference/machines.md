@@ -784,17 +784,17 @@ the supplied instruction, or `Briefly say what was in flight, then continue.`
 (`opencode-webui-machines`), installed by first-run setup under
 `<config>/opencode/plugins/opencode-webui-machines/` alongside the lifecycle,
 shelf and preview plugins (and embedded in compiled binaries the same way).
-It watches `<state>/opencode-webui/machines.json` and the proxy bridge file.
-While the bridge exists it registers the connection tools (`machine_invite`,
-`machine_join`, `machine_rename`, `machine_unpair`, each requiring a visible
-browser confirmation held by the proxy; see "Remote agents"); once at least one machine is paired
-it also registers the paired-machine tools below, and when the last pair is
-removed those vanish again without an engine restart (the plugin re-registers
-its tool transform). A missing machines file counts as unpaired (no
-paired-machine tools); a broken one also leaves no paired-machine tools and
-logs one warning line. A new or upgraded plugin file is still picked up by
-the engine on its next plugin load; the webui never restarts the engine for
-it. While paired it registers:
+It checks `<state>/opencode-webui/machines.json` and the proxy bridge file
+once per tool listing (no timer). While the bridge exists it registers the
+connection tools (`machine_invite`, `machine_join`, `machine_rename`,
+`machine_unpair`, each requiring a visible browser confirmation held by the
+proxy; see "Remote agents"); once at least one machine is paired it also
+registers the paired-machine tools below, and when the last pair is removed
+those vanish on the next tool listing without an engine restart. A missing
+machines file counts as unpaired (no paired-machine tools); a broken one also
+leaves no paired-machine tools and logs one warning line. A new or upgraded
+plugin file is still picked up by the engine on its next plugin load; the
+webui never restarts the engine for it. While paired it registers:
 
 - `machines_list { for? }` — this machine plus paired machines: one readable
   line plus fields per machine (ids, online, encrypted, via, home, version,
@@ -1177,12 +1177,15 @@ Moving chats is handled through the durable move marks, not stale ids:
   clearly and follow-up returns a clear refusal instead of hanging or leaving
   a copy on the stale source.
 
-Result text is capped at 200 KB (the rest is replaced by a pointer to read the
-chat on the machine), peer responses and stored turn text are capped, and the
-state keeps bounded record and turn counts. Follow-up messages (deterministic
-prompt ids), stop (`interrupt` on X), status and reading the last text are
-idempotent per caller/request id and work over the same link; the caller proxy
-exposes them to the tool surface and API.
+Result text is capped at 200 KiB in UTF-8 bytes (the rest is replaced by a
+pointer to read the chat on the machine; no existing-marker bypass), peer
+responses and stored turn text are capped, and the state keeps bounded record
+and turn counts. Status reads engine messages from the newest page backwards
+with the engine cursor (bounded), remembering each turn's prompt id, and only
+finalizes from a complete window from prompt to newest — never from a cut
+page. Follow-up messages (deterministic prompt ids), stop (`interrupt` on X),
+status and reading the last text are idempotent per caller/request id and work
+over the same link; the caller proxy exposes them to the tool surface and API.
 
 Permissions and safety: only paired machines authenticate the peer routes.
 A remote helper runs with X's own agent/session permissions, never more, and
@@ -1204,7 +1207,13 @@ chat) held by the proxy, shown in the existing pending-requests panel; only a
 logged-in browser can approve or deny it. The agent's bridge token can only
 ask and read the outcome — it cannot list/decide browser confirmations, and
 the old direct config routes are gone. The confirmation expires after 10
-minutes. Neither auto-accept nor autopilot can answer it (it is not an engine
+minutes; `machine_unpair` fixes the machine id at ask time and approval uses
+that id. The same open request returns the existing confirmation, and at most
+10 open confirmations per chat and 30 in total are allowed (above that the
+agent gets a clear refusal). A crash while an approval is executing reloads
+as `unclear, please check`: the agent reads that answer, the chat gets a
+visible line, and it is never pending forever nor run a second time. Neither
+auto-accept nor autopilot can answer a confirmation (it is not an engine
 permission request, and the plugin no longer calls `permission.assert` or
 appends ask rules). Honest boundary: programs of the same user can read and
 change files anyway — same-UID code can edit the state files or read the
@@ -1219,7 +1228,7 @@ small shared modules:
 
 - `server/machines/engineRpc.ts` — local-engine REST helpers (`jsonInit`,
   `readJsonObject`, `shortError`, `createEngineRpc`: request/json/sessionInfo/
-  messages/activeIds/agents/models/defaultModel/projectList). `move.ts` can
+  messagePage/activeIds/agents/models/defaultModel/projectList). `move.ts` can
   switch to `createEngineRpc(deps.localRequest, { internalHeader:
   internalHeaderToken })` later for `engineRequest`/`engineJson`/
   `jsonRequestInit`/`errorTextOf`/`engineSessionInfo`/`isSessionActive`/
@@ -1232,4 +1241,5 @@ small shared modules:
 - `server/machines/remoteAgentState.ts` — durable state shapes, validators,
   bounds/pruning, result cap and the read-only move-mark reader.
 - `server/machines/remoteAgentConfirm.ts` — the proxy-held config
-  confirmations (10-minute TTL, bounded records).
+  confirmations (10-minute TTL, open limits 10/chat + 30 total, crash
+  `unclear`, bounded records).
