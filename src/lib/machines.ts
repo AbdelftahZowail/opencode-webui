@@ -691,6 +691,7 @@ async function pruneMachineCachesAfterUnpair(id: string, sessionIDs: Iterable<st
 let moves: Move[] = [];
 let movesLoaded = false;
 let movesPromise: Promise<void> | null = null;
+let movesAgain = false;
 let movesTimer: ReturnType<typeof setTimeout> | null = null;
 const moveListeners = new Set<() => void>();
 
@@ -763,21 +764,32 @@ export function subscribeMoves(fn: () => void): () => void {
 }
 
 function fetchMoves(): Promise<void> {
-  if (movesPromise) return movesPromise;
+  // Coalesce concurrent refreshes, but never drop a refresh requested while a
+  // fetch is already in flight: a webui.move event can arrive just after an
+  // older fetch started, and its move would not be in that response.
+  if (movesPromise) {
+    movesAgain = true;
+    return movesPromise;
+  }
   movesPromise = (async () => {
     try {
-      const body = await localJson<{ moves?: unknown[] }>("/api/webui/machines/moves");
-      const list = Array.isArray(body.moves)
-        ? body.moves.map((m) => normalizeMove(m as Partial<Move> & Record<string, unknown>)).filter(
-            (m): m is Move => !!m,
-          )
-        : [];
-      moves = list;
-      movesLoaded = true;
-      emitMoves();
-    } catch {
-      // Older proxy without moves routes (or transient failure): keep last list.
-      movesLoaded = true;
+      do {
+        movesAgain = false;
+        try {
+          const body = await localJson<{ moves?: unknown[] }>("/api/webui/machines/moves");
+          const list = Array.isArray(body.moves)
+            ? body.moves.map((m) => normalizeMove(m as Partial<Move> & Record<string, unknown>)).filter(
+                (m): m is Move => !!m,
+              )
+            : [];
+          moves = list;
+          movesLoaded = true;
+          emitMoves();
+        } catch {
+          // Older proxy without moves routes (or transient failure): keep last list.
+          movesLoaded = true;
+        }
+      } while (movesAgain);
     } finally {
       movesPromise = null;
     }
@@ -801,7 +813,9 @@ export function refreshMoves(): Promise<void> {
 /** Debounced refresh — webui.move events can stream at ~8/s during files. */
 export function refreshMovesSoon(delayMs = 250): void {
   if (!snapshot.paired) return;
-  if (movesTimer) clearTimeout(movesTimer);
+  // Fixed debounce window: a long stream of progress events must not keep
+  // pushing the fetch out forever (that starved the very first card).
+  if (movesTimer) return;
   movesTimer = setTimeout(() => {
     movesTimer = null;
     void refreshMoves();
@@ -997,6 +1011,9 @@ export function handleMachineEvent(event: {
     return;
   }
   if (event.type === "webui.move") {
+    // A remote machine's move records are not in this proxy's moves list.
+    // Only local records should drive the local move cards.
+    if (event.machine) return;
     const data = (event.data ?? {}) as Partial<Move> & Record<string, unknown>;
     if (typeof data.moveID === "string") {
       const idx = moves.findIndex((m) => m.moveID === data.moveID);
@@ -1019,6 +1036,11 @@ export function handleMachineEvent(event: {
         };
         moves = [...moves.slice(0, idx), merged, ...moves.slice(idx + 1)];
         emitMoves();
+      } else {
+        // First event for a move this page has never seen (the page was open
+        // before the move started): fetch now instead of waiting for a quiet
+        // gap in progress events.
+        void refreshMoves();
       }
     }
     void refreshMovesSoon();
