@@ -34,6 +34,7 @@ import {
   startDraftSession,
 } from "../../src/store";
 import type { InboxInfo, MessageInfo, SessionInfo } from "../../src/api/types";
+import { setDraftText as setStoreDraftText } from "../../src/lib/draftStore";
 
 let pass = 0;
 let fail = 0;
@@ -69,10 +70,8 @@ function draftText(sessionID: string): string {
   }
 }
 function setDraftText(sessionID: string, text: string) {
-  const map = JSON.parse(ls.get("webui.drafts") || "{}") as Record<string, { text: string; at: number }>;
-  if (text) map[sessionID] = { text, at: Date.now() };
-  else delete map[sessionID];
-  ls.set("webui.drafts", JSON.stringify(map));
+  // All draft writes go through the draft store (memory truth + storage copy).
+  setStoreDraftText(sessionID, text);
 }
 
 // ---- stubbed /api ---------------------------------------------------------

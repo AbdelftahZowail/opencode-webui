@@ -23,9 +23,7 @@ import {
   createContext,
   memo,
   useContext,
-  useEffect,
   useMemo,
-  useState,
   type ComponentPropsWithoutRef,
   type ReactNode,
 } from "react";
@@ -44,9 +42,9 @@ import "./LatexBlock";
 import { BlockBoundary } from "./BlockBoundary";
 import { getLiveFence, getFencedBlock, getCodeBlockInfo } from "./fence";
 import { resolveCodeBlockRenderer } from "../../lib/markdown/codeBlockRenderers";
-import { subscribeRegistry } from "../../extensions/registry";
 import { FenceClosedContext } from "../../lib/markdown/fenceStream";
 import { useMarkdownRendering } from "./controls";
+import { extMemo, useExtensionVersion } from "./extVersion";
 
 /**
  * Allow image data URIs through react-markdown's sanitizer (the engine and
@@ -68,6 +66,62 @@ const INLINE_CODE_CLS =
   "rounded bg-[var(--surface-base)] px-1 py-0.5 font-mono text-[0.85em] break-all text-[var(--text-base)]";
 
 /**
+ * Parsed markdown trees, keyed by the exact source string (never stale: a
+ * changed text misses the cache and reparses). The returned React element tree
+ * is immutable; mounting it still builds DOM but skips unified/remark/rehype
+ * parsing and HAST conversion, which is the per-remount markdown cost.
+ */
+const REMARK_PLUGINS = [remarkGfm];
+const markdownTreeCache = new Map<string, ReactNode>();
+let markdownTreeChars = 0;
+const MAX_TREE_ENTRIES = 200;
+const MAX_TREE_CHARS = 2_000_000;
+
+function cacheMarkdownTree(text: string, tree: ReactNode): void {
+  if (markdownTreeCache.has(text)) {
+    markdownTreeCache.delete(text);
+  } else {
+    markdownTreeChars += text.length;
+  }
+  markdownTreeCache.set(text, tree);
+  for (const [key, value] of markdownTreeCache) {
+    if (markdownTreeCache.size <= MAX_TREE_ENTRIES && markdownTreeChars <= MAX_TREE_CHARS) break;
+    markdownTreeCache.delete(key);
+    markdownTreeChars -= key.length;
+    void value;
+  }
+}
+
+function buildMarkdownTree(text: string): ReactNode {
+  // react-markdown's default export is the pure synchronous Markdown function
+  // (no hooks); calling it lets callers memoize the parsed tree.
+  return ReactMarkdown({
+    children: text,
+    remarkPlugins: REMARK_PLUGINS,
+    urlTransform: markdownUrlTransform,
+    components: COMPONENTS,
+  });
+}
+
+function getMarkdownTree(text: string): ReactNode {
+  if (markdownTreeCache.has(text)) {
+    const tree = markdownTreeCache.get(text);
+    markdownTreeCache.delete(text);
+    markdownTreeCache.set(text, tree);
+    return tree;
+  }
+  const tree = buildMarkdownTree(text);
+  cacheMarkdownTree(text, tree);
+  return tree;
+}
+
+/** Parse a future row's markdown into the bounded cache (idle prefetch). */
+export function prewarmMarkdown(text: string): void {
+  if (!text || markdownTreeCache.has(text)) return;
+  cacheMarkdownTree(text, buildMarkdownTree(text));
+}
+
+/**
  * The markdown body. `text` is the raw markdown source; the raw string is also
  * what live fences need for their offset check, so it is threaded through a
  * per-render context-free prop instead of a module variable (streaming may
@@ -78,11 +132,12 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
   // A code-block renderer can register/swap at runtime (extension hot-load),
   // so the render context carries the registry version; PreOrPreview re-reads
   // it without changing component identity (stable types keep DOM mounted).
-  const registryVersion = useRegistryVersion();
+  const registryVersion = useExtensionVersion();
   const renderContext = useMemo(
     () => ({ text, renderingEnabled: enabled, registryVersion }),
     [text, enabled, registryVersion],
   );
+  const tree = useMemo(() => getMarkdownTree(text), [text]);
   return (
     <MarkdownRenderContext.Provider value={renderContext}>
       <div
@@ -97,9 +152,7 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
         }}
         className={`min-w-0 text-sm leading-relaxed break-words text-[var(--text-base)] [&_h1]:text-[var(--text-strong)] [&_h2]:text-[var(--text-strong)] [&_h3]:text-[var(--text-strong)] [&_strong]:text-[var(--text-strong)] [&_a:not([data-oc-shelf-chip])]:text-[var(--text-interactive-base)] [&_a:not([data-oc-shelf-chip])]:underline [&_a:not([data-oc-shelf-chip])]:underline-offset-2 [&_a]:break-all [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_blockquote]:border-l-2 [&_blockquote]:border-[var(--border-weak-base)] [&_blockquote]:pl-3 [&_blockquote]:text-[var(--text-weak)] [&_img]:max-h-96 [&_img]:max-w-full [&_img]:rounded-md [&_img]:border [&_img]:border-[color:var(--border-weak-base)]`}
       >
-        <ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={markdownUrlTransform} components={COMPONENTS}>
-          {text}
-        </ReactMarkdown>
+        {tree}
       </div>
     </MarkdownRenderContext.Provider>
   );
@@ -118,17 +171,6 @@ const MarkdownRenderContext = createContext<MarkdownRenderValue>({
 });
 
 type Components = NonNullable<React.ComponentProps<typeof ReactMarkdown>["components"]>;
-
-/**
- * Freshness for late/hot-swapped extension registrations — the repo idiom
- * (a local counter bumped by the registry's subscribe; the registry has no
- * exported version snapshot to read via useSyncExternalStore).
- */
-function useRegistryVersion(): number {
-  const [version, setVersion] = useState(0);
-  useEffect(() => subscribeRegistry(() => setVersion((v) => v + 1)), []);
-  return version;
-}
 
 const COMPONENTS: Components = {
   table: Table,
@@ -150,25 +192,47 @@ const COMPONENTS: Components = {
  * unclaimed falls back to the syntax-highlighted `<CodeBlock>`. The plain
  * styled `<pre>` remains the fallback for anything that is not a fence.
  */
+interface PreAnalysis {
+  live: ReturnType<typeof getLiveFence>;
+  block: ReturnType<typeof getCodeBlockInfo>;
+  fenced: ReturnType<typeof getFencedBlock>;
+}
+
+// Fence analysis is pure per parsed `pre` node; cached trees reuse the same
+// node object across mounts, so one WeakMap lookup replaces re-scanning the
+// raw source for every fence on every row mount.
+const preAnalysisCache = new WeakMap<object, PreAnalysis>();
+
+function analyzePre(node: unknown, text: string, offset: number | undefined): PreAnalysis {
+  if (node && typeof node === "object") {
+    const hit = preAnalysisCache.get(node);
+    if (hit) return hit;
+    const value: PreAnalysis = {
+      live: getLiveFence(text, offset),
+      block: getCodeBlockInfo(node),
+      fenced: getFencedBlock(text, offset),
+    };
+    preAnalysisCache.set(node, value);
+    return value;
+  }
+  return {
+    live: getLiveFence(text, offset),
+    block: getCodeBlockInfo(node),
+    fenced: getFencedBlock(text, offset),
+  };
+}
+
 function PreOrPreview({
   node,
   children,
   ...rest
 }: ComponentPropsWithoutRef<"pre"> & { node?: unknown }) {
-  const { text, renderingEnabled, registryVersion } = useContext(MarkdownRenderContext);
+  const { text, renderingEnabled } = useContext(MarkdownRenderContext);
   const offset = (node as { position?: { start?: { offset?: number } } } | undefined)?.position?.start?.offset;
-  const { live, block, fenced } = useMemo(
-    () => ({
-      live: getLiveFence(text, offset),
-      block: getCodeBlockInfo(node),
-      fenced: getFencedBlock(text, offset),
-    }),
-    [text, offset, node],
-  );
-  const renderer = useMemo(
-    () => (block ? resolveCodeBlockRenderer(block.lang) : null),
-    [block, registryVersion],
-  );
+  const { live, block, fenced } = analyzePre(node, text, offset);
+  const renderer = block
+    ? extMemo(`codeBlock:${block.lang}`, () => resolveCodeBlockRenderer(block.lang))
+    : null;
   if (live) {
     // A live tilde fence: the browser handles the tilde convention. When the
     // user has paused previews, show the source with a clear "paused" frame

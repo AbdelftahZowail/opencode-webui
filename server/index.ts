@@ -59,6 +59,7 @@ import {
 import { createEngineResolver } from "./engineResolver";
 import { discoverEngine } from "./engineDiscovery";
 import { handleShelfRequest } from "./shelf";
+import { handleUploadRequest } from "./uploads";
 import { compressionSkipFor, maybeCompressJson, serveStaticRequest } from "./staticFiles";
 import {
   appVersionString,
@@ -101,7 +102,12 @@ import {
   startExtModules,
 } from "./ext/registry";
 import { resolveEngineOverride } from "./ext/engine";
-import { createMachines, isDeniedOverLink, type MachinesManager } from "./machines/index";
+import {
+  createMachines,
+  isDeniedOverLink,
+  type MachinesManager,
+  type PeerIdentity,
+} from "./machines/index";
 import { machineStatePath } from "./machines/state";
 import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager } from "./readState";
 import { createSessionFlags, parseFlagsBody, sessionFlagsPath, type SessionFlagsManager } from "./sessionFlags";
@@ -1433,7 +1439,7 @@ if (engineEndpoint) ENGINE_LINE = `[webui] engine: opencode service at ${engineE
 async function handleRequest(
   req: Request,
   bunServer: Server<Record<string, unknown>>,
-  opts: { trusted?: boolean } = {},
+  opts: { trusted?: boolean; peer?: PeerIdentity } = {},
 ): Promise<Response | undefined> {
     // A malformed Host that passes the loopback guard can still make
     // `new URL(req.url)` throw (e.g. `localhost:99999`); an unhandled throw
@@ -1447,6 +1453,7 @@ async function handleRequest(
     const method = req.method;
     const path = url.pathname;
     const trusted = opts.trusted === true;
+    const peer = opts.peer;
 
     // DNS-rebinding + cross-origin guard — before ANY route, login included.
     // Link requests arrive already authenticated by the mutual HMAC handshake;
@@ -1462,7 +1469,7 @@ async function handleRequest(
     // pairing and the machine link WebSocket (both authenticate themselves).
     if (method === "GET" && path === "/login") return loginPageResponse(url);
     if (method === "POST" && path === "/api/auth/login") {
-      return handleLogin(req, peerIP(req, bunServer), SECRET, AUTH.digest);
+      return handleLogin(req, peerIP(req, bunServer, CONFIG.trustProxy), SECRET, AUTH.digest);
     }
     if (method === "GET" && path === "/api/auth/logout") return logoutResponse();
     if (machines) {
@@ -1486,7 +1493,7 @@ async function handleRequest(
     }
 
     if (machines) {
-      const machineRes = await machines.handleAuthedRoute(req, url, bunServer, trusted);
+      const machineRes = await machines.handleAuthedRoute(req, url, bunServer, { trusted, peer });
       if (machineRes !== null) return machineRes;
     }
 
@@ -1796,6 +1803,13 @@ async function handleRequest(
       return new Response(js, {
         headers: { "content-type": "text/javascript", "cache-control": "no-cache" },
       });
+    }
+
+    // Composer uploads (`/api/webui/uploads`). Same cookie auth gate as the
+    // shelf below; handled before the generic /api passthrough.
+    {
+      const uploadRes = await handleUploadRequest(req, url);
+      if (uploadRes) return uploadRes;
     }
 
     // Core file shelf (`/api/shelf/...`). Security-critical placement: AFTER

@@ -112,23 +112,39 @@ function parseIPv6(host: string): number[] | null {
   return bytes;
 }
 
+/** Last 4 bytes of an IPv4-mapped IPv6 address (::ffff:a.b.c.d), else null. */
+function mappedIPv4(v6: number[] | null): number[] | null {
+  if (!v6 || v6.length !== 16) return null;
+  for (let i = 0; i < 10; i++) if (v6[i] !== 0) return null;
+  if (v6[10] !== 0xff || v6[11] !== 0xff) return null;
+  return [v6[12]!, v6[13]!, v6[14]!, v6[15]!];
+}
+
+function v4Of(hostname: string): number[] | null {
+  const h = stripBrackets(hostname.toLowerCase());
+  const direct = parseIPv4(h);
+  if (direct) return direct;
+  return mappedIPv4(parseIPv6(h));
+}
+
 function isLoopbackHost(hostname: string): boolean {
   const h = stripBrackets(hostname.toLowerCase());
   if (h === "localhost" || h.endsWith(".localhost")) return true;
-  const v4 = parseIPv4(h);
+  const v4 = v4Of(h);
   if (v4) return v4[0] === 127;
   const v6 = parseIPv6(h);
-  if (v6) return v6.every((b, i) => (i < 7 ? b === 0 : b === 1));
+  if (v6) return v6.slice(0, 15).every((b) => b === 0) && v6[15] === 1;
   return false;
 }
 
 function isTailscaleHost(hostname: string): boolean {
   const h = stripBrackets(hostname.toLowerCase());
   if (h.endsWith(".ts.net")) return true;
-  const v4 = parseIPv4(h);
+  const v4 = v4Of(h);
   if (v4) return v4[0] === 100 && v4[1]! >= 64 && v4[1]! <= 127;
   const v6 = parseIPv6(h);
   if (v6) {
+    if (v4Of(h)) return false;
     const prefix = [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0];
     return prefix.every((b, i) => v6[i] === b);
   }
@@ -137,7 +153,7 @@ function isTailscaleHost(hostname: string): boolean {
 
 function isPrivateLanHost(hostname: string): boolean {
   const h = stripBrackets(hostname.toLowerCase());
-  const v4 = parseIPv4(h);
+  const v4 = v4Of(h);
   if (v4) {
     if (v4[0] === 10) return true;
     if (v4[0] === 172 && v4[1]! >= 16 && v4[1]! <= 31) return true;
@@ -152,6 +168,12 @@ function isPrivateLanHost(hostname: string): boolean {
     return false;
   }
   return h.endsWith(".local");
+}
+
+/** Whether a socket/proxy client address is a loopback or Tailscale peer. */
+export function isEncryptedPeerAddress(address: string): boolean {
+  if (typeof address !== "string" || address.trim() === "") return false;
+  return isLoopbackHost(address.trim()) || isTailscaleHost(address.trim());
 }
 
 /**
@@ -184,17 +206,24 @@ export function checkPeerUrl(raw: string): UrlCheck {
   };
 }
 
-/** Whether a request came in over a transport we treat as encrypted. */
-export function requestTransportEncrypted(req: Request, url: URL, trustProxy: boolean): boolean {
-  const forwardedProto = trustProxy ? req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() : undefined;
-  const proto = forwardedProto || url.protocol.replace(/:$/, "").toLowerCase();
-  if (proto === "https") return true;
-  const forwardedHost = trustProxy ? req.headers.get("x-forwarded-host")?.split(",")[0]?.trim() : undefined;
-  const hostHeader = forwardedHost || req.headers.get("host") || url.host;
-  const hostname = hostHeader.startsWith("[")
-    ? hostHeader.slice(0, hostHeader.indexOf("]") + 1)
-    : hostHeader.split(":")[0] || "";
-  return isLoopbackHost(hostname) || isTailscaleHost(hostname);
+function lastHeaderValue(req: Request, name: string): string | undefined {
+  const value = req.headers.get(name);
+  if (!value) return undefined;
+  const parts = value.split(",").map((p) => p.trim()).filter((p) => p.length > 0);
+  return parts[parts.length - 1];
+}
+
+/**
+ * Whether a request arrived over a transport we treat as encrypted: verified
+ * TLS reported by a trusted reverse proxy, or a loopback/Tailscale client
+ * address. Host and X-Forwarded-Host headers never influence this.
+ */
+export function requestTransportEncrypted(req: Request, peerAddress: string, trustProxy: boolean): boolean {
+  if (trustProxy) {
+    const forwardedProto = lastHeaderValue(req, "x-forwarded-proto")?.toLowerCase();
+    if (forwardedProto === "https") return true;
+  }
+  return isEncryptedPeerAddress(peerAddress);
 }
 
 export { isLoopbackHost, isTailscaleHost, isPrivateLanHost };

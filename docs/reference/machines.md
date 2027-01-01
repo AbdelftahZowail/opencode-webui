@@ -20,9 +20,11 @@ $XDG_STATE_HOME/opencode-webui/machines.json     # default: ~/.local/state/...
 $XDG_STATE_HOME/opencode-webui/machines.sandbox-<port>.json   # sandbox mode
 ```
 
-Writes are atomic (temp file + rename). Setting a separate `XDG_STATE_HOME`
-makes a test instance completely independent; sandboxes always use their own
-per-port file.
+Writes are atomic (temp file + rename). Pending unpair revocations (old
+peer id, secret and dial URL, kept only until delivery) live in the same file
+and are wiped once the other side is told. Setting a separate
+`XDG_STATE_HOME` makes a test instance completely independent; sandboxes
+always use their own per-port file.
 
 ## Pairing
 
@@ -39,8 +41,10 @@ per-port file.
    - is public (no login cookie), next to the login route after the Host/origin
      guard;
    - validates the invite code against the in-memory hash in constant time;
-   - uses the existing per-IP failed-attempt rate limit (five failures/min,
-     then 429 + `Retry-After`);
+   - uses its own per-IP failed-attempt rate limit (five failures/min, then
+     429 + `Retry-After`), separate from the login bucket. The key is the
+     rightmost `X-Forwarded-For` address when `trustProxy` is enabled,
+     otherwise the TCP peer;
    - caps the body at 16 KB;
    - answers every failure (bad body, wrong/expired/reused code) as the same
      403 `{ error: "pairing failed" }`.
@@ -70,6 +74,16 @@ Plain HTTP to a private LAN address is allowed but reported as
 laptop dialing a server) works because the joining side always makes the
 outbound connection; the accepting side never needs to reach back.
 
+The `encrypted` flag reflects the real connection, never the Host or
+`X-Forwarded-Host` header: verified TLS reported by a trusted reverse proxy
+(`trustProxy` + `X-Forwarded-Proto: https`), or an actual loopback/Tailscale
+peer address. The joining side refreshes it from its dial URL on every link
+connect; the accepting side refreshes it from the WebSocket upgrade
+connection on every link connect. Stored old `encrypted: true` values that
+cannot be verified are cleared at startup (accepting-side peers stay false
+until their next authenticated connect), so a stale flag can never unlock
+ignored-file transfers over a plaintext link.
+
 ## Link authentication and protocol
 
 The joining side is the WebSocket client (stream ids odd), the accepting side
@@ -95,11 +109,18 @@ After authentication both sides may open streams on the single connection:
 - **JSON text frames** are control messages.
 - **Binary frames** are `[uint32 big-endian stream id][payload]` with payload
   up to 64 KB. A binary frame belongs to the stream's body direction in flight.
-- Stream limit: 256 active streams per link. Control frames are capped at
-  1 MB; text WebSocket messages at 512 KB; binary WebSocket messages at 1 MB.
+- Stream limit: 256 active streams per link, with 64 slots reserved for each
+  direction (one side can use at most 192). Stream ids must be integers in
+  range and use the opener's parity (dialer odd, acceptor even); an id outside
+  the peer's parity or already in use fails the link. Control frames are
+  capped at 1 MB; text WebSocket messages at 512 KB; binary WebSocket
+  messages at 1 MB; queued WebSocket text/frames before open or accept at
+  1 MB per stream.
 - Per-stream credit flow control: each body sender starts with a 1 MB window;
   the receiver returns `{ t: "flow", sid, bytes }` as its consumer pulls data.
-  A slow reader therefore applies backpressure instead of growing memory.
+  A slow reader therefore applies backpressure instead of growing memory, and
+  the receive window is enforced: a peer that buffers past 1 MB has that
+  stream canceled.
 
 Control messages:
 
@@ -109,7 +130,7 @@ Control messages:
 | `http.res { sid, status, statusText, headers }` | response head (headers as `[name, value][]`) |
 | `http.end { sid }` | body end in the sender's direction |
 | `http.cancel { sid }` | abort/cancel in either direction (aborts the other side's fetch/signal) |
-| `flow { sid, bytes }` | body credit |
+| `flow { sid, bytes }` | body credit (`bytes` a positive integer) |
 | `ws.open { sid, path, headers, target? }`, `ws.open.ok`, `ws.open.err` | WebSocket stream open/ack |
 | `ws.text { sid, data }` | text message |
 | `ws.bin { sid, len }` followed by binary frames | binary message of `len` bytes |
@@ -141,6 +162,16 @@ They run through the same route handler without a login cookie (`trusted`
 mode). Remote events are forwarded only to browser event streams and never
 enter the recorder/replay buffer, the extension event tap, or local state.
 
+The link layer passes an internal request identity in
+`handleRequest`/`handleAuthedRoute` opts as
+`peer?: { id: string; encrypted: boolean }`; it is filled only by the link
+layer from the connection the request arrived on, never from a body, query
+field, or header. For a direct link, `id` is the machine authenticated by the
+link and `encrypted` is that link's repaired transport classification. For a
+relayed request, `id` is the original sender as stated by the relay and
+`encrypted` is always false (the end-to-end path is not verified). Local
+browser requests have no `peer`.
+
 ## Relay and machine list
 
 Each link announces the machine's **other directly paired machines** as
@@ -170,11 +201,18 @@ Other browser-facing routes (cookie auth):
 - `POST /api/webui/machines/invite` → `{ invite, expiresAt }`
 - `POST /api/webui/machines/join { invite }` → `{ ok, machine: { id, name } }`
 - `PATCH /api/webui/machines/self { name }` → `{ ok, self }`
-- `DELETE /api/webui/machines/<id>` → unpairs a direct peer (`{ ok: true }`);
-  the other side is told immediately when online, and when offline it is
-  rejected on its next connect and forgets the pair. Relayed machines cannot
-  be unpaired here (409) — unpair at the machine they are directly paired
-  with.
+- `DELETE /api/webui/machines/<id>` → unpairs a direct peer
+  (`{ ok: true, notified: boolean }`). `notified` says whether the other side
+  already knows. When online, the link is closed before the trust record is
+  removed after sending `unpair` (`notified: true`). When offline, the local
+  record is removed and a pending revocation is remembered (`notified:
+  false`): the dialing side keeps the old peer id, secret and dial URL until
+  it can authenticate to the other side again, deliver `unpair`, and wipe the
+  tombstone; the accepting side rejects its next connect as unpaired and
+  forgets it. While a revocation is pending, that peer's link is refused. If
+  the pair is recreated, the pending revocation is dropped. Relayed machines
+  cannot be unpaired here (409) — unpair at the machine they are directly
+  paired with.
 - `ANY /api/webui/m/<machineId>/<path...>` forwards to that machine. The path
   after the id is the target's own absolute path (`/api/…`), with the query
   string preserved. The self id loops back locally. Streaming, SSE, HEAD,

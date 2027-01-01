@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, Fragment, memo, type ReactNode, useSyncExternalStore } from "react";
+import { useEffect, useState, Fragment, memo, type ReactNode } from "react";
 import { Brain, Check, ChevronRight, Copy, GitBranch, Pencil, Paperclip, User } from "lucide-react";
 import type {
   AssistantMessage,
@@ -27,21 +27,25 @@ import {
   type TurnTokenStep,
 } from "../lib/grouping";
 import { Spinner } from "./ui";
+import "./composer/CollapsibleUserText";
 import { Marker, MarkerContent } from "./ui/marker";
 import { getPrefs, subscribePrefs } from "../prefs";
 import {
   Target,
+  TargetErrorBoundary,
   autoRegister,
   getContributions,
   getHooks,
   getService,
   getTargetChain,
   renderTarget,
-  subscribeRegistry,
   type ContextMenuContribution,
   type MessageDecorationContribution,
   type MessagePartContribution,
+  type TargetChain,
+  type HookExtension,
 } from "../extensions/registry";
+import { extMemo, useExtensionVersion } from "./markdown/extVersion";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -56,46 +60,41 @@ function useTimestamps(): boolean {
   return show;
 }
 
-/**
- * Freshness for late/hot-swapped extension registrations (same pattern as
- * useTimestamps): a local counter bumped by the registry's subscribe — the
- * registry has no exported version snapshot to read via useSyncExternalStore.
- */
-function useRegistryVersion(): number {
-  const [version, setVersion] = useState(0);
-  useEffect(() => subscribeRegistry(() => setVersion((v) => v + 1)), []);
-  return version;
+/** Version-keyed registry lookups, shared across every mounted row. */
+function contributionsFor<T>(collection: string): ReturnType<typeof getContributions<T>> {
+  return extMemo(`contrib:${collection}`, () => getContributions<T>(collection));
 }
 
-// useSyncExternalStore-backed tick for new extension kinds. The registry
-// exposes subscribeRegistry but not its internal version, so we maintain a
-// module-level counter that bumps on every registry notification. A single
-// registry subscription fans out to all local listeners so one registry bump
-// increments the version exactly once, regardless of subscriber count.
-let _extVersion = 0;
-const _extListeners = new Set<() => void>();
-let _extSubscribed = false;
-function ensureExtSubscribed() {
-  if (_extSubscribed) return;
-  _extSubscribed = true;
-  subscribeRegistry(() => {
-    _extVersion++;
-    for (const cb of _extListeners) cb();
-  });
+function hooksFor(event: string): HookExtension[] {
+  return extMemo(`hooks:${event}`, () => getHooks(event));
 }
-function subscribeExt(cb: () => void) {
-  ensureExtSubscribed();
-  _extListeners.add(cb);
-  return () => _extListeners.delete(cb);
+
+function serviceFor<T>(id: string): T | undefined {
+  return extMemo(`service:${id}`, () => getService<T>(id));
 }
-function getExtSnapshot() {
-  return _extVersion;
+
+function chainFor(target: string): TargetChain {
+  return extMemo(`chain:${target}`, () => getTargetChain(target));
 }
-function getExtServerSnapshot() {
-  return 0;
-}
-function useExtensionVersion(): number {
-  return useSyncExternalStore(subscribeExt, getExtSnapshot, getExtServerSnapshot);
+
+/**
+ * Fast path for unwrapped targets. With no wrap/replace registrations the
+ * Target boundary + subscription is pure overhead per leaf (hundreds of tool
+ * cards/markdown parts per row), so call the core default directly. Any
+ * wrap/replace still goes through the full crash-isolated `Target`; the
+ * message row itself subscribes to registry version, so hot swaps repaint.
+ */
+function FastTarget({ id, ...props }: { id: string; [key: string]: unknown }) {
+  const chain = chainFor(id);
+  if (chain.wraps.length === 0 && chain.replaces.length === 0) {
+    const core = chain.core;
+    if (!core) return null;
+    // Keep per-leaf crash isolation: a throwing core render must null only
+    // this leaf, not escape to the app boundary. No registry subscription
+    // here (the row already subscribes) keeps the fast path cheap.
+    return <TargetErrorBoundary id={id}>{core(props)}</TargetErrorBoundary>;
+  }
+  return <Target id={id} {...props} />;
 }
 
 /** Wraps message rows with extension context menus (right-click) plus built-in Edit/Fork for user messages. */
@@ -108,8 +107,7 @@ function MessageContextMenu({
   sessionID?: string;
   children: ReactNode;
 }) {
-  const version = useExtensionVersion();
-  const menus = useMemo(() => getContributions<ContextMenuContribution>("contextMenu.message"), [version]);
+  const menus = contributionsFor<ContextMenuContribution>("contextMenu.message");
   const isUser = message.type === "user" && !message.id.startsWith("msg_local_");
   const hasBuiltIn = isUser && !!sessionID && sessionID !== "__draft__";
   if (menus.length === 0 && !hasBuiltIn) return <>{children}</>;
@@ -182,8 +180,7 @@ function PartDecorations({
   part: ToolPart;
   partIndex: number;
 }) {
-  const version = useExtensionVersion();
-  const decorations = useMemo(() => getContributions<MessagePartContribution>("message.part"), [version]);
+  const decorations = contributionsFor<MessagePartContribution>("message.part");
   if (decorations.length === 0) return null;
   const nodes: ReactNode[] = [];
   for (let i = 0; i < decorations.length; i++) {
@@ -328,11 +325,10 @@ function sameMessageItemProps(a: MessageItemProps, b: MessageItemProps): boolean
 }
 
 export const MessageItem = memo(function MessageItem({ message, compact = false, sessionID, isTail = false, responseText, turnTokens }: MessageItemProps) {
-  // Extension freshness — read before the body so hooks order is stable.
-  const registryVersion = useRegistryVersion();
-  // Memoized on the registry version only: decorations are a static list
-  // per registration state; per-message work happens in the render calls.
-  const decorations = useMemo(() => getContributions<MessageDecorationContribution>("message.decoration"), [registryVersion]);
+  // Extension freshness: one shared external store per row; every cached
+  // lookup below is keyed by the same registry version.
+  useExtensionVersion();
+  const decorations = contributionsFor<MessageDecorationContribution>("message.decoration");
 
   // --- extension hook + replace targets (the "do everything" contract) ---
   // `hook:message.render` runs first (observe/mutate), then `replace` on
@@ -340,7 +336,7 @@ export const MessageItem = memo(function MessageItem({ message, compact = false,
   // First non-null wins; `null` falls through to the built-in body below.
   // Both are version-gated so hot-swaps repaint.
   let effectiveMessage: MessageInfo = message;
-  const hooks = useMemo(() => getHooks("message.render"), [registryVersion]);
+  const hooks = hooksFor("message.render");
   if (hooks.length > 0) {
     const ctx: Record<string, unknown> = { message: { ...message }, sessionID };
     for (const h of hooks) {
@@ -353,14 +349,14 @@ export const MessageItem = memo(function MessageItem({ message, compact = false,
     }
     effectiveMessage = ctx.message as MessageInfo;
   }
-  const messageTarget = useMemo(() => {
-    for (const id of [`message:${effectiveMessage.type}`, "message:*"]) {
-      const chain = getTargetChain(id);
-      if (chain.replaces.length > 0 || chain.wraps.length > 0) return id;
+  let messageTarget: string | null = null;
+  for (const id of [`message:${effectiveMessage.type}`, "message:*"]) {
+    const chain = chainFor(id);
+    if (chain.replaces.length > 0 || chain.wraps.length > 0) {
+      messageTarget = id;
+      break;
     }
-    return null;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [registryVersion, effectiveMessage.type, effectiveMessage.id]);
+  }
   const defaultBody = () => renderMessageBody(effectiveMessage, compact, sessionID, isTail, responseText, turnTokens);
   let body: ReactNode;
   if (messageTarget) {
@@ -424,7 +420,7 @@ function renderMessageBody(message: MessageInfo, compact: boolean, sessionID?: s
             {/* Hover actions — anchored to the whole row (group), not just the bubble, so moving the cursor to the buttons doesn't lose hover */}
             {canAct && (
               <div className="absolute top-1/2 right-full mr-3 hidden -translate-y-1/2 items-center gap-1.5 group-hover:flex">
-                <Target id="message.copyButton" text={(message as UserMessage).text ?? ""} variant="user" />
+                <FastTarget id="message.copyButton" text={(message as UserMessage).text ?? ""} variant="user" />
                 <button type="button" onClick={onEdit} title="Edit from here" className="flex size-7 cursor-pointer items-center justify-center rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-float-base)] text-[var(--text-weak)] shadow-sm hover:text-[var(--text-strong)]">
                   <Pencil className="size-3.5" />
                 </button>
@@ -434,14 +430,12 @@ function renderMessageBody(message: MessageInfo, compact: boolean, sessionID?: s
               </div>
             )}
             <div className="flex items-center justify-end gap-1.5 text-xs text-[var(--text-weak)]">
-              <Target id="message.timestamp" time={message.time.created} />
+              <FastTarget id="message.timestamp" time={message.time.created} />
               <User className="size-3.5" />
               You
             </div>
             {message.files && message.files.length > 0 && <UserFiles files={message.files} />}
-            <div className="mt-1 text-sm leading-relaxed text-[var(--text-strong)] whitespace-pre-wrap break-words">
-              {message.text}
-            </div>
+            <Target id="message.userText" text={message.text} />
           </div>
         </div>
       );
@@ -726,7 +720,7 @@ function TimestampIfWanted({ time }: { time: number }) {
   if (!show) return null;
   // The format consults the "format.timestamp" service — a value override
   // stays stale-proof where a forked component would rot.
-  const format = getService<(ms: number) => string>("format.timestamp") ?? formatClock;
+  const format = serviceFor<(ms: number) => string>("format.timestamp") ?? formatClock;
   return <span className="font-mono text-[var(--text-weaker)]">{format(time)}</span>;
 }
 
@@ -884,6 +878,16 @@ function CompactionCard({
   );
 }
 
+const groupedPartsCache = new WeakMap<object, { content: unknown; groups: ReturnType<typeof groupParts> }>();
+
+function groupedParts(message: AssistantMessage): ReturnType<typeof groupParts> {
+  const hit = groupedPartsCache.get(message);
+  if (hit && hit.content === message.content) return hit.groups;
+  const groups = groupParts(message.content, message.id);
+  groupedPartsCache.set(message, { content: message.content, groups });
+  return groups;
+}
+
 function AssistantView({ message, compact, showCopy, copyText, turnTokens }: { message: AssistantMessage; compact: boolean; showCopy?: boolean; copyText?: string; turnTokens?: TurnTokenStep[] }) {
   const showTimestamps = useTimestamps();
   return (
@@ -897,9 +901,9 @@ function AssistantView({ message, compact, showCopy, copyText, turnTokens }: { m
                 {formatModelRef(message.model)}
               </span>
             )}
-            {showTimestamps && <Target id="message.timestamp" time={message.time.created} />}
-            {message.cost !== undefined && message.cost > 0 && <Target id="message.cost" cost={message.cost} />}
-            {message.tokens && <Target id="message.tokens" tokens={message.tokens} />}
+            {showTimestamps && <FastTarget id="message.timestamp" time={message.time.created} />}
+            {message.cost !== undefined && message.cost > 0 && <FastTarget id="message.cost" cost={message.cost} />}
+            {message.tokens && <FastTarget id="message.tokens" tokens={message.tokens} />}
             {message.finish && message.finish !== "stop" && (
               <span className="rounded-sm border border-[var(--border-weak-base)] px-1 py-px font-mono text-[10px] text-[var(--text-weak)]">
                 {message.finish}
@@ -917,7 +921,7 @@ function AssistantView({ message, compact, showCopy, copyText, turnTokens }: { m
           // consecutive read/glob/grep tools collapse into one exploration
           // row. Grouping is per assistant message; keys stay stable across
           // polls so disclosure state and React reconciliation survive.
-          return groupParts(message.content, message.id).map((group) => {
+          return groupedParts(message).map((group) => {
             if (group.kind === "reasoning") {
               return <ReasoningGroup key={group.key} groupKey={group.key} entries={group.entries} />;
             }
@@ -934,8 +938,8 @@ function AssistantView({ message, compact, showCopy, copyText, turnTokens }: { m
         })()}
         {((showCopy && copyText) || (turnTokens && turnTokens.length > 0)) && (
           <div className="flex flex-wrap items-center gap-2 pt-0.5">
-            {turnTokens && turnTokens.length > 0 && <Target id="turn.tokens" steps={turnTokens} />}
-            {showCopy && copyText && <Target id="message.copyButton" text={copyText} variant="assistant" />}
+            {turnTokens && turnTokens.length > 0 && <FastTarget id="turn.tokens" steps={turnTokens} />}
+            {showCopy && copyText && <FastTarget id="message.copyButton" text={copyText} variant="assistant" />}
           </div>
         )}
       </div>
@@ -957,14 +961,14 @@ export function MessagePart({
   message?: MessageInfo;
 }) {
   if (part.type === "reasoning") return <ReasoningBlock text={part.text} stateKey={stateKey} />;
-  if (part.type === "tool") return <Target id="tool.card" part={part} stateKey={stateKey} />;
+  if (part.type === "tool") return <FastTarget id="tool.card" part={part} stateKey={stateKey} />;
   if (!part.text || !part.text.trim()) return null;
   // Leaf target (R-C1/F1): React-side alternative to DOM injection. Core
   // default below (`message.markdown`) renders <Markdown> byte-identically
   // when unwrapped — TargetErrorBoundary adds no DOM. Extra props
   // (messageID/partIndex/message) are for extensions only; core ignores them.
   // DOM remains the last resort for portals/iframes outside the React tree.
-  return <Target id="message.markdown" text={part.text} messageID={messageID} partIndex={partIndex} message={message} />;
+  return <FastTarget id="message.markdown" text={part.text} messageID={messageID} partIndex={partIndex} message={message} />;
 }
 
 interface ReasoningDisclosure {
@@ -1092,7 +1096,7 @@ function ExploreGroup({ entries, message }: { entries: PartEntry<ToolPart>[]; me
         <div className="space-y-1.5 border-t border-[var(--border-weak-base)] px-2.5 py-2">
           {entries.map((entry) => (
             <Fragment key={entry.key}>
-              <Target id="tool.card" part={entry.part} stateKey={entry.key} />
+              <FastTarget id="tool.card" part={entry.part} stateKey={entry.key} />
               <PartDecorations message={message} part={entry.part} partIndex={entry.index} />
             </Fragment>
           ))}

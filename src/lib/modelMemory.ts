@@ -197,6 +197,29 @@ function publishNotice(next: ModelNotice): void {
 
 // ---- the cascade ----------------------------------------------------------
 
+/** Share `/api/model/default` across concurrent resolvers and the first few seconds. */
+const DEFAULT_TTL_MS = 5_000;
+let defaultInflight: Promise<ModelRef | undefined> | null = null;
+let defaultCached: { at: number; value: ModelRef | undefined } | null = null;
+function fetchEngineDefault(): Promise<ModelRef | undefined> {
+  if (defaultCached && Date.now() - defaultCached.at < DEFAULT_TTL_MS) {
+    return Promise.resolve(defaultCached.value);
+  }
+  if (defaultInflight) return defaultInflight;
+  defaultInflight = api
+    .modelDefault()
+    .then((def) => {
+      const value = def ? { id: def.modelID, providerID: def.providerID } : undefined;
+      defaultCached = { at: Date.now(), value };
+      return value;
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      defaultInflight = null;
+    });
+  return defaultInflight;
+}
+
 /**
  * Resolve the model a NEW session should open on. Validates remembered refs
  * against the enabled catalog; publishes a one-time notice when a remembered
@@ -217,13 +240,7 @@ export async function resolveNewSessionModel(modelsArg?: ModelInfo[]): Promise<M
     return last;
   }
 
-  let engine: ModelRef | undefined;
-  try {
-    const def = await api.modelDefault();
-    if (def) engine = { id: def.modelID, providerID: def.providerID };
-  } catch {
-    /* fall through to the first enabled model */
-  }
+  const engine = await fetchEngineDefault();
   if (engine && isRefAvailable(enabled, engine)) {
     if (pinned) publishNotice({ role: "pinned", ref: pinned, fallback: engine });
     else if (last) publishNotice({ role: "lastUsed", ref: last, fallback: engine });

@@ -4,7 +4,11 @@ The webui binds `127.0.0.1:4097` by default and is meant to sit behind your
 own web server for https. Two things matter:
 
 - **`X-Forwarded-Proto`** must be forwarded — the login cookie is only marked
-  `Secure` when the request arrived over https.
+  `Secure` when the request arrived over https, and a trusted proxy's
+  `https` value is what marks a pairing/link transport as encrypted.
+- **`X-Forwarded-For`** should be forwarded too — with `WEBUI_TRUST_PROXY=1`
+  the rightmost forwarded address is the client for login and pairing rate
+  limits (without it every client shares the proxy's loopback bucket).
 - **SSE + long-polls**: the UI holds an open `/api/event` stream (engine
   heartbeats every ~15s keep it alive) and `/api/session/{id}/wait`
   long-polls. Any proxy read timeout must comfortably exceed 30s.
