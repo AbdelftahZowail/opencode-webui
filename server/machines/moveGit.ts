@@ -307,46 +307,180 @@ export interface SanitizedRemoteUrl {
   ok: true;
   url: string;
   credentialsRemoved: boolean;
+  changed: boolean;
+  reason?: string;
 }
 
-/** Validate a remote URL and strip any username/password/token in it. */
-export function sanitizeMoveRemoteUrl(raw: string): SanitizedRemoteUrl | { ok: false; error: string } {
-  if (typeof raw !== "string" || raw.length === 0 || /[\x00-\x1f\x7f]/.test(raw)) {
-    return { ok: false, error: "remote URL is empty or contains control characters" };
+export type SanitizedRemoteResult = SanitizedRemoteUrl | { ok: false; error: string; notCarried?: boolean };
+
+const PLAIN_REMOTE_USER_RE = /^[A-Za-z0-9._-]+$/;
+const LOCAL_PATH_START_RE = /^(?:\/|\.\/|\.\.\/|~|\\|[A-Za-z]:[\\/])/;
+
+function scpHostPath(raw: string): { host: string; path: string } | null {
+  if (raw.startsWith("[")) {
+    const close = raw.indexOf("]");
+    if (close < 0 || raw[close + 1] !== ":") return null;
+    const host = raw.slice(0, close + 1);
+    const path = raw.slice(close + 2);
+    if (!/^\[[0-9A-Fa-f:.]+\]$/.test(host) || path.length === 0) return null;
+    return { host, path };
   }
-  const trimmed = raw.trim();
-  if (trimmed !== raw) return { ok: false, error: "remote URL has surrounding whitespace" };
-  if (raw.startsWith("-")) return { ok: false, error: "remote URL beginning with '-' is refused" };
+  const colon = raw.indexOf(":");
+  if (colon <= 0) return null;
+  const host = raw.slice(0, colon);
+  const path = raw.slice(colon + 1);
+  if (!/^[A-Za-z0-9._-]+$/.test(host) || path.length === 0) return null;
+  return { host, path };
+}
+
+/**
+ * Parse a git remote address into something safe to carry between machines.
+ * Credentials are never carried; query/fragment parts (which often hold
+ * tokens) are dropped whole; ssh/scp keep only a plain login user name.
+ * Anything that is not a clean network remote is reported as not carried.
+ */
+export function sanitizeMoveRemoteUrl(raw: string): SanitizedRemoteResult {
+  if (typeof raw !== "string" || raw.length === 0 || /[\x00-\x1f\x7f]/.test(raw)) {
+    return { ok: false, error: "remote URL is empty or contains control characters", notCarried: true };
+  }
+  if (raw.trim() !== raw) {
+    return { ok: false, error: "remote URL has surrounding whitespace", notCarried: true };
+  }
   const lower = raw.toLowerCase();
+  if (raw.startsWith("-")) return { ok: false, error: "remote URL beginning with '-' is refused" };
   if (lower.startsWith("ext::") || lower.startsWith("fd::")) {
     return { ok: false, error: "remote URL with ext:: or fd:: helper is refused" };
   }
-  let url = raw;
-  let credentialsRemoved = false;
-  const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(url);
-  if (scheme) {
-    const rest = url.slice(scheme[0].length);
-    const cut = rest.search(/[/?#]/);
-    const authority = cut < 0 ? rest : rest.slice(0, cut);
-    const at = authority.lastIndexOf("@");
-    if (at >= 0) {
-      url = scheme[0] + rest.slice(at + 1);
-      credentialsRemoved = true;
+
+  const schemeMatch = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(raw);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1]!.toLowerCase();
+    if (!["http", "https", "git", "ssh"].includes(scheme)) {
+      return { ok: false, error: `remote URL scheme ${scheme}:// is not carried`, notCarried: true };
     }
-  } else {
-    const scp = /^([^@/\s:]+)@([^:/\s]+:.+)$/.exec(url);
-    if (scp) {
-      url = url.slice(url.indexOf("@") + 1);
-      credentialsRemoved = true;
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      return { ok: false, error: "remote URL does not parse", notCarried: true };
     }
+    if (!url.hostname) return { ok: false, error: "remote URL has no host", notCarried: true };
+    const notes: string[] = [];
+    let credentialsRemoved = false;
+    let changed = false;
+    const hadUserInfo = raw.slice(schemeMatch[0].length).split(/[/?#]/, 1)[0]!.includes("@");
+    if (scheme === "ssh") {
+      let decodedUser = "";
+      let decodedPass = "";
+      try {
+        decodedUser = decodeURIComponent(url.username);
+        decodedPass = decodeURIComponent(url.password);
+      } catch {
+        return { ok: false, error: "remote URL has malformed percent-encoding", notCarried: true };
+      }
+      const userinfoRaw = raw.slice(schemeMatch[0].length).split(/[/?#]/, 1)[0]!;
+      const atRaw = userinfoRaw.lastIndexOf("@");
+      const rawCred = atRaw >= 0 ? userinfoRaw.slice(0, atRaw) : "";
+      let keepUser = decodedUser;
+      const colon = keepUser.indexOf(":");
+      if (colon >= 0) {
+        decodedPass = keepUser.slice(colon + 1) + (decodedPass ? `:${decodedPass}` : "");
+        keepUser = keepUser.slice(0, colon);
+        credentialsRemoved = true;
+        changed = true;
+      }
+      if (decodedPass.length > 0 || rawCred.includes(":")) {
+        credentialsRemoved = true;
+        changed = true;
+      }
+      if (keepUser.length > 0 && !PLAIN_REMOTE_USER_RE.test(keepUser)) {
+        if (keepUser.includes("%") || keepUser.includes("@") || keepUser.includes("/")) {
+          return { ok: false, error: "remote URL has a non-plain user name", notCarried: true };
+        }
+        return { ok: false, error: "remote URL has an invalid user name", notCarried: true };
+      }
+      if (keepUser !== url.username || url.password !== "" || changed) {
+        url.username = keepUser;
+        url.password = "";
+        changed = true;
+      }
+      if (hadUserInfo && keepUser.length === 0 && !credentialsRemoved) changed = true;
+    } else {
+      if (url.username || url.password || hadUserInfo) {
+        url.username = "";
+        url.password = "";
+        credentialsRemoved = true;
+        changed = true;
+      }
+    }
+    if (raw.includes("?") || raw.includes("#") || url.search || url.hash) {
+      url.search = "";
+      url.hash = "";
+      changed = true;
+    }
+    if (credentialsRemoved) notes.push("username/password in the URL");
+    if (raw.includes("?") || raw.includes("#")) notes.push("query or fragment in the URL");
+    if (!changed) return { ok: true, url: raw, credentialsRemoved: false, changed: false };
+    return {
+      ok: true,
+      url: url.toString(),
+      credentialsRemoved,
+      changed: true,
+      ...(notes.length > 0 ? { reason: notes.join(", ") } : {}),
+    };
   }
-  if (url.startsWith("-")) return { ok: false, error: "remote URL beginning with '-' is refused" };
-  const lower2 = url.toLowerCase();
-  if (lower2.startsWith("ext::") || lower2.startsWith("fd::")) {
-    return { ok: false, error: "remote URL with ext:: or fd:: helper is refused" };
+
+  if (LOCAL_PATH_START_RE.test(raw) || !raw.includes(":")) {
+    return { ok: false, error: "local path or file remote is not carried", notCarried: true };
   }
-  if (url.length === 0) return { ok: false, error: "remote URL is empty" };
-  return { ok: true, url, credentialsRemoved };
+  // scp-like [userinfo@]host:path (host may be a bracketed IPv6 literal).
+  let userinfo: string | null = null;
+  let rest = raw;
+  for (let at = raw.indexOf("@"); at >= 0; at = raw.indexOf("@", at + 1)) {
+    const before = raw.slice(0, at);
+    const after = raw.slice(at + 1);
+    if (before.includes("/")) break;
+    if (!scpHostPath(after)) continue;
+    userinfo = before;
+    rest = after;
+    break;
+  }
+  const hostPath = scpHostPath(rest);
+  if (!hostPath) return { ok: false, error: "remote address does not parse as host:path", notCarried: true };
+  if (userinfo === null) return { ok: true, url: raw, credentialsRemoved: false, changed: false };
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(userinfo);
+  } catch {
+    return { ok: false, error: "remote address has malformed percent-encoding", notCarried: true };
+  }
+  const colon = decoded.indexOf(":");
+  let keepUser = colon >= 0 ? decoded.slice(0, colon) : decoded;
+  const dropped = colon >= 0;
+  if (dropped && keepUser.length === 0) keepUser = "";
+  if (keepUser.length > 0 && !PLAIN_REMOTE_USER_RE.test(keepUser)) {
+    return { ok: false, error: "remote address has a non-plain user name", notCarried: true };
+  }
+  const hadPercent = userinfo.includes("%");
+  const password = decoded.slice(colon + 1);
+  if (dropped && password.length > 0) {
+    // plain user before ':' kept, password part dropped
+  } else if (dropped) {
+    // trailing colon only: drop empty password marker
+  }
+  const unchanged = !dropped && !hadPercent && keepUser === userinfo;
+  if (unchanged) return { ok: true, url: raw, credentialsRemoved: false, changed: false };
+  if (hadPercent && !dropped) {
+    return { ok: false, error: "remote address has an encoded user name", notCarried: true };
+  }
+  const cleaned = `${keepUser.length > 0 ? `${keepUser}@` : ""}${hostPath.host}:${hostPath.path}`;
+  return {
+    ok: true,
+    url: cleaned,
+    credentialsRemoved: dropped || password.length > 0,
+    changed: true,
+    reason: "username/password in the URL",
+  };
 }
 
 export function isSafeMoveRemoteName(name: string): boolean {
@@ -373,16 +507,22 @@ export async function collectMoveRemotes(
     const urlsRaw = urlsRes.code === 0 ? text(urlsRes).split("\0").filter((v) => v.length > 0) : [];
     const pushRes = await gitRun(["config", "-z", "--get-all", `remote.${name}.pushurl`], { cwd: repoRoot, allowFail: true });
     const pushRaw = pushRes.code === 0 ? text(pushRes).split("\0").filter((v) => v.length > 0) : [];
-    const clean = (raw: string): string => {
+    const clean = (raw: string): string | null => {
       const res = sanitizeMoveRemoteUrl(raw);
-      if (!res.ok) throw new Error(`refusing remote ${name}: ${res.error}`);
-      if (res.credentialsRemoved) {
-        notSent.push(`${name} remote address ${res.url} (username/password in the URL not sent)`);
+      if (!res.ok) {
+        if (res.notCarried) {
+          notSent.push(`${name} remote address not carried (${res.error})`);
+          return null;
+        }
+        throw new Error(`refusing remote ${name}: ${res.error}`);
+      }
+      if (res.changed) {
+        notSent.push(`${name} remote address ${res.url} (${res.reason ?? "credentials in the URL"} not sent)`);
       }
       return res.url;
     };
-    const urls = urlsRaw.map(clean);
-    const pushUrls = pushRaw.map(clean);
+    const urls = urlsRaw.map(clean).filter((u): u is string => u !== null);
+    const pushUrls = pushRaw.map(clean).filter((u): u is string => u !== null);
     if (urls.length === 0 && pushUrls.length === 0) continue;
     remotes.push({ name, urls, ...(pushUrls.length > 0 ? { pushUrls } : {}) });
   }
@@ -405,7 +545,7 @@ export function parseIncomingRemotes(raw: unknown): MoveRemote[] {
       if (typeof v !== "string") throw new Error("refusing invalid remote URL");
       const res = sanitizeMoveRemoteUrl(v);
       if (!res.ok) throw new Error(`refusing remote ${name}: ${res.error}`);
-      if (res.credentialsRemoved) throw new Error(`refusing remote ${name}: credentials in a URL are never carried`);
+      if (res.changed) throw new Error(`refusing remote ${name}: a URL that needs changes is never carried`);
       return res.url;
     };
     const urls = Array.isArray(rec.urls) ? rec.urls.map(cleanUrl) : [];
