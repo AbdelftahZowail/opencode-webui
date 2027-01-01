@@ -240,23 +240,37 @@ export interface UseCatalogOptions {
   active?: boolean;
 }
 
+interface CatalogSnapshot<T> {
+  catalog: Catalog<T>;
+  value: T | undefined;
+  status: CatalogStatus;
+}
+
 export function useCatalogState<T>(
   catalog: Catalog<T>,
   fallback: T,
   opts: UseCatalogOptions = {},
 ): { value: T; status: CatalogStatus } {
-  const [snap, setSnap] = useState<{ value: T | undefined; status: CatalogStatus }>(() => ({
+  const [snap, setSnap] = useState<CatalogSnapshot<T>>(() => ({
+    catalog,
     value: catalog.get(),
     status: catalog.status(),
   }));
+  // A new catalog prop is read in the very same render (never one frame late).
+  const current: CatalogSnapshot<T> =
+    snap.catalog === catalog
+      ? snap
+      : { catalog, value: catalog.get(), status: catalog.status() };
   useEffect(() => {
     const sync = () =>
       setSnap((prev) => {
         const value = catalog.get();
         const status = catalog.status();
-        // Same cached value and status: keep the existing snapshot so a
+        // Same catalog, value and status: keep the existing snapshot so a
         // subscriber tick never triggers a render (or a render loop).
-        return prev.value === value && prev.status === status ? prev : { value, status };
+        return prev.catalog === catalog && prev.value === value && prev.status === status
+          ? prev
+          : { catalog, value, status };
       });
     sync();
     const off = catalog.subscribe(sync);
@@ -270,7 +284,7 @@ export function useCatalogState<T>(
   }, [catalog, opts.active]);
   // The fallback is applied at render time: its identity never re-runs the
   // effect or resets the snapshot.
-  return { value: snap.value ?? fallback, status: snap.status };
+  return { value: current.value ?? fallback, status: current.status };
 }
 
 export function useCatalog<T>(
