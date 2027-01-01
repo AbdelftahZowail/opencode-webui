@@ -235,6 +235,10 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
         if (!isSharedItemId(id) && !(!action && method === "DELETE")) {
           return Response.json({ error: "unknown shared setting id" }, { status: 400 });
         }
+        const accountOwned = id.startsWith("account.") || id.startsWith("accountactive.");
+        if (accountOwned && (method === "PUT" || (action === "restore" && method === "POST"))) {
+          return Response.json({ error: "account items are managed by shared accounts" }, { status: 400 });
+        }
         if (!action && method === "PUT") {
           const body = await readJsonLimited(req, MAX_SHARED_PEER_BODY_BYTES);
           if (!body.ok) return body.response;

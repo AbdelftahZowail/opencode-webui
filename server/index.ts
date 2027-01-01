@@ -629,6 +629,7 @@ async function startEventRecorder() {
         if (!res.ok || !res.body) throw new Error(`recorder: ${res.status}`);
         console.log("[webui] event recorder connected");
         recorderBackoffMs = RECORDER_BACKOFF_BASE_MS;
+        try { accounts?.onEngineReconnect(); } catch { /* account sync must never disturb the event stream */ }
         // A reconnected upstream may have missed events while it was down.
         // Release attached browsers so each reconnects immediately and pulls
         // the replay gap; id-dedupe makes any overlap harmless.

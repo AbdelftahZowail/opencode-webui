@@ -1374,7 +1374,10 @@ removal). Routes and snapshot: `server/accountsRoutes.ts`.
   Reconcile, adoption, events and received routine keys never set it. The
   account merge comparator is a total order, so random orders across three
   machines and relays converge identically (commutative, associative,
-  idempotent).
+  idempotent). In the first-pairing review, choosing "Use this machine's"
+  with a local tombstone keeps that shared tombstone (never a local-only
+  never-here marker); generic shared-settings item PUT/local-only/restore
+  routes refuse `account.*` and `accountactive.*` with 400.
 - **Key transfer** — `POST /peer/keys` requires the encrypted link and both
   consents, sends keys in batches until all arrive, and is bounded at 200
   accounts on sender/receiver (above it one plain warning; nothing deleted).
@@ -1387,23 +1390,38 @@ removal). Routes and snapshot: `server/accountsRoutes.ts`.
   events and received routine keys never make a removed account live, delete
   its key or send it. Pending deletion records `{uid, credentialIDs}` held here
   when the tombstone arrived or Remove was clicked, written before or in the
-  same store write as the tombstone; only those ids are deleted, and an entry
-  ends only on a 404 DELETE or a successful DELETE followed by a non-empty
-  list lacking that id (empty/shorter lists end nothing). A live item created
-  after the removal (offline machine) gets no pending and no deletion. Any
-  remaining engine key shows a row: `<label> ••••1234 was removed on <date>,
-  but <machine> still has the key.` with `Add back` (explicit restore) and
-  `Delete here`; nothing is automatic. Remove here uses the same row with its
-  own marker and returns only via `Get it` or `Add back`.
+  same store write as the tombstone; only those ids are deleted. An id leaves
+  pending as soon as its DELETE is answered with success or 404; the engine
+  list plays no role (the real engine answers 204 even for a credential that
+  does not exist). If the key is still listed afterwards it shows as the
+  normal leftover row. An empty or strongly shorter engine list reading does
+  not forget the credential ids held before, so a later tombstone still
+  captures a hidden credential. A live item created after the removal (offline
+  machine) gets no pending and no deletion. Any remaining engine key shows a
+  row: `<label> ••••1234 was removed on <date>, but <machine> still has the
+  key.` with `Add back` (explicit restore) and `Delete here`; nothing is
+  automatic. Remove here uses the same row with its own marker and returns
+  only via `Get it` or `Add back`.
 - **Replacement** — only across consecutive readings where this machine held
   the old key, it vanished and one new key with the same provider+label
   appeared; never after Remove, pending deletion, empty or strongly shrunken
   lists. Otherwise both accounts stay.
-- **Switch** — shared by default. The proxy remembers the active credential it
-  set per provider; an engine switch event matching it is an echo, anything
-  else is the person's switch (no timer windows). Missing keys give
-  `keyMissing`, activate 409, and a missing switch target keeps the current
-  account. Rename updates metadata, engine labels and the switch view.
+- **Switch** — shared by default, with no time windows. Our own activations
+  record one `{integration, credential}` entry before the call and drop it if
+  the call fails; entries are bounded and cleared when the engine event stream
+  reconnects. A `credential.switched` event naming a credential with an open
+  entry is ours and consumes that entry. Every other one is the person's:
+  shared active becomes that account and the engine is set to it even if
+  `applySwitches` has meanwhile put the old credential back (the existing
+  exception remains: an engine auto-switch because the shared active key
+  vanished is not the person's). `applySwitches` reads the engine's active
+  credential directly before activating; if it differs from the last one we
+  saw or set and that last one still exists in the engine, a person switched,
+  so it adopts the engine's active credential and does not activate the shared
+  target back over it. Two machines therefore converge on the last click with
+  no ping-pong. Missing keys give `keyMissing`, activate 409, and a missing
+  switch target keeps the current account. Rename updates metadata, engine
+  labels and the switch view.
 - **Visibility and UI** — Settings › Machines is short; foreign accounts show
   `added on <machine>`, duplicate labels show the suffix, the switching line
   reads `<provider> uses <label> ••••suffix on all your machines`. Foreign

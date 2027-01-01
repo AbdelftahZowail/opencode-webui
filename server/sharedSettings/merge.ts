@@ -507,7 +507,13 @@ export function applyReviewDecisions(
       if (choice === "remote" && !remoteWins) continue;
     }
     if (choice === "local") {
-      if (local && !local.deleted) {
+      if (id.startsWith("account.") && local && local.deleted) {
+        // "Use this machine's" keeps an account tombstone (Rule A); it never
+        // turns into a local-only never-here marker.
+        if (local.localOnly) local.localOnly = false;
+        setKnown(local, opts.selfId, knownOf(local));
+        changed.add(id);
+      } else if (local && !local.deleted) {
         // Choosing a seeded value in the pairing choice does not promote it:
         // it keeps the lowest revision so a later real change still wins.
         if (local.rev.n > 0) {

@@ -14,7 +14,7 @@ import { createAccounts, accountUid } from "../../server/accounts";
 import * as contract from "../../server/sharedSettings/contract";
 import * as accountContract from "../../server/accountsContract";
 import { emptySharedState, saveSharedState } from "../../server/sharedSettings/store";
-import { mergeIncomingWireItems } from "../../server/sharedSettings/merge";
+import { applyReviewDecisions, mergeIncomingWireItems } from "../../server/sharedSettings/merge";
 
 const SCRATCH = mkdtempSync(join(tmpdir(), "webui-accounts-check-"));
 let passed = 0;
@@ -142,8 +142,7 @@ function addNode(id: string, opts: { seed?: (file: string) => void } = {}): Node
     }
     if (one && method === "DELETE") {
       const idx = node.creds.findIndex((c) => c.id === decodeURIComponent(one[1]!));
-      if (idx < 0) return Response.json({ error: "missing" }, { status: 404 });
-      node.creds.splice(idx, 1);
+      if (idx >= 0) node.creds.splice(idx, 1);
       return new Response(null, { status: 204 });
     }
     return Response.json({ error: "not found " + path }, { status: 404 });
@@ -1146,6 +1145,7 @@ async function quiet(label: string, involved: Node[], waitMs = 30_000): Promise<
 // ===== CASE 5 — round-6 safe removal, leftovers, Add back, timers, race, limits =====
 {
   const case5: Node[] = [];
+  const activeKey = (n: Node) => n.creds.find((c) => c.integrationID === "opencode-go" && c.active)?.value.key;
   // B1/B2/B3/B4 reviewer blockers and Remove here + empty list.
   {
     const A = addNode("mch_5B1A"); const B = addNode("mch_5B1B"); case5.push(A, B);
@@ -1155,19 +1155,21 @@ async function quiet(label: string, involved: Node[], waitMs = 30_000): Promise<
     const uid = uidOf("opencode-go", KEY_ONE);
     B.engineMode = "empty";
     await removeAcct(A, uid, "everywhere");
-    const got = await waitFor("B1 B has tombstone+pending while list empty", async () => (await tombstonesOf(B)).includes(`account.${uid}`) && pendingIds(B).length > 0 && (await accountsOf(B)).accounts.length === 0, 6000);
+    const got = await waitFor("B1 B has tombstone, key deleted and pending ended on 204 while list empty", async () => {
+      const sb = await accountsOf(B);
+      return (await tombstonesOf(B)).includes(`account.${uid}`) && sb.accounts.length === 0 &&
+        B.creds.length === 0 && pendingIds(B).length === 0;
+    }, 6000);
     const disk = JSON.parse(readFileSync(B.file, "utf8"));
-    const sameFile = !!disk.items[`account.${uid}`]?.deleted && (disk.local?.accounts?.pendingDeletes ?? []).length > 0;
-    await sleep(250);
-    const pendingWasKept = pendingIds(B).length > 0;
+    const sameFileTombstone = !!disk.items[`account.${uid}`]?.deleted;
     B.engineMode = "normal";
-    const settled = await waitFor("B1 B key deleted tombstone kept no revival", async () => {
+    const settled = await waitFor("B1 B tombstone kept no revival", async () => {
       await refresh(B);
       const sa = await accountsOf(A); const sb = await accountsOf(B);
       return B.creds.length === 0 && pendingIds(B).length === 0 && !A.creds.some((c) => c.value.key === KEY_ONE) &&
         sa.accounts.length === 0 && sb.accounts.length === 0 && (await tombstonesOf(A)).includes(`account.${uid}`) && (await tombstonesOf(B)).includes(`account.${uid}`);
     }, 6000);
-    check("B1: empty engine list keeps pending (same-file with tombstone) and never revives the removed key", got && sameFile && pendingWasKept && settled, `got=${got} sameFile=${sameFile} pk=${pendingWasKept}`);
+    check("B1: tombstone persists; key deleted and pending ends on 204 even with empty list; never revives", got && sameFileTombstone && settled, `got=${got} tomb=${sameFileTombstone}`);
   }
   {
     const A = addNode("mch_5B2A"); const B = addNode("mch_5B2B"); case5.push(A, B);
@@ -1557,6 +1559,181 @@ async function quiet(label: string, involved: Node[], waitMs = 30_000): Promise<
     const stayed = mid && acc?.localOnly === true && typeof loc.removed?.[uid] === "number" && view?.localOnly === true && view?.keyMissing === true &&
       (snap.removedAccounts ?? []).some((r: any) => r.uid === uid) && S.creds.some((c) => c.value.key === KEY_THREE);
     check("Remove here: live localOnly account keeps its removed marker and is not cleared as restored", stayed, `mid=${mid} view=${JSON.stringify(view)}`);
+  }
+  // TUI switches vs refresh/event order; alternating machines end at the last click.
+  {
+    const setupSwitch = async (name: string) => {
+      const A = addNode(`${name}_A`); const B = addNode(`${name}_B`); case5.push(A, B);
+      await pairReady(A, B);
+      await addKey(A, KEY_ONE, "SwOne"); await addKey(A, KEY_TWO, "SwTwo");
+      await waitFor(`${name} B got both keys`, () => A.creds.length === 2 && B.creds.length === 2, 8000);
+      const uOne = uidOf("opencode-go", KEY_ONE); const uTwo = uidOf("opencode-go", KEY_TWO);
+      await activateAcct(A, uOne);
+      await waitFor(`${name} both One`, async () =>
+        activeKey(A) === KEY_ONE && activeKey(B) === KEY_ONE &&
+        (await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account === uOne &&
+        (await sharedOf(B)).items["accountactive.opencode-go"]?.value?.account === uOne, 6000);
+      // Mock engine emits no SSE events: clear proxy activation records left by setup.
+      A.accounts.onEngineReconnect(); B.accounts.onEngineReconnect();
+      return { A, B, uOne, uTwo };
+    };
+    const tui = (n: Node, key: string) => {
+      const cred = n.creds.find((c) => c.integrationID === "opencode-go" && c.value.key === key)!;
+      for (const c of n.creds) if (c.integrationID === "opencode-go") c.active = c.id === cred.id;
+      return cred;
+    };
+    {
+      const { A, B, uTwo } = await setupSwitch("mch_5SWU");
+      const credTwo = tui(A, KEY_TWO);
+      A.accounts.onEngineEvent({ type: "credential.updated", data: {} });
+      A.accounts.onEngineEvent({ type: "credential.switched", data: { integrationID: "opencode-go", credentialID: credTwo.id } });
+      const ok = await waitFor("switch updated before switched accepted", async () =>
+        activeKey(A) === KEY_TWO && activeKey(B) === KEY_TWO &&
+        (await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account === uTwo &&
+        (await sharedOf(B)).items["accountactive.opencode-go"]?.value?.account === uTwo, 6000);
+      check("switch: updated before switched — person's switch kept and shared on both", ok, `A=${String(activeKey(A)).slice(-4)} B=${String(activeKey(B)).slice(-4)}`);
+    }
+    {
+      const { A, B, uTwo } = await setupSwitch("mch_5SWR");
+      A.engineMode = "slow"; A.slowMs = 250;
+      const refreshP = local(A, "POST", "/api/webui/shared-accounts/refresh", {});
+      await sleep(40);
+      const credTwo = tui(A, KEY_TWO);
+      A.accounts.onEngineEvent({ type: "credential.switched", data: { integrationID: "opencode-go", credentialID: credTwo.id } });
+      await refreshP;
+      A.engineMode = "normal";
+      const ok = await waitFor("switch while refresh running accepted", async () =>
+        activeKey(A) === KEY_TWO && activeKey(B) === KEY_TWO &&
+        (await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account === uTwo &&
+        (await sharedOf(B)).items["accountactive.opencode-go"]?.value?.account === uTwo, 6000);
+      check("switch: refresh running + TUI switch — applySwitches adopts and does not revert", ok, `A=${String(activeKey(A)).slice(-4)} B=${String(activeKey(B)).slice(-4)}`);
+    }
+    {
+      const { A, B, uTwo } = await setupSwitch("mch_5SWB");
+      A.engineMode = "slow"; A.slowMs = 250;
+      const refreshP = local(A, "POST", "/api/webui/shared-accounts/refresh", {});
+      await sleep(40);
+      const credTwo = tui(A, KEY_TWO);
+      A.accounts.onEngineEvent({ type: "credential.updated", data: {} });
+      A.accounts.onEngineEvent({ type: "credential.switched", data: { integrationID: "opencode-go", credentialID: credTwo.id } });
+      await refreshP;
+      A.engineMode = "normal";
+      const ok = await waitFor("switch with refresh + both events accepted", async () =>
+        activeKey(A) === KEY_TWO && activeKey(B) === KEY_TWO &&
+        (await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account === uTwo &&
+        (await sharedOf(B)).items["accountactive.opencode-go"]?.value?.account === uTwo, 6000);
+      check("switch: refresh running + updated and switched together — switch not lost", ok, `A=${String(activeKey(A)).slice(-4)} B=${String(activeKey(B)).slice(-4)}`);
+    }
+    {
+      const { A, B, uOne, uTwo } = await setupSwitch("mch_5SWALT");
+      let all = true;
+      for (let i = 0; i < 4; i++) {
+        const targetKey = i % 2 === 0 ? KEY_TWO : KEY_ONE;
+        const targetUid = i % 2 === 0 ? uTwo : uOne;
+        const who = i % 2 === 0 ? A : B;
+        const cred = tui(who, targetKey);
+        who.accounts.onEngineEvent({ type: "credential.switched", data: { integrationID: "opencode-go", credentialID: cred.id } });
+        const ok = await waitFor(`alternating switch ${i}`, async () =>
+          activeKey(A) === targetKey && activeKey(B) === targetKey &&
+          (await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account === targetUid &&
+          (await sharedOf(B)).items["accountactive.opencode-go"]?.value?.account === targetUid, 6000);
+        if (!ok) { all = false; break; }
+      }
+      await sleep(300);
+      const finalOk = activeKey(A) === KEY_ONE && activeKey(B) === KEY_ONE &&
+        (await sharedOf(A)).items["accountactive.opencode-go"]?.value?.account === uOne &&
+        (await sharedOf(B)).items["accountactive.opencode-go"]?.value?.account === uOne;
+      check("switch: two machines switching alternately converge to the last click, no ping-pong", all && finalOk, `A=${String(activeKey(A)).slice(-4)} B=${String(activeKey(B)).slice(-4)}`);
+    }
+  }
+  // Pending ends on 204 even for the last key; a restored same credential id shows a leftover row.
+  {
+    const A = addNode("mch_5P204A"); const B = addNode("mch_5P204B"); case5.push(A, B);
+    await pairReady(A, B);
+    await addKey(A, KEY_ONE, "LastKey204");
+    await waitFor("P204 B got key", () => B.creds.some((c) => c.value.key === KEY_ONE));
+    await refresh(A);
+    const uid = uidOf("opencode-go", KEY_ONE);
+    const credId = A.creds[0]!.id;
+    await removeAcct(A, uid, "everywhere");
+    const cleared = await waitFor("P204 pending clears for last key", async () => {
+      await refresh(A); await refresh(B);
+      return A.creds.length === 0 && B.creds.length === 0 && pendingIds(A).length === 0 && pendingIds(B).length === 0 &&
+        (await tombstonesOf(A)).includes(`account.${uid}`) && (await tombstonesOf(B)).includes(`account.${uid}`);
+    }, 7000);
+    A.creds.push({ id: credId, integrationID: "opencode-go", label: "LastKey204", active: true, value: { type: "key", key: KEY_ONE } });
+    A.accounts.onEngineEvent({ type: "credential.updated", data: {} });
+    const leftover = await waitFor("P204 restored same id shows leftover row", async () => {
+      const sa = await accountsOf(A);
+      return sa.accounts.length === 0 && sa.leftoverKeys?.some((r: any) => r.uid === uid) &&
+        A.creds.some((c) => c.id === credId && c.value.key === KEY_ONE) && pendingIds(A).length === 0 &&
+        (await tombstonesOf(A)).includes(`account.${uid}`);
+    }, 6000);
+    check("pending: last key removed -> pending 0 with 204 (empty list); same credential id restored -> leftover row, not deleted", cleared && leftover, `cleared=${cleared} leftover=${leftover}`);
+  }
+  // An empty or strongly shorter engine list does not forget credential ids held before.
+  {
+    const A = addNode("mch_5SHORTA"); const B = addNode("mch_5SHORTB"); case5.push(A, B);
+    await pairReady(A, B);
+    await addKey(A, KEY_ONE, "ShortOne"); await addKey(A, KEY_TWO, "ShortTwo");
+    await waitFor("SHORT B got both", async () => {
+      await refresh(B);
+      return B.creds.some((c) => c.value.key === KEY_ONE) && B.creds.some((c) => c.value.key === KEY_TWO) && (localState(B).heldIds ?? []).length === 2;
+    }, 6000);
+    const uid = uidOf("opencode-go", KEY_ONE);
+    const oneId = B.creds.find((c) => c.value.key === KEY_ONE)!.id;
+    await sleep(300);
+    B.engineHook = async (path, method) => {
+      if (method === "GET" && path === "/api/credential") {
+        return Response.json({ data: B.creds.filter((c) => c.value.key !== KEY_ONE).map((c) => JSON.parse(JSON.stringify(c))) });
+      }
+      return "continue";
+    };
+    await refresh(B);
+    const keptId = (localState(B).heldCreds?.[uid] ?? []).includes(oneId);
+    await removeAcct(A, uid, "everywhere");
+    const deleted = await waitFor("SHORT tombstone captures hidden cred id and deletes it", async () => {
+      const sb = await accountsOf(B);
+      return (await tombstonesOf(B)).includes(`account.${uid}`) && !B.creds.some((c) => c.value.key === KEY_ONE) &&
+        B.creds.some((c) => c.value.key === KEY_TWO) && !sb.accounts.some((a: any) => a.uid === uid) && pendingIds(B).length === 0;
+    }, 7000);
+    B.engineHook = undefined;
+    await refresh(B);
+    const safe = (await accountsOf(B)).accounts.length === 1 && B.creds.length === 1 && B.creds[0]!.value.key === KEY_TWO &&
+      !A.creds.some((c) => c.value.key === KEY_ONE);
+    check("heldCreds: short list before tombstone keeps held ids; hidden key is deleted, not revived", keptId && deleted && safe, `kept=${keptId} del=${deleted} safe=${safe} pending=${JSON.stringify(pendingIds(B))} creds=${B.creds.map((c) => c.label).join(",")} acct=${(await accountsOf(B)).accounts.map((a: any) => a.label).join(",")} leftover=${(await accountsOf(B)).leftoverKeys.length}`);
+  }
+  // First review "Use this machine's" with a local tombstone keeps the tombstone and its shared form.
+  {
+    const uid = uidOf("opencode-go", KEY_ONE); const id = `account.${uid}`; const self = "mch_5REVA";
+    const st: any = emptySharedState();
+    st.items[id] = { v: 1, rev: { n: 100, by: self }, origin: self, updatedAt: 100, deleted: true, localOnly: false,
+      backups: [{ deleted: false, origin: self, rev: { n: 99, by: self }, updatedAt: 99, value: { integrationID: "opencode-go", label: "Tomb", suffix: "2222", createdAt: 1 } }], known: {} };
+    st.peers["mch_5REVB"] = { reviewed: false, lastSyncAt: null, status: "needs review", dirty: false,
+      pendingReview: { items: [{ id, v: 1, rev: { n: 200, by: "mch_5REVB" }, origin: "mch_5REVB", updatedAt: 200, deleted: false, value: { integrationID: "opencode-go", label: "Remote", suffix: "2222", createdAt: 1 } }], receivedAt: 1 } };
+    applyReviewDecisions(st, "mch_5REVB", [{ id, choice: "local" }], { selfId: self, now: 1000 });
+    const it = st.items[id]!;
+    check("first review: Use this machine's with a local tombstone keeps the tombstone, never a never-here marker",
+      it.deleted === true && it.rev.n === 100 && it.localOnly === false && it.origin === self,
+      `deleted=${it.deleted} rev=${it.rev.n} localOnly=${it.localOnly} origin=${it.origin}`);
+  }
+  // Generic shared-settings item PUT/restore refuses account.* and accountactive.* with 400.
+  {
+    const R = addNode("mch_5ROUTE"); case5.push(R);
+    await addKey(R, KEY_ONE, "RouteGuard");
+    const uid = uidOf("opencode-go", KEY_ONE);
+    await activateAcct(R, uid);
+    const before = await sharedOf(R);
+    const putAcc = await local(R, "PUT", `/api/webui/shared-settings/item/${encodeURIComponent(`account.${uid}`)}`, { value: { integrationID: "opencode-go", label: "Hacked", suffix: "2222", createdAt: 1 } });
+    const restoreAcc = await local(R, "POST", `/api/webui/shared-settings/item/${encodeURIComponent(`account.${uid}`)}/restore`, { backupIndex: 0 });
+    const putLo = await local(R, "PUT", `/api/webui/shared-settings/item/${encodeURIComponent(`account.${uid}`)}/local-only`, { localOnly: true });
+    const putAct = await local(R, "PUT", "/api/webui/shared-settings/item/accountactive.opencode-go", { value: { account: uid } });
+    const after = await sharedOf(R);
+    const unchanged = JSON.stringify(after.items[`account.${uid}`]) === JSON.stringify(before.items[`account.${uid}`]) &&
+      JSON.stringify(after.items["accountactive.opencode-go"]) === JSON.stringify(before.items["accountactive.opencode-go"]);
+    check("generic shared-settings PUT/restore of account.* and accountactive.* refused with 400 and changes nothing",
+      putAcc.status === 400 && restoreAcc.status === 400 && putLo.status === 400 && putAct.status === 400 && unchanged,
+      `put=${putAcc.status} restore=${restoreAcc.status} lo=${putLo.status} act=${putAct.status}`);
   }
   const uiS = readFileSync(join(import.meta.dir, "../../src/components/settings/SharedAccountsSection.tsx"), "utf8");
   check("UI anchors: leftover row text with Add back and Delete here", /data-oc-account-leftover=/.test(uiS) && /was removed on/.test(uiS) && /still has the key\./.test(uiS) && /data-oc-account-add-back=/.test(uiS) && /data-oc-account-delete-here=/.test(uiS) && />\s*Add back\s*</.test(uiS) && />\s*Delete here\s*</.test(uiS));

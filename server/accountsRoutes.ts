@@ -18,7 +18,7 @@ export interface AccountsRoutesContext {
   isChecking: () => boolean; isEngineReady: () => boolean; setEngineReady: (v: boolean) => void;
   maybeRefreshFromSnapshot: () => Promise<void> | null;
   originAllowed: (item: SharedItem) => boolean; originName: (id: string) => string; peerConsent: (peerId: string) => { local: boolean; peer: boolean };
-  listCredentials: () => Promise<EngineCredential[] | null>; enqueueWork: <T>(fn: () => Promise<T>) => Promise<T>;
+  listCredentials: () => Promise<EngineCredential[] | null>; syncActiveBaseline: (integrationID: string) => Promise<void>; enqueueWork: <T>(fn: () => Promise<T>) => Promise<T>;
   reconcileEngine: (mode: "init" | "engine" | "shared") => Promise<boolean>; applySwitches: () => Promise<void>;
   scheduleKeyExchange: (peerId?: string, delay?: number) => void; emitChanged: () => void; writeLocal: () => void;
   storePut: (id: string, value: unknown, opts?: { localOnly?: boolean }) => SharedItem; storeDelete: (id: string, opts?: { localOnly?: boolean }) => SharedItem;
@@ -162,6 +162,7 @@ export function createAccountsRoutes(ctx: AccountsRoutesContext): {
       } catch (err) {
         return Response.json({ error: ctx.scrubSecrets(err instanceof Error ? err.message : String(err), [key]) || "engine unreachable" }, { status: 502 });
       }
+      if (engineRes.ok) await ctx.syncActiveBaseline(integrationID);
       if (!engineRes.ok) {
         const text = await engineRes.text().catch(() => "");
         let msg = text.trim().slice(0, 300) || engineRes.statusText || `HTTP ${engineRes.status}`;

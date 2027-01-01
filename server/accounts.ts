@@ -79,6 +79,7 @@ export interface AccountsManager {
   onPeerClose: (peerId: string) => void;
   onPeerRemoved: (peerId: string) => void;
   onEngineEvent: (event: { type?: unknown; data?: unknown }) => void;
+  onEngineReconnect: () => void;
   onSharedChange: (detail: { keys: string[]; peerId?: string; review?: boolean }) => void;
   initialize: () => void;
   allowSharedAccountItemsFrom: (peerId: string) => boolean;
@@ -109,7 +110,9 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
   let retryRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let initialized = false;
   let lastRefreshStartedAt = 0;
-  const ourActiveCred = new Map<string, string>();
+  const MAX_OPEN_ACTIVATIONS = 64;
+  const openActivations: Array<{ integrationID: string; credentialID: string }> = [];
+  const lastActiveCred = new Map<string, string>();
   const openKeyRequests = new Map<string, Set<string>>();
   const missingRequests = new Map<string, { inFlight: boolean; asked: Set<string>; dirty: boolean }>();
   const keyExchangeTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -159,6 +162,24 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     }
     for (const c of list) if (c.active && uidByCredId.has(c.id) && !activeUidByIntegration.has(c.integrationID)) activeUidByIntegration.set(c.integrationID, uidByCredId.get(c.id)!);
     for (const [integrationID, credId] of activeCredId) activeUidByIntegration.set(integrationID, uidByCredId.get(credId) ?? null);
+    // Baseline tracking only: when the credential we last saw/set still exists
+    // and the engine reports another active one, keep the old id so an event or
+    // applySwitches can recognise the person's switch. If it vanished, take the
+    // engine's current active credential as the new baseline.
+    const engineActive = new Map<string, string>();
+    for (const c of list) if (c.active && !engineActive.has(c.integrationID)) engineActive.set(c.integrationID, c.id);
+    const integrations = new Set(list.map((c) => c.integrationID));
+    for (const [integrationID, tracked] of [...lastActiveCred]) {
+      if (!integrations.has(integrationID)) { lastActiveCred.delete(integrationID); continue; }
+      if (!list.some((c) => c.id === tracked)) {
+        const active = engineActive.get(integrationID);
+        if (active) lastActiveCred.set(integrationID, active);
+        else lastActiveCred.delete(integrationID);
+      }
+    }
+    for (const [integrationID, active] of engineActive) {
+      if (!lastActiveCred.has(integrationID)) lastActiveCred.set(integrationID, active);
+    }
     cacheLoaded = true;
   }
   function emitChanged(): void { deps.emitEvent({ type: "webui.accounts.changed", data: {} }); }
@@ -245,14 +266,29 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     try { const r = await engineJson(`/api/credential/${encodeURIComponent(credId)}`, { method: "DELETE" }); return { ok: r.ok || r.status === 404, status: r.status }; } finally { applyingRemote--; }
   }
   async function deleteEngineCred(credId: string): Promise<boolean> { return (await deleteCredRaw(credId)).ok; }
+  function recordActivation(integrationID: string, credentialID: string): { integrationID: string; credentialID: string } {
+    const entry = { integrationID, credentialID };
+    openActivations.push(entry);
+    if (openActivations.length > MAX_OPEN_ACTIVATIONS) openActivations.splice(0, openActivations.length - MAX_OPEN_ACTIVATIONS);
+    return entry;
+  }
+  function dropActivation(entry: { integrationID: string; credentialID: string }): void {
+    const idx = openActivations.indexOf(entry);
+    if (idx >= 0) openActivations.splice(idx, 1);
+  }
   async function activateEngineCred(credId: string): Promise<boolean> {
     const integrationID = integrationOfCred(credId);
+    const entry = recordActivation(integrationID ?? "", credId);
     applyingRemote++;
     try {
       const res = await engineJson(`/api/credential/${encodeURIComponent(credId)}/activate`, { method: "POST" });
       const ok = res.ok || res.status === 204;
-      if (ok && integrationID) ourActiveCred.set(integrationID, credId);
+      if (ok && integrationID) lastActiveCred.set(integrationID, credId);
+      if (!ok) dropActivation(entry);
       return ok;
+    } catch (err) {
+      dropActivation(entry);
+      throw err;
     } finally { applyingRemote--; }
   }
   async function createEngineCred(meta: AccountMetaValue, value: Record<string, unknown>, label = meta.label): Promise<EngineCredential | null> {
@@ -268,7 +304,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     const created = await engineJson("/api/credential", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
     if (!created.ok || !isObject(created.body) || !isObject(created.body.data) || typeof created.body.data.id !== "string") return null;
     const active = created.body.data.active === true;
-    if (active) ourActiveCred.set(meta.integrationID, created.body.data.id);
+    if (active) lastActiveCred.set(meta.integrationID, created.body.data.id);
     return {
       id: created.body.data.id, integrationID: meta.integrationID, label, active,
       value: { type: "key", key: value.key as string, ...(value.metadata !== undefined ? { metadata: value.metadata } : {}), ...(value.configuration !== undefined ? { configuration: value.configuration } : {}) },
@@ -294,6 +330,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     let uid: string | null = null;
     for (const c of creds) if (c.integrationID === integrationID) { c.active = c.id === credId; if (c.active) uid = uidByCredId.get(c.id) ?? null; }
     activeUidByIntegration.set(integrationID, uid);
+    lastActiveCred.set(integrationID, credId);
   }
 
   // ---- shared-item views ----------------------------------------------------
@@ -423,44 +460,46 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     const warnings: string[] = [];
 
     // 1. Pending deletions delete ONLY the credential ids captured when the
-    // tombstone arrived or Remove was clicked. An entry ends only after a 404 or
-    // a successful DELETE followed by a non-empty list lacking that id.
+    // tombstone arrived or Remove was clicked. An id leaves pending as soon as
+    // its DELETE is answered with success or 404; the list plays no role. (The
+    // real engine answers 204 even for a credential that does not exist.)
     if (local.pendingDeletes.length > 0) {
       let pendingChanged = false;
-      const deleteOk = new Set<string>();
+      let deletedAny = false;
       for (const p of local.pendingDeletes) {
         const keep: string[] = [];
         for (const cid of p.credentialIDs) {
           const res = await deleteCredRaw(cid);
-          if (res.status === 404) { pendingChanged = true; continue; }
-          if (res.ok) deleteOk.add(cid);
+          if (res.ok) { pendingChanged = true; deletedAny = true; continue; }
           keep.push(cid);
         }
         if (keep.length !== p.credentialIDs.length) { p.credentialIDs = keep; pendingChanged = true; }
       }
-      if (deleteOk.size > 0) {
+      if (deletedAny) {
         const fresh = await listCredentials();
-        if (fresh) {
-          list = fresh;
-          if (fresh.length > 0) {
-            const present = new Set(fresh.map((c) => c.id));
-            for (const p of local.pendingDeletes) {
-              const keep = p.credentialIDs.filter((id) => !deleteOk.has(id) || present.has(id));
-              if (keep.length !== p.credentialIDs.length) { p.credentialIDs = keep; pendingChanged = true; }
-            }
-          }
-        }
+        if (fresh) list = fresh;
       }
       if (pendingChanged) localChanged = true;
       local.pendingDeletes = local.pendingDeletes.filter((p) => p.credentialIDs.length > 0);
     }
     const heldNow = [...uidInfo.keys()].sort();
+    const currHeld = new Set(heldNow);
+    const stronglyShrunken = prevHeld.size > 0 && (currHeld.size === 0 || (prevHeld.size >= 2 && currHeld.size * 2 <= prevHeld.size));
     if (JSON.stringify(heldNow) !== JSON.stringify(local.heldIds)) { local.heldIds = heldNow; localChanged = true; }
     const heldCredsNow: Record<string, string[]> = {};
     for (const uid of heldNow) heldCredsNow[uid] = [...new Set((uidInfo.get(uid)?.credentials ?? []).map((c) => c.id))].sort();
+    const prevCredUids = new Set(Object.keys(local.heldCreds));
+    const stronglyShorterCreds = prevCredUids.size > 0 && (currHeld.size === 0 || (prevCredUids.size >= 2 && currHeld.size * 2 <= prevCredUids.size));
+    if (stronglyShorterCreds) {
+      // An empty or strongly shorter list does not forget the credential ids
+      // held before (a hidden credential must still be captured by a later
+      // tombstone arriving before the full list returns).
+      for (const [uid, ids] of Object.entries(local.heldCreds)) {
+        const merged = new Set([...(heldCredsNow[uid] ?? []), ...ids]);
+        heldCredsNow[uid] = [...merged].sort();
+      }
+    }
     if (JSON.stringify(heldCredsNow) !== JSON.stringify(local.heldCreds)) { local.heldCreds = heldCredsNow; localChanged = true; }
-    const currHeld = new Set(heldNow);
-    const stronglyShrunken = prevHeld.size > 0 && (currHeld.size === 0 || (prevHeld.size >= 2 && currHeld.size * 2 <= prevHeld.size));
 
     // 2. Removed accounts are never made live by reconcile or engine keys;
     // leftover engine keys are shown as rows for Add back / Delete here.
@@ -579,6 +618,53 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
   }
 
   // ---- switches --------------------------------------------------------------
+  async function adoptActiveCredential(integrationID: string, credentialID: string): Promise<void> {
+    const fresh = await listCredentials();
+    if (!fresh) return;
+    const activeCred = fresh.find((c) => c.integrationID === integrationID && c.id === credentialID)
+      ?? fresh.find((c) => c.integrationID === integrationID && c.active);
+    if (!activeCred) return;
+    const uid = uidByCredId.get(activeCred.id);
+    if (!uid) {
+      if (activeCred.active) { lastActiveCred.set(integrationID, activeCred.id); markActiveInCache(integrationID, activeCred.id); }
+      return;
+    }
+    const item = shared.getItem(accountItemId(uid));
+    if (!item || !isLiveAccount(item) || !originAllowed(item)) {
+      if (activeCred.active) { lastActiveCred.set(integrationID, activeCred.id); markActiveInCache(integrationID, activeCred.id); }
+      return;
+    }
+    const id = activeItemId(integrationID);
+    const cur = shared.getItem(id);
+    const curUid = cur && isLiveAccount(cur) ? normalizeActive(cur.value)?.account ?? null : null;
+    // An engine auto-switch after the shared active account's key vanished
+    // (replacement/removal) must not overwrite the shared switch target.
+    if (curUid && curUid !== uid && !uidInfo.has(curUid)) {
+      if (activeCred.active) { lastActiveCred.set(integrationID, activeCred.id); markActiveInCache(integrationID, activeCred.id); }
+      return;
+    }
+    if (curUid !== uid) {
+      storePut(id, { account: uid } satisfies AccountActiveValue, item.localOnly ? { localOnly: true } : undefined);
+      emitChanged();
+    }
+    // The person's event names a credential even if applySwitches put the old
+    // one back in the meantime: set the engine to it again.
+    if (!activeCred.active) {
+      if (await activateEngineCred(activeCred.id)) markActiveInCache(integrationID, activeCred.id);
+    } else {
+      lastActiveCred.set(integrationID, activeCred.id);
+      markActiveInCache(integrationID, activeCred.id);
+    }
+  }
+  async function syncActiveBaseline(integrationID: string): Promise<void> {
+    const fresh = await listCredentials();
+    if (!fresh) return;
+    const active = fresh.find((c) => c.integrationID === integrationID && c.active);
+    if (active) {
+      lastActiveCred.set(integrationID, active.id);
+      markActiveInCache(integrationID, active.id);
+    }
+  }
   async function applySwitches(): Promise<void> {
     const list = await listCredentials();
     if (!list) return;
@@ -591,24 +677,41 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
       const val = normalizeActive(item.value);
       const targetUid = val?.account;
       if (!targetUid) continue;
+      if (isApplyingRemote()) continue;
+      const integrationID = parsed.integrationID;
+      // Read the engine's active credential directly before deciding/activating.
+      const fresh = await listCredentials();
+      if (!fresh) return;
+      const engineActive = fresh.find((c) => c.integrationID === integrationID && c.active) ?? null;
+      const lastId = lastActiveCred.get(integrationID) ?? null;
+      if (engineActive && lastId && engineActive.id !== lastId && fresh.some((c) => c.id === lastId)) {
+        // The person switched since our last seen/set credential: adopt it and
+        // do not activate the shared target back over it.
+        await adoptActiveCredential(integrationID, engineActive.id);
+        continue;
+      }
       const targetEntry = live.get(targetUid);
       const info = uidInfo.get(targetUid);
       if (!targetEntry || !info) continue;
       const targetCred = info.credentials.find((c) => c.active) ?? info.credentials[0];
       if (!targetCred) continue;
-      const prevUid = activeUidByIntegration.get(parsed.integrationID) ?? null;
-      if (prevUid === targetUid || isApplyingRemote()) continue;
+      if (engineActive?.id === targetCred.id) {
+        lastActiveCred.set(integrationID, targetCred.id);
+        markActiveInCache(integrationID, targetCred.id);
+        continue;
+      }
+      const prevUid = engineActive ? uidByCredId.get(engineActive.id) ?? null : null;
       const prevMeta = prevUid ? live.get(prevUid)?.meta : undefined;
       if (await activateEngineCred(targetCred.id)) {
-        markActiveInCache(parsed.integrationID, targetCred.id);
+        markActiveInCache(integrationID, targetCred.id);
         changed = true;
         if (item.origin !== selfId() && prevUid !== targetUid) {
-          const provider = (await integrationName(parsed.integrationID)) ?? parsed.integrationID;
+          const provider = (await integrationName(integrationID)) ?? integrationID;
           const label = targetEntry.meta.label ?? "an account";
           const suffix = targetEntry.meta.suffix ?? "";
           const on = originName(item.origin);
           addSwitchNotice({
-            id: `sw_${randomBytes(6).toString("hex")}`, integrationID: parsed.integrationID,
+            id: `sw_${randomBytes(6).toString("hex")}`, integrationID,
             targetUid, targetLabel: label, targetSuffix: suffix,
             previousUid: prevUid, previousLabel: prevMeta?.label ?? null, previousSuffix: prevMeta?.suffix ?? null,
             originPeerId: item.origin, originName: on,
@@ -935,28 +1038,27 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
   }
 
   // ---- engine / shared change hooks -----------------------------------------
-  async function handleEngineSwitch(integrationID: string, _credentialID: string | null): Promise<void> {
-    if (isApplyingRemote()) return;
+  async function handleEngineSwitch(integrationID: string, credentialID: string | null): Promise<void> {
+    if (credentialID) {
+      const idx = openActivations.findIndex((e) => e.credentialID === credentialID && (!e.integrationID || e.integrationID === integrationID));
+      if (idx >= 0) {
+        openActivations.splice(idx, 1);
+        lastActiveCred.set(integrationID, credentialID);
+        return;
+      }
+      // Every other switched event is the person's: the named credential wins
+      // even if applySwitches has meanwhile put the old one back.
+      await adoptActiveCredential(integrationID, credentialID);
+      return;
+    }
     const list = await listCredentials();
     if (!list) return;
     const activeCred = list.find((c) => c.integrationID === integrationID && c.active);
     if (!activeCred) return;
-    if (ourActiveCred.get(integrationID) === activeCred.id) return;
-    const uid = uidByCredId.get(activeCred.id);
-    if (!uid) return;
-    const item = shared.getItem(accountItemId(uid));
-    if (!item || !isLiveAccount(item) || !originAllowed(item)) return;
-    const id = activeItemId(integrationID);
-    const cur = shared.getItem(id);
-    const curUid = cur && isLiveAccount(cur) ? normalizeActive(cur.value)?.account ?? null : null;
-    // An engine auto-switch after the shared active account's key vanished
-    // (replacement/removal) must not overwrite the shared switch target.
-    if (curUid && curUid !== uid && !uidInfo.has(curUid)) return;
-    ourActiveCred.set(integrationID, activeCred.id);
-    if (curUid !== uid) {
-      storePut(id, { account: uid } satisfies AccountActiveValue, item.localOnly ? { localOnly: true } : undefined);
-      emitChanged();
-    }
+    await adoptActiveCredential(integrationID, activeCred.id);
+  }
+  function onEngineReconnect(): void {
+    openActivations.length = 0;
   }
   function onEngineEvent(event: { type?: unknown; data?: unknown }): void {
     const type = typeof event.type === "string" ? event.type : "";
@@ -1117,7 +1219,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     setEngineReady: (v) => { initialized = v; },
     maybeRefreshFromSnapshot, originAllowed, originName,
     peerConsent: (peerId) => ({ local: localAgreed(peerId), peer: peerAgreed(peerId) }),
-    listCredentials, enqueueWork, reconcileEngine, applySwitches,
+    listCredentials, syncActiveBaseline, enqueueWork, reconcileEngine, applySwitches,
     scheduleKeyExchange, emitChanged, writeLocal,
     storePut, storeDelete, storeSetLocalOnly, addPendingDelete, markRemoved,
     deleteEngineCred, activateEngineCred, patchEngineLabel,
@@ -1131,7 +1233,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     getActiveUid: (integrationID) => activeUidByIntegration.get(integrationID) ?? null,
   });
   const { handleRequest } = routes;
-  return { handleRequest, onPeerLink, onPeerClose, onPeerRemoved, onEngineEvent, onSharedChange, initialize, allowSharedAccountItemsFrom };
+  return { handleRequest, onPeerLink, onPeerClose, onPeerRemoved, onEngineEvent, onEngineReconnect, onSharedChange, initialize, allowSharedAccountItemsFrom };
 }
 async function readJsonLimitedSafe(req: Request, limit: number): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> {
   try {
