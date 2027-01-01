@@ -818,6 +818,16 @@ function isOurEntryScript(scriptPath: string, port: number | null): boolean {
   }
 }
 
+const RELEASE_BINARY_NAMES = new Set([
+  SERVICE_NAME,
+  `${SERVICE_NAME}.exe`,
+  `${SERVICE_NAME}-linux-x64`,
+  `${SERVICE_NAME}-linux-arm64`,
+  `${SERVICE_NAME}-darwin-x64`,
+  `${SERVICE_NAME}-darwin-arm64`,
+  `${SERVICE_NAME}-windows-x64.exe`,
+]);
+
 /** The compiled executable itself (or a launch.json binary with no script arg). */
 function isOurBinary(exe: string): boolean {
   let resolved = exe;
@@ -827,7 +837,7 @@ function isOurBinary(exe: string): boolean {
     /* keep the given path */
   }
   const base = basename(resolved).toLowerCase();
-  if (base === SERVICE_NAME || base.startsWith(`${SERVICE_NAME}-`) || base.startsWith(`${SERVICE_NAME}.`)) return true;
+  if (RELEASE_BINARY_NAMES.has(base)) return true;
   const launch = readLaunchConfig();
   const cmd0 = launch && launch.cmd.length === 1 ? launch.cmd[0] : undefined;
   if (cmd0) {

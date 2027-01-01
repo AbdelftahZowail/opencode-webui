@@ -46,6 +46,10 @@ users don't pay for `bunx` on every start and the webui comes up with OpenCode.
 - **Handoff**: each boot writes `launch.json` in the state dir (argv + port +
   version) — the stable thing the plugin and `restart` read; plus `webui.pid`
   so `stop`/`restart`/`update` can find the server (verified pid before signal).
+  A processed command is recognised as this webui only when it is the compiled
+  binary named exactly `opencode-webui`, `opencode-webui.exe`, or one of the
+  exact release asset names built by `scripts/build-binary.sh`
+  (`opencode-webui-<target>[.exe]`); no other prefix or suffix matches.
 - **One gate, user-owned**: `uninstall` removes the wrapper + ALL FOUR managed
   plugin dirs + handoff + the stale pidfile and writes a declined marker so the
   next boot won't resurrect it; `opencode-webui setup` re-enables.
