@@ -182,6 +182,16 @@ function addTools(tools) {
       output: OUTPUT_SCHEMA,
       execute: async function (args, context) {
         try {
+          if (context && context.sessionID) {
+            try {
+              await call(
+                "POST",
+                "/api/webui/move/agent/reservations/release",
+                { sessionID: String(context.sessionID) },
+                context && context.signal,
+              );
+            } catch (releaseErr) {}
+          }
           var data = await call(
             "POST",
             "/api/webui/move/agent/session-move",
