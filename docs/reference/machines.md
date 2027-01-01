@@ -124,7 +124,8 @@ After authentication both sides may open streams on the single connection:
   the peer's parity or already in use fails the link. Control frames are
   capped at 1 MB; text WebSocket messages at 512 KB; binary WebSocket
   messages at 1 MB; queued WebSocket text/frames before open or accept at
-  1 MB per stream.
+  1 MB and 1024 entries per stream (empty events count), and queued HTTP body
+  chunks at 8192 entries plus the 1 MB byte window (zero-length frames count).
 - Per-stream credit flow control: each body sender starts with a 1 MB window;
   the receiver returns `{ t: "flow", sid, bytes }` as its consumer pulls data.
   A slow reader therefore applies backpressure instead of growing memory, and

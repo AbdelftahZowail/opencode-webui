@@ -13,6 +13,8 @@ export const DEAD_AFTER_MS = 60_000;
 export const MAX_WS_MESSAGE_BYTES = 1024 * 1024;
 export const MAX_WS_TEXT_BYTES = 512 * 1024;
 export const MAX_WS_QUEUE_BYTES = 1024 * 1024;
+export const MAX_WS_QUEUE_EVENTS = 1024;
+export const MAX_STREAM_QUEUE_CHUNKS = 8192;
 
 export const INVITE_TTL_MS = 10 * 60_000;
 

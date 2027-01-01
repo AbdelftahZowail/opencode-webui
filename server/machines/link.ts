@@ -10,8 +10,10 @@ import {
   MAX_BINARY_PAYLOAD,
   MAX_CONTROL_BYTES,
   MAX_STREAMS,
+  MAX_STREAM_QUEUE_CHUNKS,
   MAX_WS_MESSAGE_BYTES,
   MAX_WS_QUEUE_BYTES,
+  MAX_WS_QUEUE_EVENTS,
   MAX_WS_TEXT_BYTES,
   PING_INTERVAL_MS,
   STREAM_RESERVE,
@@ -151,7 +153,7 @@ class FlowReceiver {
   /** Buffer one chunk; false when it would exceed the advertised window. */
   push(chunk: Uint8Array): boolean {
     if (this.closed || this.ended) return true;
-    if (this.buffered + chunk.byteLength > STREAM_WINDOW) {
+    if (this.chunks.length >= MAX_STREAM_QUEUE_CHUNKS || this.buffered + chunk.byteLength > STREAM_WINDOW) {
       this.chunks = [];
       this.buffered = 0;
       this.end();
@@ -842,7 +844,7 @@ export class Link {
         : event.kind === "binary"
           ? event.bytes.byteLength
           : 0;
-    if (stream.queuedBytes + size > MAX_WS_QUEUE_BYTES) {
+    if (stream.queued.length >= MAX_WS_QUEUE_EVENTS || stream.queuedBytes + size > MAX_WS_QUEUE_BYTES) {
       this.wsCloseLocal(stream, 1009, "queue limit exceeded");
       return;
     }
@@ -1012,6 +1014,11 @@ export class Link {
   private handleWsBinary(stream: WsStream, payload: Uint8Array): void {
     const pending = stream.pendingBin;
     if (!pending) return;
+    if (pending.chunks.length >= MAX_STREAM_QUEUE_CHUNKS) {
+      stream.pendingBin = null;
+      this.wsCloseLocal(stream, 1009, "binary message too fragmented");
+      return;
+    }
     pending.chunks.push(payload);
     pending.received += payload.byteLength;
     if (pending.received > pending.expected) {
