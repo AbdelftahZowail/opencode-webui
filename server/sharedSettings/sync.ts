@@ -1185,6 +1185,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
 
   function onPeerLink(peerId: string): void {
     fileItems?.onPeerLink(peerId);
+    void engineItems?.scanNow().catch(() => undefined);
     clearRetry(peerId);
     retryAttempts.delete(peerId);
     const info = deps.getPeerLinkInfo(peerId);
@@ -1248,16 +1249,11 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     });
   }
   if (deps.engineConfig) {
-    const engineConfig = deps.engineConfig;
     engineItems = createEngineSettings({
-      ...engineConfig,
-      stateFile: deps.stateFile,
-      selfId: deps.selfId,
-      selfName: engineConfig.selfName ?? deps.selfName,
-      getItems: () => state.items,
-      putItem,
-      deleteItem,
-      notifyRefresh: () => emitChanged([]),
+      ...deps.engineConfig, stateFile: deps.stateFile, selfId: deps.selfId, selfName: deps.selfName,
+      hasPairedPeer: () => deps.listDirectPeers().some((p) => p.encrypted === true) ||
+        Object.values(state.peers).some((r) => r.reviewed && r.encrypted === true),
+      getItems: () => state.items, putItem, deleteItem, notifyRefresh: () => emitChanged([]),
     });
   }
 

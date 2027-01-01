@@ -130,24 +130,11 @@ export function parseExtEnabledItemId(id: string): { extId: string } | null {
 }
 
 
-export type EngineItemKind =
-  | "model"
-  | "small_model"
-  | "permission"
-  | "agent"
-  | "agent-permission"
-  | "mcp"
-  | "plugin";
-
-export interface EngineItemParts {
-  kind: EngineItemKind;
-  name?: string;
-}
-
+export type EngineItemKind = "model" | "small_model" | "permission" | "agent" | "agent-permission" | "mcp" | "plugin";
+export interface EngineItemParts { kind: EngineItemKind; name?: string }
 const ENGINE_SIMPLE_RE = /^engine\.(model|small_model|permission)$/;
 const ENGINE_NAMED_RE = /^engine\.(agent|mcp)\.([A-Za-z0-9][A-Za-z0-9_.-]{0,99})$/;
-const ENGINE_PLUGIN_RE = /^engine\.plugin\.([A-Za-z0-9][A-Za-z0-9_.:-]{0,180})$/;
-
+const ENGINE_PLUGIN_RE = /^engine\.plugin\.([A-Za-z0-9_.:-]{1,181})$/;
 export function parseEngineItemId(id: string): EngineItemParts | null {
   const simple = ENGINE_SIMPLE_RE.exec(id);
   if (simple) return { kind: simple[1] as EngineItemKind };
@@ -155,87 +142,37 @@ export function parseEngineItemId(id: string): EngineItemParts | null {
   if (named) {
     const kind = named[1] as "agent" | "mcp";
     const name = named[2]!;
-    if (kind === "agent" && name.endsWith(".permission")) {
-      const base = name.slice(0, -".permission".length);
-      if (base.length > 0) return { kind: "agent-permission", name: base };
-    }
+    if (kind === "agent" && name.endsWith(".permission") && name.length > 11) return { kind: "agent-permission", name: name.slice(0, -11) };
     return { kind, name };
   }
   const plugin = ENGINE_PLUGIN_RE.exec(id);
-  if (plugin) return { kind: "plugin", name: decodeEnginePluginName(plugin[1]!) };
-  return null;
+  return plugin ? { kind: "plugin", name: decodeEnginePluginName(plugin[1]!) } : null;
 }
-
-export function isEngineItemId(id: string): boolean {
-  return parseEngineItemId(id) !== null;
-}
-
+export const isEngineItemId = (id: string): boolean => parseEngineItemId(id) !== null;
 export function encodeEnginePluginName(pkg: string): string {
-  if (/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(pkg)) return pkg;
-  return encodeURIComponent(pkg).replace(/%/g, ":");
+  return /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(pkg) ? pkg : encodeURIComponent(pkg).replace(/%/g, ":");
 }
-
 function decodeEnginePluginName(encoded: string): string {
   if (!encoded.includes(":")) return encoded;
-  try {
-    return decodeURIComponent(encoded.replace(/:/g, "%"));
-  } catch {
-    return encoded;
-  }
+  try { return decodeURIComponent(encoded.replace(/:/g, "%")); } catch { return encoded; }
 }
-
-export function engineItemId(
-  kind: EngineItemKind,
-  nameOrPackage?: string,
-): string {
+export function engineItemId(kind: EngineItemKind, nameOrPackage?: string): string {
   if (kind === "agent-permission") return `engine.agent.${nameOrPackage}.permission`;
   if (kind === "plugin") return `engine.plugin.${encodeEnginePluginName(nameOrPackage ?? "")}`;
-  if (kind === "agent" || kind === "mcp") return `engine.${kind}.${nameOrPackage}`;
-  return `engine.${kind}`;
+  return kind === "agent" || kind === "mcp" ? `engine.${kind}.${nameOrPackage}` : `engine.${kind}`;
 }
-
-export interface EngineItemValue {
-  kind: EngineItemKind;
-  config: unknown;
-  localReasons?: string[];
-  needsKey?: boolean;
-  name?: string;
-  package?: string;
-}
-
+export interface EngineItemValue { kind: EngineItemKind; config: unknown; needsKey?: boolean; name?: string; package?: string }
 export interface EngineItemStatus {
-  id: string;
-  kind: EngineItemKind;
-  name: string | null;
-  localOnly: boolean;
-  originName: string | null;
-  differs: boolean;
-  notAvailableModel?: string;
-  needsKey: boolean;
-  localReasons: string[];
-  restartNeeded: boolean;
-  manualApply: boolean;
-  error?: string;
+  id: string; kind: EngineItemKind; name: string | null; localOnly: boolean; originName: string | null;
+  differs: boolean; notAvailableModel?: string; needsKey: boolean; localReasons: string[];
+  restartNeeded: boolean; manualApply: boolean; error?: string;
 }
-
-export interface EngineSettingsStatus {
-  file: string | null;
-  error?: string;
-  machineName?: string;
-  entries: Record<string, EngineItemStatus>;
-}
-
+export interface EngineSettingsStatus { file: string | null; error?: string; machineName?: string; entries: Record<string, EngineItemStatus> }
 export function validateEngineItemValue(id: string, value: unknown): value is EngineItemValue {
   const parsed = parseEngineItemId(id);
-  if (!parsed) return false;
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  if (!parsed || !value || typeof value !== "object" || Array.isArray(value)) return false;
   const v = value as Record<string, unknown>;
-  if (v.kind !== parsed.kind) return false;
-  if (!Object.prototype.hasOwnProperty.call(v, "config") || v.config === undefined) return false;
-  if (v.localReasons !== undefined) {
-    if (!Array.isArray(v.localReasons) || v.localReasons.length > 20) return false;
-    if (!v.localReasons.every((r) => typeof r === "string" && r.length > 0 && r.length <= 120)) return false;
-  }
+  if (v.kind !== parsed.kind || !Object.prototype.hasOwnProperty.call(v, "config") || v.config === undefined) return false;
   if (v.needsKey !== undefined && typeof v.needsKey !== "boolean") return false;
   if (v.name !== undefined && typeof v.name !== "string") return false;
   if (v.package !== undefined && typeof v.package !== "string") return false;

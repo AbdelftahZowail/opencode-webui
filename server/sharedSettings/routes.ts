@@ -133,20 +133,17 @@ export function createSharedSettingsRoutes(target: SharedSettingsRoutesTarget): 
         return Response.json(target.getFilesStatus());
       }
       if (path === "/api/webui/shared-settings/engine" && method === "GET") {
-        if (!target.getEngineStatus) return Response.json({ error: "not found" }, { status: 404 });
-        return Response.json(target.getEngineStatus());
+        return target.getEngineStatus ? Response.json(target.getEngineStatus()) : Response.json({ error: "not found" }, { status: 404 });
       }
       if (path === "/api/webui/shared-settings/engine/scan" && method === "POST") {
-        if (!target.scanEngine) return Response.json({ error: "not found" }, { status: 404 });
-        return Response.json({ ok: true, engine: await target.scanEngine() });
+        return target.scanEngine ? Response.json({ ok: true, engine: await target.scanEngine() }) : Response.json({ error: "not found" }, { status: 404 });
       }
       if (path === "/api/webui/shared-settings/engine/apply" && method === "POST") {
         if (!target.applyEngineItem) return Response.json({ error: "not found" }, { status: 404 });
         const body = await readJsonLimited(req, 16 * 1024);
         if (!body.ok) return body.response;
         const b = body.value && typeof body.value === "object" ? (body.value as Record<string, unknown>) : null;
-        if (!b || typeof b.id !== "string") return Response.json({ error: "id required" }, { status: 400 });
-        return Response.json(await target.applyEngineItem(b.id));
+        return b && typeof b.id === "string" ? Response.json(await target.applyEngineItem(b.id)) : Response.json({ error: "id required" }, { status: 400 });
       }
       if (path === "/api/webui/shared-settings/files/scan" && method === "POST") {
         if (!target.scanFiles) return Response.json({ error: "not found" }, { status: 404 });

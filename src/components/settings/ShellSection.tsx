@@ -4,6 +4,7 @@ import { api, type ConfigEntry } from "../../api/client";
 import { autoRegister } from "../../extensions/registry";
 import { Button } from "../ui/button";
 import { ErrorNote, SectionHeader, useAsync } from "./shared";
+import { SharedEngineSettings } from "./SharedEngineItems";
 
 /**
  * Settings › Shell (parity R12 — the P4 deferral).
@@ -137,6 +138,7 @@ export function ShellSection() {
           <RefreshCw className={loading ? "animate-spin" : ""} /> Refresh
         </Button>
       </div>
+      <SharedEngineSettings className="border-t border-[var(--border-weak-base)] pt-3" />
     </div>
   );
 }

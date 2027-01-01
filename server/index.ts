@@ -2026,11 +2026,8 @@ machines = createMachines({
   onPeerClose: (peerId) => sharedSettings?.onPeerClose(peerId),
   onPeerRemoved: (peerId) => sharedSettings?.onPeerRemoved(peerId),
 });
-const opencodeConfigDir =
-  process.env.WEBUI_OPENCODE_CONFIG_DIR ||
-  (SANDBOX()
-    ? join(stateBaseDir(), "opencode-webui", "sandbox-config")
-    : join(xdgConfigHome(), "opencode"));
+const opencodeConfigDir = process.env.WEBUI_OPENCODE_CONFIG_DIR ||
+  (SANDBOX() ? join(stateBaseDir(), "opencode-webui", "sandbox-config") : join(xdgConfigHome(), "opencode"));
 let engineModelsCache: { at: number; keys: Set<string> } | null = null;
 async function engineModelAvailable(ref: { providerID: string; modelID: string }): Promise<boolean> {
   if (!engineModelsCache || Date.now() - engineModelsCache.at > 30_000) {
@@ -2040,15 +2037,9 @@ async function engineModelAvailable(ref: { providerID: string; modelID: string }
       if (!res.ok) return true;
       const json = (await res.json()) as { data?: Array<{ providerID?: string; modelID?: string }> };
       const keys = new Set<string>();
-      for (const m of json.data ?? []) {
-        if (typeof m.providerID === "string" && typeof m.modelID === "string") {
-          keys.add(`${m.providerID}/${m.modelID}`);
-        }
-      }
+      for (const m of json.data ?? []) if (typeof m.providerID === "string" && typeof m.modelID === "string") keys.add(`${m.providerID}/${m.modelID}`);
       engineModelsCache = { at: Date.now(), keys };
-    } catch {
-      return true;
-    }
+    } catch { return true; }
   }
   return engineModelsCache.keys.has(`${ref.providerID}/${ref.modelID}`);
 }

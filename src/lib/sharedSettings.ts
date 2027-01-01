@@ -21,7 +21,11 @@ import {
   SHARED_ITEM_V,
   defaultLocalOnlyForItem,
   parseExtFileItemId,
+  parseEngineItemId,
   validateSharedItemValue,
+  type EngineItemStatus,
+  type EngineItemValue,
+  type EngineSettingsStatus,
   type SharedFileItemStatus,
   type SharedFilesStatus,
 } from "../../server/sharedSettings/contract";
@@ -93,6 +97,7 @@ export interface SharedSettingsSnapshot {
   compat: Record<string, SharedApplyStatus>;
   notice?: string | null;
   files?: SharedFilesStatus;
+  engine?: EngineSettingsStatus;
 }
 
 export interface SharedStoreAdapter {
@@ -109,17 +114,21 @@ export interface SharedStoreAdapter {
 // ---- shared item contract (same module the proxy imports) -----------------
 
 export {
+  engineItemId,
   extEnabledItemId,
   extFileItemId,
   extSharedItemId,
+  isEngineItemId,
   isSharedItemId,
   looksSecretOrPathKey,
+  parseEngineItemId,
   parseExtEnabledItemId,
   parseExtFileItemId,
   parseExtItemId as parseExtSharedItemId,
   registerSharedExtensionSchema,
   validateSharedItemValue,
 } from "../../server/sharedSettings/contract";
+export type { EngineItemStatus, EngineItemValue, EngineSettingsStatus };
 
 export function sharedItemStartsLocalOnly(id: string): boolean {
   return defaultLocalOnlyForItem(id);
@@ -133,6 +142,19 @@ function formatFileBytes(bytes: number): string {
 
 export function formatSharedValue(id: string, value: unknown, deleted = false): string {
   if (deleted || value === undefined) return "Not set";
+  const engine = parseEngineItemId(id);
+  if (engine && value && typeof value === "object" && !Array.isArray(value)) {
+    const v = value as EngineItemValue;
+    const detail = typeof v.config === "string" ? v.config : JSON.stringify(v.config ?? null);
+    const short = detail.length > 72 ? `${detail.slice(0, 69)}…` : detail;
+    const label: Record<string, string> = {
+      model: "Model", small_model: "Small model", agent: `Agent ${v.name ?? engine.name}`,
+      mcp: `MCP ${v.name ?? engine.name}`, "agent-permission": `Agent permissions ${v.name ?? engine.name}`,
+      permission: "Permissions",
+    };
+    if (engine.kind === "plugin") return `Plugin ${v.package ?? engine.name}${(v.config as any)?.options ? " (with options)" : ""}`;
+    return `${label[engine.kind] ?? "Engine"}: ${short}`;
+  }
   const file = parseExtFileItemId(id);
   if (file && value && typeof value === "object" && !Array.isArray(value)) {
     const v = value as Record<string, unknown>;
@@ -261,6 +283,14 @@ export function useSharedFileStatus(id: string): SharedFileItemStatus | undefine
     () => snapshot.files?.entries[id],
     () => snapshot.files?.entries[id],
   );
+}
+
+export function useSharedEngine(): EngineSettingsStatus | undefined {
+  return useSyncExternalStore(subscribeSharedSettings, () => snapshot.engine, () => snapshot.engine);
+}
+export function useSharedEngineStatus(id: string): EngineItemStatus | undefined {
+  const get = () => snapshot.engine?.entries[id];
+  return useSyncExternalStore(subscribeSharedSettings, get, get);
 }
 
 export function hasPairedSharedPeer(snap: SharedSettingsSnapshot = snapshot): boolean {
@@ -547,12 +577,37 @@ function normalizeFilesStatus(raw: unknown): SharedFilesStatus | undefined {
   };
 }
 
+function normalizeEngineStatus(raw: unknown): EngineSettingsStatus | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const entries: Record<string, EngineItemStatus> = {};
+  if (r.entries && typeof r.entries === "object" && !Array.isArray(r.entries)) {
+    for (const [id, e] of Object.entries(r.entries as Record<string, unknown>)) {
+      if (!e || typeof e !== "object" || Array.isArray(e) || typeof (e as EngineItemStatus).kind !== "string") continue;
+      const x = e as EngineItemStatus & { localReasons?: unknown };
+      entries[id] = {
+        ...x, id, name: typeof x.name === "string" ? x.name : null, localOnly: x.localOnly === true,
+        originName: typeof x.originName === "string" ? x.originName : null, differs: x.differs === true,
+        needsKey: x.needsKey === true, restartNeeded: x.restartNeeded === true, manualApply: x.manualApply === true,
+        localReasons: Array.isArray(x.localReasons) ? x.localReasons.filter((v): v is string => typeof v === "string") : [],
+      };
+    }
+  }
+  return {
+    file: typeof r.file === "string" ? r.file : null,
+    ...(typeof r.error === "string" ? { error: r.error } : {}),
+    ...(typeof r.machineName === "string" ? { machineName: r.machineName } : {}),
+    entries,
+  };
+}
+
 function ingestSnapshot(raw: unknown): void {
   const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const items = normalizeItemMap(r.items);
   const compat = applyItemsToAdapters(items);
   const peers = normalizePeers(r.peers);
   const files = normalizeFilesStatus(r.files);
+  const engine = normalizeEngineStatus(r.engine);
   setSnapshot({
     started: true,
     loaded: true,
@@ -564,6 +619,7 @@ function ingestSnapshot(raw: unknown): void {
     compat,
     notice: typeof r.notice === "string" && r.notice.length > 0 ? r.notice : null,
     ...(files ? { files } : {}),
+    ...(engine ? { engine } : {}),
   });
 }
 
@@ -937,4 +993,19 @@ export function applySharedFileItem(id: string): Promise<boolean> {
       setError(errorText(err));
       return false;
     });
+}
+
+// ---- shared OpenCode engine items (step 4) --------------------------------
+
+export function scanSharedEngine(): Promise<EngineSettingsStatus | null> {
+  if (!started) return Promise.resolve(null);
+  return request<{ ok: boolean; engine?: unknown }>("/api/webui/shared-settings/engine/scan", jsonInit("POST"))
+    .then(async (res) => { await refreshSharedSettings(); return normalizeEngineStatus(res.engine) ?? snapshot.engine ?? null; })
+    .catch((err) => { setError(errorText(err)); return null; });
+}
+export function applySharedEngineItem(id: string): Promise<{ ok: boolean; error?: string }> {
+  if (!started) return Promise.resolve({ ok: false, error: "not started" });
+  return request<{ ok: boolean; error?: string }>("/api/webui/shared-settings/engine/apply", jsonInit("POST", { id }))
+    .then(async (res) => { await refreshSharedSettings(); return res; })
+    .catch((err) => { setError(errorText(err)); return { ok: false, error: errorText(err) }; });
 }

@@ -955,6 +955,57 @@ plugin folders are never shared as files.
   can be present while paused on one machine; the extension manifest hash
   ignores `disabled`.
 
+### Shared OpenCode engine settings (step 4)
+
+One item per engine setting in the same store: `engine.model`,
+`engine.small_model`, `engine.agent.<name>`, `engine.mcp.<name>`,
+`engine.plugin.<npm package>` (scoped package names percent-encoded with `:`,
+e.g. `@scope/pkg` → `:40scope:2Fpkg`), plus manual permission items
+`engine.permission` and `engine.agent.<name>.permission`. `instructions` is
+never shared (paths). Discovery accepts both the live 2.7 schema names
+(`agents.<name>`, `mcp.servers.<name>`, `plugins` entries as string or
+`{package, options}`, `permissions`) and legacy aliases still in user files
+(`agent`, direct `mcp.<name>`, `plugin`, `permission`, `small_model` ↔
+`agents.title.model`). Settings › Shell and Settings › Machines show each
+item's origin, "differs here"/"differs on <peer>", local-only reasons,
+restart note and take-over button.
+
+- **User-level file only**: `<configDir>/opencode.jsonc` when present, else
+  `opencode.json`, never a project file. The engine config API only patches
+  shell/agents.model/mcp_apps, so the proxy uses a minimal byte-preserving
+  JSONC span patcher (no new dependency): comments, order, unknown keys and
+  unrelated bytes stay; only the changed leaf/array entry is rewritten.
+  Writes are adjacent backup (`opencode.jsonc.bak.shared-<time>`, last 5) +
+  temp + rename; a concurrent disk change is re-read before writing, an
+  unreadable/invalid file is left untouched and reported as doing nothing.
+  An absent value never deduces a deletion or tombstone: local absence is only
+  recorded, and a removed local entry is not silently re-created. Nothing is
+  scanned or written without a paired encrypted machine. Writing happens only
+  when the parsed value really changes; no engine restart is ever issued.
+- **Only this machine, and secrets never sent**: absolute/relative paths,
+  localhost/private-network addresses, `env`/`environment`, `headers`, local
+  MCP `command`, and key-like values/secret-named fields are stripped before
+  an item enters the store; such items start `localOnly` and the UI lists the
+  reasons. A secret is never stored or sent even when an item is made shared:
+  the remaining item says "needs its own key on <machine>", and applying it
+  merges with (never deletes) the target's own local-only fields.
+- **Permissions by click only**: agent permission rules and the global
+  `permission(s)` block are never applied automatically on another machine;
+  they show as "differs" and are taken over only by clicking that item.
+- **Unavailable model**: before writing a model/small-model/agent model, the
+  target asks its engine's `/api/model` catalog; an unavailable model keeps
+  the shared value in the store marked "not available here" and leaves the
+  target's engine setting unchanged.
+
+Anchors: `data-oc-shared-engine`, `data-oc-shared-engine-line`,
+`data-oc-shared-engine-state`, `data-oc-shared-engine-value`,
+`data-oc-shared-engine-origin`, `data-oc-shared-engine-differs`,
+`data-oc-shared-engine-localonly`, `data-oc-shared-engine-needs-key`,
+`data-oc-shared-engine-unavailable`, `data-oc-shared-engine-reasons`,
+`data-oc-shared-engine-restart`, `data-oc-shared-engine-error`,
+`data-oc-shared-engine-takeover`, `data-oc-shared-engine-toggle`,
+`data-oc-shared-engine-scan`, `data-oc-shared-engine-file`, `data-oc-engine-permissions`.
+
 UI: Settings › Machines holds the shared-settings table (all known items,
 including unknown local items with Remove), peer status/review, backups and
 the notice. Inline row controls (Only this machine, peer diffs, "Use
