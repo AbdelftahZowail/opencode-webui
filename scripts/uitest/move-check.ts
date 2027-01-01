@@ -2393,6 +2393,115 @@ async function run(): Promise<void> {
       );
     }
 
+    // 5c-6b (R16 B1): kill the boot restore at several points; the next start finishes it exactly.
+    {
+      const sid = "ses_reuse_boot_kill";
+      const N = 200;
+      const repoA = join(A.home, "work", "reuse-bootkill");
+      const repoB = join(B.home, "work", "reuse-bootkill");
+      initRepo(repoA);
+      for (let i = 0; i < N; i++) writeFileSync(join(repoA, `f-${String(i).padStart(3, "0")}.txt`), `original ${i}\n`);
+      commitAll(repoA, "base");
+      engA.createSession(sid, repoA);
+      engB.projects.add(repoB);
+      const first = await moveSession(A.base, sid, idB);
+      for (let i = 0; i < N; i++) writeFileSync(join(repoB, `f-${String(i).padStart(3, "0")}.txt`), `source changed ${i}\n`);
+      commitAll(repoB, "source changed");
+      const beforeTree = hashTree(repoA, { excludeGit: true });
+      const beforeStatus = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+      const beforeHead = runGit(repoA, ["rev-parse", "HEAD"]);
+      const beforeBranch = runGit(repoA, ["symbolic-ref", "--short", "HEAD"]);
+      const hookDir = mkdtempSync(join(SCRATCH, "hook-bootkill-"));
+      A = await restartProxy(A, { WEBUI_MOVE_REUSE_HOOK_DIR: hookDir });
+      if (!(await waitOnline())) throw new Error("A/B did not reconnect for boot kill test");
+      const start = await startMove(B.base, { sessionID: sid, to: idA, continue: false, by: "user" });
+      const moveID = String(start.body.moveID ?? "");
+      const readyAfter = await waitHook(hookDir, "after-backup");
+      if (readyAfter) releaseHook(hookDir, "after-backup");
+      const readyHalf = await waitHook(hookDir, "half-write");
+      if (readyHalf) releaseHook(hookDir, "half-write");
+      const readyCommit = await waitHook(hookDir, "before-commit");
+      if (readyCommit) await crashProxy(A);
+      const movesPath = join(A.env.XDG_STATE_HOME!, "opencode-webui", `moves.sandbox-${A.port}.json`);
+      const fileContent = (i: number): string => {
+        try {
+          return readFileSync(join(repoA, `f-${String(i).padStart(3, "0")}.txt`), "utf8");
+        } catch {
+          return "";
+        }
+      };
+      const rawBoot = (): ProxyHandle => {
+        const env: Record<string, string> = { ...A.env };
+        delete env.WEBUI_MOVE_REUSE_HOOK_DIR;
+        const proc = Bun.spawn(["bun", "run", "server/index.ts"], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"], env });
+        const h: ProxyHandle = { ...A, env, proc, log: "" };
+        proxies.set(A.name, h);
+        void capture(proc.stdout, h);
+        void capture(proc.stderr, h);
+        return h;
+      };
+      const restoreKills: Array<{ at: number; restored: number; reuseKept: boolean }> = [];
+      let bootKilledDuring = 0;
+      for (const target of [1, Math.floor(N / 3), Math.floor((2 * N) / 3)]) {
+        let restoredBeforeKill = 0;
+        let killedMid = false;
+        for (let attempt = 0; attempt < 2 && !killedMid; attempt++) {
+          const h = rawBoot();
+          const t0 = Date.now();
+          while (Date.now() - t0 < 20_000) {
+            let restored = 0;
+            for (let i = 0; i < N; i++) if (fileContent(i).startsWith("original")) restored++;
+            if (restored >= target && restored < N) {
+              restoredBeforeKill = restored;
+              try { h.proc.kill("SIGKILL"); } catch { /* gone */ }
+              await Promise.race([h.proc.exited.catch(() => undefined), sleep(2000)]);
+              killedMid = true;
+              break;
+            }
+            if (h.proc.exitCode !== null) break;
+            await sleep(1);
+          }
+          if (!killedMid) {
+            try { h.proc.kill("SIGKILL"); } catch { /* gone */ }
+            await Promise.race([h.proc.exited.catch(() => undefined), sleep(2000)]);
+          }
+          proxies.delete(A.name);
+          let reuseKept = false;
+          try {
+            const st = JSON.parse(readFileSync(movesPath, "utf8")) as { incoming?: Record<string, { journal?: { reuse?: unknown } }> };
+            reuseKept = !!st.incoming?.[moveID]?.journal?.reuse;
+          } catch { /* read below */ }
+          if (killedMid) {
+            restoreKills.push({ at: target, restored: restoredBeforeKill, reuseKept });
+            if (reuseKept) bootKilledDuring++;
+          }
+        }
+      }
+      A = await restartProxy(A, {});
+      if (!(await waitOnline())) throw new Error("A/B did not reconnect after boot kill test");
+      await waitStep(B.base, moveID, (m) => m.step === "done" || m.step === "failed", 15_000);
+      const afterTree = hashTree(repoA, { excludeGit: true });
+      const afterStatus = runGit(repoA, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]);
+      const afterHead = runGit(repoA, ["rev-parse", "HEAD"]);
+      const afterBranch = runGit(repoA, ["symbolic-ref", "--short", "HEAD"]);
+      const lockAfter = existsSync(join(repoA, ".git", "index.lock"));
+      const backupFile = join(A.env.XDG_STATE_HOME!, "opencode-webui", "move-backups", moveID, "backup.json");
+      check(
+        "kill during boot restore at several points: journal keeps reuse and next start restores exact checkout",
+        first.done?.step === "done" &&
+          readyCommit &&
+          restoreKills.length >= 1 &&
+          restoreKills.every((k) => k.restored > 0 && k.restored < N && k.reuseKept) &&
+          !lockAfter &&
+          mapsEqual(afterTree, beforeTree) &&
+          afterStatus === beforeStatus &&
+          afterHead === beforeHead &&
+          afterBranch === beforeBranch &&
+          existsSync(backupFile),
+        `steps=${JSON.stringify(restoreKills)} lockAfter=${lockAfter} diff=${mapDiff(afterTree, beforeTree)} status=${afterStatus.replace(/\n/g, " | ")} backup=${existsSync(backupFile)}`,
+      );
+    }
+
     // 5c-7b (B): boot removes its killed index.lock only if inode+content are still ours.
     {
       const sid = "ses_reuse_boot_foreign_lock";

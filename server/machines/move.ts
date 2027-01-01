@@ -5066,9 +5066,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
       // session import): roll back what we can and remove staging files.
       const hadReuse = !!j.reuse;
       const leftNote = rollbackReuse(j);
+      const rollbackPending = !!j.reuse;
       for (const p of j.tempFiles ?? []) removeRecordedTemp(moveID, p);
       j.tempFiles = [];
-      if (j.indexLock) {
+      if (!rollbackPending && j.indexLock) {
         releaseIndexLock(j.indexLock);
         j.indexLock = undefined;
       }
@@ -5162,7 +5163,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
           appendRecordNote(recBeforeStage, `left staging folder at ${dir} (unproven)`);
         }
       }
-      delete incomingMap[moveID];
+      if (rollbackPending) {
+        leftAtPath = incoming.plan.repoRoot;
+      } else {
+        delete incomingMap[moveID];
+      }
       const rec = movesFile.moves.find((m) => m.moveID === moveID);
       if (rec && rec.step !== "done") {
         rec.step = "failed";
@@ -5217,16 +5222,20 @@ export function createMoves(deps: MoveDeps): MovesManager {
   function rollbackReuse(j: Journal): string | null {
     const r = j.reuse;
     if (!r) return null;
-    j.reuse = undefined;
     if (j.indexLock && !indexLockHeld(j.indexLock)) {
+      j.reuse = undefined;
       saveMoves();
       return `checkout at ${r.repoRoot} left as it is (its git lock was removed); the earlier files are in ${r.backupDir}`;
     }
     try {
+      // Keep j.reuse in the journal while restoring: temp-hook saves during
+      // the restore must not drop it, so a kill at any point can repeat it.
       restoreReuseManifest(r.backupDir, readReuseManifest(r.backupDir), journalTempHooks(j));
     } catch (err) {
       console.error("[webui] reuse rollback failed:", err instanceof Error ? err.message : String(err));
+      return `checkout at ${r.repoRoot} could not be fully restored; the earlier files are in ${r.backupDir}`;
     }
+    j.reuse = undefined;
     saveMoves();
     return null;
   }
