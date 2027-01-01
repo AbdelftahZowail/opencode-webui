@@ -63,11 +63,12 @@ extension code is not sandboxed (same model as host plugins).
 > + `data-oc-*` stamping, core self-registration, and the `ui-extensions/` →
 > `webui-extensions/` rename are landed (`docs/reference/extension-system-spec.md` §11).
 > The **roadmap seams are landed too** (`docs/plans/extensions.md` items 1–9,
-> `EXT_API_VERSION` 3): prop-transforming wraps, the activation context +
+> `EXT_API_VERSION` 4): prop-transforming wraps, the activation context +
 > disposal, scheduler access, the event bus, the curated store facade,
 > declared settings, thin slots, manifest `requires` diagnostics, peer
-> composition, and the code-block renderer seam (R14). The contract below is
-> what that work converged on — write to it.
+> composition, the code-block renderer seam (R14), and additive facade actions
+> `setHighlightMessage` / `prepareNewChat` (v4, used by Complaints). The
+> contract below is what that work converged on — write to it.
 
 ## Choosing a stratum (framing rule)
 
@@ -274,6 +275,8 @@ explicitly unsupported, as `advanced.store`):
   `pendingRequests()`, `isDraftSession(id)`, `sessionHref(id)`
 - **act:** `sendPrompt`, `sendPromptTo(id, text, {delivery?})`,
   `selectSession`, `navigateFocused`, `newSession`, `materializeDraft`,
+  `setHighlightMessage(sessionID, messageID, query?)`, `prepareNewChat(text)`
+  (opens a free draft with the prepared text in the composer, never sends),
   `replyPermission`, `replyForm`, `replyQuestion`, `rejectQuestion`,
   `interrupt`, `switchAgent`, `switchModel`, `renameSession`,
   `compactSession`, `undoSession`, `redoSession`, `activateSkill`
@@ -399,7 +402,9 @@ not a new kind. Current ids: `palette` (command palette; item
 `slash` (Composer `/name`; item `{ name, description?, aliases?, run }` —
 UI-only, local `run(args, { sessionID })`; engine commands come from
 `GET /api/command` + `GET /api/skill` and win name clashes), `pages`
-(item `{ title, description?, render }`, routed at `/ext/{id}`),
+(item `{ title, description?, badge?, render }`, routed at `/ext/{id}`;
+optional numeric `badge` is a quiet count beside the page's sidebar More-menu
+entry — re-register the same id to update it),
 `settings` (item `{ title, description?, render }`, section in
 Settings › Extensions), `markdown.codeBlock` (item `{ languages, render }`,
 a fenced-code renderer keyed by info-string — see **Code-block renderers**),
@@ -418,9 +423,13 @@ register({
   kind: "contribute",
   id: "my-page",
   collection: "pages",
-  item: { title: "Uptime", render: () => <Uptime /> },
+  item: { title: "Uptime", badge: 3, render: () => <Uptime /> },
 });
 ```
+
+`badge` is optional and quiet: when it is a positive number the sidebar More
+menu shows it as a plain muted count beside the page entry (no pop-up).
+Re-register the same id with a new `badge` when the count changes.
 
 ### Code-block renderers (`markdown.codeBlock`)
 

@@ -68,8 +68,9 @@ users don't pay for `bunx` on every start and the webui comes up with OpenCode.
   command. The binary embeds `dist/`, the agent skills **and** the shipped
   `webui-extensions/` folders (materialized into a private temp directory on
   first lookup), so the frontend, the extension manifest, and the shipped
-  extensions work with no app directory beside the executable — `ask-user` and
-  `status` have proxy strata, while `report` is browser/manifest only. The
+  extensions work with no app directory beside the executable — `ask-user`,
+  `status` and `complaints` have proxy strata, while `report` is
+  browser/manifest only. The
   binary also embeds `package.json` so its version is the real one. Setup,
   pairing, remote sessions, a session move, the machines engine plugin and
   uninstall are verified by running the binary in an isolated HOME/XDG tree.

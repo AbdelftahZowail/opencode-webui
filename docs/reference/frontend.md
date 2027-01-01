@@ -111,8 +111,8 @@ about the shipped frontend and its streaming model.
   auto-settle window. New session keeps the current folder and has a menu
   for known folders or the directory picker. The footer shows Settings,
   Files and Shelf plus a More menu (Stats, Debug, Pair, version, extension
-  pages, update dot). Header actions wrap so every button stays visible on
-  narrow, collapsed and phone widths. Collapsed rail shows Active sessions.
+  pages with an optional quiet page badge count, update dot). Header actions
+  wrap so every button stays visible on narrow, collapsed and phone widths. Collapsed rail shows Active sessions.
   Subagent sessions (parentID set) are also managed inside their parent
   conversation (SubagentStrip).
 
