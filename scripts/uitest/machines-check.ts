@@ -323,10 +323,12 @@ function proxyEnv(name: string, port: number, engineUrl: string, extra: Record<s
   delete env.XDG_STATE_HOME;
   delete env.XDG_CONFIG_HOME;
   delete env.WEBUI_MACHINES_INVITE_TTL_MS;
+  delete env.WEBUI_MACHINES_TEST_LOOPBACK_ENCRYPTED;
   const dir = join(SCRATCH, name);
   env.WEBUI_PROXY_PORT = String(port);
   env.WEBUI_HOST = "127.0.0.1";
   env.WEBUI_SANDBOX = "1";
+  env.WEBUI_MACHINES_TEST_LOOPBACK_ENCRYPTED = "1";
   env.WEBUI_NO_SETUP = "1";
   env.WEBUI_ENGINE_URL = engineUrl;
   env.WEBUI_ENGINE_PASSWORD = "";
@@ -799,19 +801,24 @@ async function run(): Promise<void> {
   {
     const tls = checkPeerUrl("https://example.test");
     const loop = checkPeerUrl("http://127.0.0.1:4097");
+    const loop6 = checkPeerUrl("http://[::1]:4097");
+    const loopName = checkPeerUrl("http://localhost:4097");
     const ts = checkPeerUrl("http://100.64.1.2:4097");
     const ts6 = checkPeerUrl("http://[fd7a:115c:a1e0::1]:4097");
     const tsName = checkPeerUrl("http://laptop.tail1234.ts.net:4097");
     const lan = checkPeerUrl("http://192.168.1.20:4097");
+    const testLoop = checkPeerUrl("http://127.0.0.1:4097", { testLoopbackEncrypted: true });
     const publicHttp = checkPeerUrl("http://example.test:4097");
     check(
-      "transport: https/loopback/Tailscale encrypted; private LAN allowed unencrypted; public http refused",
+      "transport: https encrypted; loopback/Tailscale-http/LAN unencrypted; test loopback switch; public http refused",
       tls.ok && tls.encrypted === true &&
-        loop.ok && loop.encrypted === true &&
-        ts.ok && ts.encrypted === true &&
-        ts6.ok && ts6.encrypted === true &&
-        tsName.ok && tsName.encrypted === true &&
+        loop.ok && loop.encrypted === false &&
+        loop6.ok && loop6.encrypted === false &&
+        loopName.ok && loopName.encrypted === false &&
+        ts.ok && ts6.ok && ts.encrypted === ts6.encrypted &&
+        tsName.ok && tsName.encrypted === false &&
         lan.ok && lan.encrypted === false &&
+        testLoop.ok && testLoop.encrypted === true &&
         !publicHttp.ok && /refusing plain http/i.test(publicHttp.error ?? ""),
       `public error=${publicHttp.error}`,
     );

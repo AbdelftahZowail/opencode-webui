@@ -62,32 +62,44 @@ always use their own per-port file.
 
 `urls` candidates are checked before any code is sent:
 
-| Candidate | Allowed | `encrypted` |
+| Candidate | Allowed | `encrypted` statement |
 | --- | --- | --- |
-| `https://` / `wss://` | yes | true |
-| `http://` loopback (`localhost`, `127.0.0.0/8`, `::1`) | yes | true |
-| `http://` Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`) | yes | true |
+| `https://` / `wss://` (certificate verified) | yes | true |
+| `http://` Tailscale address (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`) | yes | true only when this machine itself holds an `fd7a:115c:a1e0::/48` address (`networkInterfaces()`); otherwise false |
+| `http://` loopback (`localhost`, `127.0.0.0/8`, `::1`) | yes | false |
+| `http://` Tailscale name (`*.ts.net`) | yes | false |
 | `http://` private LAN (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `fc00::/7`, `fe80::/10`, `*.local`) | yes | false |
 | plain `http://` to anything else | refused with a clear message | — |
 
-Plain HTTP to a private LAN address is allowed but reported as
-`encrypted: false` in the machine list. A machine behind NAT (for example a
-laptop dialing a server) works because the joining side always makes the
-outbound connection; the accepting side never needs to reach back.
+Plain HTTP to a private LAN or Tailscale address is allowed but reported as
+`encrypted: false` unless the Tailscale IPv6 address condition holds. A
+machine behind NAT (for example a laptop dialing a server) works because the
+joining side always makes the outbound connection; the accepting side never
+needs to reach back.
 
-The `encrypted` flag is stated by the dialing side from `checkPeerUrl` of the
-URL it actually dialed (verified HTTPS/WSS, loopback or Tailscale = true;
-private-LAN plain HTTP = false) and that bit is bound into the mutual-HMAC
-proof (`ocm-link-v2|…|enc=0|1`); the accepting side records only that
-authenticated statement and never infers it from a loopback/Tailscale peer
-address or forwarding headers. Pairing starts with `encrypted: false` until
-the first authenticated link states it; a peer that omits the statement
-(older build) gets `false`. The value lives on the `Link` instance; request
-identity (`opts.peer`) and outgoing file-transfer decisions read the live
-link's value, not the stored peer record. Stored old `encrypted: true` values
-that cannot be verified are cleared at startup (accepting-side peers stay
-false until their next authenticated connect). Older peers still link with
-the v1 proof domain and no statement.
+The `encrypted` statement is computed by one function (`checkPeerUrl`) used
+both for the handshake bit and for the flag stored by `/api/webui/machines/join`:
+HTTPS/WSS with certificate verification is true; plain HTTP to a Tailscale
+address is true only if this machine has an `fd7a:115c:a1e0::/48` address
+(`100.64/10` alone can be carrier NAT); everything else — loopback, Tailscale
+names and other host names over HTTP included — is false. The bit is bound
+into the mutual-HMAC proof (`ocm-link-v2|…|enc=0|1`); the accepting side
+records only that authenticated statement and never infers it from a
+loopback/Tailscale peer address or forwarding headers. Pairing starts with
+`encrypted: false` until the first authenticated link states it; a peer that
+omits the statement (older build) gets `false`. The value lives on the `Link`
+instance; request identity (`opts.peer`), outgoing file-transfer decisions
+and the machine-list `encrypted` label shown by the UI read the live link's
+value, not the stored peer record. Stored old `encrypted: true` values that
+cannot be verified are cleared at startup (accepting-side peers stay false
+until their next authenticated connect). Older peers still link with the v1
+proof domain and no statement.
+
+**Test-only switch:** `WEBUI_MACHINES_TEST_LOOPBACK_ENCRYPTED=1` lets loopback
+HTTP count as encrypted so checks that dial over loopback can exercise the
+encrypted path. It takes effect only when `WEBUI_SANDBOX=1` and the bind host
+is loopback; it is read from the process environment only and is never
+accepted from a request or config file.
 
 ## Link authentication and protocol
 

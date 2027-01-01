@@ -13,6 +13,7 @@ import type { Server, ServerWebSocket } from "bun";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import {
+  SANDBOX,
   clearAuthFailures,
   hostnameOf,
   isLoopbackHostname,
@@ -268,13 +269,19 @@ function wrapClientWs(ws: WebSocket): LinkSocket {
 export function createMachines(deps: MachinesDeps): MachinesManager {
   const state: MachineState = loadMachineState(deps.stateFile);
   const inviteTtlMs = deps.inviteTtlMs && deps.inviteTtlMs > 0 ? deps.inviteTtlMs : INVITE_TTL_MS;
+  const bindName = hostnameOf(deps.bindHost) || deps.bindHost;
+  const testLoopbackEncrypted =
+    process.env.WEBUI_MACHINES_TEST_LOOPBACK_ENCRYPTED === "1" &&
+    SANDBOX() &&
+    isLoopbackHostname(bindName);
+  const checkDialUrl = (raw: string) => checkPeerUrl(raw, { testLoopbackEncrypted });
 
   // Never keep a stored "encrypted: true" that this connection cannot prove:
   // dial-side peers are rechecked against their URL, accepting-side peers are
   // cleared until the next authenticated link connect refreshes the flag.
   let encryptionNormalized = false;
   for (const peer of Object.values(state.peers)) {
-    const verified = peer.dialUrl ? checkPeerUrl(peer.dialUrl) : null;
+    const verified = peer.dialUrl ? checkDialUrl(peer.dialUrl) : null;
     const encrypted = verified?.ok === true && verified.encrypted === true;
     if (peer.encrypted !== encrypted) {
       peer.encrypted = encrypted;
@@ -899,7 +906,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       let link: Link | null = null;
       let settled = false;
       let nonceC = "";
-      const dialCheck = checkPeerUrl(dialUrl);
+      const dialCheck = checkDialUrl(dialUrl);
       const dialEncrypted = dialCheck.ok && dialCheck.encrypted === true;
       const serverInfo: PeerInfo = { name: null, version: null, platform: null, home: null };
 
@@ -1688,7 +1695,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     const errors: string[] = [];
     const candidates: Array<{ url: string; encrypted: boolean }> = [];
     for (const raw of invite.urls) {
-      const check = checkPeerUrl(raw);
+      const check = checkDialUrl(raw);
       if (check.ok && check.url) candidates.push({ url: check.url, encrypted: check.encrypted === true });
       else if (!check.ok && check.error) errors.push(check.error);
     }
