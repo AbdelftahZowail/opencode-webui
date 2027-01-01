@@ -8,6 +8,7 @@ import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readF
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { stateBaseDir } from "../auth";
+import type { MoveFileLimits } from "./moveFiles";
 
 export type MoveStep =
   | "waiting"
@@ -83,6 +84,8 @@ export interface MoveRecord {
   reason?: "interrupted" | "refused" | "error";
   /** A destination restore is pending and cannot succeed yet. */
   restoreBlock?: RestoreBlock;
+  /** Optional limits chosen for this move (kept for retry). */
+  limits?: MoveFileLimits;
 }
 
 export interface SessionStateSnapshot {
@@ -337,6 +340,22 @@ function validOriginRepo(raw: unknown): OriginRepoRecord | null {
   };
 }
 
+function validMoveLimits(raw: unknown): MoveFileLimits | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const limits: MoveFileLimits = {};
+  if (typeof r.maxFileBytes === "number" && Number.isFinite(r.maxFileBytes) && r.maxFileBytes > 0) {
+    limits.maxFileBytes = Math.floor(r.maxFileBytes);
+  }
+  if (typeof r.maxTotalBytes === "number" && Number.isFinite(r.maxTotalBytes) && r.maxTotalBytes > 0) {
+    limits.maxTotalBytes = Math.floor(r.maxTotalBytes);
+  }
+  if (r.excludeImages === true) limits.excludeImages = true;
+  return limits.maxFileBytes !== undefined || limits.maxTotalBytes !== undefined || limits.excludeImages === true
+    ? limits
+    : null;
+}
+
 function validRestoreBlock(raw: unknown): RestoreBlock | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
@@ -400,6 +419,7 @@ function validMoveRecord(raw: unknown): MoveRecord | null {
     ...(m.unfinishedCopy === true ? { unfinishedCopy: true } : {}),
     ...(m.reason === "interrupted" || m.reason === "refused" || m.reason === "error" ? { reason: m.reason } : {}),
     ...(validRestoreBlock(m.restoreBlock) ? { restoreBlock: validRestoreBlock(m.restoreBlock)! } : {}),
+    ...(validMoveLimits(m.limits) ? { limits: validMoveLimits(m.limits)! } : {}),
     ...(() => {
       if (!Array.isArray(m.olderCopies)) return {};
       const olderCopies: OlderCopyInfo[] = [];

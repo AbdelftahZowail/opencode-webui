@@ -470,12 +470,24 @@ function addTools(tools) {
     tools.add({
       name: "session_move",
       description:
-        "Move this session (transcript plus uncommitted work files) to another paired machine and continue it there after this turn ends. Only use when the user asked to move or continue the work on another machine. The move is recorded as made by the agent on both sides.",
+        "Move this session (transcript plus uncommitted work files) to another paired machine and continue it there after this turn ends. Only use when the user asked to move or continue the work on another machine. The move is recorded as made by the agent on both sides. Optional limits leave large or image working files on the source; everything left out stays there and is listed as not transferred.",
       input: {
         type: "object",
         properties: {
           to: { type: "string", description: "Destination machine id from machines_list." },
           instruction: { type: "string", description: "Optional instruction for the continued session on the destination." },
+          maxFileMB: {
+            type: "number",
+            description: "Optional largest single working file to send, in MB; larger files stay on the source.",
+          },
+          maxTotalMB: {
+            type: "number",
+            description: "Optional total size of working files to send, in MB; files beyond it stay on the source.",
+          },
+          leaveOutImages: {
+            type: "boolean",
+            description: "Optional: leave image files on the source instead of sending them.",
+          },
         },
         required: ["to"],
         additionalProperties: false,
@@ -494,15 +506,29 @@ function addTools(tools) {
             } catch (releaseErr) {}
           }
           var contextSession = context && (context.sessionID || context.sessionId) ? String(context.sessionID || context.sessionId) : "";
+          var limits = null;
+          if (args) {
+            var lim = {};
+            if (typeof args.maxFileMB === "number" && isFinite(args.maxFileMB) && args.maxFileMB > 0) {
+              lim.maxFileBytes = Math.floor(args.maxFileMB * 1024 * 1024);
+            }
+            if (typeof args.maxTotalMB === "number" && isFinite(args.maxTotalMB) && args.maxTotalMB > 0) {
+              lim.maxTotalBytes = Math.floor(args.maxTotalMB * 1024 * 1024);
+            }
+            if (args.leaveOutImages === true) lim.excludeImages = true;
+            if (lim.maxFileBytes || lim.maxTotalBytes || lim.excludeImages) limits = lim;
+          }
+          var moveBody = {
+            sessionID: context && context.sessionID,
+            to: args && args.to,
+            instruction: args && args.instruction,
+            requestId: contextSession + ":" + uniqueCallId(context),
+          };
+          if (limits) moveBody.limits = limits;
           var data = await call(
             "POST",
             "/api/webui/move/agent/session-move",
-            {
-              sessionID: context && context.sessionID,
-              to: args && args.to,
-              instruction: args && args.instruction,
-              requestId: contextSession + ":" + uniqueCallId(context),
-            },
+            moveBody,
             context && context.signal,
           );
           return { output: outputOf(data) };

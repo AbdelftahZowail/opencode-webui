@@ -28,18 +28,9 @@ export function MoveBanner({ sessionID }: { sessionID: string }) {
   const [busy, setBusy] = useState<"bring" | "old" | null>(null);
 
   if (!mark) return null;
-  if (!movedTo) {
-    if (!mark.movedFrom) return null;
-    const from = machines.find((m) => m.id === mark.movedFrom);
-    return (
-      <div
-        data-oc-moved-from-banner
-        className="flex shrink-0 items-center gap-1.5 border-b border-[var(--border-weak-base)] bg-[var(--surface-base)] px-3 py-1.5 text-[11px] text-[var(--text-weak)]"
-      >
-        <span>Moved from {from?.name ?? mark.movedFrom.slice(0, 10)}.</span>
-      </div>
-    );
-  }
+  // Destination copies show the one in-chat move notice (with the not-sent
+  // list); only the source copy needs these action controls.
+  if (!movedTo) return null;
 
   const name = machine?.name ?? machines.find((m) => m.id === movedTo)?.name ?? movedTo.slice(0, 10);
   const holderOnline = machine?.online === true;
@@ -85,20 +76,11 @@ export function MoveBanner({ sessionID }: { sessionID: string }) {
   return (
     <div
       data-oc-moved-banner
+      role="group"
+      aria-label={`Moved to ${name}`}
       className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border-weak-base)] bg-[var(--surface-interactive-weak)] px-3 py-1.5 text-[11px] text-[var(--text-strong)]"
     >
-      <span>
-        {displayedIsLocalSource ? (
-          <>
-            Moved to <strong className="font-medium">{name}</strong>.
-          </>
-        ) : (
-          <>
-            Moved from <strong className="font-medium">{self?.name ?? "this machine"}</strong> — showing{" "}
-            {name}'s copy.
-          </>
-        )}
-      </span>
+      {!displayedIsLocalSource && <span>Showing {name}'s copy.</span>}
       {displayedIsLocalSource && (
         <Button
           data-oc-move-open-there

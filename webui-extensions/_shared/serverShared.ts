@@ -1,6 +1,6 @@
 /**
  * Shared server-stratum helpers for the shipped ask-user, status and
- * complaints extensions: atomic 0600 files, the loopback engine bridge with
+ * personal extensions: atomic 0600 files, the loopback engine bridge with
  * its random bearer token, JSON body reading, and text secret blanking.
  *
  * Plain node builtins only (no core imports), so the folder works from a repo
@@ -83,7 +83,7 @@ export async function readJson(req: Request, maxBytes = 1_000_000): Promise<Reco
 // ---------------------------------------------------------------------------
 
 export interface ExtensionBridgeOptions {
-  /** Log prefix, e.g. "complaints". */
+  /** Log prefix, e.g. "status". */
   name: string;
   stateDir: string;
   /** Extra header accepted beside `Authorization: Bearer <token>`. */

@@ -14,7 +14,73 @@ import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../ui/dialog";
 import { Textarea } from "../ui/textarea";
 import { Switch } from "../ui/switch";
+import { Input } from "../ui/input";
 import { ErrorNote } from "../settings/shared";
+import type { MoveLimits } from "../../lib/machines";
+
+interface SavedLimits {
+  maxFileMB?: number;
+  maxTotalMB?: number;
+  excludeImages?: boolean;
+}
+
+const MOVE_LIMITS_STORAGE_KEY = "webui.moveLimits.v1";
+
+function readSavedLimits(machineID: string): SavedLimits {
+  try {
+    if (typeof localStorage === "undefined") return {};
+    const raw = localStorage.getItem(MOVE_LIMITS_STORAGE_KEY);
+    if (!raw) return {};
+    const all = JSON.parse(raw) as unknown;
+    if (!all || typeof all !== "object" || Array.isArray(all)) return {};
+    const entry = (all as Record<string, unknown>)[machineID];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return {};
+    const o = entry as Record<string, unknown>;
+    const out: SavedLimits = {};
+    if (typeof o.maxFileMB === "number" && Number.isFinite(o.maxFileMB) && o.maxFileMB > 0) out.maxFileMB = o.maxFileMB;
+    if (typeof o.maxTotalMB === "number" && Number.isFinite(o.maxTotalMB) && o.maxTotalMB > 0) out.maxTotalMB = o.maxTotalMB;
+    if (o.excludeImages === true) out.excludeImages = true;
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeSavedLimits(machineID: string, limits: SavedLimits): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    const raw = localStorage.getItem(MOVE_LIMITS_STORAGE_KEY);
+    let all: Record<string, unknown> = {};
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) all = parsed as Record<string, unknown>;
+      } catch {
+        all = {};
+      }
+    }
+    const clean: SavedLimits = {};
+    if (limits.maxFileMB !== undefined) clean.maxFileMB = limits.maxFileMB;
+    if (limits.maxTotalMB !== undefined) clean.maxTotalMB = limits.maxTotalMB;
+    if (limits.excludeImages === true) clean.excludeImages = true;
+    if (clean.maxFileMB !== undefined || clean.maxTotalMB !== undefined || clean.excludeImages === true) {
+      all[machineID] = clean;
+    } else {
+      delete all[machineID];
+    }
+    localStorage.setItem(MOVE_LIMITS_STORAGE_KEY, JSON.stringify(all));
+  } catch {
+    /* private mode / storage unavailable */
+  }
+}
+
+function parseMegaBytes(value: string): number | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return n;
+}
 
 export interface MoveDialogProps {
   sessionID: string;
@@ -31,12 +97,43 @@ export function MoveDialog({ sessionID, targetID, onClose }: MoveDialogProps) {
   const [to, setTo] = useState<string | null>(targetID ?? null);
   const [continueThere, setContinueThere] = useState(false);
   const [instruction, setInstruction] = useState("");
+  const [maxFileMB, setMaxFileMB] = useState("");
+  const [maxTotalMB, setMaxTotalMB] = useState("");
+  const [excludeImages, setExcludeImages] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!to && targetID) setTo(targetID);
   }, [targetID, to]);
+
+  useEffect(() => {
+    if (!to) {
+      setMaxFileMB("");
+      setMaxTotalMB("");
+      setExcludeImages(false);
+      return;
+    }
+    const saved = readSavedLimits(to);
+    setMaxFileMB(saved.maxFileMB !== undefined ? String(saved.maxFileMB) : "");
+    setMaxTotalMB(saved.maxTotalMB !== undefined ? String(saved.maxTotalMB) : "");
+    setExcludeImages(saved.excludeImages === true);
+  }, [to]);
+
+  function persistLimits(next: { file?: string; total?: string; images?: boolean }): void {
+    if (!to) return;
+    writeSavedLimits(to, {
+      ...(() => {
+        const mb = parseMegaBytes(next.file ?? maxFileMB);
+        return mb !== undefined ? { maxFileMB: mb } : {};
+      })(),
+      ...(() => {
+        const mb = parseMegaBytes(next.total ?? maxTotalMB);
+        return mb !== undefined ? { maxTotalMB: mb } : {};
+      })(),
+      ...((next.images ?? excludeImages) ? { excludeImages: true } : {}),
+    });
+  }
 
   const mark = useMovedMark(sessionID);
   const sourceID = machineOfSession(sessionID) ?? self?.id ?? null;
@@ -51,6 +148,10 @@ export function MoveDialog({ sessionID, targetID, onClose }: MoveDialogProps) {
   const selected = targets.find((m) => m.id === to) ?? null;
   const takingBack = !!self && to === self.id && canTakeBack;
   const sourceOnline = machines.find((m) => m.id === sourceID)?.online === true;
+  const activeLimitCount =
+    (parseMegaBytes(maxFileMB) !== undefined ? 1 : 0) +
+    (parseMegaBytes(maxTotalMB) !== undefined ? 1 : 0) +
+    (excludeImages ? 1 : 0);
 
   async function submit(bringBack = false) {
     if (!to || busy) return;
@@ -71,9 +172,17 @@ export function MoveDialog({ sessionID, targetID, onClose }: MoveDialogProps) {
           notify({ title: `Took the old copy back from ${sourceName}` });
         }
       } else {
+        const limits: MoveLimits = {};
+        const fileMB = parseMegaBytes(maxFileMB);
+        const totalMB = parseMegaBytes(maxTotalMB);
+        if (fileMB !== undefined) limits.maxFileBytes = Math.max(1, Math.round(fileMB * 1024 * 1024));
+        if (totalMB !== undefined) limits.maxTotalBytes = Math.max(1, Math.round(totalMB * 1024 * 1024));
+        if (excludeImages) limits.excludeImages = true;
+        const hasLimits = Object.keys(limits).length > 0;
         await startMove(sessionID, to, {
           continue: continueThere,
           instruction: continueThere && instruction.trim() ? instruction.trim() : undefined,
+          ...(hasLimits ? { limits } : {}),
         });
       }
       onClose();
@@ -181,6 +290,78 @@ export function MoveDialog({ sessionID, targetID, onClose }: MoveDialogProps) {
                 />
               )}
             </div>
+            )}
+            {!takingBack && (
+              <details
+                data-oc-move-limits
+                className="rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-2 text-xs"
+              >
+                <summary className="cursor-pointer select-none text-xs font-medium text-[var(--text-strong)]">
+                  Limits
+                  {activeLimitCount > 0 && (
+                    <span className="ml-1 font-normal text-[var(--text-weaker)]">({activeLimitCount} set)</span>
+                  )}
+                </summary>
+                <div className="mt-2 space-y-2">
+                  <p className="text-[11px] text-[var(--text-weaker)]">
+                    Optional, off unless set. Files left out stay on the source machine and appear in the not-sent list.
+                    Committed git history always moves.
+                  </p>
+                  <label className="flex items-center justify-between gap-2 text-xs text-[var(--text-strong)]">
+                    <span>Largest single file (MB)</span>
+                    <Input
+                      data-oc-move-limit-file
+                      type="number"
+                      min={1}
+                      step={1}
+                      inputMode="decimal"
+                      placeholder="No limit"
+                      aria-label="Largest single file in MB"
+                      value={maxFileMB}
+                      disabled={busy}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        setMaxFileMB(value);
+                        persistLimits({ file: value });
+                      }}
+                      className="h-7 w-24 text-xs"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 text-xs text-[var(--text-strong)]">
+                    <span>Total files size (MB)</span>
+                    <Input
+                      data-oc-move-limit-total
+                      type="number"
+                      min={1}
+                      step={1}
+                      inputMode="decimal"
+                      placeholder="No limit"
+                      aria-label="Total files size in MB"
+                      value={maxTotalMB}
+                      disabled={busy}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        setMaxTotalMB(value);
+                        persistLimits({ total: value });
+                      }}
+                      className="h-7 w-24 text-xs"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 text-xs text-[var(--text-strong)]">
+                    <span>Leave out images</span>
+                    <Switch
+                      data-oc-move-limit-images
+                      checked={excludeImages}
+                      disabled={busy}
+                      onCheckedChange={(checked) => {
+                        setExcludeImages(checked);
+                        persistLimits({ images: checked });
+                      }}
+                    />
+                  </label>
+                  <p className="text-[10px] text-[var(--text-weaker)]">Remembered for this machine.</p>
+                </div>
+              </details>
             )}
             {error && <div data-oc-move-error><ErrorNote message={error} /></div>}
           </div>
