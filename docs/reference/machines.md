@@ -313,7 +313,14 @@ and restored older copies, marks and notes on temporary destination records,
 staging files). An in-place reuse rolls back from its path-scoped backup
 manifest instead of clearing the checkout, and an interrupted reuse is
 restored from that manifest on the next proxy start; the backup directory
-itself is retained for 7 days. Rollback removes only paths this apply created
+itself is retained for 7 days. Every file or symlink written into a destination
+checkout (reuse, fast-forward, worktree, non-git, and rollback restores) goes
+through a sibling temp file named with the move id, recorded in the journal
+before it is created, fsynced, then renamed into place; temp files are excluded
+from snapshots, walks and not-sent lists, and boot recovery removes exactly the
+recorded temp paths. Rename replaces a symlink target itself and never follows
+it; replacing a hardlinked file breaks the link (other links keep the old
+inode). Rollback removes only paths this apply created
 (recorded with their expected content before writing) whose content still
 matches; a path the user changed meanwhile is never overwritten or deleted, and
 fast-forward rollback is content/mode-checked the same way. Protocol version

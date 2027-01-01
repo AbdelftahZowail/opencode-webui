@@ -6,9 +6,10 @@
  */
 
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readlinkSync, realpathSync, rmdirSync, rmSync, chmodSync, symlinkSync } from "node:fs";
+import { lstatSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, chmodSync, symlinkSync, unlinkSync } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
+import { isMoveTempName, moveTempPathFor } from "./moveAtomic";
 
 export interface SkippedItem {
   path: string;
@@ -182,6 +183,7 @@ export async function* streamDirectoryForArchive(opts: WalkOptions): AsyncGenera
     list.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of list) {
       throwIfAborted(signal);
+      if (isMoveTempName(ent.name)) continue;
       const abs = join(dir, ent.name);
       const childRel = rel === "" ? ent.name : `${rel}/${ent.name}`;
       let st;
@@ -255,6 +257,7 @@ export function walkDirectoryForArchive(opts: WalkOptions): WalkResult {
     }
     list.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of list) {
+      if (isMoveTempName(ent.name)) continue;
       const abs = join(dir, ent.name);
       const childRel = rel === "" ? ent.name : `${rel}/${ent.name}`;
       let st;
@@ -327,7 +330,7 @@ export async function hashFile(abs: string, opts: { signal?: AbortSignal; onByte
 export async function copyFileStreaming(
   src: string,
   dest: string,
-  opts: { mode?: number; signal?: AbortSignal; hash?: boolean; onBytes?: (n: number) => void } = {},
+  opts: { mode?: number; signal?: AbortSignal; hash?: boolean; fsync?: boolean; onBytes?: (n: number) => void } = {},
 ): Promise<string | null> {
   const srcFh = await open(src, "r");
   const destFh = await open(dest, "w", opts.mode ?? 0o600);
@@ -351,11 +354,12 @@ export async function copyFileStreaming(
       opts.onBytes?.(total);
       await yieldEventLoop();
     }
+    if (opts.mode !== undefined) chmodSync(dest, opts.mode);
+    if (opts.fsync) await destFh.sync();
   } finally {
     await srcFh.close().catch(() => undefined);
     await destFh.close().catch(() => undefined);
   }
-  if (opts.mode !== undefined) chmodSync(dest, opts.mode);
   return hash ? hash.digest("hex") : null;
 }
 
@@ -897,9 +901,18 @@ export interface ExtractResult {
   bytes: number;
 }
 
+export interface ExtractAtomicOptions {
+  moveID: string;
+  /** Called durably before each temp file/symlink/dir is created. */
+  beforeTemp: (tempPath: string) => void;
+  afterTemp?: (tempPath: string) => void;
+}
+
 export interface ExtractOptions {
   signal?: AbortSignal;
   onBytes?: (bytes: number) => void;
+  /** Write into a user checkout through sibling temp entries + rename. */
+  atomic?: ExtractAtomicOptions;
 }
 
 /**
@@ -1115,7 +1128,21 @@ export async function extractTarSafely(
         const resolvedLink = resolve(dirname(dest), rawLink.replace(/\\/g, "/"));
         if (!isInside(root, resolvedLink)) throw new Error("symlink escapes destination");
         await ensureParents(rel);
-        symlinkSync(rawLink, dest);
+        if (opts.atomic) {
+          const temp = moveTempPathFor(dest, opts.atomic.moveID);
+          opts.atomic.beforeTemp(temp);
+          try {
+            symlinkSync(rawLink, temp);
+            if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
+            renameSync(temp, dest);
+            opts.atomic.afterTemp?.(temp);
+          } catch (err) {
+            try { unlinkSync(temp); } catch { /* absent */ }
+            throw err;
+          }
+        } else {
+          symlinkSync(rawLink, dest);
+        }
         created.push(dest);
         entries++;
         if (entries % 64 === 0) await yieldEventLoop();
@@ -1123,8 +1150,19 @@ export async function extractTarSafely(
       }
       if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
       await ensureParents(rel);
-      const fh = await open(dest, "wx", (mode & 0o777) || 0o644);
-      created.push(dest);
+      const fileMode = (mode & 0o777) || 0o644;
+      const tempPath = opts.atomic ? moveTempPathFor(dest, opts.atomic.moveID) : "";
+      if (opts.atomic) opts.atomic.beforeTemp(tempPath);
+      let fh: Awaited<ReturnType<typeof open>>;
+      try {
+        fh = await open(opts.atomic ? tempPath : dest, "wx", fileMode);
+      } catch (err) {
+        if (opts.atomic) {
+          try { unlinkSync(tempPath); } catch { /* absent */ }
+        }
+        throw err;
+      }
+      let finalized = false;
       try {
         const chunk = new Uint8Array(1024 * 1024);
         if (typeflag === "S") {
@@ -1180,10 +1218,23 @@ export async function extractTarSafely(
         const pad = (512 - (size % 512)) % 512;
         if (pad) position += pad;
         if (position > fileSize) throw new Error("truncated tar padding");
-      } finally {
+        chmodSync(opts.atomic ? tempPath : dest, (mode & 0o7777) || 0o644);
+        await fh.sync();
         await fh.close();
+        finalized = true;
+        if (opts.atomic) {
+          if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
+          renameSync(tempPath, dest);
+        }
+        created.push(dest);
+      } catch (err) {
+        if (!finalized) await fh.close().catch(() => undefined);
+        if (opts.atomic) {
+          try { unlinkSync(tempPath); } catch { /* absent */ }
+        }
+        throw err;
       }
-      chmodSync(dest, (mode & 0o7777) || 0o644);
+      if (opts.atomic) opts.atomic.afterTemp?.(tempPath);
       entries++;
       if (entries % 64 === 0) await yieldEventLoop();
     }

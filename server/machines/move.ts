@@ -9,8 +9,8 @@ import {
   closeSync,
   openSync,
   readSync,
-  writeSync,
   chmodSync,
+  fsyncSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -22,9 +22,9 @@ import {
   rmdirSync,
   rmSync,
   statfsSync,
-  symlinkSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -45,6 +45,14 @@ import {
   yieldEventLoop,
 } from "./moveFiles";
 import { MoveCancelledError, MoveHttpError } from "./moveErrors";
+import {
+  copyFileAtomicSync,
+  isMoveTempName,
+  isMoveTempPathForMove,
+  moveTempPathFor,
+  symlinkAtomicSync,
+  type SyncTempHooks,
+} from "./moveAtomic";
 import { createPeerFiles, type PeerFilesApi } from "./movePeer";
 import {
   destinationNoteText,
@@ -52,14 +60,12 @@ import {
   type TransferReport,
 } from "./moveNotes";
 import {
-  applyPatchToWorktree,
   buildGitSnapshot,
   chooseNewBranchName,
   chooseWorktreePath,
   checkoutMatchesDeparture,
   deleteTempRef,
   fetchBundleToTempRef,
-  generateUncommittedPatch,
   gitBlobSha256,
   gitHeadExists,
   gitIndexPath,
@@ -139,6 +145,7 @@ interface Journal {
     workCommit: string;
     addedPaths: string[];
     originalModes?: Record<string, number>;
+    appliedModes?: Record<string, number>;
   };
   reuse?: {
     repoRoot: string;
@@ -161,6 +168,8 @@ interface Journal {
   createdPaths: string[];
   createdPathsFile?: string;
   createdManifestPath?: string;
+  /** Sibling temp files recorded before creation (crash recovery removes exactly these). */
+  tempFiles?: string[];
   imported?: {
     order: string[];
     createdIds: string[];
@@ -559,6 +568,43 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
   function saveMarks(): void {
     writeJsonAtomic(marksFilePath(deps.sandbox, deps.port), marksFile);
+  }
+
+  function recordIncomingTemp(incoming: IncomingRecord, tempPath: string): void {
+    const j = incoming.journal;
+    if (!Array.isArray(j.tempFiles)) j.tempFiles = [];
+    j.tempFiles.push(tempPath);
+    // Durable journal write before the temp file is created or any target is touched.
+    saveMoves();
+  }
+
+  function forgetIncomingTemp(incoming: IncomingRecord, tempPath: string): void {
+    const list = incoming.journal.tempFiles;
+    if (!Array.isArray(list)) return;
+    const idx = list.lastIndexOf(tempPath);
+    if (idx >= 0) list.splice(idx, 1);
+  }
+
+  function incomingTempHooks(incoming: IncomingRecord): {
+    beforeTemp: (tempPath: string) => void;
+    afterTemp: (tempPath: string) => void;
+  } {
+    return {
+      beforeTemp: (tempPath) => recordIncomingTemp(incoming, tempPath),
+      afterTemp: (tempPath) => forgetIncomingTemp(incoming, tempPath),
+    };
+  }
+
+  function removeRecordedTemp(moveID: string, p: string): boolean {
+    if (typeof p !== "string" || !isMoveTempPathForMove(p, moveID)) return false;
+    try {
+      const st = lstatSync(p);
+      if (st.isDirectory() && !st.isSymbolicLink()) rmdirSync(p);
+      else unlinkSync(p);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // Any moves left mid-flight by a restart cannot resume.
@@ -2386,28 +2432,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return hash.digest("hex");
   }
 
-  function copyFileSyncChunked(src: string, dest: string, mode?: number): void {
-    const inFd = openSync(src, "r");
-    const outFd = openSync(dest, "w", mode ?? 0o600);
-    const buf = Buffer.allocUnsafe(1024 * 1024);
-    try {
-      for (;;) {
-        const n = readSync(inFd, buf, 0, buf.length, null);
-        if (n <= 0) break;
-        let off = 0;
-        while (off < n) {
-          const w = writeSync(outFd, buf, off, n - off);
-          if (w <= 0) throw new Error("short write");
-          off += w;
-        }
-      }
-    } finally {
-      closeSync(inFd);
-      closeSync(outFd);
-    }
-  }
-
-  function gitSync(args: string[], cwd: string): { code: number; stderr: string } {
+  function gitSync(args: string[], cwd: string): { code: number; stdout: Uint8Array; stderr: string } {
     const res = Bun.spawnSync(["git", "-c", "core.hooksPath=/dev/null", ...args], {
       cwd,
       env: {
@@ -2422,6 +2447,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     });
     return {
       code: typeof res.exitCode === "number" ? res.exitCode : 1,
+      stdout: res.stdout instanceof Uint8Array ? res.stdout : new Uint8Array(0),
       stderr: new TextDecoder().decode(res.stderr),
     };
   }
@@ -2820,7 +2846,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (rec.kind !== "file" || (rec.sha256 !== undefined && rec.sha256 !== digest)) {
           throw new ReuseConflictError(`sent file ${rel} does not match recorded content before backup`);
         }
-        const copied = await copyFileStreaming(abs, destBackup, { mode: 0o600, hash: true });
+        const copied = await copyFileStreaming(abs, destBackup, { mode: 0o600, hash: true, fsync: true });
         if (copied !== digest) throw new Error(`reuse backup verification failed for ${rel}`);
         entries.push({
           path: rel,
@@ -2839,6 +2865,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
         writeFileSync(destBackup, link, { mode: 0o600 });
         chmodSync(destBackup, 0o600);
+        const linkFd = openSync(destBackup, "r");
+        try { fsyncSync(linkFd); } finally { closeSync(linkFd); }
         if (readFileSync(destBackup, "utf8") !== link) throw new Error(`reuse symlink backup verification failed for ${rel}`);
         entries.push({
           path: rel,
@@ -2888,7 +2916,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       indexBackup = "index.bak";
       const dst = join(backupDir, indexBackup);
       const srcHash = await hashFile(indexPath);
-      const dstHash = await copyFileStreaming(indexPath, dst, { mode: 0o600, hash: true });
+      const dstHash = await copyFileStreaming(indexPath, dst, { mode: 0o600, hash: true, fsync: true });
       if (srcHash !== dstHash) throw new Error("reuse index backup verification failed");
     }
 
@@ -2910,8 +2938,23 @@ export function createMoves(deps: MoveDeps): MovesManager {
       createdEntries,
       createdDirs,
     };
-    const manifestTmp = join(backupDir, `backup.json.${process.pid}.tmp`);
-    writeFileSync(manifestTmp, JSON.stringify(manifest, null, 2) + "\n", { mode: 0o600 });
+    const manifestTmp = join(backupDir, `backup.json.${moveID}.tmp`);
+    {
+      const payload = new TextEncoder().encode(JSON.stringify(manifest, null, 2) + "\n");
+      const mfd = openSync(manifestTmp, "wx", 0o600);
+      try {
+        let off = 0;
+        while (off < payload.byteLength) {
+          const n = writeSync(mfd, payload, off, payload.byteLength - off);
+          if (n <= 0) throw new Error("short write to backup manifest");
+          off += n;
+        }
+        chmodSync(manifestTmp, 0o600);
+        fsyncSync(mfd);
+      } finally {
+        closeSync(mfd);
+      }
+    }
     renameSync(manifestTmp, join(backupDir, "backup.json"));
     try {
       chmodSync(backupDir, 0o700);
@@ -3091,7 +3134,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return manifest;
   }
 
-  function restoreReuseManifest(backupDir: string, manifest: ReuseBackupManifest): void {
+  function restoreReuseManifest(backupDir: string, manifest: ReuseBackupManifest, hooks: SyncTempHooks): void {
     const root = resolve(manifest.repoRoot);
     // Remove only paths this apply created whose content still equals what it
     // wrote; never remove a file the user changed or created meanwhile.
@@ -3156,13 +3199,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
         mkdirSync(dirname(abs), { recursive: true, mode: 0o755 });
         if (entry.kind === "file") {
           if (st && st.isDirectory()) continue;
-          if (st && st.isSymbolicLink()) unlinkSync(abs);
-          copyFileSyncChunked(backupAbs, abs, 0o600);
-          chmodSync(abs, entry.mode);
+          copyFileAtomicSync(backupAbs, abs, manifest.moveID, entry.mode, hooks);
         } else {
           if (st && st.isDirectory()) continue;
-          if (st) unlinkSync(abs);
-          symlinkSync(entry.link ?? "", abs);
+          symlinkAtomicSync(abs, entry.link ?? "", manifest.moveID, hooks);
         }
       } catch (err) {
         console.error(
@@ -3190,8 +3230,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (manifest.indexExisted && manifest.indexBackup) {
         const idxBackup = join(backupDir, manifest.indexBackup);
         mkdirSync(dirname(manifest.indexPath), { recursive: true, mode: 0o755 });
-        copyFileSyncChunked(idxBackup, manifest.indexPath, 0o600);
-        if (typeof manifest.indexMode === "number") chmodSync(manifest.indexPath, manifest.indexMode);
+        copyFileAtomicSync(idxBackup, manifest.indexPath, manifest.moveID, manifest.indexMode ?? 0o600, hooks);
       } else {
         rmSync(manifest.indexPath, { force: true });
       }
@@ -3227,10 +3266,34 @@ export function createMoves(deps: MoveDeps): MovesManager {
     for (const [moveID, raw] of Object.entries(incomingMap)) {
       const incoming = raw as IncomingRecord;
       const j = incoming?.journal;
-      if (!j?.reuse) continue;
+      if (!j) continue;
+      // Remove exactly the temp paths this move recorded before making them.
+      if (Array.isArray(j.tempFiles) && j.tempFiles.length > 0) {
+        for (const p of j.tempFiles) removeRecordedTemp(moveID, p);
+        j.tempFiles = [];
+        touched = true;
+      }
+      if (!j.reuse) continue;
       try {
         const manifest = readReuseManifest(j.reuse.backupDir);
-        restoreReuseManifest(j.reuse.backupDir, manifest);
+        const hooks: SyncTempHooks = {
+          beforeTemp: (tempPath) => {
+            if (!Array.isArray(j.tempFiles)) j.tempFiles = [];
+            j.tempFiles.push(tempPath);
+            saveMoves();
+          },
+          afterTemp: (tempPath) => {
+            const list = j.tempFiles;
+            if (!Array.isArray(list)) return;
+            const idx = list.lastIndexOf(tempPath);
+            if (idx >= 0) list.splice(idx, 1);
+          },
+        };
+        restoreReuseManifest(j.reuse.backupDir, manifest, hooks);
+        if (Array.isArray(j.tempFiles)) {
+          for (const p of j.tempFiles) removeRecordedTemp(moveID, p);
+          j.tempFiles = [];
+        }
       } catch (err) {
         console.error(
           `[webui] boot recovery of move ${moveID} reuse failed:`,
@@ -3301,7 +3364,20 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (!r) return;
     try {
       const manifest = readReuseManifest(r.backupDir);
-      restoreReuseManifest(r.backupDir, manifest);
+      const hooks: SyncTempHooks = {
+        beforeTemp: (tempPath) => {
+          if (!Array.isArray(j.tempFiles)) j.tempFiles = [];
+          j.tempFiles.push(tempPath);
+          saveMoves();
+        },
+        afterTemp: (tempPath) => {
+          const list = j.tempFiles;
+          if (!Array.isArray(list)) return;
+          const idx = list.lastIndexOf(tempPath);
+          if (idx >= 0) list.splice(idx, 1);
+        },
+      };
+      restoreReuseManifest(r.backupDir, manifest, hooks);
     } catch (err) {
       console.error("[webui] reuse rollback failed:", err instanceof Error ? err.message : String(err));
     }
@@ -3359,6 +3435,207 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
+  function ensureCheckoutParents(rootAbs: string, rel: string): void {
+    const parts = rel.split("/");
+    let cur = rootAbs;
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = join(cur, parts[i]!);
+      let st;
+      try {
+        st = lstatSync(cur);
+      } catch {
+        try {
+          mkdirSync(cur, { mode: 0o755 });
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code !== "EEXIST") throw err;
+        }
+        try {
+          st = lstatSync(cur);
+        } catch {
+          throw new Error(`could not create parent directory for ${rel}`);
+        }
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`parent of checkout path ${rel} is not a directory`);
+      }
+    }
+  }
+
+  async function writeGitBlobAtomic(
+    incoming: IncomingRecord,
+    gitRepo: string,
+    sha: string,
+    abs: string,
+    mode: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const temp = moveTempPathFor(abs, incoming.moveID);
+    recordIncomingTemp(incoming, temp);
+    try {
+      await gitStreamBlobToFile(gitRepo, sha, temp, mode, { signal });
+      renameSync(temp, abs);
+      forgetIncomingTemp(incoming, temp);
+    } catch (err) {
+      try {
+        const st = lstatSync(temp);
+        if (st.isDirectory() && !st.isSymbolicLink()) rmdirSync(temp);
+        else unlinkSync(temp);
+      } catch {
+        /* absent */
+      }
+      forgetIncomingTemp(incoming, temp);
+      throw err;
+    }
+  }
+
+  async function copyExtractedFileAtomic(
+    incoming: IncomingRecord,
+    srcAbs: string,
+    abs: string,
+    mode: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const temp = moveTempPathFor(abs, incoming.moveID);
+    recordIncomingTemp(incoming, temp);
+    try {
+      await copyFileStreaming(srcAbs, temp, { mode, signal, fsync: true });
+      renameSync(temp, abs);
+      forgetIncomingTemp(incoming, temp);
+    } catch (err) {
+      try {
+        const st = lstatSync(temp);
+        if (st.isDirectory() && !st.isSymbolicLink()) rmdirSync(temp);
+        else unlinkSync(temp);
+      } catch {
+        /* absent */
+      }
+      forgetIncomingTemp(incoming, temp);
+      throw err;
+    }
+  }
+
+  function writeSymlinkAtomic(incoming: IncomingRecord, abs: string, link: string): void {
+    symlinkAtomicSync(abs, link, incoming.moveID, incomingTempHooks(incoming));
+  }
+
+  async function materializeCommitTreeAtomic(
+    incoming: IncomingRecord,
+    sourceRepo: string,
+    targetRoot: string,
+    commit: string,
+    modes: Record<string, number>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const entries = await gitListTreeEntries(sourceRepo, commit);
+    let count = 0;
+    for (const ent of entries) {
+      if (ent.type !== "blob") continue;
+      const norm = safeRelativePath(ent.path);
+      if (!norm || norm !== ent.path || norm === ".git" || norm.startsWith(".git/")) {
+        throw new Error(`unsafe checkout path ${ent.path.slice(0, 80)}`);
+      }
+      const abs = resolve(targetRoot, norm);
+      if (!isInside(targetRoot, abs) || abs === resolve(targetRoot)) throw new Error(`checkout path escapes target: ${norm}`);
+      ensureCheckoutParents(targetRoot, norm);
+      let existing: ReturnType<typeof lstatSync> | null = null;
+      try {
+        existing = lstatSync(abs);
+      } catch {
+        existing = null;
+      }
+      if (existing && existing.isDirectory() && !existing.isSymbolicLink()) {
+        throw new Error(`checkout target is a directory: ${norm}`);
+      }
+      if (ent.mode === "120000") {
+        const link = new TextDecoder().decode(await gitReadBlob(sourceRepo, ent.sha));
+        writeSymlinkAtomic(incoming, abs, link);
+      } else if (ent.mode === "100644" || ent.mode === "100755") {
+        const mode =
+          typeof modes[norm] === "number" ? modes[norm]! : ent.mode === "100755" ? 0o755 : 0o644;
+        await writeGitBlobAtomic(incoming, sourceRepo, ent.sha, abs, mode, signal);
+      } else {
+        throw new Error(`unsupported checkout mode ${ent.mode} for ${norm}`);
+      }
+      if (++count % 20 === 0) await yieldEventLoop();
+    }
+  }
+
+  async function materializeDiffAtomic(
+    incoming: IncomingRecord,
+    repoRoot: string,
+    originalHead: string,
+    workCommit: string,
+    modes: Record<string, number>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const diffRes = await gitRun(
+      ["diff", "--name-only", "-z", "--no-renames", originalHead, workCommit],
+      { cwd: repoRoot, allowFail: true },
+    );
+    if (diffRes.code !== 0) throw new Error("could not compute fast-forward file changes");
+    const paths = new TextDecoder().decode(diffRes.stdout).split("\0").filter(Boolean);
+    if (paths.length === 0) return;
+    const origRes = await gitRun(["ls-tree", "-r", "-z", originalHead], { cwd: repoRoot, allowFail: true });
+    const workRes = await gitRun(["ls-tree", "-r", "-z", workCommit], { cwd: repoRoot, allowFail: true });
+    const origTree = origRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(origRes.stdout)) : new Map();
+    const workTree = workRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(workRes.stdout)) : new Map();
+    let count = 0;
+    for (const rel of paths) {
+      const norm = safeRelativePath(rel);
+      if (!norm || norm !== rel) continue;
+      const abs = resolve(repoRoot, norm);
+      if (!isInside(repoRoot, abs) || abs === repoRoot) throw new Error(`unsafe fast-forward path ${norm}`);
+      const expected = workTree.get(norm);
+      const original = origTree.get(norm);
+      if (expected) {
+        if (expected.mode === "160000") continue;
+        ensureCheckoutParents(repoRoot, norm);
+        let existing: ReturnType<typeof lstatSync> | null = null;
+        try {
+          existing = lstatSync(abs);
+        } catch {
+          existing = null;
+        }
+        if (existing && existing.isDirectory() && !existing.isSymbolicLink()) {
+          throw new Error(`fast-forward target is a directory: ${norm}`);
+        }
+        if (expected.mode === "120000") {
+          const link = new TextDecoder().decode(await gitReadBlob(repoRoot, expected.oid));
+          writeSymlinkAtomic(incoming, abs, link);
+        } else {
+          const mode =
+            typeof modes[norm] === "number" ? modes[norm]! : expected.mode === "100755" ? 0o755 : 0o644;
+          await writeGitBlobAtomic(incoming, repoRoot, expected.oid, abs, mode, signal);
+        }
+      } else {
+        let st: ReturnType<typeof lstatSync>;
+        try {
+          st = lstatSync(abs);
+        } catch {
+          continue;
+        }
+        if (st.isDirectory() && !st.isSymbolicLink()) {
+          throw new Error(`refusing to remove directory during fast-forward: ${norm}`);
+        }
+        if (original) {
+          if (original.mode === "120000") {
+            if (!st.isSymbolicLink()) throw new Error(`checkout changed during fast-forward: ${norm}`);
+            const oldLink = new TextDecoder().decode(await gitReadBlob(repoRoot, original.oid));
+            if (readlinkSync(abs) !== oldLink) throw new Error(`checkout changed during fast-forward: ${norm}`);
+          } else if (original.mode !== "160000") {
+            if (!st.isFile()) throw new Error(`checkout changed during fast-forward: ${norm}`);
+            if ((await hashFile(abs)) !== (await gitBlobSha256(repoRoot, original.oid))) {
+              throw new Error(`checkout changed during fast-forward: ${norm}`);
+            }
+          }
+        }
+        unlinkSync(abs);
+      }
+      if (++count % 20 === 0) await yieldEventLoop();
+    }
+  }
+
   async function applyGitFiles(incoming: IncomingRecord, git: Record<string, unknown>, gitSignal?: AbortSignal): Promise<void> {
     const plan = incoming.plan;
     const stageDir = incoming.journal.stageDir;
@@ -3372,10 +3649,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
       throw new Error("invalid git commit metadata");
     }
     const j = incoming.journal;
+    const modes = await loadModesFromStage(stageDir);
     let mode = plan.gitMode;
     let repoRoot = plan.repoRoot ?? "";
     let targetWorkingDir = "";
-    let targetGitRoot = "";
 
     if (mode === "reuse") {
       const depRaw = departures[incoming.sessionID];
@@ -3432,29 +3709,57 @@ export function createMoves(deps: MoveDeps): MovesManager {
               .filter(Boolean)
           : [];
       const originalModes: Record<string, number> = {};
+      const modePaths = new Set<string>(Object.keys(modes));
       const changedRes = await gitRun(
         ["diff", "--name-only", "--no-renames", "-z", originalHead, workCommit],
         { cwd: repoRoot, allowFail: true },
       );
       if (changedRes.code === 0) {
         for (const rel of new TextDecoder().decode(changedRes.stdout).split("\0")) {
-          if (!rel) continue;
-          try {
-            const st = lstatSync(join(repoRoot, rel));
-            if (st.isFile()) originalModes[rel] = st.mode & 0o7777;
-          } catch {
-            /* absent */
-          }
+          if (rel) modePaths.add(rel);
         }
       }
-      j.ff = { repoRoot, originalHead, originalBranch: inspection.branch, workCommit, addedPaths, originalModes };
+      for (const rel of modePaths) {
+        const norm = safeRelativePath(rel);
+        if (!norm || norm !== rel) continue;
+        try {
+          const st = lstatSync(join(repoRoot, rel));
+          if (st.isFile() || st.isSymbolicLink()) originalModes[rel] = st.mode & 0o7777;
+        } catch {
+          /* absent (new path) */
+        }
+      }
+      const appliedModes: Record<string, number> = {};
+      for (const [rel, mode] of Object.entries(modes)) {
+        const abs = resolve(repoRoot, rel);
+        if (!isInside(repoRoot, abs)) continue;
+        try {
+          if (lstatSync(abs).isFile()) appliedModes[rel] = mode;
+        } catch {
+          /* absent or not a regular file */
+        }
+      }
+      j.ff = {
+        repoRoot,
+        originalHead,
+        originalBranch: inspection.branch,
+        workCommit,
+        addedPaths,
+        originalModes,
+        appliedModes,
+      };
       saveMoves();
-      await gitRun(["merge", "--ff-only", sourceHead], { cwd: repoRoot, timeoutMs: 120_000 });
+      await materializeDiffAtomic(incoming, repoRoot, originalHead, workCommit, modes, gitSignal);
+      if (inspection.branch) {
+        await gitRun(["update-ref", `refs/heads/${inspection.branch}`, sourceHead], { cwd: repoRoot });
+        await gitRun(["symbolic-ref", "HEAD", `refs/heads/${inspection.branch}`], { cwd: repoRoot });
+      } else {
+        await gitRun(["update-ref", "--no-deref", "HEAD", sourceHead], { cwd: repoRoot });
+      }
       await deleteTempRef(repoRoot, tempRef);
       j.tempRef = undefined;
       saveMoves();
       targetWorkingDir = repoRoot;
-      targetGitRoot = repoRoot;
     } else if (mode === "worktree") {
       const worktreePath = plan.worktreePath ?? "";
       if (!worktreePath || pathExists(worktreePath)) throw new Error("worktree target already exists");
@@ -3491,24 +3796,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
         await deleteTempRef(repoRoot, tempRef);
         j.tempRef = undefined;
         saveMoves();
-        await gitRun(["worktree", "add", worktreePath, branch], { cwd: repoRoot, timeoutMs: 120_000 });
+        await gitRun(["worktree", "add", "--no-checkout", worktreePath, branch], { cwd: repoRoot, timeoutMs: 120_000 });
       } else if (plan.branchAction === "create-branch") {
         const branch = plan.branchName ?? "";
         const ref = await inspectBranchRef(repoRoot, branch);
         if (ref.exists) throw new Error("branch was created in the meantime");
-        await gitRun(["worktree", "add", "-b", branch, worktreePath, sourceHead], { cwd: repoRoot, timeoutMs: 120_000 });
+        await gitRun(["worktree", "add", "--no-checkout", "-b", branch, worktreePath, sourceHead], { cwd: repoRoot, timeoutMs: 120_000 });
         await deleteTempRef(repoRoot, tempRef);
         j.tempRef = undefined;
         saveMoves();
       } else if (plan.branchAction === "new-branch") {
         const branch = plan.branchName ?? "";
-        await gitRun(["worktree", "add", "-b", branch, worktreePath, sourceHead], { cwd: repoRoot, timeoutMs: 120_000 });
+        await gitRun(["worktree", "add", "--no-checkout", "-b", branch, worktreePath, sourceHead], { cwd: repoRoot, timeoutMs: 120_000 });
         attempt.branchCreated = true;
         await deleteTempRef(repoRoot, tempRef);
         j.tempRef = undefined;
         saveMoves();
       } else {
-        await gitRun(["worktree", "add", "--detach", worktreePath, sourceHead], { cwd: repoRoot, timeoutMs: 120_000 });
+        await gitRun(["worktree", "add", "--no-checkout", "--detach", worktreePath, sourceHead], { cwd: repoRoot, timeoutMs: 120_000 });
         await deleteTempRef(repoRoot, tempRef);
         j.tempRef = undefined;
         saveMoves();
@@ -3517,8 +3822,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
       attempt.workCommit = workCommit;
       attempt.sourceHead = sourceHead;
       saveMoves();
+      if (!pathExists(worktreePath)) mkdirSync(worktreePath, { recursive: true, mode: 0o755 });
+      await materializeCommitTreeAtomic(incoming, repoRoot, worktreePath, workCommit, modes, gitSignal);
       targetWorkingDir = worktreePath;
-      targetGitRoot = repoRoot;
     } else if (mode === "reuse") {
       const depRaw = departures[incoming.sessionID];
       const dep = depRaw ? await loadDepartureRecord(depRaw, { signal: gitSignal }) : undefined;
@@ -3649,7 +3955,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
             if (existing) {
               if (existing.isDirectory()) throw new Error(`reuse target became a directory: ${item.path}`);
               await assertBackupFor(item.path);
-              if (existing.isSymbolicLink()) unlinkSync(abs);
             }
             const mode =
               typeof reusePlan.workModes[item.path] === "number"
@@ -3657,16 +3962,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
                 : item.gitMode === "100755"
                   ? 0o755
                   : 0o644;
-            await gitStreamBlobToFile(repoRoot, item.sha, abs, mode, { signal: gitSignal });
+            await writeGitBlobAtomic(incoming, repoRoot, item.sha, abs, mode, gitSignal);
           } else {
             const content = await gitReadBlob(repoRoot, item.sha);
             const link = new TextDecoder().decode(content);
             if (existing) {
               if (existing.isDirectory()) throw new Error(`reuse target became a directory: ${item.path}`);
               await assertBackupFor(item.path);
-              unlinkSync(abs);
             }
-            symlinkSync(link, abs);
+            writeSymlinkAtomic(incoming, abs, link);
           }
           await afterOp();
         }
@@ -3683,13 +3987,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
           if (existing) {
             if (existing.isDirectory()) throw new Error(`reuse ignored target became a directory: ${item.path}`);
             await assertBackupFor(item.path);
-            if (existing.isSymbolicLink()) unlinkSync(abs);
           }
           if (item.kind === "file") {
-            await copyFileStreaming(item.srcAbs, abs, { mode: item.mode & 0o777, signal: gitSignal });
+            await copyExtractedFileAtomic(incoming, item.srcAbs, abs, item.mode & 0o777, gitSignal);
           } else {
-            if (existing) unlinkSync(abs);
-            symlinkSync(item.link ?? "", abs);
+            writeSymlinkAtomic(incoming, abs, item.link ?? "");
           }
           await afterOp();
         }
@@ -3798,18 +4100,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
       j.createdRepo = { path: target, preexistedEmpty, sourceHead, workCommit };
       saveMoves();
       await initRepoFromBundle(target, bundlePath, sourceHead, plan.sourceBranch ?? null);
+      await materializeCommitTreeAtomic(incoming, target, target, workCommit, modes, gitSignal);
       targetWorkingDir = target;
-      targetGitRoot = target;
     } else {
       throw new Error("missing git file mode");
     }
 
-    // Restore uncommitted working-tree changes as uncommitted.
-    const patchPath = join(stageDir, "work.patch");
-    await generateUncommittedPatch(targetGitRoot, sourceHead, workCommit, patchPath);
-    await applyPatchToWorktree(targetWorkingDir, patchPath);
+    // Uncommitted changes were materialized directly from workCommit above.
     await gitRun(["read-tree", stagedTree], { cwd: targetWorkingDir });
-    const modes = await loadModesFromStage(stageDir);
     let modeCount = 0;
     for (const [rel, mode] of Object.entries(modes)) {
       const abs = resolve(targetWorkingDir, rel);
@@ -3823,7 +4121,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     if (stageHasIgnored(stageDir)) {
       const targetDir = mode === "worktree" ? plan.worktreePath ?? "" : repoRoot;
-      const result = await extractTarSafely(join(stageDir, "ignored.tar"), targetDir, { signal: gitSignal });
+      const result = await extractTarSafely(join(stageDir, "ignored.tar"), targetDir, {
+        signal: gitSignal,
+        atomic: {
+          moveID: incoming.moveID,
+          beforeTemp: (p) => recordIncomingTemp(incoming, p),
+          afterTemp: (p) => forgetIncomingTemp(incoming, p),
+        },
+      });
       if (result.created.length > 0) {
         const manifestPath = join(stageDir, `created-${mode}.ndjson`);
         await recordCreatedPaths(targetDir, result.created, manifestPath);
@@ -3871,7 +4176,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
         saveMoves();
         const tarPath = incoming.journal.stageDir ? join(incoming.journal.stageDir, "non-git.tar") : "";
         if (tarPath && existsSync(tarPath)) {
-          const extracted = await extractTarSafely(tarPath, target, { signal: req.signal });
+          const extracted = await extractTarSafely(tarPath, target, {
+            signal: req.signal,
+            atomic: {
+              moveID: incoming.moveID,
+              beforeTemp: (p) => recordIncomingTemp(incoming, p),
+              afterTemp: (p) => forgetIncomingTemp(incoming, p),
+            },
+          });
           const manifestPath = join(incoming.journal.stageDir!, "created-non-git.ndjson");
           await recordCreatedPaths(target, extracted.created, manifestPath);
           incoming.journal.createdManifestPath = manifestPath;
@@ -4349,18 +4661,63 @@ export function createMoves(deps: MoveDeps): MovesManager {
   }
 
   /** Undo a fast-forward apply without overwriting files the user changed after it. */
-  async function rollbackFf(ff: NonNullable<Journal["ff"]>): Promise<void> {
+  async function rollbackFf(
+    ff: NonNullable<Journal["ff"]>,
+    moveID: string,
+    j: Journal,
+  ): Promise<void> {
     const repoRoot = ff.repoRoot;
+    const hooks: SyncTempHooks = {
+      beforeTemp: (tempPath) => {
+        if (!Array.isArray(j.tempFiles)) j.tempFiles = [];
+        j.tempFiles.push(tempPath);
+        saveMoves();
+      },
+      afterTemp: (tempPath) => {
+        const list = j.tempFiles;
+        if (!Array.isArray(list)) return;
+        const idx = list.lastIndexOf(tempPath);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+    };
+    const writeRollbackFile = async (oid: string, abs: string, mode: number): Promise<void> => {
+      const temp = moveTempPathFor(abs, moveID);
+      hooks.beforeTemp(temp);
+      try {
+        await gitStreamBlobToFile(repoRoot, oid, temp, mode);
+        renameSync(temp, abs);
+        hooks.afterTemp?.(temp);
+      } catch (err) {
+        try {
+          const st = lstatSync(temp);
+          if (st.isDirectory() && !st.isSymbolicLink()) rmdirSync(temp);
+          else unlinkSync(temp);
+        } catch {
+          /* absent */
+        }
+        hooks.afterTemp?.(temp);
+        throw err;
+      }
+    };
+    const writeRollbackSymlink = (abs: string, link: string): void => {
+      symlinkAtomicSync(abs, link, moveID, hooks);
+    };
+
     const diffRes = await gitRun(["diff", "--name-only", "-z", "--no-renames", ff.originalHead, ff.workCommit], {
       cwd: repoRoot,
       allowFail: true,
     });
     const changed = diffRes.code === 0 ? new TextDecoder().decode(diffRes.stdout).split("\0").filter(Boolean) : [];
+    const changedSet = new Set(changed);
     const origRes = await gitRun(["ls-tree", "-r", "-z", ff.originalHead], { cwd: repoRoot, allowFail: true });
     const workRes = await gitRun(["ls-tree", "-r", "-z", ff.workCommit], { cwd: repoRoot, allowFail: true });
     const origTree = origRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(origRes.stdout)) : new Map();
     const workTree = workRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(workRes.stdout)) : new Map();
-    for (const rel of changed) {
+    const relSet = new Set<string>(changed);
+    for (const rel of Object.keys(ff.originalModes ?? {})) relSet.add(rel);
+    for (const rel of Object.keys(ff.appliedModes ?? {})) relSet.add(rel);
+
+    for (const rel of [...relSet].sort()) {
       const norm = safeRelativePath(rel);
       if (!norm || norm !== rel) continue;
       const abs = resolve(repoRoot, norm);
@@ -4375,36 +4732,68 @@ export function createMoves(deps: MoveDeps): MovesManager {
       } catch {
         exists = false;
       }
-      // Only revert a path whose current content still equals what the move wrote.
+      const appliedMode =
+        typeof ff.appliedModes?.[norm] === "number" ? ff.appliedModes[norm]! : undefined;
+      const origMode =
+        typeof ff.originalModes?.[norm] === "number"
+          ? ff.originalModes[norm]!
+          : original
+            ? original.mode === "100755"
+              ? 0o755
+              : 0o644
+            : undefined;
       if (expected) {
-        if (!exists || !st) continue;
+        if (expected.mode === "160000") continue;
+        let contentMatches = false;
         if (expected.mode === "120000") {
-          if (!st.isSymbolicLink()) continue;
-          const expectedLink = new TextDecoder().decode(await gitReadBlob(repoRoot, expected.oid));
-          if (readlinkSync(abs) !== expectedLink) continue;
-          unlinkSync(abs);
-        } else {
-          if (!st.isFile()) continue;
-          if ((await hashFile(abs)) !== (await gitBlobSha256(repoRoot, expected.oid))) continue;
+          if (exists && st!.isSymbolicLink()) {
+            const expectedLink = new TextDecoder().decode(await gitReadBlob(repoRoot, expected.oid));
+            contentMatches = readlinkSync(abs) === expectedLink;
+          }
+        } else if (exists && st!.isFile()) {
+          contentMatches = (await hashFile(abs)) === (await gitBlobSha256(repoRoot, expected.oid));
+        }
+        // Only revert a path whose current content still equals what the move wrote.
+        if (!contentMatches) continue;
+        const sameOriginal =
+          !!original &&
+          original.mode !== "160000" &&
+          original.mode === expected.mode &&
+          original.oid === expected.oid;
+        if (!changedSet.has(norm) && sameOriginal) {
+          // Mode-only path: restore the original mode only if the current mode
+          // is exactly the mode this move applied.
+          if (appliedMode !== undefined && origMode !== undefined && st && st.isFile()) {
+            const curMode = Number(st.mode) & 0o7777;
+            if (curMode === appliedMode && curMode !== origMode) chmodSync(abs, origMode);
+          }
+          continue;
+        }
+        if (appliedMode !== undefined && exists && st && st.isFile() && (Number(st.mode) & 0o7777) !== appliedMode) {
+          // User changed the mode after the move; leave the path untouched.
+          continue;
+        }
+        if (original) {
+          if (exists && st && st.isDirectory() && !st.isSymbolicLink()) continue;
+          ensureCheckoutParents(repoRoot, norm);
+          if (original.mode === "120000") {
+            const link = new TextDecoder().decode(await gitReadBlob(repoRoot, original.oid));
+            writeRollbackSymlink(abs, link);
+          } else if (original.mode !== "160000") {
+            await writeRollbackFile(original.oid, abs, origMode ?? (original.mode === "100755" ? 0o755 : 0o644));
+          }
+        } else if (exists && st) {
+          if (st.isDirectory() && !st.isSymbolicLink()) continue;
           unlinkSync(abs);
         }
-      } else if (exists) {
-        // The move deleted this path; only keep it gone if the user did not recreate it.
-        continue;
-      }
-      if (original) {
-        mkdirSync(dirname(abs), { recursive: true, mode: 0o755 });
+      } else if (!exists && original) {
+        // The move deleted this path; restore it only while it is still gone.
+        ensureCheckoutParents(repoRoot, norm);
         if (original.mode === "120000") {
           const link = new TextDecoder().decode(await gitReadBlob(repoRoot, original.oid));
-          symlinkSync(link, abs);
-        } else {
-          const mode =
-            typeof ff.originalModes?.[norm] === "number"
-              ? ff.originalModes[norm]!
-              : original.mode === "100755"
-                ? 0o755
-                : 0o644;
-          await gitStreamBlobToFile(repoRoot, original.oid, abs, mode);
+          writeRollbackSymlink(abs, link);
+        } else if (original.mode !== "160000") {
+          await writeRollbackFile(original.oid, abs, origMode ?? (original.mode === "100755" ? 0o755 : 0o644));
         }
       }
     }
@@ -4416,7 +4805,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     await gitRun(["read-tree", ff.originalHead], { cwd: repoRoot, allowFail: true });
   }
-
   /** True when a new checkout contains files this move did not create. */
   async function hasUnexpectedCheckoutFiles(
     root: string,
@@ -4468,6 +4856,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       for (const ent of list) {
         if (unexpected) return;
+        if (isMoveTempName(ent.name)) continue;
         if (relDir === "" && ent.name === ".git") continue;
         const rel = relDir === "" ? ent.name : `${relDir}/${ent.name}`;
         const abs = join(dir, ent.name);
@@ -4567,7 +4956,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }).catch(() => undefined);
       }
       if (j.ff) {
-        await rollbackFf(j.ff).catch((err) => console.error("[webui] move ff rollback:", err instanceof Error ? err.message : String(err)));
+        await rollbackFf(j.ff, incoming.moveID, j).catch((err) =>
+          console.error("[webui] move ff rollback:", err instanceof Error ? err.message : String(err)),
+        );
       }
       if (j.createdRepo) {
         const root = j.createdRepo.path;
@@ -4616,6 +5007,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
       } catch {
         /* ignore */
       }
+    }
+    if (Array.isArray(j.tempFiles)) {
+      for (const p of j.tempFiles) removeRecordedTemp(moveID, p);
+      j.tempFiles = [];
     }
     delete incomingMap[moveID];
     saveMoves();

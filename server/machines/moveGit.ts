@@ -22,6 +22,7 @@ import {
   type SkippedItem,
 } from "./moveFiles";
 import type { CheckoutFingerprint, DepartureRecord, SentFileRecord } from "./moveState";
+import { isMoveTempName, MOVE_TEMP_PREFIX } from "./moveAtomic";
 
 export interface GitRunOptions {
   cwd?: string;
@@ -111,6 +112,14 @@ export async function gitRepoRoot(dir: string): Promise<string | null> {
   if (r.code !== 0) return null;
   const root = trimText(r);
   return root === "" ? null : resolve(root);
+}
+
+export async function gitCommonDir(repo: string): Promise<string | null> {
+  const r = await gitRun(["rev-parse", "--git-common-dir"], { cwd: repo, allowFail: true });
+  if (r.code !== 0) return null;
+  const raw = trimText(r);
+  if (!raw) return null;
+  return resolve(repo, raw);
 }
 
 export async function gitBranch(repo: string): Promise<string | null> {
@@ -326,11 +335,18 @@ async function nestedRepoExclusions(repoRoot: string, signal?: AbortSignal): Pro
 
 async function addWorktreeFiles(repoRoot: string, env: Record<string, string>, signal?: AbortSignal): Promise<void> {
   const excluded = await nestedRepoExclusions(repoRoot, signal);
-  if (excluded.length === 0) {
-    await gitRun(["add", "-A"], { cwd: repoRoot, env, timeoutMs: 120_000, config: RAW_WORKTREE_CONFIG });
-    return;
-  }
-  const args = ["add", "-A", "--", ".", ...excluded.map((rel) => `:(exclude,literal)${rel}`)];
+  const tempExcludes = [
+    `:(exclude,glob)${MOVE_TEMP_PREFIX}*`,
+    `:(exclude,glob)**/${MOVE_TEMP_PREFIX}*`,
+  ];
+  const args = [
+    "add",
+    "-A",
+    "--",
+    ".",
+    ...excluded.map((rel) => `:(exclude,literal)${rel}`),
+    ...tempExcludes,
+  ];
   await gitRun(args, { cwd: repoRoot, env, timeoutMs: 120_000, config: RAW_WORKTREE_CONFIG });
 }
 
@@ -554,7 +570,7 @@ async function listIgnoredRoots(repoRoot: string): Promise<Array<{ rel: string; 
     const norm = raw.replace(/\\/g, "/");
     const dir = norm.endsWith("/");
     const rel = safeRelativePath(dir ? norm.slice(0, -1) : norm);
-    if (!rel || seen.has(rel)) continue;
+    if (!rel || seen.has(rel) || rel.split("/").some(isMoveTempName)) continue;
     seen.add(rel);
     out.push({ rel, dir });
   }
@@ -601,6 +617,7 @@ async function reportSkippedTree(
     list.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of list) {
       if (opts.signal?.aborted) throw new Error("aborted");
+      if (isMoveTempName(ent.name)) continue;
       const childAbs = join(abs, ent.name);
       const childRel = `${curRel}/${ent.name}`;
       let childSt;
@@ -709,7 +726,7 @@ async function findNestedRepoRoots(repoRoot: string, ignoredRoots: string[], sig
     list.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of list) {
       const childRel = rel === "" ? ent.name : `${rel}/${ent.name}`;
-      if (rel === "" && ent.name === ".git") continue;
+      if ((rel === "" && ent.name === ".git") || isMoveTempName(ent.name)) continue;
       if (underIgnored(childRel)) continue;
       const abs = join(dir, ent.name);
       let st;
@@ -768,7 +785,7 @@ async function* streamEmptyDirs(
       return;
     }
     for (const ent of list) {
-      if (relDir === "" && ent.name === ".git") continue;
+      if ((relDir === "" && ent.name === ".git") || isMoveTempName(ent.name)) continue;
       const childRel = relDir === "" ? ent.name : `${relDir}/${ent.name}`;
       if (isSkipped(childRel)) continue;
       const abs = join(dir, ent.name);
@@ -922,7 +939,7 @@ export async function fingerprintCheckout(
   const modes: Record<string, number> = {};
   const listed = await gitRun(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root });
   for (const rel of text(listed).split("\0")) {
-    if (!rel) continue;
+    if (!rel || isMoveTempName(basename(rel))) continue;
     const abs = resolve(root, rel);
     if (!isInside(root, abs)) continue;
     try {
@@ -1357,12 +1374,13 @@ export async function gitStreamBlobToFile(
       total += value.byteLength;
       await yieldEventLoop();
     }
+    chmodSync(destAbs, mode);
+    await fh.sync();
   } finally {
     await fh.close().catch(() => undefined);
   }
   const [code, err] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
   if (code !== 0) throw new Error(`git cat-file blob failed (${code}): ${err.trim().slice(0, 200)}`);
-  chmodSync(destAbs, mode);
   return total;
 }
 
@@ -1554,7 +1572,9 @@ export async function initRepoFromBundle(
   if (!(await gitHeadExists(targetRepoRoot, sourceHead))) {
     throw new Error("bundle did not provide the source HEAD commit");
   }
-  await gitRun(["reset", "--hard", sourceHead], { cwd: targetRepoRoot });
+  // Update the branch ref only; the caller materializes the working tree
+  // through atomic temp-file renames.
+  await gitRun(["update-ref", `refs/heads/${branch}`, sourceHead], { cwd: targetRepoRoot });
   return { branch, preexistedEmpty };
 }
 

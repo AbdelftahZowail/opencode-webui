@@ -4,7 +4,7 @@
  * instances get their own per-port files like machines.sandbox-<port>.json.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { stateBaseDir } from "../auth";
@@ -131,13 +131,27 @@ export function writeJsonAtomic(path: string, data: unknown): void {
   }
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
-    writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+    const payload = new TextEncoder().encode(JSON.stringify(data, null, 2) + "\n");
+    const fd = openSync(tmp, "wx", 0o600);
     try {
+      let off = 0;
+      while (off < payload.byteLength) {
+        const n = writeSync(fd, payload, off, payload.byteLength - off);
+        if (n <= 0) throw new Error("short write to move state");
+        off += n;
+      }
       chmodSync(tmp, 0o600);
-    } catch {
-      /* best effort */
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
     }
     renameSync(tmp, path);
+    try {
+      const dfd = openSync(dirname(path), "r");
+      try { fsyncSync(dfd); } finally { closeSync(dfd); }
+    } catch {
+      /* directory fsync best effort */
+    }
   } catch (err) {
     try {
       unlinkSync(tmp);
