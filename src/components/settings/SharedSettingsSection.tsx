@@ -55,6 +55,7 @@ function compatText(status: SharedApplyStatus | null): string | null {
   if (status === "missing-theme") return "theme not installed here";
   if (status === "missing-extension") return "extension not installed here";
   if (status === "incompatible") return "incompatible value — not applied here";
+  if (status === "newer-version") return "from a newer app version — not applied here";
   return null;
 }
 
@@ -254,7 +255,7 @@ export function SharedSettingsSection() {
   const ids = [
     ...Object.keys(ITEM_LABELS),
     ...Object.keys(snap.items)
-      .filter((id) => id.startsWith("ext."))
+      .filter((id) => !ITEM_LABELS[id])
       .sort(),
   ];
   const backupItems = Object.entries(snap.items).filter(([, item]) => item.backups.length > 0);
@@ -298,6 +299,14 @@ export function SharedSettingsSection() {
         note="appearance, notifications, permissions, sidebar and extension settings"
       />
       {snap.error && <ErrorNote message={snap.error} />}
+      {snap.notice && (
+        <div
+          data-oc-shared-notice
+          className="rounded-md border border-[var(--surface-warning-base)] bg-[var(--surface-warning-weak)] px-2.5 py-2 text-[11px] text-[var(--surface-warning-strong)]"
+        >
+          {snap.notice}
+        </div>
+      )}
       {!snap.loaded ? (
         <p className="text-xs text-[var(--text-weaker)]">Loading shared settings…</p>
       ) : snap.peers.length === 0 ? (
@@ -323,7 +332,7 @@ export function SharedSettingsSection() {
                     className={`rounded-sm px-1 py-px text-[10px] ${
                       peer.status === "ok"
                         ? "bg-[var(--surface-success-weak)] text-[var(--surface-success-strong)]"
-                        : peer.status === "offline" || peer.status === "unencrypted" || peer.status.startsWith("clock wrong")
+                        : peer.status === "offline" || peer.status === "unencrypted" || peer.status.startsWith("clock wrong") || peer.status === "the clocks differ"
                           ? "bg-[var(--surface-warning-weak)] text-[var(--surface-warning-strong)]"
                           : "bg-[var(--surface-base)] text-[var(--text-weak)]"
                     }`}
@@ -498,6 +507,7 @@ export function SharedSettingsSection() {
               const localOnly = item?.localOnly ?? false;
               const compat = snap.compat[id] ?? null;
               const note = compatText(compat);
+              const unknown = !ITEM_LABELS[id] && !parseExtSharedItemId(id);
               return (
                 <div
                   key={id}
@@ -539,18 +549,29 @@ export function SharedSettingsSection() {
                       </div>
                     )}
                   </div>
-                  <label className="flex shrink-0 items-center gap-1.5 text-[10px] text-[var(--text-weaker)]">
-                    <span>Only this machine</span>
-                    <Switch
-                      size="sm"
-                      data-oc-shared-toggle={id}
-                      data-oc-shared-table-toggle={id}
-                      checked={localOnly}
-                      title={`Only this machine: ${itemLabel(id)}`}
-                      aria-label={`Only this machine: ${itemLabel(id)}`}
-                      onCheckedChange={(checked) => void setSharedLocalOnly(id, checked)}
-                    />
-                  </label>
+                  {unknown ? (
+                    <Button
+                      data-oc-shared-remove={id}
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => void deleteSharedItem(id)}
+                    >
+                      Remove
+                    </Button>
+                  ) : (
+                    <label className="flex shrink-0 items-center gap-1.5 text-[10px] text-[var(--text-weaker)]">
+                      <span>Only this machine</span>
+                      <Switch
+                        size="sm"
+                        data-oc-shared-toggle={id}
+                        data-oc-shared-table-toggle={id}
+                        checked={localOnly}
+                        title={`Only this machine: ${itemLabel(id)}`}
+                        aria-label={`Only this machine: ${itemLabel(id)}`}
+                        onCheckedChange={(checked) => void setSharedLocalOnly(id, checked)}
+                      />
+                    </label>
+                  )}
                 </div>
               );
             })}
