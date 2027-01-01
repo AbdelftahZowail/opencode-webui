@@ -252,11 +252,15 @@ interface Journal {
       parentID?: string | null;
       messagesFile?: string;
       stats?: ExportMessageStats;
+      restored?: boolean;
     }>;
     olderCopyIds?: string[];
     markPrev: MoveMark | null;
     markSet: boolean;
     noteAdded: boolean;
+    /** True while a destination copy has been deleted but its backup was not restored yet. */
+    restorePending?: boolean;
+    restoreErrors?: string[];
   };
 }
 
@@ -958,18 +962,25 @@ export function createMoves(deps: MoveDeps): MovesManager {
   const marksFile: MarksFile = loadMarksFile(marksFilePath(deps.sandbox, deps.port));
   const incomingMap = movesFile.incoming as Record<string, IncomingRecord>;
   const activeMoves = new Map<string, ActiveMove>();
+  const importRestoreChains = new Map<string, Promise<string | null>>();
   // In-memory liveness only: retirement never decides an upload or import is
   // stale by the clock.
   const liveTransfers = new Map<string, number>();
   const liveImports = new Map<string, { startedAt: number; deadline: number }>();
   const liveApplies = new Set<string>();
   interface ImportCallContext {
+    kind: "import";
     controller: AbortController;
     timeoutMs: number;
     deadline: number;
     timedOut: boolean;
   }
-  const importCallContext = new AsyncLocalStorage<ImportCallContext>();
+  interface UndoCallContext {
+    kind: "undo";
+    timeoutMs: number;
+  }
+  type EngineCallContext = ImportCallContext | UndoCallContext;
+  const importCallContext = new AsyncLocalStorage<EngineCallContext>();
   function beginLiveTransfer(moveID: string): void {
     liveTransfers.set(moveID, (liveTransfers.get(moveID) ?? 0) + 1);
   }
@@ -1743,8 +1754,26 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return Number.isFinite(n) && n > 0 ? Math.floor(n) : 10 * 60 * 1000;
   }
 
+  function moveUndoTimeoutMs(): number {
+    const raw = process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+    const n = raw ? Number(raw) : NaN;
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 2 * 60 * 1000;
+  }
+
   function importTimeoutError(timeoutMs: number): Error {
     return new Error(`destination engine did not answer within ${timeoutMs} ms; move import aborted`);
+  }
+
+  function undoTimeoutError(timeoutMs: number): Error {
+    return new Error(`destination engine did not answer within ${timeoutMs} ms; move import undo aborted`);
+  }
+
+  /** Engine calls made by undo/restore work run outside the import deadline, each with a fresh limit. */
+  async function withUndoEngineContext<T>(fn: () => Promise<T>): Promise<T> {
+    const store = importCallContext.getStore();
+    if (store?.kind === "undo") return await fn();
+    const ctx: UndoCallContext = { kind: "undo", timeoutMs: moveUndoTimeoutMs() };
+    return await importCallContext.exit(() => importCallContext.run(ctx, fn));
   }
 
   async function engineRequest(path: string, init: RequestInit = {}): Promise<Response> {
@@ -1753,6 +1782,40 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const ctx = importCallContext.getStore();
     const requestInit: RequestInit = { ...init, headers };
     if (!ctx) return deps.localRequest(path, requestInit);
+    if (ctx.kind === "undo") {
+      const timeoutMs = ctx.timeoutMs;
+      const controller = new AbortController();
+      const undoInit: RequestInit = { ...init, headers, signal: init.signal ?? controller.signal };
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        return await new Promise<Response>((resolvePromise, rejectPromise) => {
+          let settled = false;
+          timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            controller.abort();
+            rejectPromise(undoTimeoutError(timeoutMs));
+          }, timeoutMs);
+          timer.unref?.();
+          Promise.resolve(deps.localRequest(path, undoInit)).then(
+            (res) => {
+              if (settled) return;
+              settled = true;
+              if (timer) clearTimeout(timer);
+              resolvePromise(res);
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              if (timer) clearTimeout(timer);
+              rejectPromise(err);
+            },
+          );
+        });
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
     requestInit.signal = init.signal ?? ctx.controller.signal;
     const remaining = ctx.deadline - Date.now();
     if (remaining <= 0) {
@@ -3277,6 +3340,32 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const instruction = typeof body.instruction === "string" ? body.instruction : undefined;
     const estimated = typeof body.estimatedBytes === "number" && Number.isFinite(body.estimatedBytes) ? body.estimatedBytes : 0;
 
+    // Restore any earlier failed import of this chat before checking conflicts or
+    // planning the next attempt (Try again).
+    for (const [oldID, oldRaw] of Object.entries(incomingMap)) {
+      const old = oldRaw as IncomingRecord;
+      if (!old || old.sessionID !== sessionID) continue;
+      if (!needsImportRestore(old.journal.imported)) continue;
+      if (isSupersededRecord(old)) {
+        return Response.json(
+          { error: `an earlier superseded move still has a destination chat missing: ${importRestorePendingNote(old.journal.imported!)}; its backup was kept` },
+          { status: 409 },
+        );
+      }
+      const restoredChatIds = old.journal.imported!.backups.map((b) => b.id);
+      const rb = await rollbackImported(old);
+      if (needsImportRestore(old.journal.imported)) {
+        const note = old.journal.imported ? importRestorePendingNote(old.journal.imported) : rb ?? "restore incomplete";
+        return Response.json(
+          { error: `an earlier move of this chat left a destination chat missing; ${note}; restore or try again when the engine answers` },
+          { status: 409 },
+        );
+      }
+      appendRecordNote(
+        findMoveRecord(oldID),
+        `destination chat${restoredChatIds.length === 1 ? "" : "s"} ${restoredChatIds.join(", ")} restored from backup before trying again`,
+      );
+    }
     // Session conflict rule (reconciles our own interrupted import first).
     const sessionConflict = await checkDestinationSessionConflict(sessionID);
     if (sessionConflict) {
@@ -3754,6 +3843,65 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return join(dirname(movesFilePath(deps.sandbox, deps.port)), "move-backups");
   }
 
+  function importBackupDir(moveID: string): string {
+    return join(moveBackupsRoot(), moveID, "import");
+  }
+
+  function removeImportBackupDir(moveID: string): void {
+    const root = resolve(moveBackupsRoot());
+    const dir = resolve(importBackupDir(moveID));
+    if (!isInside(root, dir)) return;
+    try {
+      const st = lstatSync(dir);
+      if (st.isDirectory() && !st.isSymbolicLink()) rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* absent */
+    }
+    try {
+      rmdirSync(dirname(dir));
+    } catch {
+      /* not empty (for example the reuse backup of this move) or absent */
+    }
+  }
+
+  function backupTopDirName(path: string): string | null {
+    const root = resolve(moveBackupsRoot());
+    const p = resolve(path);
+    if (!isInside(root, p)) return null;
+    const rel = p.slice(root.length + 1);
+    const name = rel.split("/")[0] ?? "";
+    return name.length > 0 ? name : null;
+  }
+
+  function needsImportRestore(imp: NonNullable<Journal["imported"]> | undefined | null): boolean {
+    if (!imp) return false;
+    if (imp.restorePending) return true;
+    return (imp.backups ?? []).some((b) => !b.restored && !(imp.createdIds ?? []).includes(b.id));
+  }
+
+  function stagingHoldsNeededImportBackup(incoming: IncomingRecord): boolean {
+    const imp = incoming.journal.imported;
+    const stage = incoming.journal.stageDir;
+    if (!imp || !stage || !needsImportRestore(imp)) return false;
+    const root = resolve(stage);
+    return imp.backups.some((b) => !b.restored && isInside(root, resolve(b.path)));
+  }
+
+  function importRestorePendingNote(imp: NonNullable<Journal["imported"]>): string {
+    const missing = (imp.backups ?? []).filter((b) => !b.restored);
+    const parts: string[] = [];
+    for (const b of missing) {
+      const msgPath = b.messagesFile ? join(dirname(b.path), b.messagesFile) : "";
+      parts.push(
+        `destination chat ${b.id} is missing and could not be restored yet; its backup is at ${b.path}${msgPath ? ` (messages at ${msgPath})` : ""}`,
+      );
+    }
+    if (parts.length === 0 && imp.restoreErrors && imp.restoreErrors.length > 0) {
+      parts.push(`import restore incomplete: ${imp.restoreErrors.join("; ")}`);
+    }
+    return parts.join("; ");
+  }
+
   function sha256Data(data: Uint8Array | string): string {
     return createHash("sha256").update(data).digest("hex");
   }
@@ -3858,8 +4006,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
     } catch {
       return;
     }
+    const protectedNames = new Set<string>();
+    for (const raw of Object.values(incomingMap)) {
+      const inc = raw as IncomingRecord;
+      for (const b of inc?.journal?.imported?.backups ?? []) {
+        const top = backupTopDirName(b.path);
+        if (top) protectedNames.add(top);
+      }
+    }
     const cutoff = Date.now() - REUSE_RETENTION_MS;
     for (const name of names) {
+      if (protectedNames.has(name)) continue;
       const dir = join(root, name);
       let created: number | null = null;
       try {
@@ -5484,9 +5641,22 @@ export function createMoves(deps: MoveDeps): MovesManager {
   }
 
   function finishSupersededCleanup(incoming: IncomingRecord, boot: boolean, extra?: string, updateRecord = true): void {
+    const rec = findMoveRecord(incoming.moveID);
+    if (needsImportRestore(incoming.journal.imported)) {
+      const pendingNote = importRestorePendingNote(incoming.journal.imported!);
+      if (rec && rec.step !== "done") {
+        rec.step = "failed";
+        rec.reason = "interrupted";
+        appendRecordNote(rec, `superseded by newer move ${incoming.supersededBy}; ${pendingNote}; backup kept${extra ? `; ${extra}` : ""}`);
+        rec.updatedAt = Date.now();
+      } else if (rec) {
+        appendRecordNote(rec, `superseded by newer move ${incoming.supersededBy}; ${pendingNote}; backup kept`);
+      }
+      saveMoves();
+      return;
+    }
     const summary = supersededLeftSummary(incoming);
     const notes = stripSupersededOwnArtifacts(incoming, boot);
-    const rec = findMoveRecord(incoming.moveID);
     if (!updateRecord) {
       if (rec && summary.leftAt) rec.leftAt = summary.leftAt;
       saveMoves();
@@ -5573,6 +5743,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const dir = incoming.journal.stageDir ? resolve(incoming.journal.stageDir) : expected;
     if (dir !== expected) {
       return `staging folder not removed (${incoming.journal.stageDir} is not this move's staging path)`;
+    }
+    if (stagingHoldsNeededImportBackup(incoming)) {
+      return `staging folder left at ${incoming.journal.stageDir} (holds a backup for a missing chat)`;
     }
     let st = null;
     try {
@@ -5664,11 +5837,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return changed;
   }
 
-  function recoverInterruptedReuseAtBoot(): void {
+  function recoverInterruptedReuseAtBoot(): string[] {
     // Upload partials never survive a restart (an upload never resumes), and
     // records waiting for a source silent for 24 hours are retired.
     sweepStagingPartials();
     retireStaleWaiting();
+    const pendingImportRestores: string[] = [];
     let touched = false;
     for (const [moveID, raw] of Object.entries(incomingMap)) {
       const incoming = raw as IncomingRecord;
@@ -5677,6 +5851,21 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (activeMoves.has(moveID)) continue;
       if (!incomingOwnerProvablyDead(moveID, incoming)) continue;
       releaseImportGates(moveID);
+      if (needsImportRestore(j.imported)) {
+        const pendingNote = importRestorePendingNote(j.imported!);
+        const rec = findMoveRecord(moveID);
+        if (rec && rec.step !== "done") {
+          rec.step = "failed";
+          rec.reason = "interrupted";
+          appendRecordNote(rec, pendingNote);
+          rec.updatedAt = Date.now();
+        } else if (rec) {
+          appendRecordNote(rec, pendingNote);
+        }
+        pendingImportRestores.push(moveID);
+        touched = true;
+        continue;
+      }
       if (isSupersededRecord(incoming)) {
         finishSupersededCleanup(incoming, true, "interrupted by proxy restart");
         touched = true;
@@ -5852,6 +6041,34 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     pruneMoveBackups();
     if (touched) saveMoves();
+    return pendingImportRestores;
+  }
+
+  async function retryPendingImportRestoresAtBoot(moveIDs: string[]): Promise<void> {
+    for (const moveID of moveIDs) {
+      const incoming = incomingMap[moveID];
+      if (!incoming || !incoming.journal?.imported) continue;
+      const restoredIds = incoming.journal.imported.backups.map((b) => b.id);
+      const rb = await rollbackImported(incoming).catch((err) => (err instanceof Error ? err.message : String(err)));
+      if (needsImportRestore(incoming.journal.imported)) {
+        const rec = findMoveRecord(moveID);
+        if (rec) {
+          if (rec.step !== "done") {
+            rec.step = "failed";
+            rec.reason = "interrupted";
+          }
+          const note = incoming.journal.imported ? importRestorePendingNote(incoming.journal.imported) : rb ?? "restore still pending";
+          if (note) appendRecordNote(rec, note);
+          rec.updatedAt = Date.now();
+        }
+        saveMoves();
+        continue;
+      }
+      const note = restoredIds.length > 0 ? `; restored destination chat${restoredIds.length === 1 ? "" : "s"} ${restoredIds.join(", ")} from backup` : "";
+      await cleanupIncoming(incoming, `interrupted by proxy restart${note}`, true, false, "interrupted").catch((err) => {
+        console.error("[webui] boot restore cleanup:", err instanceof Error ? err.message : String(err));
+      });
+    }
   }
 
   async function switchPlanToWorktree(incoming: IncomingRecord, sourceHead: string): Promise<void> {
@@ -6994,12 +7211,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
   }
 
   async function deleteSessionBestEffort(id: string): Promise<void> {
-    try {
-      const res = await engineRequest(`/api/session/${encodeURIComponent(id)}`, { method: "DELETE" });
-      await res.text().catch(() => undefined);
-    } catch {
-      /* best effort */
-    }
+    await withUndoEngineContext(async () => {
+      try {
+        const res = await engineRequest(`/api/session/${encodeURIComponent(id)}`, { method: "DELETE" });
+        await res.text().catch(() => undefined);
+      } catch {
+        /* best effort */
+      }
+    });
   }
 
   async function renameSessionBestEffort(id: string, title: string): Promise<boolean> {
@@ -7139,7 +7358,156 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return newId;
   }
 
+  interface ImportBackupContent {
+    legacy: boolean;
+    info: Record<string, unknown>;
+    messages: unknown;
+    messagesPath: string | null;
+    locationDir: string;
+  }
+
+  function readImportBackup(b: NonNullable<Journal["imported"]>["backups"][number], fallbackDir: string): ImportBackupContent {
+    const raw = JSON.parse(readFileSync(b.path, "utf8")) as Record<string, unknown>;
+    if (raw.version === 2 && typeof raw.info === "object" && raw.info && typeof raw.messagesFile === "string") {
+      const messagesPath = join(dirname(b.path), raw.messagesFile);
+      const messages = JSON.parse(readFileSync(messagesPath, "utf8"));
+      const locationDir = b.location || (typeof raw.location === "string" ? raw.location : null) || fallbackDir;
+      return { legacy: false, info: raw.info as Record<string, unknown>, messages, messagesPath, locationDir };
+    }
+    const data = raw.data && typeof raw.data === "object" ? (raw.data as Record<string, unknown>) : {};
+    const info = data.info && typeof data.info === "object" ? (data.info as Record<string, unknown>) : {};
+    const messages = Array.isArray(data.messages) ? data.messages : [];
+    return { legacy: true, info, messages, messagesPath: null, locationDir: b.location || fallbackDir };
+  }
+
+  function backupContentMatches(backup: ImportBackupContent, info: Record<string, unknown>, messages: unknown): boolean {
+    try {
+      if (canonicalJson(messages) !== canonicalJson(backup.messages)) return false;
+      const wantTitle = backup.info.title;
+      const gotTitle = info.title;
+      if (typeof wantTitle === "string" && wantTitle.length > 0 && gotTitle !== wantTitle) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function exportCurrentSessionState(
+    id: string,
+  ): Promise<
+    | { kind: "absent" }
+    | { kind: "present"; info: Record<string, unknown>; messages: unknown }
+    | { kind: "error"; error: string }
+  > {
+    let res: Response;
+    try {
+      res = await engineRequest(`/api/experimental/session/${encodeURIComponent(id)}/export`);
+    } catch (err) {
+      return { kind: "error", error: err instanceof Error ? err.message : String(err) };
+    }
+    if (res.status === 404) {
+      await res.text().catch(() => undefined);
+      return { kind: "absent" };
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      return { kind: "error", error: `export failed (HTTP ${res.status}${text ? `: ${text.slice(0, 120)}` : ""})` };
+    }
+    const tmpDir = mkdtempSync(join(tmpdir(), "webui-move-restore-"));
+    try {
+      const tmpMessages = join(tmpDir, "messages.json");
+      const split = await splitSessionExportResponse(res, tmpMessages);
+      const messages = JSON.parse(readFileSync(tmpMessages, "utf8"));
+      return { kind: "present", info: split.info, messages };
+    } catch (err) {
+      return { kind: "error", error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      try {
+        rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        /* best effort own temp dir */
+      }
+    }
+  }
+
+  async function deleteEngineSessionChecked(id: string): Promise<string | null> {
+    try {
+      const res = await engineRequest(`/api/session/${encodeURIComponent(id)}`, { method: "DELETE" });
+      await res.text().catch(() => undefined);
+      if (!res.ok && res.status !== 404) return `delete failed (HTTP ${res.status})`;
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function restoreOneImportBackup(
+    incoming: IncomingRecord,
+    b: NonNullable<Journal["imported"]>["backups"][number],
+  ): Promise<string | null> {
+    let backup: ImportBackupContent;
+    try {
+      backup = readImportBackup(b, incoming.targetSessionDir);
+    } catch (err) {
+      return `backup cannot be read: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    try {
+      for (let round = 0; round < 2; round++) {
+        // Read the real destination state before restoring: the engine may have
+        // finished the aborted import late or left a partial copy behind.
+        const before = await exportCurrentSessionState(b.id);
+        if (before.kind === "error") return `could not read destination state: ${before.error}`;
+        if (before.kind === "present" && backupContentMatches(backup, before.info, before.messages)) {
+          b.restored = true;
+          return null;
+        }
+        if (before.kind === "present") {
+          const delErr = await deleteEngineSessionChecked(b.id);
+          if (delErr) return `could not remove copy before restore: ${delErr}`;
+        }
+        let res: { status: number; ok: boolean; data: unknown; text: string };
+        if (!backup.legacy && backup.messagesPath) {
+          res = await importSessionFromMessagesFile(backup.info, backup.messagesPath, backup.locationDir);
+        } else {
+          res = await engineJson(
+            "/api/experimental/session/import",
+            jsonRequestInit("POST", {
+              info: { ...backup.info, location: { directory: backup.locationDir } },
+              messages: backup.messages,
+              location: { directory: backup.locationDir },
+            }),
+          );
+        }
+        if (!res.ok) return `restore import failed: ${errorTextOf(res)}`;
+        // Check once more after it; a late copy from the aborted request must
+        // not win and nothing may be left doubled.
+        const after = await exportCurrentSessionState(b.id);
+        if (after.kind === "error") return `could not verify restored chat: ${after.error}`;
+        if (after.kind === "absent") return `chat ${b.id} is missing after restore`;
+        if (backupContentMatches(backup, after.info, after.messages)) {
+          b.restored = true;
+          return null;
+        }
+      }
+      return `chat ${b.id} content did not match its backup after restore`;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  }
+
   async function rollbackImported(incoming: IncomingRecord): Promise<string | null> {
+    const key = incoming.moveID;
+    const prev = importRestoreChains.get(key) ?? Promise.resolve(null);
+    const run = prev.catch(() => null).then(() => rollbackImportedLocked(incoming));
+    importRestoreChains.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (importRestoreChains.get(key) === run) importRestoreChains.delete(key);
+    }
+  }
+
+  async function rollbackImportedLocked(incoming: IncomingRecord): Promise<string | null> {
     const imp = incoming.journal.imported;
     if (!imp) return null;
     if (isSupersededRecord(incoming)) {
@@ -7151,63 +7519,40 @@ export function createMoves(deps: MoveDeps): MovesManager {
       saveMoves();
       return null;
     }
-    const errors: string[] = [];
-    const deleteIds = new Set<string>([
-      ...imp.createdIds,
-      ...imp.replacedIds,
-      ...imp.backups.map((b) => b.id),
-      ...(imp.olderCopyIds ?? []),
-    ]);
-    const ordered = [...imp.order].reverse();
-    for (const id of deleteIds) if (!ordered.includes(id)) ordered.unshift(id);
-    for (const id of ordered) {
-      try {
-        const res = await engineRequest(`/api/session/${encodeURIComponent(id)}`, { method: "DELETE" });
-        await res.text().catch(() => undefined);
-      } catch {
-        /* best effort */
+    return await withUndoEngineContext(async () => {
+      imp.restorePending = true;
+      saveMoves();
+      const errors: string[] = [];
+      const backupIds = new Set(imp.backups.map((b) => b.id));
+      const extraIds = new Set<string>([...imp.createdIds, ...(imp.olderCopyIds ?? []), ...imp.replacedIds]);
+      for (const id of [...extraIds].reverse()) {
+        if (backupIds.has(id)) continue;
+        const err = await deleteEngineSessionChecked(id);
+        if (err) errors.push(`could not remove new chat ${id}: ${err}`);
       }
-    }
-    for (const b of imp.backups) {
-      try {
-        const raw = readFileSync(b.path, "utf8");
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
-        const locationDir =
-          b.location ||
-          (typeof parsed.location === "string" ? parsed.location : null) ||
-          incoming.targetSessionDir;
-        if (parsed.version === 2 && typeof parsed.info === "object" && parsed.info && typeof parsed.messagesFile === "string") {
-          const msgPath = join(dirname(b.path), parsed.messagesFile);
-          const res = await importSessionFromMessagesFile(parsed.info as Record<string, unknown>, msgPath, locationDir);
-          if (!res.ok) errors.push(`restore ${b.id}: ${errorTextOf(res)}`);
-          continue;
+      for (const b of imp.backups) {
+        const err = await restoreOneImportBackup(incoming, b);
+        if (err) {
+          b.restored = false;
+          errors.push(`chat ${b.id} (backup at ${b.path}): ${err}`);
         }
-        const data = parsed.data && typeof parsed.data === "object" ? (parsed.data as Record<string, unknown>) : {};
-        const info = data.info && typeof data.info === "object" ? (data.info as Record<string, unknown>) : {};
-        const messages = Array.isArray(data.messages) ? data.messages : [];
-        const res = await engineJson(
-          "/api/experimental/session/import",
-          jsonRequestInit("POST", {
-            info: { ...info, location: { directory: locationDir } },
-            messages,
-            location: { directory: locationDir },
-          }),
-        );
-        if (!res.ok) errors.push(`restore ${b.id}: ${errorTextOf(res)}`);
-      } catch (err) {
-        errors.push(`restore ${b.id}: ${err instanceof Error ? err.message : String(err)}`);
       }
-    }
-    incoming.journal.imported = undefined;
-    incoming.olderCopies = undefined;
-    const rec = findMoveRecord(incoming.moveID);
-    if (rec && rec.olderCopies) {
-      delete rec.olderCopies;
+      if (errors.length === 0) {
+        incoming.journal.imported = undefined;
+        incoming.olderCopies = undefined;
+        const rec = findMoveRecord(incoming.moveID);
+        if (rec && rec.olderCopies) delete rec.olderCopies;
+        saveMoves();
+        removeImportBackupDir(incoming.moveID);
+        return null;
+      }
+      imp.restorePending = true;
+      imp.restoreErrors = errors;
+      const rec = findMoveRecord(incoming.moveID);
+      if (rec) appendRecordNote(rec, importRestorePendingNote(imp));
       saveMoves();
-    } else {
-      saveMoves();
-    }
-    return errors.length > 0 ? errors.join("; ") : null;
+      return errors.join("; ");
+    });
   }
 
   async function handleDestImport(req: Request, preBody?: Record<string, unknown>): Promise<Response> {
@@ -7225,7 +7570,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const startedAt = Date.now();
     const deadline = startedAt + timeoutMs;
     const controller = new AbortController();
-    const ctx: ImportCallContext = { controller, timeoutMs, deadline, timedOut: false };
+    const ctx: ImportCallContext = { kind: "import", controller, timeoutMs, deadline, timedOut: false };
     const timer = setTimeout(() => {
       ctx.timedOut = true;
       controller.abort();
@@ -7335,12 +7680,26 @@ export function createMoves(deps: MoveDeps): MovesManager {
       parentID?: string | null;
       messagesFile?: string;
       stats?: ExportMessageStats;
+      restored?: boolean;
     }> = [];
+    const importBackupRoot = importBackupDir(moveID);
+    if (existing.length > 0) {
+      try {
+        mkdirSync(importBackupRoot, { recursive: true, mode: 0o700 });
+        chmodSync(importBackupRoot, 0o700);
+      } catch (err) {
+        return Response.json(
+          { error: `could not create backup folder for destination chats: ${err instanceof Error ? err.message : String(err)}` },
+          { status: 500 },
+        );
+      }
+    }
     for (const ex of existing) {
       let exp: Response;
       try {
         exp = await engineRequest(`/api/experimental/session/${encodeURIComponent(ex.id)}/export`);
       } catch (err) {
+        removeImportBackupDir(moveID);
         return Response.json(
           { error: `could not back up destination session ${ex.id}: ${err instanceof Error ? err.message : String(err)}` },
           { status: 500 },
@@ -7348,6 +7707,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       if (!exp.ok) {
         const text = await exp.text().catch(() => "");
+        removeImportBackupDir(moveID);
         return Response.json(
           { error: `could not back up destination session ${ex.id}: ${text.slice(0, 200) || `HTTP ${exp.status}`}` },
           { status: 500 },
@@ -7358,23 +7718,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
       let backupInfo: Record<string, unknown>;
       let backupStats: ExportMessageStats;
       try {
-        const split = await splitSessionExportResponse(exp, join(stageDir, msgFile));
+        const split = await splitSessionExportResponse(exp, join(importBackupRoot, msgFile));
         backupInfo = split.info;
         backupStats = split.stats;
       } catch (err) {
+        removeImportBackupDir(moveID);
         return Response.json(
           { error: `could not back up destination session ${ex.id}: ${err instanceof Error ? err.message : String(err)}` },
           { status: 500 },
         );
       }
-      const backupPath = join(stageDir, `backup-${safeId}.json`);
+      const backupPath = join(importBackupRoot, `backup-${safeId}.json`);
       writeFileSync(
         backupPath,
         JSON.stringify({ version: 2, info: backupInfo, messagesFile: msgFile, location: ex.location }),
         { mode: 0o600 },
       );
       ex.backupPath = backupPath;
-      ex.backupMessagesPath = join(stageDir, msgFile);
+      ex.backupMessagesPath = join(importBackupRoot, msgFile);
       ex.messagesFile = msgFile;
       ex.stats = backupStats;
       if (!ex.title && typeof backupInfo.title === "string") ex.title = backupInfo.title;
@@ -7476,6 +7837,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
         incoming.journal.imported = undefined;
         incoming.olderCopies = undefined;
+        removeImportBackupDir(moveID);
         saveMoves();
         const msg = err instanceof Error ? err.message : String(err);
         return Response.json(
@@ -7492,11 +7854,22 @@ export function createMoves(deps: MoveDeps): MovesManager {
     // running and must still be exactly what was backed up. Otherwise delete
     // nothing, undo any older copies just created, and stop with a clear message.
     const abortBeforeDelete = async (why: string): Promise<Response> => {
+      const failed: string[] = [];
       for (const id of [...(incoming.journal.imported?.olderCopyIds ?? [])].reverse()) {
-        await deleteSessionBestEffort(id);
+        const delErr = await withUndoEngineContext(() => deleteEngineSessionChecked(id));
+        if (delErr) failed.push(`could not remove older copy ${id}: ${delErr}`);
+      }
+      if (failed.length > 0 && incoming.journal.imported) {
+        incoming.journal.imported.restorePending = true;
+        incoming.journal.imported.restoreErrors = failed;
+        const rec = findMoveRecord(moveID);
+        if (rec) appendRecordNote(rec, `older copy cleanup incomplete: ${failed.join("; ")}`);
+        saveMoves();
+        return Response.json({ error: `${why} (${failed.join("; ")})` }, { status: 500 });
       }
       incoming.journal.imported = undefined;
       incoming.olderCopies = undefined;
+      removeImportBackupDir(moveID);
       saveMoves();
       return Response.json({ error: why }, { status: 409 });
     };
@@ -7710,6 +8083,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
       return Response.json({ ok: true, superseded: true });
     }
     if (incoming) {
+      if (needsImportRestore(incoming.journal.imported)) {
+        return Response.json(
+          { error: `cannot finish the move while a destination chat is still missing: ${importRestorePendingNote(incoming.journal.imported!)}` },
+          { status: 409 },
+        );
+      }
       if (incoming.journal.stageDir) {
         rmSync(incoming.journal.stageDir, { recursive: true, force: true });
       }
@@ -7721,7 +8100,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
         releaseIndexLock(incoming.journal.indexLock);
         incoming.journal.indexLock = undefined;
       }
+      const pendingImport = needsImportRestore(incoming.journal.imported);
+      const hadImportBackups = (incoming.journal.imported?.backups?.length ?? 0) > 0;
       delete incomingMap[moveID];
+      if (!pendingImport && hadImportBackups) removeImportBackupDir(moveID);
       saveMoves();
     }
     if (rec) {
@@ -7988,6 +8370,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     // Session rollback first (so restored backups don't get removed with files).
     const rb = await rollbackImported(incoming).catch((err) => (err instanceof Error ? err.message : String(err)));
     if (rb) console.error("[webui] move rollback sessions:", rb);
+    const importRestorePending = needsImportRestore(incoming.journal.imported);
+    const pendingImportNote = importRestorePending ? importRestorePendingNote(incoming.journal.imported!) : "";
     // Mark rollback (previous mark captured before rollback cleared the import journal).
     if (impBefore?.markSet) {
       if (impBefore.markPrev) marksFile.marks[incoming.sessionID] = impBefore.markPrev;
@@ -8119,12 +8503,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     }
     if (j.stageDir) {
-      try {
-        rmSync(j.stageDir, { recursive: true, force: true });
+      if (stagingHoldsNeededImportBackup(incoming)) {
         const recStage = findMoveRecord(moveID);
-        if (recStage) delete recStage.stagingDir;
-      } catch {
-        /* ignore */
+        if (recStage) appendRecordNote(recStage, `staging folder left at ${j.stageDir} (holds a backup for a missing chat)`);
+      } else {
+        try {
+          rmSync(j.stageDir, { recursive: true, force: true });
+          const recStage = findMoveRecord(moveID);
+          if (recStage) delete recStage.stagingDir;
+        } catch {
+          /* ignore */
+        }
       }
     }
     if (Array.isArray(j.tempFiles)) {
@@ -8135,7 +8524,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       releaseIndexLock(j.indexLock);
       j.indexLock = undefined;
     }
-    delete incomingMap[moveID];
+    if (!importRestorePending) delete incomingMap[moveID];
     saveMoves();
     if (updateRecord) {
       const rec = findMoveRecord(moveID);
@@ -8144,12 +8533,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const failureReason: MoveRecord["reason"] | undefined = cancelled
           ? undefined
           : reason ?? (error ? (isMoveRefusalMessage(error) ? "refused" : "error") : "error");
+        const failError = importRestorePending && rb ? (error ? `${error}; ${rb}` : rb) : error;
         updateMove(rec, {
           step: cancelled ? "cancelled" : "failed",
-          ...(error ? { error } : {}),
+          ...(failError ? { error: failError } : {}),
           ...(failureReason ? { reason: failureReason } : {}),
           ...(leftAtPath ? { leftAt: leftAtPath } : {}),
         });
+        if (importRestorePending && pendingImportNote) {
+          appendRecordNote(rec, pendingImportNote);
+          saveMoves();
+        }
       }
     }
   }
@@ -8164,7 +8558,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const reason: MoveRecord["reason"] | undefined =
       rawReason === "interrupted" || rawReason === "refused" || rawReason === "error" ? rawReason : undefined;
     await cleanupIncoming(incoming, error, true, false, reason);
-    return Response.json({ ok: true, removed: true });
+    return Response.json({ ok: true, removed: incomingMap[moveID] === undefined });
   }
 
   // ---- Request helpers ----------------------------------------------------
@@ -8603,10 +8997,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
   // Finish any reuse interrupted by a proxy crash before the server starts
   // answering requests, and prune backups older than the 7-day retention.
-  recoverInterruptedReuseAtBoot();
+  const bootPendingImportRestores = recoverInterruptedReuseAtBoot();
   // Remove exact-named leftover source temp folders and stale staging dirs
   // (owned by a move in our state or older than 24 h; never active ones).
   sweepBootLeftovers();
+  if (bootPendingImportRestores.length > 0) {
+    void retryPendingImportRestoresAtBoot(bootPendingImportRestores);
+  }
 
   return { handlePublicRoute, handleAuthedRoute };
 }

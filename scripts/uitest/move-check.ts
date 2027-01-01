@@ -219,8 +219,13 @@ class FakeMoveEngine {
   synthetics = new Map<string, string[]>();
   failImportIds = new Set<string>();
   holdImport = false;
+  holdImportOnce = false;
+  holdImportOnceUsed = false;
   importReached = false;
   releaseImport: (() => void) | null = null;
+  hangAll = false;
+  allHangWaiters: Array<() => void> = [];
+  afterImportWriteHook: ((id: string) => void | Promise<void>) | null = null;
   forkHold = false;
   forkReached = false;
   forkHook: ((id: string) => void | Promise<void>) | null = null;
@@ -282,6 +287,11 @@ class FakeMoveEngine {
     if (release) release();
   }
 
+  releaseAllHangs(): void {
+    const waiters = this.allHangWaiters.splice(0, this.allHangWaiters.length);
+    for (const release of waiters) release();
+  }
+
   setActive(id: string, active: boolean): void {
     if (active) this.active.add(id);
     else this.active.delete(id);
@@ -306,6 +316,11 @@ class FakeMoveEngine {
   };
 
   private async fetch(req: Request): Promise<Response> {
+    if (this.hangAll) {
+      await new Promise<void>((res) => {
+        this.allHangWaiters.push(res);
+      });
+    }
     const u = new URL(req.url);
     const path = u.pathname;
     const method = req.method.toUpperCase();
@@ -336,8 +351,10 @@ class FakeMoveEngine {
     }
     if (path === "/api/experimental/session/import" && method === "POST") {
       const body = await this.readJson(req);
-      if (this.holdImport) {
+      const holdThis = this.holdImport || (this.holdImportOnce && !this.holdImportOnceUsed);
+      if (holdThis) {
         this.importReached = true;
+        if (this.holdImportOnce && !this.holdImport) this.holdImportOnceUsed = true;
         await new Promise<void>((res) => {
           this.releaseImport = res;
         });
@@ -364,6 +381,7 @@ class FakeMoveEngine {
       const msgs = Array.isArray(body.messages) ? (JSON.parse(JSON.stringify(body.messages)) as Array<Record<string, unknown>>) : [];
       this.sessions.set(id, { info: storedInfo, messages: msgs });
       if (directory) this.projects.add(directory);
+      if (this.afterImportWriteHook) await this.afterImportWriteHook(id);
       return Response.json({ data: storedInfo });
     }
     const m = /^\/api\/experimental\/session\/([^/]+)\/export$/.exec(path);
@@ -4381,6 +4399,252 @@ async function run(): Promise<void> {
         });
       }
     }
+
+    // R19: timeout undo runs outside the aborted import context; old chat comes back.
+    await withDirect("r19-hang-old-copy", async (ctx) => {
+      const sid = "ses_r19_hang_old";
+      const moveID = "mov_R19HANGOLD1";
+      ctx.eng.createSession(sid, "/src");
+      ctx.eng.appendMessage(sid, { id: "msg_r19_old", type: "user", text: "OLD KEEP", time: { created: 2 } });
+      ctx.eng.sessions.get(sid)!.info.title = "chat";
+      const oldMsgs = ctx.eng.cloneMessages(sid);
+      const p = await directPlan(ctx, moveID, sid);
+      await directUploadSession(ctx, moveID, sid, [
+        ...oldMsgs,
+        { id: "msg_r19_new", type: "user", text: "NEW SOURCE", time: { created: 3 } },
+      ]);
+      const prevImport = process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+      const prevUndo = process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+      ctx.eng.holdImportOnce = true;
+      ctx.eng.holdImportOnceUsed = false;
+      ctx.eng.importReached = false;
+      let imp = { status: 0, body: {} as Record<string, unknown> };
+      try {
+        process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = "250";
+        process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS = "1000";
+        imp = await directImport(ctx, moveID);
+      } finally {
+        ctx.eng.releaseHeldImport();
+        if (prevImport === undefined) delete process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+        else process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = prevImport;
+        if (prevUndo === undefined) delete process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+        else process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS = prevUndo;
+      }
+      const msgs = ctx.eng.cloneMessages(sid);
+      const texts = msgs.map((m) => String(m.text ?? ""));
+      const same = JSON.stringify(msgs) === JSON.stringify(oldMsgs);
+      check(
+        "R19 hang after old copy deleted: old chat with all messages is restored",
+        p.status === 200 &&
+          imp.status === 500 &&
+          /did not answer within 250 ms/.test(String(imp.body.error ?? "")) &&
+          same &&
+          texts.includes("OLD KEEP") &&
+          !texts.includes("NEW SOURCE"),
+        `plan=${p.status} imp=${imp.status}/${String(imp.body.error ?? "")} len=${msgs.length}/${oldMsgs.length} same=${same} texts=${texts.join("|")}`,
+      );
+    });
+
+    // R19: a late engine import finishes during restore; pre/post reads resolve to one correct chat.
+    await withDirect("r19-late-finish", async (ctx) => {
+      const sid = "ses_r19_late_finish";
+      const moveID = "mov_R19LATEFIN1";
+      ctx.eng.createSession(sid, "/src");
+      ctx.eng.appendMessage(sid, { id: "msg_r19_late_old", type: "user", text: "OLD LATE", time: { created: 2 } });
+      ctx.eng.sessions.get(sid)!.info.title = "chat";
+      const oldMsgs = ctx.eng.cloneMessages(sid);
+      const p = await directPlan(ctx, moveID, sid);
+      await directUploadSession(ctx, moveID, sid, [
+        ...oldMsgs,
+        { id: "msg_r19_late_new", type: "user", text: "LATE NEW", time: { created: 3 } },
+      ]);
+      const prevImport = process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+      const prevUndo = process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+      ctx.eng.holdImportOnce = true;
+      ctx.eng.holdImportOnceUsed = false;
+      ctx.eng.importReached = false;
+      let releasedLate = false;
+      ctx.eng.afterImportWriteHook = async (id) => {
+        if (id === sid && !releasedLate) {
+          releasedLate = true;
+          ctx.eng.releaseHeldImport();
+          await sleep(30);
+        }
+      };
+      let imp = { status: 0, body: {} as Record<string, unknown> };
+      try {
+        process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = "150";
+        process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS = "1000";
+        imp = await directImport(ctx, moveID);
+        await sleep(40);
+      } finally {
+        ctx.eng.afterImportWriteHook = null;
+        ctx.eng.releaseHeldImport();
+        if (prevImport === undefined) delete process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+        else process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = prevImport;
+        if (prevUndo === undefined) delete process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+        else process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS = prevUndo;
+      }
+      const msgs = ctx.eng.cloneMessages(sid);
+      const texts = msgs.map((m) => String(m.text ?? ""));
+      const same = JSON.stringify(msgs) === JSON.stringify(oldMsgs);
+      check(
+        "R19 late import finish: resolves to exactly one chat with backup content",
+        p.status === 200 &&
+          releasedLate &&
+          imp.status === 500 &&
+          same &&
+          texts.includes("OLD LATE") &&
+          !texts.includes("LATE NEW"),
+        `plan=${p.status} released=${releasedLate} imp=${imp.status}/${String(imp.body.error ?? "")} same=${same} texts=${texts.join("|")}`,
+      );
+    });
+
+    // R19: engine dead for the whole undo keeps/named the backup; destination restart restores it.
+    await withDirect("r19-dead-undo-boot", async (ctx) => {
+      const sid = "ses_r19_dead_undo";
+      const moveID = "mov_R19DEADUND1";
+      ctx.eng.createSession(sid, "/src");
+      ctx.eng.appendMessage(sid, { id: "msg_r19_dead", type: "user", text: "OLD DEAD", time: { created: 2 } });
+      ctx.eng.sessions.get(sid)!.info.title = "chat";
+      const oldMsgs = ctx.eng.cloneMessages(sid);
+      const p = await directPlan(ctx, moveID, sid);
+      await directUploadSession(ctx, moveID, sid, [
+        ...oldMsgs,
+        { id: "msg_r19_dead_new", type: "user", text: "NEW DEAD", time: { created: 3 } },
+      ]);
+      const prevImport = process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+      const prevUndo = process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+      ctx.eng.holdImportOnce = true;
+      ctx.eng.holdImportOnceUsed = false;
+      ctx.eng.importReached = false;
+      let imp = { status: 0, body: {} as Record<string, unknown> };
+      try {
+        process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = "150";
+        process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS = "60";
+        const impP = directImport(ctx, moveID);
+        const reached = await pollUntil(() => ctx.eng.importReached, 3000, 5);
+        if (!reached) throw new Error("import did not reach held import");
+        ctx.eng.hangAll = true;
+        imp = await impP;
+        ctx.eng.hangAll = false;
+        ctx.eng.releaseAllHangs();
+      } finally {
+        ctx.eng.hangAll = false;
+        ctx.eng.releaseAllHangs();
+        if (prevImport === undefined) delete process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+        else process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = prevImport;
+        if (prevUndo === undefined) delete process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+        else process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS = prevUndo;
+      }
+      const backupDir = join(ctx.base, "state", "opencode-webui", "move-backups", moveID, "import");
+      const backupPath = join(backupDir, `backup-${sid}.json`);
+      const backupMsgs = join(backupDir, `backup-${sid}.messages.json`);
+      const st = readDirectMoves(ctx);
+      const inc = st.incoming[moveID] as { journal?: { imported?: { restorePending?: boolean } } } | undefined;
+      const rec = st.moves.find((m) => m.moveID === moveID) as Record<string, unknown> | undefined;
+      const note = String(rec?.error ?? "");
+      const backupKept = existsSync(backupPath) && existsSync(backupMsgs);
+      const named = note.includes(sid) && note.includes(backupPath);
+      const oldGone = ctx.eng.cloneMessages(sid).length === 0;
+      let restored = false;
+      try {
+        // Mark the old owner dead, then create a fresh manager (destination restart).
+        const st2 = readDirectMoves(ctx);
+        const inc2 = st2.incoming[moveID] as Record<string, unknown> | undefined;
+        if (inc2) {
+          inc2.ownerPid = 4_000_000;
+          inc2.ownerStart = "1";
+        }
+        const rec2 = st2.moves.find((m) => m.moveID === moveID);
+        if (rec2) {
+          rec2.ownerPid = 4_000_000;
+          rec2.ownerStart = "1";
+        }
+        writeFileSync(ctx.movesPath, JSON.stringify(st2));
+        const mgr2 = makeDirectManager(ctx.home, ctx.eng, ctx.port);
+        void mgr2;
+        restored = await pollUntil(() => {
+          const msgs = ctx.eng.cloneMessages(sid);
+          const same = msgs.length === oldMsgs.length && JSON.stringify(msgs) === JSON.stringify(oldMsgs);
+          return same && readDirectMoves(ctx).incoming[moveID] === undefined;
+        }, 5000, 10);
+      } finally {
+        ctx.eng.releaseHeldImport();
+      }
+      check(
+        "R19 engine dead for whole undo: backup stays and is named; destination restart restores chat",
+        p.status === 200 &&
+          imp.status === 500 &&
+          backupKept &&
+          inc?.journal?.imported?.restorePending === true &&
+          named &&
+          oldGone &&
+          restored,
+        `plan=${p.status} imp=${imp.status}/${String(imp.body.error ?? "")} backup=${backupKept} pending=${String(inc?.journal?.imported?.restorePending)} named=${named} note=${note} oldGone=${oldGone} restored=${restored}`,
+      );
+    });
+
+    // R19: Try again (new plan) retries a pending restore before superseding the old record.
+    await withDirect("r19-try-again-restore", async (ctx) => {
+      const sid = "ses_r19_try_again";
+      const oldID = "mov_R19TRYOLD1";
+      const newID = "mov_R19TRNEW1";
+      ctx.eng.createSession(sid, "/src");
+      ctx.eng.appendMessage(sid, { id: "msg_r19_try_old", type: "user", text: "TRY OLD", time: { created: 2 } });
+      ctx.eng.sessions.get(sid)!.info.title = "chat";
+      const oldMsgs = ctx.eng.cloneMessages(sid);
+      const pOld = await directPlan(ctx, oldID, sid);
+      await directUploadSession(ctx, oldID, sid, [
+        ...oldMsgs,
+        { id: "msg_r19_try_new", type: "user", text: "TRY NEW", time: { created: 3 } },
+      ]);
+      const prevImport = process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+      const prevUndo = process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+      ctx.eng.holdImportOnce = true;
+      ctx.eng.holdImportOnceUsed = false;
+      ctx.eng.importReached = false;
+      let imp = { status: 0, body: {} as Record<string, unknown> };
+      let pNew = { status: 0, body: {} as Record<string, unknown> };
+      try {
+        process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = "150";
+        process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS = "60";
+        const impP = directImport(ctx, oldID);
+        const reached = await pollUntil(() => ctx.eng.importReached, 3000, 5);
+        if (!reached) throw new Error("import did not reach held import");
+        ctx.eng.hangAll = true;
+        imp = await impP;
+        ctx.eng.hangAll = false;
+        ctx.eng.releaseAllHangs();
+        process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS = "1000";
+        pNew = await directPlan(ctx, newID, sid);
+      } finally {
+        ctx.eng.hangAll = false;
+        ctx.eng.releaseAllHangs();
+        ctx.eng.releaseHeldImport();
+        if (prevImport === undefined) delete process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS;
+        else process.env.WEBUI_MOVE_IMPORT_TIMEOUT_MS = prevImport;
+        if (prevUndo === undefined) delete process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS;
+        else process.env.WEBUI_MOVE_UNDO_TIMEOUT_MS = prevUndo;
+      }
+      const final = readDirectMoves(ctx);
+      const oldInc = final.incoming[oldID] as { supersededBy?: string; journal?: { imported?: unknown } } | undefined;
+      const oldRec = final.moves.find((m) => m.moveID === oldID) as Record<string, unknown> | undefined;
+      const msgs = ctx.eng.cloneMessages(sid);
+      const same = JSON.stringify(msgs) === JSON.stringify(oldMsgs);
+      check(
+        "R19 Try again: pending restore runs first, old chat returns, then new plan is accepted",
+        pOld.status === 200 &&
+          imp.status === 500 &&
+          pNew.status === 200 &&
+          same &&
+          oldInc?.supersededBy === newID &&
+          oldInc?.journal?.imported === undefined &&
+          final.incoming[newID] !== undefined &&
+          /restored from backup before trying again/.test(String(oldRec?.error ?? "")),
+        `old=${pOld.status} imp=${imp.status} new=${pNew.status}/${String(pNew.body.error ?? "")} same=${same} sup=${String(oldInc?.supersededBy ?? "")} impJ=${String(oldInc?.journal?.imported !== undefined)} newIn=${final.incoming[newID] !== undefined} rec=${String(oldRec?.error ?? "")}`,
+      );
+    });
 
     // R17 disk estimate: modified-history compressible file exceeds the old check.
     {
