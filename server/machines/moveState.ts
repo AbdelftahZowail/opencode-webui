@@ -79,6 +79,8 @@ export interface DepartureRecord extends CheckoutFingerprint {
   sentFiles: SentFileRecord[];
   /** Optional NDJSON file backing modes/sentFiles for very large checkouts. */
   filesPath?: string;
+  /** Set in memory when the backing file is missing its end marker/count. */
+  incomplete?: boolean;
 }
 
 export interface MovesFile {

@@ -326,6 +326,13 @@ matches; a path the user changed meanwhile is never overwritten or deleted, and
 fast-forward rollback is content/mode-checked the same way. Protocol version
 is `1`.
 
+Lists that permit deletion or overwrite — the not-sent list, departure
+record/modes file, ignored-sent extras list, reuse backup manifest and recorded
+created-files manifests — end with a `{ "kind": "end", "count": N }` record (the
+manifest carries an `end` object with the same fields). Anything without the
+matching end marker/count is treated as incomplete and behaves like a missing
+list: no deletions, overwrites or restores are allowed.
+
 Every `/api/webui/move/peer/*` and `/api/webui/move/dest/*` route requires the
 link-layer `peer` identity; a body machine id (`requesterId`, `from.id`,
 `fromId`, `movedTo`) must equal `peer.id` or the request is refused with 403.

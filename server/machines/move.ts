@@ -259,6 +259,7 @@ export interface ReuseBackupManifest {
   /** Expected content of paths this apply creates, recorded before writing. */
   createdEntries?: ReuseCreatedEntry[];
   createdDirs: string[];
+  end: { kind: "end"; count: number };
 }
 
 interface ActiveMove {
@@ -801,6 +802,55 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
+  async function extrasSentListComplete(path: string, signal?: AbortSignal): Promise<boolean> {
+    let sawMeta = false;
+    let sawEnd = false;
+    let endCount = -1;
+    let pathCount = 0;
+    let bad = false;
+    let ended = false;
+    for await (const line of readTextLines(path, signal)) {
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        bad = true;
+        continue;
+      }
+      if (ended) {
+        bad = true;
+        continue;
+      }
+      if (obj.kind === "meta") {
+        if (sawMeta) bad = true;
+        sawMeta = true;
+      } else if (obj.kind === "end") {
+        sawEnd = true;
+        ended = true;
+        if (typeof obj.count === "number" && Number.isInteger(obj.count) && obj.count >= 0) endCount = obj.count;
+        else bad = true;
+      } else if (obj.kind === "path" && typeof obj.path === "string" && obj.path.length > 0) {
+        pathCount++;
+      } else {
+        bad = true;
+      }
+    }
+    return !bad && sawMeta && sawEnd && endCount === pathCount;
+  }
+
+  async function* readGuardedExtrasSent(path: string, signal?: AbortSignal): AsyncGenerator<string> {
+    if (!(await extrasSentListComplete(path, signal))) return;
+    for await (const line of readTextLines(path, signal)) {
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (obj.kind === "path" && typeof obj.path === "string" && obj.path.length > 0) yield obj.path;
+    }
+  }
+
   class SkipCounter {
     count = 0;
     private readonly byReason = new Map<string, { count: number; examples: string[] }>();
@@ -830,19 +880,48 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const modes: Record<string, number> = {};
     const jsonl = join(stageDir, "modes.jsonl");
     if (existsSync(jsonl)) {
+      const parsedModes: Record<string, number> = {};
+      let sawMeta = false;
+      let sawEnd = false;
+      let endCount = -1;
+      let recordLines = 0;
+      let bad = false;
+      let ended = false;
       for await (const line of readTextLines(jsonl)) {
         let obj: Record<string, unknown>;
         try {
           obj = JSON.parse(line) as Record<string, unknown>;
         } catch {
-          throw new Error("invalid worktree modes file");
+          bad = true;
+          continue;
         }
+        if (ended) {
+          bad = true;
+          continue;
+        }
+        if (obj.kind === "meta") {
+          if (sawMeta) bad = true;
+          sawMeta = true;
+          continue;
+        }
+        if (obj.kind === "end") {
+          sawEnd = true;
+          ended = true;
+          if (typeof obj.count === "number" && Number.isInteger(obj.count) && obj.count >= 0) endCount = obj.count;
+          else bad = true;
+          continue;
+        }
+        recordLines++;
         if (obj.kind !== undefined && obj.kind !== "mode") continue;
         const relRaw = typeof obj.path === "string" ? obj.path : "";
         const rel = safeRelativePath(relRaw);
         const modeRaw = obj.mode;
         if (!rel || typeof modeRaw !== "number" || !Number.isInteger(modeRaw) || modeRaw < 0 || modeRaw > 0o777) continue;
-        modes[rel] = modeRaw;
+        parsedModes[rel] = modeRaw;
+      }
+      // A cut/legacy list without the matching end marker behaves like a missing one.
+      if (!bad && sawMeta && sawEnd && endCount === recordLines) {
+        Object.assign(modes, parsedModes);
       }
     }
     const legacy = join(stageDir, "modes.json");
@@ -862,7 +941,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     return modes;
   }
-
   interface NotSentList {
     /** True only when the source side supplied a complete not-sent list. */
     complete: boolean;
@@ -871,37 +949,53 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
   async function loadNotSentFromStage(stageDir: string, git: Record<string, unknown>): Promise<NotSentList> {
     const out: string[] = [];
-    let complete = false;
-    let sawFile = false;
     let sawMeta = false;
+    let metaComplete = false;
+    let sawEnd = false;
+    let endCount = -1;
+    let pathCount = 0;
+    let bad = false;
+    let ended = false;
     const file = join(stageDir, "ignored-present.jsonl");
     if (existsSync(file)) {
-      sawFile = true;
       for await (const line of readTextLines(file)) {
         let obj: Record<string, unknown>;
         try {
           obj = JSON.parse(line) as Record<string, unknown>;
         } catch {
+          bad = true;
+          continue;
+        }
+        if (ended) {
+          bad = true;
           continue;
         }
         if (obj.kind === "meta") {
+          if (sawMeta) bad = true;
           sawMeta = true;
-          complete = obj.complete === true;
+          metaComplete = obj.complete === true;
+        } else if (obj.kind === "end") {
+          sawEnd = true;
+          ended = true;
+          if (typeof obj.count === "number" && Number.isInteger(obj.count) && obj.count >= 0) endCount = obj.count;
+          else bad = true;
         } else if (typeof obj.path === "string" && obj.path.length > 0) {
           out.push(obj.path);
+          pathCount++;
+        } else {
+          bad = true;
         }
       }
     }
-    if (Array.isArray(git.ignoredPresent)) {
-      for (const v of git.ignoredPresent) if (typeof v === "string" && v.length > 0) out.push(v);
-      if (git.ignoredPresent.length > 0) complete = true;
+    const complete =
+      !bad && sawMeta && metaComplete && sawEnd && endCount === pathCount;
+    // Legacy arrays or files without meta+end cannot prove completeness:
+    // anything other than a complete list deletes nothing.
+    if (!complete && Array.isArray(git.ignoredPresent)) {
+      return { complete: false, paths: [] };
     }
-    // A legacy file without our meta record is still a list sent by the other
-    // side; a missing file (or hasIgnoredPresent=false) means the list is unknown.
-    if (sawFile && !sawMeta) complete = out.length > 0;
-    return { complete, paths: [...new Set(out)] };
+    return { complete, paths: complete ? [...new Set(out)] : [] };
   }
-
   // ---- Local engine helpers -------------------------------------------------
 
   async function engineRequest(path: string, init: RequestInit = {}): Promise<Response> {
@@ -1428,12 +1522,19 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const ignoredPresentPath = join(tempDir, "ignored-present.jsonl");
         const ipWriter = await LineWriter.create(ignoredPresentPath);
         await ipWriter.writeLine(JSON.stringify({ kind: "meta", version: 2, complete: true }));
-        const ignoredSentPath = join(tempDir, "ignored-sent.txt");
+        const ignoredSentPath = join(tempDir, "ignored-sent.jsonl");
         const isWriter = await LineWriter.create(ignoredSentPath);
+        await isWriter.writeLine(JSON.stringify({ kind: "meta", version: 2 }));
+        let notSentCount = 0;
+        let extrasSentCount = 0;
+        const writeNotSent = async (obj: Record<string, unknown>): Promise<void> => {
+          await ipWriter.writeLine(JSON.stringify(obj));
+          notSentCount++;
+        };
         const onSkipped = async (item: { path: string; reason: string }): Promise<void> => {
           skipAcc.add(item);
           await reportWriter.writeLine(`${item.path}: ${item.reason}`);
-          await ipWriter.writeLine(JSON.stringify({ path: item.path, reason: item.reason }));
+          await writeNotSent({ path: item.path, reason: item.reason });
         };
         for (const rel of snapshot.excludedEnvPaths ?? []) {
           await onSkipped({ path: rel, reason: "needs an encrypted link" });
@@ -1443,20 +1544,24 @@ export function createMoves(deps: MoveDeps): MovesManager {
           signal: active.abort.signal,
           onSkipped,
           onRoot: async (rel) => {
-            await ipWriter.writeLine(JSON.stringify({ path: rel, kind: "root" }));
+            await writeNotSent({ path: rel, kind: "root" });
           },
         });
         async function* tee(): AsyncGenerator<ArchiveEntryLike> {
           for await (const entry of extras) {
             extraEntries++;
             const st = lstatSync(entry.abs);
-            if (!st.isDirectory()) await isWriter.writeLine(entry.name);
+            if (!st.isDirectory()) {
+              await isWriter.writeLine(JSON.stringify({ kind: "path", path: entry.name }));
+              extrasSentCount++;
+            }
             yield entry;
           }
         }
         const ignoredTarPath = join(tempDir, "ignored.tar");
         setPhase(active, "archiving");
         let lastReport = 0;
+        let archiveOk = false;
         try {
           await writeTarFile(ignoredTarPath, tee(), {
             signal: active.abort.signal,
@@ -1468,10 +1573,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
               }
             },
           });
+          archiveOk = true;
+          await ipWriter.writeLine(JSON.stringify({ kind: "end", count: notSentCount }));
+          await isWriter.writeLine(JSON.stringify({ kind: "end", count: extrasSentCount }));
         } finally {
           await ipWriter.close().catch(() => undefined);
           await isWriter.close().catch(() => undefined);
         }
+        if (!archiveOk) throw new Error("archive did not complete");
         checkCancel(active);
         const hasIgnored = extraEntries > 0;
         if (!hasIgnored) rmSync(ignoredTarPath, { force: true });
@@ -1490,7 +1599,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             stagedTree: snapshot.stagedTree,
             workTree: snapshot.workTree,
           },
-          readTextLines(ignoredSentPath, active.abort.signal),
+          readGuardedExtrasSent(ignoredSentPath, active.abort.signal),
           depPath,
           {
             signal: active.abort.signal,
@@ -2937,6 +3046,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
       createdPaths,
       createdEntries,
       createdDirs,
+      end: {
+        kind: "end",
+        count: entries.length + createdEntries.length + createdPaths.length + createdDirs.length,
+      },
     };
     const manifestTmp = join(backupDir, `backup.json.${moveID}.tmp`);
     {
@@ -3076,8 +3189,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
         ...(after ? { after } : {}),
       });
     }
-    const createdPaths = (m.createdPaths as unknown[]).filter((v): v is string => typeof v === "string");
-    const createdDirs = (m.createdDirs as unknown[]).filter((v): v is string => typeof v === "string");
+    if (!(m.createdPaths as unknown[]).every((v) => typeof v === "string")) return null;
+    if (!(m.createdDirs as unknown[]).every((v) => typeof v === "string")) return null;
+    const createdPaths = m.createdPaths as string[];
+    const createdDirs = m.createdDirs as string[];
     let createdEntries: ReuseCreatedEntry[] | undefined;
     if (m.createdEntries !== undefined) {
       if (!Array.isArray(m.createdEntries)) return null;
@@ -3107,6 +3222,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
         branchChange = { branch: b.branch, existed: b.existed, oldHead: b.oldHead };
       }
     }
+    const endRaw = m.end && typeof m.end === "object" && !Array.isArray(m.end) ? (m.end as Record<string, unknown>) : null;
+    if (!endRaw || endRaw.kind !== "end" || typeof endRaw.count !== "number" || !Number.isInteger(endRaw.count)) {
+      return null;
+    }
+    const expectedCount = entries.length + (createdEntries?.length ?? 0) + createdPaths.length + createdDirs.length;
+    if (endRaw.count !== expectedCount) return null;
     return {
       version: 1,
       moveID: m.moveID,
@@ -3124,6 +3245,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       createdPaths,
       ...(createdEntries ? { createdEntries } : {}),
       createdDirs,
+      end: { kind: "end", count: endRaw.count },
     };
   }
 
@@ -4564,6 +4686,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
   async function recordCreatedPaths(root: string, created: string[], manifestPath: string): Promise<void> {
     const rootAbs = resolve(root);
     const writer = await LineWriter.create(manifestPath);
+    let count = 0;
     try {
       await writer.writeLine(JSON.stringify({ kind: "meta", root: rootAbs }));
       for (const abs of created) {
@@ -4577,12 +4700,16 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
         if (st.isDirectory()) {
           await writer.writeLine(JSON.stringify({ kind: "dir", path: why }));
+          count++;
         } else if (st.isFile()) {
           await writer.writeLine(JSON.stringify({ kind: "file", path: why, sha256: await hashFile(abs) }));
+          count++;
         } else if (st.isSymbolicLink()) {
           await writer.writeLine(JSON.stringify({ kind: "symlink", path: why, link: readlinkSync(abs) }));
+          count++;
         }
       }
+      await writer.writeLine(JSON.stringify({ kind: "end", count }));
     } finally {
       await writer.close();
     }
@@ -4590,30 +4717,61 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
   async function removeRecordedCreated(manifestPath: string): Promise<void> {
     let root = "";
+    let sawMeta = false;
+    let sawEnd = false;
+    let endCount = -1;
+    let recordedCount = 0;
+    let bad = false;
+    let ended = false;
     const entries: RecordedCreatedEntry[] = [];
     for await (const line of readTextLines(manifestPath)) {
       let obj: Record<string, unknown>;
       try {
         obj = JSON.parse(line) as Record<string, unknown>;
       } catch {
+        bad = true;
+        continue;
+      }
+      if (ended) {
+        bad = true;
         continue;
       }
       if (obj.kind === "meta" && typeof obj.root === "string") {
+        if (sawMeta) bad = true;
+        sawMeta = true;
         root = resolve(obj.root);
         continue;
       }
-      if (typeof obj.path !== "string" || obj.path.length === 0) continue;
+      if (obj.kind === "end") {
+        sawEnd = true;
+        ended = true;
+        if (typeof obj.count === "number" && Number.isInteger(obj.count) && obj.count >= 0) endCount = obj.count;
+        else bad = true;
+        continue;
+      }
+      if (typeof obj.path !== "string" || obj.path.length === 0) {
+        bad = true;
+        continue;
+      }
       const rel = safeRelativePath(obj.path);
-      if (!rel || rel !== obj.path) continue;
+      if (!rel || rel !== obj.path) {
+        bad = true;
+        continue;
+      }
       if (obj.kind === "file" && typeof obj.sha256 === "string") {
         entries.push({ kind: "file", path: rel, sha256: obj.sha256 });
+        recordedCount++;
       } else if (obj.kind === "symlink" && typeof obj.link === "string") {
         entries.push({ kind: "symlink", path: rel, link: obj.link });
+        recordedCount++;
       } else if (obj.kind === "dir") {
         entries.push({ kind: "dir", path: rel });
+        recordedCount++;
+      } else {
+        bad = true;
       }
     }
-    if (!root) return;
+    if (!sawMeta || !root || bad || !sawEnd || endCount !== recordedCount) return;
     // Files/symlinks first (content-checked), then empty directories deepest.
     for (const entry of entries) {
       if (entry.kind === "dir") continue;
@@ -4646,7 +4804,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     }
   }
-
   function parseTreeEntries(output: string): Map<string, { mode: string; oid: string }> {
     const map = new Map<string, { mode: string; oid: string }>();
     for (const rec of output.split("\0")) {

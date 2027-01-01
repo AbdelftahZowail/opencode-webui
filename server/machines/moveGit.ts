@@ -1053,6 +1053,11 @@ export async function writeDepartureRecordFile(
   };
   let lineBytes = 0;
   let fileCount = 0;
+  let recordLines = 0;
+  const writeRecordLine = async (obj: unknown): Promise<void> => {
+    await writeLine(obj);
+    recordLines++;
+  };
   try {
     await writeLine({
       kind: "meta",
@@ -1074,8 +1079,8 @@ export async function writeDepartureRecordFile(
       const rec = await sentRecordForPath(abs, rel, false, opts.signal);
       if (!rec) continue;
       seen.add(rec.path);
-      await writeLine({ kind: "mode", path: rec.path, mode: rec.mode });
-      await writeLine({ kind: "sent", rec });
+      await writeRecordLine({ kind: "mode", path: rec.path, mode: rec.mode });
+      await writeRecordLine({ kind: "sent", rec });
       fileCount++;
       lineBytes += rec.size ?? 0;
       opts.onBytes?.(lineBytes);
@@ -1098,12 +1103,13 @@ export async function writeDepartureRecordFile(
       const rec = await sentRecordForPath(abs, rel, true, opts.signal);
       if (!rec) continue;
       seen.add(rec.path);
-      await writeLine({ kind: "sent", rec });
+      await writeRecordLine({ kind: "sent", rec });
       fileCount++;
       lineBytes += rec.size ?? 0;
       opts.onBytes?.(lineBytes);
       if (fileCount % 50 === 0) await yieldEventLoop();
     }
+    await writeLine({ kind: "end", count: recordLines });
   } finally {
     await fh.close().catch(() => undefined);
   }
@@ -1132,6 +1138,12 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
   let textBuf = "";
   const decoder = new TextDecoder();
   let meta: Partial<DepartureRecord> = {};
+  let sawMeta = false;
+  let sawEnd = false;
+  let endCount = -1;
+  let recordLines = 0;
+  let bad = false;
+  let ended = false;
   try {
     const chunk = new Uint8Array(1024 * 1024);
     for (;;) {
@@ -1148,13 +1160,31 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
         try {
           obj = JSON.parse(line) as Record<string, unknown>;
         } catch {
+          bad = true;
           continue;
         }
-        if (obj.kind === "meta") meta = obj as Partial<DepartureRecord>;
-        else if (obj.kind === "mode" && typeof obj.path === "string" && typeof obj.mode === "number") {
-          modes[obj.path] = obj.mode;
-        } else if (obj.kind === "sent" && obj.rec && typeof obj.rec === "object") {
-          sentFiles.push(obj.rec as SentFileRecord);
+        if (ended) {
+          bad = true;
+          continue;
+        }
+        if (obj.kind === "meta") {
+          if (sawMeta) bad = true;
+          sawMeta = true;
+          meta = obj as Partial<DepartureRecord>;
+        } else if (obj.kind === "end") {
+          sawEnd = true;
+          ended = true;
+          if (typeof obj.count === "number" && Number.isInteger(obj.count) && obj.count >= 0) endCount = obj.count;
+          else bad = true;
+        } else {
+          recordLines++;
+          if (obj.kind === "mode" && typeof obj.path === "string" && typeof obj.mode === "number") {
+            modes[obj.path] = obj.mode;
+          } else if (obj.kind === "sent" && obj.rec && typeof obj.rec === "object") {
+            sentFiles.push(obj.rec as SentFileRecord);
+          } else {
+            bad = true;
+          }
         }
       }
       if (start > 0) textBuf = textBuf.slice(start);
@@ -1164,24 +1194,55 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
     if (tail) {
       try {
         const obj = JSON.parse(tail) as Record<string, unknown>;
-        if (obj.kind === "mode" && typeof obj.path === "string" && typeof obj.mode === "number") modes[obj.path] = obj.mode;
-        else if (obj.kind === "sent" && obj.rec && typeof obj.rec === "object") sentFiles.push(obj.rec as SentFileRecord);
+        if (ended) bad = true;
+        else if (obj.kind === "meta") {
+          if (sawMeta) bad = true;
+          sawMeta = true;
+          meta = obj as Partial<DepartureRecord>;
+        } else if (obj.kind === "end") {
+          sawEnd = true;
+          ended = true;
+          if (typeof obj.count === "number" && Number.isInteger(obj.count) && obj.count >= 0) endCount = obj.count;
+          else bad = true;
+        } else {
+          recordLines++;
+          if (obj.kind === "mode" && typeof obj.path === "string" && typeof obj.mode === "number") {
+            modes[obj.path] = obj.mode;
+          } else if (obj.kind === "sent" && obj.rec && typeof obj.rec === "object") {
+            sentFiles.push(obj.rec as SentFileRecord);
+          } else {
+            bad = true;
+          }
+        }
       } catch {
-        /* ignore incomplete tail */
+        bad = true;
       }
     }
   } finally {
     await fh.close().catch(() => undefined);
   }
   const { filesPath: _filesPath, ...rest } = departure;
+  const complete = !bad && sawMeta && sawEnd && endCount === recordLines;
+  if (!complete) {
+    return {
+      ...rest,
+      head: departure.head,
+      branch: departure.branch,
+      stagedTree: departure.stagedTree,
+      workTree: departure.workTree,
+      modes: {},
+      sentFiles: [],
+      incomplete: true,
+    };
+  }
   return {
     ...rest,
     head: typeof meta.head === "string" ? meta.head : departure.head,
     branch: meta.branch === null || typeof meta.branch === "string" ? (meta.branch as string | null) : departure.branch,
     stagedTree: typeof meta.stagedTree === "string" ? meta.stagedTree : departure.stagedTree,
     workTree: typeof meta.workTree === "string" ? meta.workTree : departure.workTree,
-    modes: Object.keys(modes).length > 0 ? modes : departure.modes ?? {},
-    sentFiles: sentFiles.length > 0 ? sentFiles : departure.sentFiles ?? [],
+    modes,
+    sentFiles,
   };
 }
 
@@ -1239,6 +1300,7 @@ export async function checkoutMatchesDeparture(
   if (resolve(departure.repoRoot) !== resolve(repoRoot)) return false;
   try {
     const dep = await loadDepartureRecord(departure, opts);
+    if (dep.incomplete) return false;
     const fp = await fingerprintCheckout(repoRoot);
     if (!checkoutFingerprintsEqual(fp, dep)) return false;
     for (const rec of dep.sentFiles) {
