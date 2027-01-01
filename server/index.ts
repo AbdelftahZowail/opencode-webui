@@ -2060,6 +2060,7 @@ sharedSettings = createSharedSettings({
   getPeerLinkInfo: (peerId) => machines!.getPeerLinkInfo(peerId),
   peerRequest: (peerId, method, path, body) => machines!.peerRequest(peerId, method, path, body),
   emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
+  extensionManifests: () => discoverUserUIEntries(),
   fileConfig: {
     configDir: opencodeConfigDir,
     extensionDir: globalUserExtensionsDir(),

@@ -22,6 +22,7 @@ import {
   notifySharedExtensionSchema,
   parseExtSharedItemId,
   registerSharedAdapter,
+  registerSharedExtensionSchema,
   setSharedItem,
   validateSharedItemValue,
   type SharedApplyStatus,
@@ -45,7 +46,10 @@ export function registerExtensionSchema(id: string, schema: SettingField[] | und
   installed.add(id);
   if (nextSchema) schemas.set(id, nextSchema);
   else schemas.delete(id);
-  if (changed) notifySharedExtensionSchema(id);
+  if (changed) {
+    registerSharedExtensionSchema(id, nextSchema);
+    notifySharedExtensionSchema(id);
+  }
 }
 
 /** The declared schema for an id (empty array when none). */

@@ -40,7 +40,7 @@ export function compareSharedRev(a: SharedRev, b: SharedRev): number {
 export function validSharedRev(raw: unknown): raw is SharedRev {
   if (!raw || typeof raw !== "object") return false;
   const r = raw as Record<string, unknown>;
-  if (typeof r.n !== "number" || !Number.isFinite(r.n) || !Number.isInteger(r.n) || r.n <= 0) return false;
+  if (typeof r.n !== "number" || !Number.isFinite(r.n) || !Number.isInteger(r.n) || r.n < 0) return false;
   if (typeof r.by !== "string" || r.by.length === 0 || r.by.length > 128) return false;
   return true;
 }
@@ -310,7 +310,10 @@ export function mergeIncomingWireItems(
     if (!prevKnown || compareSharedRev(incoming.rev, prevKnown.rev) >= 0) {
       setKnown(existing, senderId, wireKnown);
     }
-    if (compareSharedRev(incoming.rev, existing.rev) > 0) {
+    // Two browser seeds (n = 0) never overwrite each other; a real change
+    // (n > 0) or the user's pairing choice decides.
+    const bothSeeded = existing.rev.n === 0 && incoming.rev.n === 0;
+    if (!bothSeeded && compareSharedRev(incoming.rev, existing.rev) > 0) {
       pushBackup(existing);
       existing.v = incoming.v;
       existing.rev = { ...incoming.rev };
@@ -448,11 +451,15 @@ export function applyReviewDecisions(
     }
     if (choice === "local") {
       if (local) {
-        const rev = nextSharedRev(state, opts.selfId, now);
-        local.rev = rev;
-        local.origin = opts.selfId;
-        local.updatedAt = now;
-        local.v = SHARED_ITEM_V;
+        // Choosing a seeded value in the pairing choice does not promote it:
+        // it keeps the lowest revision so a later real change still wins.
+        if (local.rev.n > 0) {
+          const rev = nextSharedRev(state, opts.selfId, now);
+          local.rev = rev;
+          local.origin = opts.selfId;
+          local.updatedAt = now;
+          local.v = SHARED_ITEM_V;
+        }
         setKnown(local, opts.selfId, knownOf(local));
         changed.add(id);
       } else {
@@ -461,10 +468,12 @@ export function applyReviewDecisions(
       continue;
     }
     if (choice === "remote") {
-      overwriteFrom(remote ?? null, true);
+      if (remote && remote.rev.n === 0) overwriteFrom(remote, false);
+      else overwriteFrom(remote ?? null, true);
       continue;
     }
-    if (remote && (!local || compareSharedRev(remote.rev, local.rev) > 0)) {
+    const bothSeeded = !!local && local.rev.n === 0 && !!remote && remote.rev.n === 0;
+    if (remote && !bothSeeded && (!local || compareSharedRev(remote.rev, local.rev) > 0)) {
       overwriteFrom(remote, false);
     } else if (local) {
       // Local is already newest; nothing to change.
