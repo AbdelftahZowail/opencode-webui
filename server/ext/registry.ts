@@ -128,61 +128,62 @@ function unloadEntry(id: string): void {
 /** One discovery pass: load new/changed, unload removed/disabled. */
 async function discoverOnce(): Promise<void> {
   const roots = [globalUserExtensionsDir(), projectUserExtensionsDir(), shippedDir()];
-  const seen = new Map<string, { dir: string; entry: string }>();
+  // Precedence is resolved per folder AND manifest id before looking for
+  // server.ts: a higher-precedence folder (for example a manifest-only
+  // disabled shadow) claims its id even when it has no server stratum, so the
+  // lower shipped copy's server.ts must not load.
+  const claimed = new Map<string, { dir: string; entry: string | null; disabled: boolean }>();
+  const claimedNames = new Set<string>();
   for (const root of roots) {
     if (!root) continue;
     let names: string[];
     try {
       names = readdirSync(root, { withFileTypes: true })
         .filter((d) => d.isDirectory())
-        .map((d) => d.name);
+        .map((d) => d.name)
+        .sort();
     } catch {
       continue;
     }
     for (const name of names) {
-      if (seen.has(name)) continue; // higher-precedence root wins
-      const entry = join(root, name, "server.ts");
+      const dir = join(root, name);
+      const manifest = readManifest(dir);
+      const id = typeof manifest.id === "string" && manifest.id.length > 0 ? manifest.id : name;
+      if (claimedNames.has(name) || claimedNames.has(id) || claimed.has(id)) continue;
+      const entry = join(dir, "server.ts");
+      let hasEntry = false;
       try {
-        if (!existsSync(entry)) continue;
+        hasEntry = existsSync(entry);
       } catch {
-        continue;
+        hasEntry = false;
       }
-      seen.set(name, { dir: join(root, name), entry });
+      claimedNames.add(name);
+      claimedNames.add(id);
+      claimed.set(id, { dir, entry: hasEntry ? entry : null, disabled: manifest.disabled === true });
     }
   }
 
-  // Removed from disk (or newly disabled) → unload.
+  // Removed from disk, shadowed by a higher root, or disabled → unload.
   for (const id of [...loaded.keys()]) {
-    const found = seen.get(id);
-    if (!found) {
-      unloadEntry(id);
-      continue;
-    }
-    if (readManifest(found.dir).disabled === true) unloadEntry(id);
+    const found = claimed.get(id);
+    if (!found || found.disabled || !found.entry) unloadEntry(id);
   }
 
-  // New or mtime-moved → (re)load. Disabled = paused, never loaded.
-  for (const [name, { dir, entry }] of seen) {
-    let manifestId = name;
-    try {
-      if (readManifest(dir).disabled === true) continue;
-      const mid = readManifest(dir).id;
-      if (mid) manifestId = mid;
-    } catch {
-      /* unreadable manifest — load by folder name */
-    }
-    const prev = loaded.get(manifestId);
+  // New, changed, or newly re-enabled → (re)load.
+  for (const [id, found] of claimed) {
+    if (found.disabled || !found.entry) continue;
+    const prev = loaded.get(id);
     let mtimeMs = 0;
     try {
-      mtimeMs = statSync(entry).mtimeMs;
+      mtimeMs = statSync(found.entry).mtimeMs;
     } catch {
       continue;
     }
-    if (!prev || prev.mtimeMs !== mtimeMs || prev.entry !== entry) {
+    if (!prev || prev.mtimeMs !== mtimeMs || prev.entry !== found.entry) {
       try {
-        await loadEntry(manifestId, dir, entry);
+        await loadEntry(id, found.dir, found.entry);
       } catch (err) {
-        console.error(`[webui] server extension "${manifestId}" failed to load:`, err);
+        console.error(`[webui] server extension "${id}" failed to load:`, err);
       }
     }
   }
