@@ -18,23 +18,14 @@ const ACCOUNT_FIELDS = new Set(["integrationID", "label", "suffix", "createdAt"]
 const ACTIVE_FIELDS = new Set(["account"]);
 const MAX_ID = 128; const MAX_LABEL = 120;
 
-export interface AccountMetaValue {
-  integrationID: string; label: string; suffix?: string; createdAt: number;
-}
-export interface AccountActiveValue {
-  account: string | null;
-}
-export interface SigninInfo {
-  integrationID: string; name: string; signedIn: boolean;
-}
-export interface AccountPendingDelete {
-  credentialID?: string; uid: string; integrationID?: string; at: number;
-}
+export interface AccountMetaValue { integrationID: string; label: string; suffix?: string; createdAt: number; }
+export interface AccountActiveValue { account: string | null; }
+export interface SigninInfo { integrationID: string; name: string; signedIn: boolean; }
+export interface AccountPendingDelete { credentialID?: string; uid: string; integrationID?: string; at: number; }
 export interface AccountSwitchNotice {
-  id: string; integrationID: string;
+  id: string; integrationID: string; originPeerId: string; originName: string; message: string; at: number;
   targetUid: string | null; targetLabel: string | null; targetSuffix: string | null;
   previousUid: string | null; previousLabel: string | null; previousSuffix: string | null;
-  originPeerId: string; originName: string; message: string; at: number;
 }
 export interface AccountsLocal {
   peerSignins: Record<string, { at: number; list: SigninInfo[] }>;
@@ -44,6 +35,7 @@ export interface AccountsLocal {
   /** Removal timestamps for "removed here on <date>" consent rows. */
   removed: Record<string, number>;
   switchNotices: AccountSwitchNotice[]; warnings: string[];
+  heldIds: string[]; // account ids held by the local engine at the last successful reading
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -71,9 +63,7 @@ export function safeAccountLabel(v: unknown): string | null {
   if (typeof v !== "string") return null;
   const t = v.trim(); return t ? t.slice(0, MAX_LABEL) : null;
 }
-export function keySuffix(key: string): string {
-  const t = key.trim(); return t.length <= 4 ? t : t.slice(-4);
-}
+export function keySuffix(key: string): string { const t = key.trim(); return t.length <= 4 ? t : t.slice(-4); }
 
 export function normalizeAccountMetaValue(raw: unknown): AccountMetaValue | null {
   if (!isRecord(raw)) return null;
@@ -143,7 +133,7 @@ export function isShareableKeyValue(value: unknown): value is { type: "key"; key
 }
 
 export function emptyAccountsLocal(): AccountsLocal {
-  return { peerSignins: {}, localSignins: [], accountsAgreed: {}, peerAgreed: {}, pendingDeletes: [], removed: {}, switchNotices: [], warnings: [] };
+  return { peerSignins: {}, localSignins: [], accountsAgreed: {}, peerAgreed: {}, pendingDeletes: [], removed: {}, switchNotices: [], warnings: [], heldIds: [] };
 }
 
 export function normalizeAccountsLocal(raw: unknown, maxPeers: number, maxSignins: number): AccountsLocal {
@@ -179,6 +169,10 @@ export function normalizeAccountsLocal(raw: unknown, maxPeers: number, maxSignin
   }
   if (isRecord(raw.removed)) {
     for (const [uid, at] of Object.entries(raw.removed)) if (ACCOUNT_UID_RE.test(uid) && typeof at === "number" && Number.isFinite(at)) out.removed[uid] = at;
+  }
+  if (Array.isArray(raw.heldIds)) {
+    const seen = new Set<string>();
+    for (const id of raw.heldIds) { const uid = safeUid(id); if (uid && !seen.has(uid)) { seen.add(uid); out.heldIds.push(uid); } }
   }
   if (Array.isArray(raw.switchNotices)) {
     for (const n of raw.switchNotices.slice(-8)) {

@@ -371,6 +371,8 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
   async function reconcileEngine(_mode: "init" | "engine" | "shared"): Promise<boolean> {
     let list = await listCredentials();
     if (!list) return false;
+    const prevHeld = new Set(local.heldIds);
+    const removedByUs = new Set<string>([...Object.keys(local.removed), ...local.pendingDeletes.map((p) => p.uid)]);
     const integrations = await listIntegrations();
     let localChanged = false;
     let sharedChanged = false;
@@ -399,6 +401,10 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
       }
     }
     const pendingUids = new Set(local.pendingDeletes.map((p) => p.uid));
+    const heldNow = [...uidInfo.keys()].sort();
+    if (JSON.stringify(heldNow) !== JSON.stringify(local.heldIds)) { local.heldIds = heldNow; localChanged = true; }
+    const currHeld = new Set(heldNow);
+    const stronglyShrunken = prevHeld.size > 0 && (currHeld.size === 0 || (prevHeld.size >= 2 && currHeld.size * 2 <= prevHeld.size));
 
     // 2. Tombstoned ids: a credential still present is deleted only when our
     // pending deletion is unfinished; otherwise a person added that key in the
@@ -419,13 +425,14 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
       sharedChanged = true;
     }
 
-    // 3. Replacement: old live account has no credential, exactly one unbound
-    // new credential matches its provider + label -> new account id, active
-    // follows if the old was active, old id tombstoned as replaced.
+    // 3. Replacement only across two readings: this machine held the old key
+    // at the last successful reading, it vanished now, and exactly one new
+    // unbound credential with its provider + label appeared now. Never replace
+    // accounts never held here, keys removed by us, or on a reset/shrunken list.
     let live = liveAccounts();
     const missingByLabel = new Map<string, string[]>();
     for (const [uid, entry] of live) {
-      if (uidInfo.has(uid)) continue;
+      if (uidInfo.has(uid) || stronglyShrunken || !prevHeld.has(uid) || removedByUs.has(uid)) continue;
       const k = `${entry.meta.integrationID}\0${entry.meta.label}`;
       const arr = missingByLabel.get(k) ?? [];
       arr.push(uid);
@@ -433,7 +440,7 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     }
     const unboundByLabel = new Map<string, string[]>();
     for (const [uid, info] of uidInfo) {
-      if (live.has(uid)) continue;
+      if (live.has(uid) || prevHeld.has(uid)) continue;
       const item = shared.getItem(accountItemId(uid));
       if (item && item.deleted && !isNeverHereMarker(item)) continue;
       const label = (info.credentials[0]?.label.trim() || `${info.integrationID} key`).slice(0, MAX_LABEL);

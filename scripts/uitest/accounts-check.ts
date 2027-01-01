@@ -64,8 +64,9 @@ const KEY_TWO = "sk-check-CCCC3333DDDD4444";
 const KEY_LOCAL = "sk-check-EEEE5555FFFF6666";
 const KEY_THREE = "sk-check-GGGG7777HHHH8888";
 const KEY_FOUR = "sk-check-IIII9999JJJJ0000";
+const KEY_NEW = "sk-check-KKKK1111LLLL2222";
 const KEY_SHORT = "short-key-123";
-const ALL_KEYS = [KEY_ONE, KEY_TWO, KEY_LOCAL, KEY_THREE, KEY_FOUR, KEY_SHORT];
+const ALL_KEYS = [KEY_ONE, KEY_TWO, KEY_LOCAL, KEY_THREE, KEY_FOUR, KEY_NEW, KEY_SHORT];
 const uidOf = (integrationID: string, key: string): string => accountUid(integrationID, key);
 
 function addNode(id: string, opts: { seed?: (file: string) => void } = {}): Node {
@@ -323,7 +324,8 @@ async function quiet(label: string, involved: Node[], waitMs = 30_000): Promise<
       contract.validateSharedItemValue("accountactive.opencode-go", { account: uidOf("opencode-go", KEY_ONE) }) &&
       !contract.validateSharedItemValue("accountactive.opencode-go", { account: uidOf("opencode-go", KEY_ONE), label: "x" }) &&
       contract.isNeverHereMarker({ deleted: true, localOnly: true, rev: { n: 0 } }) &&
-      !("merged" in accountContract.emptyAccountsLocal()) && !("bindings" in accountContract.emptyAccountsLocal()),
+      !("merged" in accountContract.emptyAccountsLocal()) && !("bindings" in accountContract.emptyAccountsLocal()) &&
+      Array.isArray(accountContract.emptyAccountsLocal().heldIds),
   );
   const expectUid = "opencode-go" + createHash("sha256").update(`opencode-webui-account\0opencode-go\0${KEY_ONE}`).digest("hex").slice(0, 32);
   check("id formula: integrationID + first 32 hex of SHA-256", uidOf("opencode-go", KEY_ONE) === expectUid && uidOf("opencode-go", KEY_ONE) !== uidOf("opencode-go", KEY_TWO));
@@ -464,6 +466,33 @@ async function quiet(label: string, involved: Node[], waitMs = 30_000): Promise<
   const badKey = "sk-check-FAILKEY-9999"; ALL_KEYS.push(badKey);
   const bad = await addKey(N, badKey, "Bad");
   check("key error is scrubbed and no key/fingerprint is stored", bad.status === 400 && !JSON.stringify(bad.body).includes(badKey) && !readFileSync(N.file, "utf8").includes(badKey));
+  // Replacement guard: the old key was never held on this machine (paired while its engine was off).
+  // A new local key under the same default label must stay a second account, never tombstone the peer's key.
+  {
+    const NL_A = addNode("mch_1NLA"); const NL_B = addNode("mch_1NLB"); case1.push(NL_A, NL_B);
+    await addKey(NL_B, KEY_ONE, "Default Key");
+    await waitFor("NLA same-label peer key ready", async () => (await accountsOf(NL_B)).accounts.length === 1);
+    NL_A.engineMode = "down";
+    await pairReady(NL_A, NL_B);
+    await waitFor("NLA receives shared metadata while engine off", async () => (await accountsOf(NL_A)).accounts.length === 1);
+    await setOnline(NL_A, NL_B, false);
+    NL_A.engineMode = "normal";
+    const nlAdd = await addKey(NL_A, KEY_TWO, "Default Key");
+    await sleep(400);
+    const nlUidOld = uidOf("opencode-go", KEY_ONE); const nlUidNew = uidOf("opencode-go", KEY_TWO);
+    const nlA = await accountsOf(NL_A); const nlB = await accountsOf(NL_B);
+    check(
+      "replacement guard: old key never held here + same label stays two accounts and never tombstones the peer key",
+      nlAdd.status === 200 &&
+        nlA.accounts.some((a: any) => a.uid === nlUidOld && a.keyMissing === true) &&
+        nlA.accounts.some((a: any) => a.uid === nlUidNew && a.keyMissing === false) &&
+        !(await tombstonesOf(NL_A)).includes(`account.${nlUidOld}`) &&
+        !(await tombstonesOf(NL_B)).includes(`account.${nlUidOld}`) &&
+        NL_B.creds.some((c) => c.value.key === KEY_ONE && c.active) &&
+        nlB.accounts.some((a: any) => a.uid === nlUidOld),
+      `A=${labels(nlA)} B=${labels(nlB)} Bcreds=${NL_B.creds.length}`,
+    );
+  }
   await quiet("case 1 foundations", case1);
 }
 
@@ -523,6 +552,32 @@ async function quiet(label: string, involved: Node[], waitMs = 30_000): Promise<
   check("B2: peer pending deletion finishes after engine returns and never resurrects", D.creds.length === 0 && pendingIds(D).length === 0 && (await accountsOf(D)).accounts.length === 0);
   await sleep(500);
   check("D tombstones: account tombstones are never dropped", (await tombstonesOf(C)).includes(`account.${uid2}`) && (await tombstonesOf(D)).includes(`account.${uid2}`) && !(await accountsOf(C)).warnings.length);
+
+  // Remove here then another key with the same label: not a replacement, old stays listed keyMissing, no tombstone.
+  {
+    const RH_A = addNode("mch_2RH_A"); const RH_B = addNode("mch_2RH_B"); case2.push(RH_A, RH_B);
+    await pairReady(RH_A, RH_B);
+    await addKey(RH_A, KEY_ONE, "Same Label");
+    await waitFor("RH B got key", () => RH_B.creds.length === 1);
+    await refresh(RH_A);
+    const rhOld = uidOf("opencode-go", KEY_ONE); const rhNew = uidOf("opencode-go", KEY_TWO);
+    await removeAcct(RH_A, rhOld, "here");
+    await sleep(250);
+    await refresh(RH_A);
+    const rhAdd = await addKey(RH_A, KEY_TWO, "Same Label");
+    await sleep(500);
+    const rhA = await accountsOf(RH_A); const rhB = await accountsOf(RH_B);
+    check(
+      "replacement guard: Remove here then a new key with the same label stays two accounts, old keyMissing, no tombstone",
+      rhAdd.status === 200 &&
+        rhA.accounts.some((a: any) => a.uid === rhOld && a.keyMissing === true && a.localOnly === true) &&
+        rhA.accounts.some((a: any) => a.uid === rhNew && a.keyMissing === false) &&
+        !(await tombstonesOf(RH_A)).includes(`account.${rhOld}`) &&
+        !(await tombstonesOf(RH_B)).includes(`account.${rhOld}`) &&
+        RH_B.creds.some((c) => c.value.key === KEY_ONE),
+      `A=${labels(rhA)} B=${labels(rhB)} add=${rhAdd.status}`,
+    );
+  }
 
   // T1: unpaired remove everywhere then re-pair with the machine that still has the old live item/key.
   const T1A = addNode("mch_T1A"); const T1B = addNode("mch_T1B"); case2.push(T1A, T1B);
@@ -990,6 +1045,56 @@ async function quiet(label: string, involved: Node[], waitMs = 30_000): Promise<
     return labels(sa).join() === beforeA && labels(sb).join() === beforeB && !(await tombstonesOf(E1)).includes(`account.${eUid}`);
   }, 4000);
   check("absence: empty or unreachable engine never removes accounts or creates tombstones", absent && E2.creds.length === 1);
+
+  // Engine reset: empty list once, then another database's key with the same label -> two accounts, no tombstone.
+  {
+    const EM_A = addNode("mch_4EMA"); const EM_B = addNode("mch_4EMB"); case4.push(EM_A, EM_B);
+    await pairReady(EM_A, EM_B);
+    await addKey(EM_A, KEY_ONE, "Reset Label");
+    await waitFor("EM B got key", () => EM_B.creds.length === 1);
+    await refresh(EM_A);
+    await setOnline(EM_A, EM_B, false);
+    const emOld = uidOf("opencode-go", KEY_ONE); const emNew = uidOf("opencode-go", KEY_NEW);
+    EM_A.engineMode = "empty"; await refresh(EM_A);
+    await sleep(150);
+    EM_A.creds = [{ id: "cred_em_new", integrationID: "opencode-go", label: "Reset Label", active: true, value: { type: "key", key: KEY_NEW } }];
+    EM_A.engineMode = "normal"; await refresh(EM_A);
+    await sleep(500);
+    const emA = await accountsOf(EM_A); const emB = await accountsOf(EM_B);
+    check(
+      "engine reset: empty list once then a new key with the same label stays two accounts, no shared tombstone",
+      emA.accounts.some((a: any) => a.uid === emOld && a.keyMissing === true) &&
+        emA.accounts.some((a: any) => a.uid === emNew && a.keyMissing === false) &&
+        !(await tombstonesOf(EM_A)).includes(`account.${emOld}`) &&
+        !(await tombstonesOf(EM_B)).includes(`account.${emOld}`) &&
+        EM_B.creds.some((c) => c.value.key === KEY_ONE),
+      `A=${labels(emA)} B=${labels(emB)}`,
+    );
+  }
+
+  // Strongly shrunken engine list (4 keys -> 1 key with the same label) never replaces/tombstones.
+  {
+    const SH_A = addNode("mch_4SHA"); const SH_B = addNode("mch_4SHB"); case4.push(SH_A, SH_B);
+    await pairReady(SH_A, SH_B);
+    for (const [k, l] of [[KEY_ONE, "Shrink Label"], [KEY_TWO, "Keep 2"], [KEY_THREE, "Keep 3"], [KEY_FOUR, "Keep 4"]] as const) await addKey(SH_A, k, l);
+    await waitFor("SH B got 4 keys", () => SH_B.creds.length === 4);
+    await refresh(SH_A);
+    await setOnline(SH_A, SH_B, false);
+    const shOld = uidOf("opencode-go", KEY_ONE); const shNew = uidOf("opencode-go", KEY_NEW);
+    SH_A.creds = [{ id: "cred_sh_new", integrationID: "opencode-go", label: "Shrink Label", active: true, value: { type: "key", key: KEY_NEW } }];
+    await refresh(SH_A);
+    await sleep(500);
+    const shA = await accountsOf(SH_A); const shB = await accountsOf(SH_B);
+    check(
+      "strongly shrunken engine list never creates a shared tombstone: old stays keyMissing, new account live",
+      shA.accounts.some((a: any) => a.uid === shOld && a.keyMissing === true) &&
+        shA.accounts.some((a: any) => a.uid === shNew && a.keyMissing === false) &&
+        !(await tombstonesOf(SH_A)).includes(`account.${shOld}`) &&
+        !(await tombstonesOf(SH_B)).includes(`account.${shOld}`) &&
+        SH_B.creds.some((c) => c.value.key === KEY_ONE),
+      `A=${labels(shA)} B=${labels(shB)}`,
+    );
+  }
 
   // Slow snapshot + failed start retry (with a paired machine so snapshots read the engine).
   const SL = addNode("mch_4SLOW"); const SLP = addNode("mch_4SLOWP"); case4.push(SL, SLP);
