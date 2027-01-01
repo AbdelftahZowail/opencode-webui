@@ -145,16 +145,14 @@ After authentication both sides may open streams on the single connection:
   capped at 1 MB; text WebSocket messages at 512 KB; binary WebSocket
   messages at 1 MB; queued WebSocket text/frames before open or accept at
   1 MB and 1024 entries per stream (empty events count), and queued HTTP body
-  chunks at 8192 entries plus the 4 MB byte window (zero-length frames count).
-- Per-stream credit flow control: each body sender starts with a 4 MB window;
+  chunks at 8192 entries plus the 1 MB byte window (zero-length frames count).
+- Per-stream credit flow control: each body sender starts with a 1 MB window;
   the receiver returns `{ t: "flow", sid, bytes }` as its consumer pulls data.
   A slow reader therefore applies backpressure instead of growing memory, and
-  the receive window is enforced: a peer that buffers past 4 MB has that
-  stream canceled. (4 MB was chosen after measuring uploads through the link
-  with 5/50/200 ms round trips: a 1 MB window capped throughput at
-  window/RTT — about 20 MB/s at 50 ms and 5 MB/s at 200 ms, matching the real
-  two-machine ~4.8 MB/s — while 4 MB scales to about 76/20 MB/s and stays
-  well inside the per-proxy memory budget.)
+  the receive window is enforced: a peer that buffers past 1 MB has that
+  stream canceled. (The window stays at 1 MB: the second real test measured
+  plain ssh at ~4.05 MB/s versus ~3.78 MB/s through the link, so the window
+  was not the limit; there is no adaptive credit.)
 
 Control messages:
 

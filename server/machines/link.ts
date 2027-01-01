@@ -2,7 +2,7 @@
  * Multiplexed link protocol: JSON text frames are control messages and binary
  * frames are [uint32 stream id][payload <= 64 KB]. Each side opens streams on
  * its own id parity (dialer odd, acceptor even). HTTP and WebSocket streams
- * share one link; per-stream credit (4 MB window) bounds buffering.
+ * share one link; per-stream credit (1 MB window) bounds buffering.
  */
 
 import {

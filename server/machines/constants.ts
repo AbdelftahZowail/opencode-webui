@@ -2,7 +2,7 @@ export const PROTOCOL_VERSION = 1;
 
 export const MAX_BINARY_PAYLOAD = 64 * 1024;
 export const MAX_CONTROL_BYTES = 1024 * 1024;
-export const STREAM_WINDOW = 4 * 1024 * 1024;
+export const STREAM_WINDOW = 1024 * 1024;
 export const MAX_STREAMS = 256;
 /** Slots that stay available to each direction on a link. */
 export const STREAM_RESERVE = 64;
