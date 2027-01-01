@@ -15,3 +15,5 @@ export const MAX_WS_TEXT_BYTES = 512 * 1024;
 export const MAX_WS_QUEUE_BYTES = 1024 * 1024;
 
 export const INVITE_TTL_MS = 10 * 60_000;
+
+export const REVOCATION_TTL_MS = 90 * 24 * 60 * 60 * 1000;

@@ -21,7 +21,7 @@ import {
   rateLimitStatus,
   recordAuthFailure,
 } from "../auth";
-import { INVITE_TTL_MS, PROTOCOL_VERSION } from "./constants";
+import { INVITE_TTL_MS, PROTOCOL_VERSION, REVOCATION_TTL_MS } from "./constants";
 import { createMoves, type MovesManager } from "./move";
 import {
   Link,
@@ -316,6 +316,26 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     deps.emitEvent({ type: "webui.machines.changed", data: {} });
   }
 
+  function revocationActive(rev: RevocationRecord, now = Date.now()): boolean {
+    return (
+      state.revocations[rev.id] === rev &&
+      !state.peers[rev.id] &&
+      now - rev.revokedAt < REVOCATION_TTL_MS
+    );
+  }
+
+  function pruneExpiredRevocations(now = Date.now()): boolean {
+    let changed = false;
+    for (const [id, rev] of Object.entries(state.revocations)) {
+      if (now - rev.revokedAt >= REVOCATION_TTL_MS) {
+        delete state.revocations[id];
+        changed = true;
+      }
+    }
+    if (changed) save();
+    return changed;
+  }
+
   function relayedMachines(): Map<string, RelayedPeer & { via: string }> {
     const out = new Map<string, RelayedPeer & { via: string }>();
     for (const [via, map] of relayedVia) {
@@ -513,6 +533,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       if (linksByPeer.get(link.peerId) !== link) return;
       const peer = state.peers[link.peerId];
       if (!peer || !link.secretTag || link.secretTag !== peer.secret) return;
+      link.sendControl({ t: "unpair.ack", id: state.self.id });
       removePeer(link.peerId, false);
       return;
     }
@@ -607,7 +628,12 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         return;
       }
       const peer = state.peers[clientId];
-      const revocation = peer ? undefined : state.revocations[clientId];
+      let revocation = peer ? undefined : state.revocations[clientId];
+      if (revocation && Date.now() - revocation.revokedAt >= REVOCATION_TTL_MS) {
+        delete state.revocations[clientId];
+        save();
+        revocation = undefined;
+      }
       const secretText = peer?.secret ?? revocation?.secret;
       if (!secretText) {
         conn.socket.send(JSON.stringify({ t: "unpaired", id: state.self.id }));
@@ -710,7 +736,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       const socket = wrapClientWs(ws);
       let settled = false;
       let nonceC = "";
-      const stillRevoked = (): boolean => state.revocations[rev.id] === rev && !state.peers[rev.id];
+      const stillRevoked = (): boolean => revocationActive(rev);
       const finish = (ok: boolean): void => {
         if (settled) return;
         settled = true;
@@ -764,6 +790,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           finish(msg.id === rev.id);
           return;
         }
+        if (msg.t === "unpair.ack") {
+          finish(msg.id === rev.id);
+          return;
+        }
         if (msg.t === "challenge") {
           if (msg.v !== PROTOCOL_VERSION || msg.id !== rev.id || !validNonce(msg.nonce)) {
             finish(false);
@@ -792,7 +822,6 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
             return;
           }
           socket.send(JSON.stringify({ t: "unpair" }));
-          finish(true);
           return;
         }
         finish(false);
@@ -817,6 +846,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           save();
           break;
         }
+        if (Date.now() - rev.revokedAt >= REVOCATION_TTL_MS) {
+          delete state.revocations[peerId];
+          save();
+          break;
+        }
         if (!rev.dialUrl) break;
         const ok = await deliverRevocation(rev);
         if (ok) {
@@ -830,12 +864,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         const after = state.revocations[peerId];
         if (!after || after.dialUrl !== rev.dialUrl) break;
         failures++;
-        // Quick retries for the first second so a short restart gets its
-        // revocation at once; back off after that.
-        const delay =
-          failures <= 100
-            ? 10
-            : Math.max(250, Math.min(30_000, 250 * 2 ** Math.min(failures - 100, 7) * (0.75 + Math.random() * 0.5)));
+        // A few quick, jittered attempts for a short restart, then exponential
+        // backoff with jitter.
+        const quick = failures <= 12;
+        const base = quick ? 50 : Math.min(60_000, 1000 * 2 ** Math.min(failures - 12, 6));
+        const delay = Math.max(25, Math.min(60_000, Math.round(base * (0.5 + Math.random()))));
         await sleep(delay);
       }
       revocationLoops.delete(peerId);
@@ -2166,6 +2199,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     peerFetch,
     emitEvent: (event) => deps.emitEvent(event),
   });
+
+  pruneExpiredRevocations();
+  const revocationPruner = setInterval(() => pruneExpiredRevocations(), 60 * 60 * 1000);
+  revocationPruner.unref?.();
 
   // Initial announcements/state snapshot (no event until a real change).
   lastMachinesJSON = JSON.stringify(listPayload());

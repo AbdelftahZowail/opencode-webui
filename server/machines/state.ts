@@ -9,6 +9,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync,
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { stateBaseDir } from "../auth";
+import { REVOCATION_TTL_MS } from "./constants";
 
 export interface SelfRecord {
   id: string;
@@ -131,11 +132,18 @@ export function loadMachineState(path: string): MachineState {
   if (input.revocations && typeof input.revocations === "object") {
     for (const raw of Object.values(input.revocations as Record<string, unknown>)) {
       const r = validRevocation(raw);
-      if (r && !peers[r.id]) revocations[r.id] = r;
+      if (r && !peers[r.id] && Date.now() - r.revokedAt < REVOCATION_TTL_MS) revocations[r.id] = r;
+    }
+  }
+  let prunedRevocation = false;
+  if (input.revocations && typeof input.revocations === "object") {
+    for (const raw of Object.values(input.revocations as Record<string, unknown>)) {
+      const r = validRevocation(raw);
+      if (r && Date.now() - r.revokedAt >= REVOCATION_TTL_MS) prunedRevocation = true;
     }
   }
   const state: MachineState = { self: { id: selfId, name: selfName }, peers, revocations };
-  if (!existsSync(path) || !parsed) {
+  if (!existsSync(path) || !parsed || prunedRevocation) {
     try {
       saveMachineState(path, state);
     } catch (err) {

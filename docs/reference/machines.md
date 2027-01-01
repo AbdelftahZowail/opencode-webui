@@ -21,8 +21,9 @@ $XDG_STATE_HOME/opencode-webui/machines.sandbox-<port>.json   # sandbox mode
 ```
 
 Writes are atomic (temp file + rename). Pending unpair revocations (old
-peer id, secret and dial URL, kept only until delivery) live in the same file
-and are wiped once the other side is told. Setting a separate
+peer id, secret and dial URL, kept only until confirmed delivery and dropped
+after 90 days) live in the same file and are wiped once the other side
+confirms. Setting a separate
 `XDG_STATE_HOME` makes a test instance completely independent; sandboxes
 always use their own per-port file.
 
@@ -215,12 +216,17 @@ Other browser-facing routes (cookie auth):
   removed after sending `unpair` (`notified: true`). When offline, the local
   record is removed and a pending revocation is remembered (`notified:
   false`): the dialing side keeps the old peer id, secret and dial URL until
-  it can authenticate to the other side again, deliver `unpair`, and wipe the
+  it can authenticate to the other side again, deliver `unpair`, and get a
+  confirmation (`unpair.ack` or an `unpaired` answer) before wiping the
   tombstone; the accepting side rejects its next connect as unpaired and
-  forgets it. While a revocation is pending, that peer's link is refused. If
-  the pair is recreated, the pending revocation is dropped. Relayed machines
-  cannot be unpaired here (409) — unpair at the machine they are directly
-  paired with.
+  forgets it. Retries use a few quick jittered attempts then jittered
+  exponential backoff. Undelivered revocations expire after 90 days (with or
+  without a dial URL). While a revocation is pending, that peer's link is
+  refused. If the pair is recreated, every older link for that id is closed
+  first and the pending revocation is dropped; an `unpair` control is
+  accepted only from the current link with the current shared secret.
+  Relayed machines cannot be unpaired here (409) — unpair at the machine
+  they are directly paired with.
 - `ANY /api/webui/m/<machineId>/<path...>` forwards to that machine. The path
   after the id is the target's own absolute path (`/api/…`), with the query
   string preserved. The self id loops back locally. Streaming, SSE, HEAD,
