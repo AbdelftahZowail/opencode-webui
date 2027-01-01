@@ -90,6 +90,16 @@ export interface RemovedAccountView {
   removedAt: number;
 }
 
+export interface LeftoverKeyView {
+  uid: string;
+  integrationID: string;
+  label: string;
+  suffix: string;
+  removedAt: number;
+  removedHere?: boolean;
+  machine: string;
+}
+
 export interface AccountsSnapshot {
   started: boolean;
   loaded: boolean;
@@ -105,6 +115,7 @@ export interface AccountsSnapshot {
   warnings: string[];
   switchNotices: SwitchNoticeView[];
   removedAccounts: RemovedAccountView[];
+  leftoverKeys: LeftoverKeyView[];
 }
 
 const EMPTY: AccountsSnapshot = {
@@ -122,6 +133,7 @@ const EMPTY: AccountsSnapshot = {
   warnings: [],
   switchNotices: [],
   removedAccounts: [],
+  leftoverKeys: [],
 };
 
 registerAccountSharedPrefix();
@@ -322,6 +334,9 @@ function normalize(raw: unknown): AccountsSnapshot {
   const removedAccounts = Array.isArray(r.removedAccounts)
     ? (r.removedAccounts as RemovedAccountView[]).filter((x) => x && typeof x.uid === "string" && typeof x.label === "string")
     : [];
+  const leftoverKeys = Array.isArray(r.leftoverKeys)
+    ? (r.leftoverKeys as LeftoverKeyView[]).filter((x) => x && typeof x.uid === "string" && typeof x.label === "string" && typeof x.machine === "string")
+    : [];
   return {
     started: true,
     loaded: true,
@@ -337,6 +352,7 @@ function normalize(raw: unknown): AccountsSnapshot {
     warnings,
     switchNotices,
     removedAccounts,
+    leftoverKeys,
   };
 }
 
@@ -580,4 +596,12 @@ export function requestAccountKey(uid: string, peerId?: string | null): Promise<
   return mutate(() =>
     post(`/api/webui/shared-accounts/account/${encodeURIComponent(uid)}/get-key`, peerId ? { peerId } : {}),
   );
+}
+
+export function addBackAccount(uid: string): Promise<void> {
+  return mutate(() => post(`/api/webui/shared-accounts/account/${encodeURIComponent(uid)}/add-back`, {}));
+}
+
+export function deleteHereAccount(uid: string): Promise<void> {
+  return mutate(() => post(`/api/webui/shared-accounts/account/${encodeURIComponent(uid)}/delete-here`, {}));
 }

@@ -5,7 +5,9 @@ import { ErrorNote, SectionHeader } from "./shared";
 import { notify } from "../../lib/notify";
 import {
   accountDisplayLabel,
+  addBackAccount,
   agreeAccounts,
+  deleteHereAccount,
   providerDisplayName,
   removeAccount,
   requestAccountKey,
@@ -264,7 +266,37 @@ export function SharedAccountsSection({ embedded = false }: { embedded?: boolean
 
           <section data-oc-accounts-list className="space-y-1.5">
             <h4 className="text-[12px] font-medium text-[var(--text-strong)]">Key accounts</h4>
-            {snap.accounts.length === 0 ? (
+            {(snap.leftoverKeys ?? []).map((row) => (
+              <div
+                key={row.uid}
+                data-oc-account-leftover={row.uid}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--surface-warning-base)] bg-[var(--surface-warning-weak)] px-2.5 py-2 text-[11px] text-[var(--surface-warning-strong)]"
+              >
+                <span className="min-w-0">
+                  {accountDisplayLabel(row.label, row.suffix)} was removed on{" "}
+                  {new Date(row.removedAt).toLocaleDateString()}, but {row.machine} still has the key.
+                </span>
+                <span className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    data-oc-account-add-back={row.uid}
+                    onClick={() => void addBackAccount(row.uid).catch((e: unknown) => notify({ title: "Add back failed", description: e instanceof Error ? e.message : String(e), variant: "destructive" }))}
+                  >
+                    Add back
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    data-oc-account-delete-here={row.uid}
+                    onClick={() => void deleteHereAccount(row.uid).catch((e: unknown) => notify({ title: "Delete here failed", description: e instanceof Error ? e.message : String(e), variant: "destructive" }))}
+                  >
+                    Delete here
+                  </Button>
+                </span>
+              </div>
+            ))}
+            {snap.accounts.length === 0 && (snap.leftoverKeys ?? []).length === 0 ? (
               <p className="text-[11px] text-[var(--text-weaker)]">No key accounts connected here yet.</p>
             ) : (
               snap.accounts.map((account) => {
