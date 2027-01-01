@@ -1044,14 +1044,14 @@ Anchors: `data-oc-shared-settings`, `data-oc-shared-peer`,
 Account metadata and active switches are normal items of the shared-settings
 store (`shared-settings.json`): `account.<uid>` holds provider, label,
 optional last-4 suffix, `createdAt` and `keyRev`; `accountactive.<integrationID>`
-holds the active account uid, label and suffix; and `accountmerge.<loserUid>`
-is a sidecar naming the winner when two account uids are one key. They
-therefore inherit the one shared clock, revisions, conflicts, backups,
-tombstones, only-this-machine, first-pairing review, offline return and
-propagation to a third machine. Both proxy and browser register `account.`,
-`accountactive.` and `accountmerge.` through `server/accountsContract.ts` with
-`server/sharedSettings/contract.ts` (metadata validators reject
-key/fingerprint fields; all default shared). A deletion is never deduced from
+holds the active account uid, label and suffix. They therefore inherit the
+one shared clock, revisions, conflicts, backups, tombstones,
+only-this-machine, first-pairing review, offline return and propagation to a
+third machine. Both proxy and browser register `account.` and `accountactive.`
+through `server/accountsContract.ts` with `server/sharedSettings/contract.ts`
+(metadata validators reject key/fingerprint fields; all default shared; an
+optional incoming `mergedInto` is only a hint). There is no separate merge
+sidecar item. A deletion is never deduced from
 absence: a new or empty machine, an engine with no credentials or one that
 does not answer, a `localOnly` deletion marker (`deleted:true, localOnly:true,
 rev.n:0` — "this machine's" first choice) and the first-pairing choice for an
@@ -1071,9 +1071,10 @@ small):
   never logs or returns it (page sees label and last 4 characters at most).
   Any credential carrying `refresh`, `access`, `methodID` or `expires` is
   never treated as a key, even if its type says `key`.
-  Machine-local uid→credential bindings, pending deletions, retired credential
-  ids, consent digests, switch notices and cached peer sign-ins live in the
-  shared store's `local.accounts` cache (never synced, kept by backups).
+  Machine-local uid→credential bindings, validated local merge notes, pending
+  deletions, retired credential ids, consent digests, switch notices and
+  cached peer sign-ins live in the shared store's `local.accounts` cache
+  (never synced, kept by backups).
 - **Per-peer consent** — each peer has its own `accountsAgreed` digest (over
   that pairing's secret), set only by the user's Apply on a screen listing the
   accounts; the automatic empty-pair review, a settings-only review and older
@@ -1088,31 +1089,48 @@ small):
   ingress and ignored by the accounts layer.
 - **Key transfer** — only over a link proven encrypted at request time
   (`POST /api/webui/shared-accounts/peer/keys` rejects unencrypted links and
-  returns 409 until both sides agreed). `POST /api/webui/shared-accounts/key`
+  returns 409 until both sides agreed). Key payloads must match the already
+  accepted metadata revision (`keyRev` and suffix); a forged jump or
+  mismatched suffix is refused. `POST /api/webui/shared-accounts/key`
   forwards a key to the engine's `connect/key` and scrubs it from errors;
   adding a key that already exists returns the existing account and creates
-  nothing.
-- **One key = one account** — when a received or locally found key equals one
-  already bound, the deterministic winner (older `createdAt`, then smaller
-  uid) survives on every machine; the loser becomes a real tombstone with
-  `mergedInto` plus the `accountmerge.<loser>` sidecar, and switches pointing
-  to the loser follow the winner. A merge tombstone never deletes a
-  credential. Only one account per provider is shown active.
+  nothing. `POST /api/webui/shared-accounts/account/<uid>/get-key` asks a
+  paired machine to push the key again (same `keyRev` is allowed when the
+  bound engine credential vanished).
+- **One key = one account (local, validated)** — a merge note, whether a
+  local merge marker or an incoming `mergedInto` hint, is only a hint. A
+  machine merges two accounts only when it holds both keys itself and they are
+  equal; the deterministic winner is the shared item over a local-only one,
+  then older `createdAt`, then smaller uid. Otherwise the hint is ignored
+  completely (nothing hidden, no binding dropped, no new uid, nothing
+  written). The merge marker stays local: a shared account beats a
+  same-key "Only this machine" account (the local item disappears only on
+  that machine and nothing about it is sent), two local-only ones merge
+  locally with nothing sent, and a loser's tombstone never deletes a
+  credential still used by a live winner. Switches pointing to the loser
+  follow the winner; only one account per provider is shown active.
 - **Replaced key (`keyRev`)** — same provider and label with the bound
   credential gone and exactly one new unbound credential: the account keeps
   its uid, takes the new suffix and increments `keyRev`. A peer receiving a
-  higher `keyRev` adds the new key, activates it if the old one was active,
-  then deletes the old credential (on failure it keeps the old one and retries
-  on later events); it never sends a lower `keyRev` back. When the match is
-  ambiguous nothing changes and a short warning line is shown; an old key is
-  never reactivated. A credential's engine-held `keyRev` is not overwritten by
-  metadata that arrived ahead of its key.
+  matching higher `keyRev` adds the new key, activates it if the old one was
+  active, then deletes the old credential (on failure it keeps the old one and
+  retries on later events); it never sends a lower `keyRev` back. When the
+  match is ambiguous nothing changes and a short warning line is shown; an
+  old key is never reactivated. A credential's engine-held `keyRev` is not
+  overwritten by metadata that arrived ahead of its key.
 - **Switch** — switching is shared by default (no "Switch everywhere" button;
   only a per-switch "Only this machine"). Engine events
   (`credential.switched`, `credential.updated`, `integration.updated`) update
   the shared switch item, so script/terminal switches count. Applying a switch
   item activates the bound local credential; a machine without that account
-  keeps its own active account and the snapshot reports `missing`. Rename
+  keeps its own active account and the snapshot reports `missing`. If the
+  bound engine credential disappeared outside the app (e.g. the TUI deleted
+  it), the account row reports `keyMissing` with "key missing on this machine"
+  plus "Get it from <machine>" (restores the same `keyRev` and retries the
+  switch) or Remove; a switch target in that state reports `missing` and
+  `keyMissing` plainly, keeps the machine's active account, and is retried
+  when the key returns. Activating a missing key answers 409, never only 502.
+  Rename
   updates the metadata item, the local engine label and any active-switch item
   targeting it, so both the label and switch view update and travel. A switch
   that takes effect from another machine shows one quiet notice
@@ -1128,6 +1146,14 @@ small):
   gone; a credential with a pending deletion or belonging to a tombstoned uid
   is never adopted as a new account, while a key added again by hand is a new
   account.
+- **Bounded local history** — `retiredCreds` and finished `pendingDeletes`
+  drop once the engine's credential list no longer contains the id. Account
+  tombstones (`account.*` / `accountactive.*`) are garbage-collected only
+  when every currently paired machine has acknowledged them, or when no
+  machine is paired; other shared-settings tombstones keep their normal
+  retention. Pending deletions, retired ids, local merge notes and account
+  tombstones all have hard caps with a visible warning in the Accounts
+  surface (never a silent stop).
 - **Visibility** — an account added elsewhere says `added on <machine>`; two
   accounts with the same label always show the four-dot suffix and origin, and
   provider names are shown instead of integration ids (`OpenCode Go`, not
@@ -1141,10 +1167,11 @@ small):
   `<provider> uses <label> ••••suffix on all your machines`.
 - **Snapshot and no peers** — the snapshot answers with what is known and
   `checking: true` instead of waiting behind a slow engine; a failed start is
-  retried. With no paired machines the accounts layer makes no engine requests
-  at boot or on events — only when Settings asks — and if the accounts
-  snapshot is unusable the Providers page falls back to the engine's own
-  connections.
+  retried. With no paired machines opening the app makes no accounts engine
+  request and writes no shared items (snapshot and engine events stay inert);
+  only opening Settings › Providers calls the explicit refresh route. If the
+  accounts snapshot is not `engineReady` (including a failed credential read),
+  the Providers page falls back to the engine's own connection rows.
 - **Sign-in accounts** — OAuth/command/external sign-ins are never transferred;
   the key exchange also carries each machine's sign-in status so
   Settings › Providers and the Accounts section show where a sign-in is
@@ -1164,9 +1191,10 @@ small):
   `data-oc-accounts-localonly-chip`, `data-oc-accounts-missing-switch`,
   `data-oc-accounts-missing-signin`, `data-oc-accounts-row`,
   `data-oc-account-row`, `data-oc-account-activate`,
-  `data-oc-account-localonly`, `data-oc-account-remove`,
-  `data-oc-account-remove-here`, `data-oc-account-remove-everywhere`,
-  `data-oc-accounts-switch-localonly`.
+  `data-oc-account-localonly`, `data-oc-account-key-missing`,
+  `data-oc-account-get-key`, `data-oc-account-key-remove`,
+  `data-oc-account-remove`, `data-oc-account-remove-here`,
+  `data-oc-account-remove-everywhere`, `data-oc-accounts-switch-localonly`.
 
 ## Extensions
 

@@ -17,6 +17,7 @@ import { createSharedSettings } from "../../server/sharedSettings/sync";
 import { createAccounts } from "../../server/accounts";
 import * as contract from "../../server/sharedSettings/contract";
 import * as accountContract from "../../server/accountsContract";
+import { emptySharedState, saveSharedState } from "../../server/sharedSettings/store";
 
 const SCRATCH = mkdtempSync(join(tmpdir(), "webui-accounts-check-"));
 let passed = 0;
@@ -57,6 +58,9 @@ interface Node {
   failNextCreate: number;
   engineCalls: string[];
   keyRequests: Array<{ to: string; body: any }>;
+  writes: number;
+  engineWrites: number;
+  engineHook?: (path: string, method: string, body: any, node: Node) => Promise<Response | "continue" | null>;
 }
 
 const nodes = new Map<string, Node>();
@@ -64,10 +68,14 @@ const KEY_ONE = "sk-check-AAAA1111BBBB2222";
 const KEY_TWO = "sk-check-CCCC3333DDDD4444";
 const KEY_LOCAL = "sk-check-EEEE5555FFFF6666";
 const KEY_THREE = "sk-check-GGGG7777HHHH8888";
-const ALL_KEYS = [KEY_ONE, KEY_TWO, KEY_LOCAL, KEY_THREE];
+const KEY_FOUR = "sk-check-IIII9999JJJJ0000";
+const KEY_FIVE = "sk-check-KKKK1111LLLL2222";
+const KEY_SIX = "sk-check-MMMM3333NNNN4444";
+const ALL_KEYS = [KEY_ONE, KEY_TWO, KEY_LOCAL, KEY_THREE, KEY_FOUR, KEY_FIVE, KEY_SIX];
 
-function addNode(id: string): Node {
+function addNode(id: string, opts: { seed?: (file: string) => void } = {}): Node {
   const file = join(SCRATCH, `${id}.json`);
+  if (opts.seed) opts.seed(file);
   const node: Node = {
     id, file,
     shared: null as unknown as Node["shared"],
@@ -81,13 +89,22 @@ function addNode(id: string): Node {
     failNextCreate: 0,
     engineCalls: [],
     keyRequests: [],
+    writes: 0,
+    engineWrites: 0,
   };
   const engineRequest = async (path: string, init: RequestInit = {}): Promise<Response> => {
-    node.engineCalls.push((init.method ?? (init.body ? "POST" : "GET")) + " " + path);
+    const method0 = (init.method ?? (init.body ? "POST" : "GET")).toUpperCase();
+    node.engineCalls.push(method0 + " " + path);
+    if (method0 !== "GET") node.engineWrites++;
+    const body0 = init.body ? JSON.parse(String(init.body)) : {};
+    if (node.engineHook) {
+      const hooked = await node.engineHook(path, method0, body0, node);
+      if (hooked && hooked !== "continue") return hooked;
+    }
     if (node.engineMode === "down") throw new Error("engine unavailable");
     if (node.engineMode === "slow") await sleep(node.slowMs);
-    const method = (init.method ?? (init.body ? "POST" : "GET")).toUpperCase();
-    const body = init.body ? JSON.parse(String(init.body)) : {};
+    const method = method0;
+    const body = body0;
     if (path === "/api/integration" && method === "GET") {
       return Response.json({
         data: [
@@ -200,6 +217,13 @@ function addNode(id: string): Node {
     emitEvent: (e) => node.events.push(e),
     shared,
   });
+  for (const method of ["putItem", "deleteItem", "dropItem", "setLocalOnly", "setLocal", "restoreBackup"] as const) {
+    const orig = (shared[method] as (...args: any[]) => any).bind(shared);
+    (shared as any)[method] = (...args: any[]) => {
+      node.writes++;
+      return orig(...args);
+    };
+  }
   node.shared = shared;
   node.accounts = accounts;
   accounts.initialize();
@@ -275,24 +299,96 @@ const pairReady = async (a: Node, b: Node) => {
   await consentBoth(a, b);
 };
 const peerOf = (snap: any, id: string) => snap.peers.find((p: any) => p.id === id);
+async function peerPost(node: Node, senderId: string, path: string, body: unknown, encrypted = true): Promise<{ status: number; body: any; text: string }> {
+  const req = new Request("http://localhost" + path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const res = path.startsWith("/api/webui/shared-accounts/")
+    ? await node.accounts.handleRequest(req, new URL("http://localhost" + path), { trusted: true, peer: { id: senderId, encrypted } })
+    : await node.shared.handleRequest(req, new URL("http://localhost" + path), { trusted: true, peer: { id: senderId, encrypted } });
+  const text = res ? await res.text() : "";
+  let parsed: any = null;
+  try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
+  return { status: res?.status ?? 0, body: parsed, text };
+}
+async function hmacFor(aId: string, bId: string, integrationID: string, key: string): Promise<string> {
+  const { createHmac } = await import("node:crypto");
+  const secret = `secret-${[aId, bId].sort().join("-")}`;
+  return createHmac("sha256", secret).update(integrationID).update("\0").update(key).digest("hex");
+}
+const anchor = async (n: Node, uid: string): Promise<string | null> => {
+  const disk = JSON.parse(readFileSync(n.file, "utf8"));
+  return disk.local?.accounts?.bindings?.[uid]?.credentialID ?? null;
+};
+const retiredIds = (n: Node): string[] => {
+  const disk = JSON.parse(readFileSync(n.file, "utf8"));
+  return Object.keys(disk.local?.accounts?.retiredCreds ?? {});
+};
+const pendingIds = (n: Node): string[] => {
+  const disk = JSON.parse(readFileSync(n.file, "utf8"));
+  return (disk.local?.accounts?.pendingDeletes ?? []).map((p: any) => p.credentialID);
+};
+const accountItems = async (n: Node): Promise<Record<string, any>> => {
+  const sh = await sharedOf(n);
+  const out: Record<string, any> = {};
+  for (const [id, item] of Object.entries(sh.items) as Array<[string, any]>) {
+    if (id.startsWith("account.") || id.startsWith("accountactive.") || id.startsWith("accountmerge.")) out[id] = item;
+  }
+  return out;
+};
+async function fixedPoint(label: string, involved: Node[], waitMs = 5000): Promise<void> {
+  if (involved.length === 0) {
+    await sleep(waitMs);
+    check(`fixed point (${label}): no state written over ${waitMs}ms`, true);
+    return;
+  }
+  await sleep(250);
+  for (const n of involved) { if (n.engineMode !== "normal") n.engineMode = "normal"; await refresh(n); }
+  await sleep(150);
+  for (const n of involved) { n.writes = 0; n.engineWrites = 0; }
+  // Second reconcile run with no outside change, then watch for any write.
+  for (const n of involved) await refresh(n);
+  await sleep(waitMs);
+  const writes = involved.map((n) => `${n.id}:w=${n.writes},eng=${n.engineWrites}`).join(" ");
+  check(
+    `fixed point (${label}): second reconcile and ${waitMs}ms quiet write nothing`,
+    involved.every((n) => n.writes === 0 && n.engineWrites === 0),
+    writes,
+  );
+}
 
 // 1. Contract + never-here marker.
-check(
-  "contract: prefixes, metadata fields, never-here marker and validators",
-  contract.isSharedItemId("account.acc_0123456789abcdef") &&
-    contract.isSharedItemId("accountactive.opencode-go") &&
-    contract.isSharedItemId("accountmerge.acc_0123456789abcdef") &&
-    contract.validateSharedItemValue("account.acc_0123456789abcdef", {
-      integrationID: "opencode-go", label: "Go One", suffix: "2222", createdAt: 10, keyRev: 2,
-    }) &&
-    contract.validateSharedItemValue("accountmerge.acc_0123456789abcdef", { mergedInto: "acc_fedcba9876543210" }) &&
-    !contract.validateSharedItemValue("account.acc_0123456789abcdef", { integrationID: "opencode-go", label: "x", key: "secret" }) &&
-    !contract.validateSharedItemValue("account.acc_0123456789abcdef", { integrationID: "opencode-go", label: "x", fingerprint: "f".repeat(64) }) &&
-    !contract.defaultLocalOnlyForItem("account.acc_0123456789abcdef") &&
-    contract.isNeverHereMarker({ deleted: true, localOnly: true, rev: { n: 0 } }) &&
-    !contract.isNeverHereMarker({ deleted: true, localOnly: true, rev: { n: 5 } }),
-);
-
+{
+  check(
+    "contract: prefixes, metadata fields, never-here marker and validators",
+    contract.isSharedItemId("account.acc_0123456789abcdef") &&
+      contract.isSharedItemId("accountactive.opencode-go") &&
+      !contract.isSharedItemId("accountmerge.acc_0123456789abcdef") &&
+      contract.validateSharedItemValue("account.acc_0123456789abcdef", {
+        integrationID: "opencode-go", label: "Go One", suffix: "2222", createdAt: 10, keyRev: 2,
+      }) &&
+      contract.validateSharedItemValue("account.acc_0123456789abcdef", {
+        integrationID: "opencode-go", label: "Go One", suffix: "2222", createdAt: 10, keyRev: 2,
+        mergedInto: "acc_fedcba9876543210",
+      }) &&
+      !contract.validateSharedItemValue("account.acc_0123456789abcdef", { integrationID: "opencode-go", label: "x", key: "secret" }) &&
+      !contract.validateSharedItemValue("account.acc_0123456789abcdef", { integrationID: "opencode-go", label: "x", fingerprint: "f".repeat(64) }) &&
+      !contract.validateSharedItemValue("account.acc_0123456789abcdef", { integrationID: "opencode-go", label: "x", mergedInto: "not-a-uid" }) &&
+      !contract.defaultLocalOnlyForItem("account.acc_0123456789abcdef") &&
+      contract.isNeverHereMarker({ deleted: true, localOnly: true, rev: { n: 0 } }) &&
+      !contract.isNeverHereMarker({ deleted: true, localOnly: true, rev: { n: 5 } }),
+  );
+  const empty = accountContract.normalizeAccountsLocal({ merged: { acc_aaaaaaaaaaaaaaaa: "acc_bbbbbbbbbbbbbbbb" } }, 64, 128);
+  check(
+    "contract: local merge notes are parsed and accountmerge is not a shared prefix",
+    empty.merged["acc_aaaaaaaaaaaaaaaa"] === "acc_bbbbbbbbbbbbbbbb" &&
+      Object.keys(accountContract.emptyAccountsLocal()).includes("merged") &&
+      !contract.isSharedItemId("accountmerge.acc_aaaaaaaaaaaaaaaa"),
+  );
+  await fixedPoint("contract", []);
+}
 // 2. B1 consent: empty auto-review, settings-only review, one side only, unpair reset.
 {
   const A = addNode("mch_1A"); const B = addNode("mch_1B");
@@ -331,6 +427,7 @@ check(
   await addKey(A, KEY_TWO, "After Pair");
   await sleep(350);
   check("B1: new pairing gets no key before its own consent", !B.creds.some((c) => c.value.key === KEY_TWO));
+  await fixedPoint("B1 consent", [A, B]);
 }
 {
   const A = addNode("mch_1C"); const B = addNode("mch_1D");
@@ -347,6 +444,7 @@ check(
   await consentBoth(A, B);
   const got = await waitFor("key after account consent", async () => B.creds.some((c) => c.value.key === KEY_THREE));
   check("B1: account consent after settings review allows the key", got);
+  await fixedPoint("B1 settings review", [A, B]);
 }
 
 // 3. B2 pending deletions while engine down, persisted before removal, no resurrection.
@@ -380,6 +478,7 @@ check(
       (parsedAfter.local?.accounts?.pendingDeletes?.length ?? 0) === 0,
     `A=${labels(sa)} B=${labels(sb)}`,
   );
+  await fixedPoint("B2 remove here engine down", [A, B]);
 }
 {
   const A = addNode("mch_2C"); const B = addNode("mch_2D");
@@ -407,6 +506,7 @@ check(
     gone && sa.accounts.length === 0 && sb.accounts.length === 0 && A.creds.length === 0 && B.creds.length === 0,
     `A=${labels(sa)} B=${labels(sb)}`,
   );
+  await fixedPoint("B2 remove everywhere engine down", [A, B]);
 }
 {
   const A = addNode("mch_2E");
@@ -424,6 +524,7 @@ check(
       A.creds[0]!.value.key === KEY_ONE && snap.accounts.length === 1,
     `uid=${fresh?.uid} creds=${A.creds.length}`,
   );
+  await fixedPoint("B2 re-add key", [A]);
 }
 
 // 4. B3 one key = one account (same key with two labels, adding duplicate key).
@@ -441,11 +542,12 @@ check(
   const shA = await sharedOf(A);
   const winner = sa.accounts[0] ?? { uid: "", label: "" };
   const loserUid = Object.keys(shA.items).find((id) => id.startsWith("account.") && id !== `account.${winner.uid}`);
-  const mergeSidecar = loserUid ? shA.items[`accountmerge.${loserUid.slice("account.".length)}`] : undefined;
+  const anySidecar = Object.keys(shA.items).some((id) => id.startsWith("accountmerge."));
+  const anyHint = Object.values(shA.items).some((it: any) => it?.value && typeof it.value === "object" && "mergedInto" in it.value);
   check(
-    "B3: same key with two labels merges to one deterministic winner, tombstone + mergedInto",
+    "B3: same key with two labels merges to one deterministic winner locally, no merge tombstone/sidecar",
     converged && winner?.label === "Laptop Label" && !!loserUid &&
-      shA.items[loserUid]?.deleted === true && mergeSidecar?.value?.mergedInto === winner.uid &&
+      shA.items[loserUid]?.deleted === false && !anySidecar && !anyHint &&
       shA.items[`accountactive.opencode-go`]?.value?.account === winner.uid &&
       sa.mergedAccounts[loserUid.slice("account.".length)] === winner.uid &&
       activeLabels(sa).length <= 1 && activeLabels(sb).length <= 1 &&
@@ -453,12 +555,13 @@ check(
     `winner=${winner?.uid} loser=${loserUid} A=${labels(sa)} B=${labels(sb)}`,
   );
   await local(A, "POST", `/api/webui/shared-accounts/account/${winner.uid}/remove`, { scope: "here" });
-  await sleep(400);
+  const unmergedA = await waitFor("remove winner here clears A only", async () => (await accountsOf(A)).accounts.length === 0, 3000);
   const sa2 = await accountsOf(A); const sb2 = await accountsOf(B);
   check(
     "B3: removing the merged winner here does not break the other machine",
-    sa2.accounts.length === 0 && sb2.accounts.length === 1 && B.creds.length === 1 && sb2.accounts[0].label === "Laptop Label",
+    unmergedA && sa2.accounts.length === 0 && sb2.accounts.length === 1 && B.creds.length === 1 && sb2.accounts[0].label === "Laptop Label",
   );
+  await fixedPoint("B3 merge", [A, B]);
 }
 {
   const A = addNode("mch_3C");
@@ -472,6 +575,7 @@ check(
     again.status === 200 && again.body?.existing === true && after.accounts.length === 1 &&
       after.accounts[0].uid === before.accounts[0].uid && A.creds.length === count && after.accounts[0].label === "Existing",
   );
+  await fixedPoint("B3 existing key", [A]);
 }
 {
   const A = addNode("mch_3D");
@@ -483,6 +587,7 @@ check(
     "B3: a locally found duplicate key does not create a second account or delete the credential",
     snap.accounts.length === 1 && activeLabels(snap).length <= 1 && A.creds.length === 2,
   );
+  await fixedPoint("B3 duplicate local key", [A]);
 }
 
 // 5. B4 key replacement locally, across peers and in doubt.
@@ -501,6 +606,7 @@ check(
       snap.accounts[0].keyRev === 2 && item?.value?.keyRev === 2 && item?.value?.suffix === "4444",
     `accounts=${labels(snap)}`,
   );
+  await fixedPoint("B4 replace locally", [A]);
 }
 {
   const A = addNode("mch_4B"); const B = addNode("mch_4C");
@@ -527,6 +633,7 @@ check(
       sa.accounts.length === 1 && sa.accounts[0].uid === uid && !lowerSent,
     `A=${labels(sa)} B=${labels(await accountsOf(B))} Bkeys=${B.creds.map((c) => String(c.value.key).slice(-4))}`,
   );
+  await fixedPoint("B4 replace across peers", [A, B]);
 }
 {
   const A = addNode("mch_4D"); const B = addNode("mch_4E");
@@ -541,6 +648,7 @@ check(
   const keptOld = B.creds.some((c) => c.value.key === KEY_ONE);
   const retried = await waitFor("B replaces key on retry", () => B.creds.length === 1 && B.creds[0]!.value.key === KEY_TWO, 6000);
   check("B4: failed peer key replacement keeps the old key and retries until it succeeds", keptOld && retried, `keptOld=${keptOld} retried=${retried}`);
+  await fixedPoint("B4 failed replacement retry", [A, B]);
 }
 {
   const A = addNode("mch_4F");
@@ -566,6 +674,7 @@ check(
     resolved.accounts.length === 1 && resolved.accounts[0].uid === uid && resolved.accounts[0].suffix === "4444" &&
       resolved.accounts[0].keyRev === 2 && resolved.warnings.length === 0,
   );
+  await fixedPoint("B4 ambiguous replacement", [A]);
 }
 
 // 6. B5 origin, same-label display data, foreign switch notice and Undo.
@@ -615,6 +724,7 @@ check(
     undo.status === 200 && undone && activeLabels(sbStill)[0]?.endsWith("4444"),
     `A=${activeLabels(await accountsOf(A))} B=${activeLabels(sbStill)}`,
   );
+  await fixedPoint("B5 switch notice undo", [A, B]);
 }
 {
   const A = addNode("mch_5C"); const B = addNode("mch_5D");
@@ -647,6 +757,7 @@ check(
       A.creds.length === 0 && !A.creds.some((c) => c.active) && !sh.items["account." + uid] && !sh.items["accountactive.opencode-go"],
     `items=${itemRes.status} keys=${keysStatus}`,
   );
+  await fixedPoint("B5 raw peer before consent", [A, B]);
 }
 
 // 7. Later items: rename switch view, OAuth-shaped rejection, slow snapshot/retry, no peers inert.
@@ -664,6 +775,7 @@ check(
     sa.accounts[0]?.label === "New Label" && sb.accounts[0]?.label === "New Label" &&
       sa.switches["opencode-go"]?.targetLabel === "New Label" && sb.switches["opencode-go"]?.targetLabel === "New Label",
   );
+  await fixedPoint("later1 rename", [A, B]);
 }
 {
   const A = addNode("mch_L3"); const B = addNode("mch_L4");
@@ -680,9 +792,11 @@ check(
     sa.accounts.length === 0 && sb.accounts.length === 0 && !B.creds.some((c) => c.value.key === KEY_LOCAL) &&
       sa.signins.some((s: any) => s.integrationID === "claude-agent" && s.signedIn === true),
   );
+  await fixedPoint("later2 oauth-shaped refusal", [A, B]);
 }
 {
-  const A = addNode("mch_L5");
+  const A = addNode("mch_L5"); const P = addNode("mch_L5P");
+  link(A, P, { online: false, encrypted: true });
   A.engineMode = "slow";
   A.slowMs = 400;
   const t0 = Date.now();
@@ -690,23 +804,28 @@ check(
   const dt = Date.now() - t0;
   const fast = dt < 600 && snap.checking === true;
   A.engineMode = "normal";
-  const settled = await waitFor("slow refresh settles", async () => (await accountsOf(A)).checking === false, 2500);
+  const settled = await waitFor("slow refresh settles", async () => {
+    const s = await accountsOf(A);
+    return s.checking === false && s.engineReady === true;
+  }, 2500);
   check("later3: slow engine snapshot answers known state + checking instead of hanging", fast && settled, `ms=${dt} checking=${snap.checking}`);
+  await fixedPoint("later3 slow snapshot", [A]);
 }
 {
-  const A = addNode("mch_L6");
+  const A = addNode("mch_L6"); const P = addNode("mch_L6P");
+  link(A, P, { online: false, encrypted: true });
   const pre = { id: "cred_pre", integrationID: "opencode-go", label: "Pre", active: true, value: { type: "key", key: KEY_ONE } } as Cred;
   A.creds.push(pre);
   A.engineMode = "down";
-  await accountsOf(A);
+  const first = await accountsOf(A);
   await sleep(180);
   A.engineMode = "normal";
-  await sleep(300);
   const recovered = await waitFor("failed start retried via next snapshot", async () => {
     const s = await accountsOf(A);
-    return s.accounts.length === 1 && s.accounts[0].label === "Pre" && s.checking === false;
-  }, 3000);
-  check("later3: a failed start is retried by the next snapshot/read", recovered);
+    return s.accounts.length === 1 && s.accounts[0].label === "Pre" && s.checking === false && s.engineReady === true;
+  }, 4000);
+  check("later3: a failed start is retried by the next snapshot/read", recovered && first.engineReady === false);
+  await fixedPoint("later3 failed start retry", [A]);
 }
 {
   const A = addNode("mch_L7");
@@ -719,12 +838,53 @@ check(
   await sleep(220);
   const afterEvents = A.engineCalls.length;
   const snap = await accountsOf(A);
-  const asked = await waitFor("settings snapshot asks engine", async () => (await accountsOf(A)).accounts.length === 1, 2000);
+  await sleep(300);
+  const snap2 = await accountsOf(A);
+  const itemsBefore = Object.keys(await accountItems(A)).length;
   check(
-    "later4: without paired machines no engine requests at boot or on events; Settings snapshot reads it",
-    boot === 0 && afterEvents === 0 && asked && A.engineCalls.length > 0,
-    `boot=${boot} afterEvents=${afterEvents} snapshotAccounts=${snap.accounts.length}`,
+    "E: without paired machines app boot/snapshot/events make no accounts engine requests and write no shared items",
+    boot === 0 && afterEvents === 0 && snap.accounts.length === 0 && snap2.accounts.length === 0 &&
+      A.engineCalls.length === 0 && itemsBefore === 0 && snap.engineReady === false && snap.checking === false,
+    `boot=${boot} afterEvents=${afterEvents} calls=${A.engineCalls.length} items=${itemsBefore}`,
   );
+  const prov = await refresh(A);
+  const asked = await waitFor("providers refresh reads engine", async () => {
+    const s = await accountsOf(A);
+    return s.accounts.length === 1 && s.engineReady === true;
+  }, 2000);
+  const snap3 = await accountsOf(A);
+  check(
+    "E: opening Settings > Providers refreshes the engine and exposes key accounts",
+    prov.status === 200 && prov.body?.engineReady === true && asked && snap3.accounts[0]?.label === "Local" && A.engineCalls.length > 0,
+    `status=${prov.status} engineCalls=${A.engineCalls.length} accounts=${labels(snap3)}`,
+  );
+  A.engineMode = "down";
+  const failed = await refresh(A);
+  const snapDown = await accountsOf(A);
+  check(
+    "E: refresh with engine unreachable reports engineReady=false and snapshot stays usable",
+    failed.status === 200 && failed.body?.engineReady === false && snapDown.engineReady === false &&
+      snapDown.checking === false && !("error" in snapDown),
+    `body=${JSON.stringify(failed.body)}`,
+  );
+  // Source-level guards for the rendered fallback and missing-key controls
+  // (the browser probes exercise them live).
+  const integSrc = readFileSync(join(import.meta.dir, "../../src/components/settings/IntegrationsSection.tsx"), "utf8");
+  const accountsSrc = readFileSync(join(import.meta.dir, "../../src/components/settings/SharedAccountsSection.tsx"), "utf8");
+  check(
+    "E: Providers falls back to old connection rows unless the accounts snapshot is engineReady; missing-key UI anchors exist",
+    /accountsUsable\s*=[\s\S]{0,220}accountsSnap\.engineReady/.test(integSrc) &&
+      /if \(!accountsUsable\) return true/.test(integSrc) &&
+      /refreshAccountsEngine\(\)/.test(integSrc) &&
+      /data-oc-account-key-missing/.test(integSrc) && /data-oc-account-get-key/.test(integSrc) &&
+      /data-oc-account-key-remove/.test(integSrc) &&
+      /key missing on this machine/.test(accountsSrc) &&
+      /data-oc-account-get-key/.test(accountsSrc) && /data-oc-account-key-remove/.test(accountsSrc) &&
+      /trying again when the key is back/.test(accountsSrc),
+  );
+  A.engineMode = "normal";
+  await refresh(A);
+  await fixedPoint("E no peers / providers refresh", [A]);
 }
 
 // 8. Absence never deletes (engine empty/down), encrypted-only, offline return.
@@ -746,6 +906,7 @@ check(
     "absence: empty or unreachable engine never removes accounts or creates tombstones",
     labels(sa).join(",") === beforeA && labels(sb).join(",") === beforeB && B.creds.length === 1,
   );
+  await fixedPoint("absence empty/down engine", [A, B]);
 }
 {
   const A = addNode("mch_E3"); const B = addNode("mch_E4");
@@ -761,6 +922,7 @@ check(
   });
   const res = await B.accounts.handleRequest(req, new URL("http://localhost/api/webui/shared-accounts/peer/keys"), { trusted: true, peer: { id: A.id, encrypted: false } });
   check("encrypted-only: unencrypted link gets no key and peer route returns 403", B.creds.length === 0 && (res?.status ?? 0) === 403);
+  await fixedPoint("encrypted-only", [A, B]);
 }
 {
   const A = addNode("mch_E5"); const B = addNode("mch_E6");
@@ -779,18 +941,515 @@ check(
   setOnline(A, B, true);
   const caught = await waitFor("offline B follows newest switch on return", async () => activeLabels(await accountsOf(B))[0]?.startsWith("One"), 7000);
   check("offline return: switch made while peer offline applies on return", caught);
+  await fixedPoint("offline return", [A, B]);
 }
 
 // 9. Error scrubbing + no key/fingerprint in shared items, snapshot, disk or events.
 {
   const A = addNode("mch_K1");
   const badKey = "sk-check-FAILKEY-9999";
+  ALL_KEYS.push(badKey);
   const res = await addKey(A, badKey, "Bad");
   await sleep(100);
   const snap = await accountsOf(A);
   const text = JSON.stringify({ res: res.body, snap, disk: readFileSync(A.file, "utf8"), events: A.events });
   check("key error is scrubbed and no key/fingerprint is stored", res.status === 400 && !JSON.stringify(res.body).includes(badKey) && !text.includes(badKey));
+  await fixedPoint("key error scrubbed", [A]);
 }
+
+// 10. Round 4 A: hostile merge notes are only hints and sidecars are not shared items.
+{
+  const A = addNode("mch_R4_SA"); const B = addNode("mch_R4_SB");
+  await pairReady(A, B);
+  await addKey(A, KEY_ONE, "Victim");
+  await waitFor("B got Victim", () => B.creds.length === 1);
+  const sa0 = await accountsOf(A);
+  const victimUid = sa0.accounts[0].uid;
+  const victimCred = A.creds[0]!.id;
+  const itemBefore = (await sharedOf(A)).items[`account.${victimUid}`]?.value;
+  // Dangling sidecar item is an unknown shared id and is not stored.
+  for (let i = 0; i < 5; i++) {
+    await peerPost(A, B.id, "/api/webui/shared-settings/peer/items", {
+      v: 1,
+      items: [{ id: `accountmerge.${victimUid}`, v: 1, rev: { n: Date.now() + 1000 + i, by: B.id }, origin: B.id, updatedAt: Date.now(), deleted: false, value: { mergedInto: "acc_doesnotexist0001" } }],
+    });
+  }
+  // A metadata hint to a missing winner is ignored too: item stays visible,
+  // same uid/binding/credential, no new uid and no churn.
+  const sh0 = await sharedOf(A);
+  const revN = (sh0.items[`account.${victimUid}`]?.rev?.n ?? 1) + 1000;
+  await peerPost(A, B.id, "/api/webui/shared-settings/peer/items", {
+    v: 1,
+    items: [{ id: `account.${victimUid}`, v: 1, rev: { n: revN, by: B.id }, origin: B.id, updatedAt: Date.now(), deleted: false, value: { ...itemBefore, mergedInto: "acc_doesnotexist0001" } }],
+  });
+  await sleep(900);
+  const sa1 = await accountsOf(A);
+  const sh1 = await sharedOf(A);
+  const acctIds = Object.keys(sh1.items).filter((id) => id.startsWith("account."));
+  const deletedAccounts = acctIds.filter((id) => sh1.items[id]?.deleted === true);
+  const binding = await anchor(A, victimUid);
+  check(
+    "A: sidecar to nonexistent winner is refused and a dangling merge hint causes no hide/unbind/new uid/growth",
+    sa1.accounts.length === 1 && sa1.accounts[0].uid === victimUid && sa1.accounts[0].suffix === "2222" &&
+      binding === victimCred && A.creds.length === 1 && A.creds[0]!.id === victimCred &&
+      acctIds.length === 1 && deletedAccounts.length === 0 && !Object.keys(sh1.items).some((id) => id.startsWith("accountmerge.")) &&
+      !Object.keys(sa1.mergedAccounts).includes(victimUid) &&
+      readFileSync(A.file).length < 8000,
+    `accounts=${labels(sa1)} items=${acctIds.length} deleted=${deletedAccounts.length} merges=${JSON.stringify(sa1.mergedAccounts)}`,
+  );
+  // A hint to an existing winner with a DIFFERENT key is ignored too.
+  await addKey(B, KEY_TWO, "Attacker");
+  await waitFor("A sees attacker", async () => (await accountsOf(A)).accounts.length === 2 && A.creds.length === 2);
+  const sa2 = await accountsOf(A);
+  const attacker = sa2.accounts.find((a: any) => a.label === "Attacker");
+  const victim2 = sa2.accounts.find((a: any) => a.label === "Victim");
+  const sh2 = await sharedOf(A);
+  const itemV2 = sh2.items[`account.${victimUid}`]?.value;
+  await peerPost(A, B.id, "/api/webui/shared-settings/peer/items", {
+    v: 1,
+    items: [{ id: `account.${victimUid}`, v: 1, rev: { n: (sh2.items[`account.${victimUid}`]?.rev?.n ?? 1) + 1000, by: B.id }, origin: B.id, updatedAt: Date.now(), deleted: false, value: { ...itemV2, mergedInto: attacker.uid } }],
+  });
+  await sleep(700);
+  const sa3 = await accountsOf(A);
+  check(
+    "A: merge hint to a live winner with a different key is ignored completely (both keys intact)",
+    !!attacker && !!victim2 && sa3.accounts.length === 2 &&
+      !Object.keys(sa3.mergedAccounts).includes(victimUid) &&
+      A.creds.some((c) => c.id === victimCred && c.value.key === KEY_ONE) &&
+      A.creds.some((c) => c.value.key === KEY_TWO) && (await anchor(A, victimUid)) === victimCred,
+    `accounts=${labels(sa3)} merges=${JSON.stringify(sa3.mergedAccounts)}`,
+  );
+  await fixedPoint("A hostile sidecar / dangling hint", [A, B]);
+}
+// 11. Round 4 A: a replacement key payload must match the accepted metadata keyRev + suffix.
+{
+  const A = addNode("mch_R4_KA"); const B = addNode("mch_R4_KB");
+  await pairReady(A, B);
+  await addKey(A, KEY_ONE, "Victim");
+  await waitFor("B got Victim", () => B.creds.length === 1);
+  const uid = (await accountsOf(A)).accounts[0].uid;
+  const beforeMeta = (await sharedOf(A)).items[`account.${uid}`]?.value;
+  const victimCred = A.creds[0]!.id;
+  // Forged keyRev jump with a valid HMAC.
+  const fpJump = await hmacFor(A.id, B.id, "opencode-go", KEY_THREE);
+  const jump = await peerPost(A, B.id, "/api/webui/shared-accounts/peer/keys", {
+    v: 1,
+    keys: [{ itemID: `account.${uid}`, integrationID: "opencode-go", label: "Victim", keyRev: 999, value: { type: "key", key: KEY_THREE }, fingerprint: fpJump }],
+  });
+  await sleep(700);
+  // Matching keyRev but a different suffix than the accepted metadata.
+  const fpSuffix = await hmacFor(A.id, B.id, "opencode-go", KEY_FOUR);
+  const wrongSuffix = await peerPost(A, B.id, "/api/webui/shared-accounts/peer/keys", {
+    v: 1,
+    keys: [{ itemID: `account.${uid}`, integrationID: "opencode-go", label: "Victim", keyRev: beforeMeta.keyRev, value: { type: "key", key: KEY_FOUR }, fingerprint: fpSuffix }],
+  });
+  await sleep(700);
+  const afterMeta = (await sharedOf(A)).items[`account.${uid}`]?.value;
+  check(
+    "B: forged keyRev jump and suffix-mismatched key are refused; old key/metadata stay",
+    jump.status === 200 && wrongSuffix.status === 200 &&
+      Array.isArray(jump.body?.received) && jump.body.received.length === 0 &&
+      Array.isArray(wrongSuffix.body?.received) && wrongSuffix.body.received.length === 0 &&
+      A.creds.length === 1 && A.creds[0]!.id === victimCred && A.creds[0]!.value.key === KEY_ONE &&
+      afterMeta?.suffix === beforeMeta?.suffix && afterMeta?.keyRev === beforeMeta?.keyRev,
+    `jump=${JSON.stringify(jump.body?.received)} suffix=${JSON.stringify(wrongSuffix.body?.received)} creds=${A.creds.map((c) => String(c.value.key).slice(-4))}`,
+  );
+  await fixedPoint("B forged keyRev / suffix mismatch", [A, B]);
+}
+// 12. Round 4 A: same key under two names, one Only this machine, then pairing (both directions).
+{
+  const built: Node[] = [];
+  for (const variant of ["A-localonly", "B-localonly"] as const) {
+    const A = addNode(`mch_R4_LOA_${variant}`); const B = addNode(`mch_R4_LOB_${variant}`);
+    built.push(A, B);
+    const aLabel = variant === "A-localonly" ? "A Local" : "A Shared";
+    const bLabel = variant === "A-localonly" ? "B Shared" : "B Local";
+    await addKey(A, KEY_ONE, aLabel);
+    await sleep(20);
+    await addKey(B, KEY_ONE, bLabel);
+    const sa0 = await accountsOf(A); const sb0 = await accountsOf(B);
+    if (variant === "A-localonly") await local(A, "POST", `/api/webui/shared-accounts/account/${sa0.accounts[0].uid}/local-only`, { localOnly: true });
+    else await local(B, "POST", `/api/webui/shared-accounts/account/${sb0.accounts[0].uid}/local-only`, { localOnly: true });
+    await pairReady(A, B);
+    const sharedLabel = variant === "A-localonly" ? "B Shared" : "A Shared";
+    const converged = await waitFor(`localOnly same-key ${variant} converges`, async () => {
+      const sa = await accountsOf(A); const sb = await accountsOf(B);
+      return sa.accounts.length === 1 && sb.accounts.length === 1 && sa.accounts[0].label === sharedLabel &&
+        sb.accounts[0].label === sharedLabel && sa.accounts[0].uid === sb.accounts[0].uid;
+    }, 6000);
+    await sleep(400);
+    const sa = await accountsOf(A); const sb = await accountsOf(B);
+    const shA = await sharedOf(A); const shB = await sharedOf(B);
+    const sidecars = [...Object.keys(shA.items), ...Object.keys(shB.items)].filter((id) => id.startsWith("accountmerge."));
+    const deletedAccountItems = [
+      ...Object.keys(shA.items).filter((id) => id.startsWith("account.") && shA.items[id]?.deleted),
+      ...Object.keys(shB.items).filter((id) => id.startsWith("account.") && shB.items[id]?.deleted),
+    ];
+    const localUid = variant === "A-localonly" ? sa0.accounts[0].uid : sb0.accounts[0].uid;
+    const peerStore = variant === "A-localonly" ? shB : shA;
+    const localOnlyStillHere = variant === "A-localonly"
+      ? shA.items[`account.${localUid}`]?.localOnly === true && shA.items[`account.${localUid}`]?.deleted === false
+      : shB.items[`account.${localUid}`]?.localOnly === true && shB.items[`account.${localUid}`]?.deleted === false;
+    check(
+      `A real flow (${variant}): shared account beats Only-this-machine, local item disappears here only, nothing about it sent`,
+      converged && activeLabels(sa).length <= 1 && activeLabels(sb).length <= 1 &&
+        A.creds.length === 1 && B.creds.length === 1 &&
+        localOnlyStillHere && !peerStore[`account.${localUid}`] && sidecars.length === 0 &&
+        deletedAccountItems.length === 0 &&
+        !Object.values(shA.items).some((it: any) => it?.value && typeof it.value === "object" && "mergedInto" in it.value),
+      `A=${labels(sa)} B=${labels(sb)} peerHasLocal=${!!peerStore[`account.${localUid}`]} sidecars=${sidecars.length} deleted=${JSON.stringify(deletedAccountItems)}`,
+    );
+  }
+  await fixedPoint("A localOnly same-key both directions", built);
+}
+// 13. Round 4 A: two local-only accounts with the same key merge locally and send nothing.
+{
+  const uid1 = "acc_10c0a10000000001";
+  const uid2 = "acc_10c0a10000000002";
+  const A = addNode("mch_R4_L2A", {
+    seed: (file) => {
+      const st = emptySharedState();
+      const mk = (_uid: string, label: string, created: number) => ({
+        v: 1, rev: { n: created, by: "mch_R4_L2A" }, origin: "mch_R4_L2A", updatedAt: created,
+        deleted: false, localOnly: true,
+        value: { integrationID: "opencode-go", label, suffix: "2222", createdAt: created, keyRev: 1 },
+        backups: [], known: {},
+      });
+      st.items[`account.${uid1}`] = mk(uid1, "Local One", 100);
+      st.items[`account.${uid2}`] = mk(uid2, "Local Two", 200);
+      st.local.accounts = {
+        bindings: {
+          [uid1]: { credentialID: "cred_l2_one", integrationID: "opencode-go", keyRev: 1 },
+          [uid2]: { credentialID: "cred_l2_two", integrationID: "opencode-go", keyRev: 1 },
+        },
+        peerSignins: {}, localSignins: [], accountsAgreed: {}, peerAgreed: {},
+        pendingDeletes: [], retiredCreds: {}, merged: {}, switchNotices: [], warnings: [],
+      };
+      saveSharedState(file, st);
+    },
+  });
+  const B = addNode("mch_R4_L2B");
+  A.creds.push(
+    { id: "cred_l2_one", integrationID: "opencode-go", label: "Local One", active: true, value: { type: "key", key: KEY_ONE } },
+    { id: "cred_l2_two", integrationID: "opencode-go", label: "Local Two", active: false, value: { type: "key", key: KEY_ONE } },
+  );
+  await refresh(A);
+  const snap = await accountsOf(A);
+  const disk = JSON.parse(readFileSync(A.file, "utf8"));
+  const mergedMap = disk.local?.accounts?.merged ?? {};
+  const winner = snap.accounts[0]?.uid;
+  const loser = winner === uid1 ? uid2 : uid1;
+  check(
+    "A two local-only accounts with the same key merge locally, are not deleted and nothing is sent",
+    snap.accounts.length === 1 && winner === uid1 && snap.accounts[0]?.label === "Local One" &&
+      mergedMap[loser] === winner && A.creds.length === 2 &&
+      retiredIds(A).includes(loser === uid2 ? "cred_l2_two" : "cred_l2_one") &&
+      !Object.keys(await sharedOf(A)).some((id) => id.startsWith("accountmerge.")),
+    `accounts=${labels(snap)} merged=${JSON.stringify(mergedMap)} retired=${retiredIds(A).join(",")}`,
+  );
+  await pairReady(A, B);
+  await sleep(400);
+  const sbItems = await accountItems(B);
+  const shA = await sharedOf(A);
+  check(
+    "A two local-only accounts: pairing sends no account item/metadata for them",
+    Object.keys(sbItems).length === 0 &&
+      shA.items[`account.${uid1}`]?.localOnly === true && shA.items[`account.${uid1}`]?.deleted === false &&
+      shA.items[`account.${uid2}`]?.localOnly === true && shA.items[`account.${uid2}`]?.deleted === false &&
+      (await accountsOf(A)).accounts.length === 1,
+    `Bitems=${JSON.stringify(Object.keys(sbItems))}`,
+  );
+  await fixedPoint("A two local-only merge", [A, B]);
+}
+// 14. Round 4 A: three machines with the same key and different labels converge deterministically.
+{
+  const A = addNode("mch_R4_3A"); const B = addNode("mch_R4_3B"); const C = addNode("mch_R4_3C");
+  await addKey(A, KEY_ONE, "Alpha");
+  await sleep(25);
+  await addKey(B, KEY_ONE, "Beta");
+  await sleep(25);
+  await addKey(C, KEY_ONE, "Gamma");
+  await pairReady(A, B);
+  const twoConverged = await waitFor("A/B converge to oldest Alpha", async () => {
+    const sa = await accountsOf(A); const sb = await accountsOf(B);
+    return sa.accounts.length === 1 && sb.accounts.length === 1 && sa.accounts[0].uid === sb.accounts[0].uid &&
+      sa.accounts[0].label === "Alpha" && sb.accounts[0].label === "Alpha";
+  }, 6000);
+  const scOffline = await accountsOf(C);
+  check(
+    "A three machines: A and B converge to one deterministic account while C is offline",
+    twoConverged && scOffline.accounts.length === 1 && scOffline.accounts[0].label === "Gamma",
+    `A=${labels(await accountsOf(A))} B=${labels(await accountsOf(B))} C=${labels(scOffline)}`,
+  );
+  await pairReady(A, C);
+  await pairReady(B, C);
+  const all = await waitFor("all three converge to one account", async () => {
+    const sa = await accountsOf(A); const sb = await accountsOf(B); const sc = await accountsOf(C);
+    const uid = sa.accounts[0]?.uid;
+    return sa.accounts.length === 1 && sb.accounts.length === 1 && sc.accounts.length === 1 &&
+      uid && sb.accounts[0].uid === uid && sc.accounts[0].uid === uid &&
+      sa.accounts[0].label === "Alpha" && sb.accounts[0].label === "Alpha" && sc.accounts[0].label === "Alpha" &&
+      A.creds.length === 1 && B.creds.length === 1 && C.creds.length === 1;
+  }, 8000);
+  const SA = await accountsOf(A); const SB = await accountsOf(B); const SC = await accountsOf(C);
+  const shA = await sharedOf(A);
+  const anySidecar = Object.keys(shA.items).some((id) => id.startsWith("accountmerge."));
+  const anyDeleted = Object.keys(shA.items).filter((id) => id.startsWith("account.") && shA.items[id]?.deleted);
+  check(
+    "A three machines: same key three labels converge to one account on all, one key each, no tombstones/sidecars",
+    all && activeLabels(SA).length <= 1 && activeLabels(SB).length <= 1 && activeLabels(SC).length <= 1 &&
+      !anySidecar && anyDeleted.length === 0 &&
+      Object.keys(shA.items).filter((id) => id.startsWith("accountactive.") && shA.items[id] && !shA.items[id].deleted).length === 1,
+    `A=${labels(SA)} B=${labels(SB)} C=${labels(SC)} deleted=${JSON.stringify(anyDeleted)}`,
+  );
+  await fixedPoint("A three machines", [A, B, C]);
+}
+// 15. Round 4 D: repeated add/remove cycles stay flat (retired/pending/tombstones GC).
+{
+  const G = addNode("mch_R4_GROW");
+  const startBytes = readFileSync(G.file).length;
+  for (let i = 0; i < 12; i++) {
+    const k = `sk-growth-${String(i).padStart(4, "0")}-ZZZZ${i}`;
+    ALL_KEYS.push(k);
+    await addKey(G, k, `Key ${i}`);
+    const snap = await accountsOf(G);
+    const uid = snap.accounts[0]?.uid;
+    if (uid) await local(G, "POST", `/api/webui/shared-accounts/account/${uid}/remove`, { scope: "everywhere" });
+  }
+  await sleep(300);
+  await refresh(G);
+  const disk = JSON.parse(readFileSync(G.file, "utf8"));
+  const itemIds = Object.keys(disk.items ?? {});
+  const acctItems = itemIds.filter((k) => k.startsWith("account"));
+  const activeAcctItems = acctItems.filter((k) => disk.items[k]?.deleted === false);
+  const endBytes = readFileSync(G.file).length;
+  check(
+    "D growth: 12 add+remove cycles leave no account items, pending, retired or tombstones and stay small",
+    (await accountsOf(G)).accounts.length === 0 && G.creds.length === 0 &&
+      acctItems.length === 0 && pendingIds(G).length === 0 && retiredIds(G).length === 0 &&
+      activeAcctItems.length === 0 && endBytes < 5000,
+    `bytes=${startBytes}->${endBytes} acctItems=${acctItems.length} pending=${pendingIds(G).length} retired=${retiredIds(G).length}`,
+  );
+  await fixedPoint("D growth 12 cycles", [G]);
+}
+// 16. Round 4 D: retiredCreds and finished pendingDeletes drop once the engine list lacks the id.
+{
+  const uid1 = "acc_20c0a10000000001";
+  const uid2 = "acc_20c0a10000000002";
+  const R = addNode("mch_R4_GC", {
+    seed: (file) => {
+      const st = emptySharedState();
+      const mk = (_uid: string, label: string, created: number) => ({
+        v: 1, rev: { n: created, by: "mch_R4_GC" }, origin: "mch_R4_GC", updatedAt: created,
+        deleted: false, localOnly: false,
+        value: { integrationID: "opencode-go", label, suffix: "2222", createdAt: created, keyRev: 1 },
+        backups: [], known: {},
+      });
+      st.items[`account.${uid1}`] = mk(uid1, "L1", 100);
+      st.items[`account.${uid2}`] = mk(uid2, "L2", 200);
+      st.local.accounts = {
+        bindings: {
+          [uid1]: { credentialID: "cred_gc_one", integrationID: "opencode-go", keyRev: 1 },
+          [uid2]: { credentialID: "cred_gc_two", integrationID: "opencode-go", keyRev: 1 },
+        },
+        peerSignins: {}, localSignins: [], accountsAgreed: {}, peerAgreed: {},
+        pendingDeletes: [], retiredCreds: {}, merged: {}, switchNotices: [], warnings: [],
+      };
+      saveSharedState(file, st);
+    },
+  });
+  R.creds.push(
+    { id: "cred_gc_one", integrationID: "opencode-go", label: "L1", active: true, value: { type: "key", key: KEY_ONE } },
+    { id: "cred_gc_two", integrationID: "opencode-go", label: "L2", active: false, value: { type: "key", key: KEY_ONE } },
+  );
+  await refresh(R);
+  const retiredBefore = retiredIds(R);
+  check(
+    "D retire: merge loser credential is retired (not deleted, no new account) while engine still lists it",
+    (await accountsOf(R)).accounts.length === 1 && retiredBefore.includes("cred_gc_two") && R.creds.length === 2,
+    `retired=${retiredBefore.join(",")}`,
+  );
+  R.creds = R.creds.filter((c) => c.id !== "cred_gc_two");
+  await refresh(R);
+  check(
+    "D retire: retiredCreds entry drops once the engine list lacks the id",
+    retiredIds(R).length === 0 && (await accountsOf(R)).accounts.length === 1,
+    `retired=${retiredIds(R).join(",")}`,
+  );
+  await addKey(R, KEY_TWO, "Pending");
+  const pendUid = (await accountsOf(R)).accounts.find((a: any) => a.label === "Pending")!.uid;
+  const pendCred = R.creds.find((c) => c.value.key === KEY_TWO)!.id;
+  R.engineMode = "down";
+  await local(R, "POST", `/api/webui/shared-accounts/account/${pendUid}/remove`, { scope: "here" });
+  const pendingWhileDown = pendingIds(R);
+  R.engineMode = "normal";
+  // No paired machine: engine events stay inert (E); Settings/Providers refresh reads the engine.
+  await refresh(R);
+  const cleared = await waitFor("pending delete finishes and drops", async () => {
+    const s = await accountsOf(R);
+    return pendingIds(R).length === 0 && !R.creds.some((c) => c.id === pendCred) && s.accounts.length === 1;
+  }, 4000);
+  check(
+    "D pending: finished pendingDeletes drops once the engine confirms the id is gone",
+    pendingWhileDown.includes(pendCred) && cleared,
+    `pendingBefore=${pendingWhileDown.join(",")} pendingAfter=${pendingIds(R).join(",")}`,
+  );
+  await fixedPoint("D retired/pending GC", [R]);
+}
+// 17. Round 4 D: account tombstones are kept while a paired machine has not acknowledged them and dropped after ack; hard cap warns.
+{
+  const A = addNode("mch_R4_TGA"); const B = addNode("mch_R4_TGB");
+  await pairReady(A, B);
+  await addKey(A, KEY_ONE, "Gone");
+  await waitFor("B got Gone", () => B.creds.length === 1);
+  const uid = (await accountsOf(A)).accounts[0].uid;
+  const removed = await local(A, "POST", `/api/webui/shared-accounts/account/${uid}/remove`, { scope: "everywhere" });
+  await setOnline(A, B, false);
+  await sleep(700);
+  const keptWhenUnacked = await waitFor("tombstone kept while peer unacked", async () => {
+    const sh = await sharedOf(A);
+    return sh.items[`account.${uid}`]?.deleted === true && (await accountsOf(A)).accounts.length === 0;
+  }, 2000);
+  setOnline(A, B, true);
+  const cleared = await waitFor("account tombstones drop after peer acknowledgment", async () => {
+    await refresh(A); await refresh(B);
+    const shA = await sharedOf(A); const shB = await sharedOf(B);
+    const delA = Object.keys(shA.items).filter((id) => id.startsWith("account") && shA.items[id]?.deleted === true);
+    const delB = Object.keys(shB.items).filter((id) => id.startsWith("account") && shB.items[id]?.deleted === true);
+    return delA.length === 0 && delB.length === 0;
+  }, 6000);
+  check(
+    "D tombstones: kept while paired machine unacked, dropped on remover and peer after acknowledgment",
+    removed.status === 200 && keptWhenUnacked && cleared,
+    `kept=${keptWhenUnacked} cleared=${cleared}`,
+  );
+  await fixedPoint("D tombstone ack GC", [A, B]);
+}
+{
+  const seeds = 513;
+  const A = addNode("mch_R4_CAP", {
+    seed: (file) => {
+      const st = emptySharedState();
+      for (let i = 0; i < seeds; i++) {
+        const uid = `acc_cap${i.toString(16).padStart(8, "0")}`;
+        st.items[`account.${uid}`] = {
+          v: 1, rev: { n: i + 1, by: "mch_R4_CAP" }, origin: "mch_R4_CAP", updatedAt: i,
+          deleted: true, localOnly: false, backups: [], known: {},
+        };
+      }
+      saveSharedState(file, st);
+    },
+  });
+  const P = addNode("mch_R4_CAPP");
+  link(A, P, { online: false, encrypted: true });
+  await refresh(A);
+  const snap = await accountsOf(A);
+  const shA = await sharedOf(A);
+  let remaining = Object.keys(shA.items).filter((id) => id.startsWith("account.") && shA.items[id]?.deleted === true).length;
+  const capWarned = snap.warnings.some((w: string) => /tombstones reached the cap \(512\)/.test(w));
+  check(
+    "D tombstones: hard cap keeps at most 512 unacknowledged tombstones and shows a visible warning",
+    remaining === 512 && capWarned,
+    `remaining=${remaining} warnings=${JSON.stringify(snap.warnings)}`,
+  );
+  A.peers.delete(P.id);
+  A.shared.onPeerRemoved(P.id);
+  A.accounts.onPeerRemoved(P.id);
+  await refresh(A);
+  const shAfter = await sharedOf(A);
+  remaining = Object.keys(shAfter.items).filter((id) => id.startsWith("account.") && shAfter.items[id]?.deleted === true).length;
+  check(
+    "D tombstones: all unacknowledged account tombstones drop when no machine is paired",
+    remaining === 0,
+    `remaining=${remaining}`,
+  );
+  await fixedPoint("D tombstone cap", [A]);
+}
+// 18. Round 4 C: TUI removes a switch target; snapshot says missing, activate is 409, Get it from restores and applies.
+{
+  const A = addNode("mch_R4_I3A"); const B = addNode("mch_R4_I3B");
+  await pairReady(A, B);
+  await addKey(A, KEY_ONE, "One");
+  await addKey(A, KEY_TWO, "Two");
+  await waitFor("B got both", () => B.creds.length === 2);
+  const sa0 = await accountsOf(A);
+  const one = sa0.accounts.find((a: any) => a.label === "One");
+  const two = sa0.accounts.find((a: any) => a.label === "Two");
+  let removedOnce = false;
+  A.engineHook = async (path, method, _body, node) => {
+    if (method === "POST" && /\/api\/credential\/[^/]+\/activate$/.test(path) && !removedOnce) {
+      const id = decodeURIComponent(path.split("/")[3]!);
+      const hit = node.creds.find((c) => c.id === id);
+      if (hit && hit.value.key === KEY_TWO) {
+        removedOnce = true;
+        const idx = node.creds.findIndex((c) => c.id === id);
+        if (idx >= 0) node.creds.splice(idx, 1);
+      }
+    }
+    return "continue";
+  };
+  await local(A, "POST", `/api/webui/shared-accounts/account/${one.uid}/activate`, {});
+  await waitFor("A is on One", async () => A.creds.some((c) => c.value.key === KEY_ONE && c.active));
+  await local(B, "POST", `/api/webui/shared-accounts/account/${two.uid}/activate`, {});
+  const missing = await waitFor("A reports missing switch target", async () => {
+    const s = await accountsOf(A);
+    return s.switches["opencode-go"]?.missing === true && s.switches["opencode-go"]?.keyMissing === true &&
+      s.accounts.find((a: any) => a.uid === two.uid)?.keyMissing === true;
+  }, 5000);
+  const stillOne = A.creds.some((c) => c.value.key === KEY_ONE && c.active);
+  const reAct = await local(A, "POST", `/api/webui/shared-accounts/account/${two.uid}/activate`, {});
+  check(
+    "C TUI switch target gone: snapshot plain missing/keyMissing, active stays One, activate returns 409 not only 502",
+    missing && stillOne && reAct.status === 409 && /key missing on this machine/.test(String(reAct.body?.error ?? "")),
+    `missing=${missing} stillOne=${stillOne} react=${reAct.status}:${String(reAct.body?.error)}`,
+  );
+  const getKey = await local(A, "POST", `/api/webui/shared-accounts/account/${two.uid}/get-key`, { peerId: B.id });
+  const restored = await waitFor("Get it from B restores target key and retries the switch", async () => {
+    const s = await accountsOf(A);
+    return A.creds.some((c) => c.value.key === KEY_TWO && c.active) &&
+      s.switches["opencode-go"]?.missing === false &&
+      s.accounts.find((a: any) => a.uid === two.uid)?.keyMissing === false;
+  }, 6000);
+  check(
+    "C TUI switch target: same keyRev key comes back from <machine> and the pending switch is applied",
+    getKey.status === 200 && restored,
+    `getKey=${getKey.status}:${JSON.stringify(getKey.body)} restored=${restored} Akeys=${A.creds.map((c) => String(c.value.key).slice(-4) + (c.active ? "*" : ""))}`,
+  );
+  A.engineHook = undefined;
+  await sleep(300);
+  await fixedPoint("C TUI switch target missing/restore", [A, B]);
+}
+{
+  const A = addNode("mch_R4_I3C"); const B = addNode("mch_R4_I3D");
+  await pairReady(A, B);
+  await addKey(A, KEY_ONE, "One");
+  await waitFor("B got One", () => B.creds.length === 1);
+  const uid = (await accountsOf(A)).accounts[0].uid;
+  // TUI deletes the bound credential without replacement.
+  A.creds.splice(0, 1);
+  A.accounts.onEngineEvent({ type: "credential.updated", data: {} });
+  const ghostState = await waitFor("A reports key missing for bound account", async () => {
+    const s = await accountsOf(A);
+    const a = s.accounts.find((x: any) => x.uid === uid);
+    return a?.keyMissing === true && a?.active === false;
+  }, 4000);
+  const act = await local(A, "POST", `/api/webui/shared-accounts/account/${uid}/activate`, {});
+  // Peer adds another key: the old key is sent with the SAME keyRev and restores A.
+  await addKey(B, KEY_TWO, "Two");
+  const restored = await waitFor("peer exchange restores same-keyRev missing key", async () => {
+    const s = await accountsOf(A);
+    return A.creds.some((c) => c.value.key === KEY_ONE) &&
+      s.accounts.find((x: any) => x.uid === uid)?.keyMissing === false;
+  }, 6000);
+  check(
+    "C TUI deleted bound key: keyMissing state (not ghost/502), peer key exchange restores same keyRev",
+    ghostState && A.creds.some((c) => c.value.key !== KEY_ONE) && act.status === 409 &&
+      /key missing on this machine/.test(String(act.body?.error ?? "")) && restored,
+    `ghost=${ghostState} act=${act.status}:${String(act.body?.error)} restored=${restored} Akeys=${A.creds.map((c) => String(c.value.key).slice(-4))}`,
+  );
+  await fixedPoint("C TUI deleted bound key restore", [A, B]);
+}
+
 for (const n of nodes.values()) {
   const ss = await sharedOf(n);
   const snap = await accountsOf(n);
