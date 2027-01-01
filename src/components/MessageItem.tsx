@@ -14,7 +14,9 @@ import { api } from "../api/client";
 import { editAtMessage, forkAtMessage, useStore } from "../store";
 import { notify } from "../lib/notify";
 import { historyFilePath, historyImageSrc, isImageMime } from "../lib/attachments";
+import { readMoveNotice } from "../lib/moveNotice";
 import { openImage } from "./ImageViewer";
+import "./machines/MoveNotice";
 import { Markdown } from "./markdown";
 import { machineOfSession } from "../lib/machines";
 import { formatModelRef } from "../lib/modelLabel";
@@ -491,6 +493,9 @@ function renderMessageBody(message: MessageInfo, compact: boolean, sessionID?: s
     }
     case "system":
     case "synthetic": {
+      if (readMoveNotice(message)) {
+        return <FastTarget id="message.moveNotice" message={message} />;
+      }
       const text = (message as { text?: string; description?: string }).text ?? "";
       const description = (message as { description?: string }).description;
       // TUI shows only "Instructions updated: core/codemode" — the web UI was dumping

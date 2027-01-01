@@ -1117,29 +1117,30 @@ async function run(): Promise<void> {
       ignoredMismatches.join("; ") || destNote.slice(0, 200),
     );
     check(
-      "session move: destination note says moved from/to/by/when/new dir/files/old paths/machine_get_files",
-      destNote.includes("moved from") &&
+      "session move: destination notice says moved from/to/by/new dir and what is missing",
+      destNote.includes("⟦webui-move⟧") &&
+        destNote.includes("Moved from") &&
         destNote.includes(idA) &&
         destNote.includes(idB) &&
         destNote.includes("by user") &&
         destNote.includes(destLoc) &&
-        destNote.includes("Transferred:") &&
-        destNote.includes("Not transferred:") &&
-        destNote.includes("belong to the previous machine") &&
+        destNote.includes("you are now on") &&
+        (destNote.includes("Not here:") || destNote.includes("All files came along")) &&
+        destNote.includes("belong to") &&
         destNote.includes("re-checked") &&
-        destNote.includes("machine_get_files") &&
-        /moved from .* at \d{4}-\d\d-\d\dT/.test(destNote),
+        destNote.includes("machine_get_files"),
       destNote.slice(0, 300),
     );
     check(
-      "session move: source note records move, new directory, by, transferred and not transferred",
-      srcNote.includes("moved from") &&
+      "session move: source notice records move, folders, by and what stayed",
+      srcNote.includes("⟦webui-move⟧") &&
+        srcNote.includes("Moved from") &&
         srcNote.includes(idB) &&
         srcNote.includes("by user") &&
         srcNote.includes(destLoc) &&
-        srcNote.includes("Transferred:") &&
-        srcNote.includes("Not transferred:") &&
-        srcNote.includes(repoA1),
+        srcNote.includes(repoA1) &&
+        srcNote.includes("source copy on") &&
+        (srcNote.includes("Not sent:") || srcNote.includes("All files were sent")),
       srcNote.slice(0, 300),
     );
     check("continue: destination received the instruction prompt", destPrompt === "carry on with the tests", destPrompt);
@@ -1588,7 +1589,7 @@ async function run(): Promise<void> {
           existsSync(join(expected, `size-${size}.bin`)) &&
           readFileSync(join(expected, `size-${size}.bin`)).equals(patterned(size, 7)),
         ) &&
-        note.includes("Transferred:"),
+        note.includes("⟦webui-move⟧"),
       `step=${done?.step} err=${done?.error ?? ""} loc=${loc} note=${note.slice(0, 200)}`,
     );
   }

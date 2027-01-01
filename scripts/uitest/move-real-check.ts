@@ -263,6 +263,8 @@ try {
       [{ text: "A_MOVED_BACK_CONTINUED" }],
       // plugin session_move continuation on A
       [{ text: "A_PLUGIN_MOVE_CONTINUED" }],
+      // focused move-limits scenario: one turn for its fresh session
+      [{ text: "A_LIMITS_WORK" }],
     ],
   };
 
@@ -436,27 +438,44 @@ try {
   );
   const destNotes = syntheticTexts(expB1.data?.messages ?? []);
   check(
-    "real move A->B: destination synthetic note records from/to/by/new dir/report/machine_get_files",
+    "real move A->B: destination synthetic notice records from/to/by/new dir/missing/machine_get_files",
     destNotes.some(
       (t) =>
         t.includes("⟦webui-move⟧") &&
-        t.includes("moved from") &&
+        t.includes("Moved from") &&
         t.includes(idA) &&
         t.includes(idB) &&
         t.includes("by user") &&
         t.includes(repoB) &&
-        t.includes("Transferred:") &&
-        t.includes("Not transferred:") &&
+        t.includes("you are now on") &&
+        (t.includes("Not here:") || t.includes("All files came along")) &&
         t.includes("machine_get_files"),
     ),
     destNotes.join(" || ").slice(0, 400),
   );
+  const destNoticeMsg = (expB1.data?.messages ?? []).find(
+    (m) =>
+      m.type === "synthetic" &&
+      typeof m.text === "string" &&
+      m.text.includes("⟦webui-move⟧"),
+  );
+  const destNoticeMeta = destNoticeMsg?.metadata as Record<string, unknown> | undefined;
+  check(
+    "real move A->B: destination notice carries webui-move metadata for the chat divider",
+    destNoticeMeta?.kind === "webui-move" &&
+      destNoticeMeta.role === "destination" &&
+      destNoticeMeta.fromId === idA &&
+      destNoticeMeta.toId === idB &&
+      typeof destNoticeMeta.at === "number" &&
+      Array.isArray(destNoticeMeta.leftBehind),
+    JSON.stringify(destNoticeMeta ?? null).slice(0, 300),
+  );
   const srcInbox = await fetchJson(`${hA!.proxy.url}/api/session/${sessionID}/inbox`);
   check(
-    "real move A->B: source note is durable pending inbox synthetic input on A (real engine doesn't drain without a turn)",
+    "real move A->B: source notice is durable pending inbox synthetic input on A (real engine doesn't drain without a turn)",
     srcInbox.status === 200 &&
       srcInbox.text.includes("⟦webui-move⟧") &&
-      srcInbox.text.includes("Old directory:") &&
+      srcInbox.text.includes("source copy on") &&
       srcInbox.text.includes(repoA) &&
       srcInbox.text.includes(idB),
     srcInbox.text.slice(0, 300),
@@ -527,9 +546,9 @@ try {
     `step=${String(doneBA?.step)} msgs=${expBackA.data?.messages.length} child=${childBackA.data?.messages.length}`,
   );
   check(
-    "real move B->A: destination note from B and source B note coexist correctly",
+    "real move B->A: destination notice from B records from/to/by",
     syntheticTexts(expBackA.data?.messages ?? []).some(
-      (t) => t.includes("moved from") && t.includes(idB) && t.includes(idA) && t.includes("by user"),
+      (t) => t.includes("Moved from") && t.includes(idB) && t.includes(idA) && t.includes("by user"),
     ),
     syntheticTexts(expBackA.data?.messages ?? []).join(" || ").slice(0, 300),
   );
@@ -565,6 +584,97 @@ try {
       toolNames(pluginExpB.data.messages).includes("session_move") &&
       hasMessageText(pluginExpB.data.messages, "scheduled"),
     `step=${String(pluginMoveDone?.step)} by=${String(pluginMoveDone?.by)} loc=${pluginLocA} aMsgs=${pluginExpA.data?.messages.length} bTools=${toolNames(pluginExpB.data?.messages ?? []).join(",")}`,
+  );
+
+  // Focused case: optional limits on a real git move, then bring it back home.
+  const limitRepoA = join(A_ROOT, "work", "limitrepo");
+  initRepo(limitRepoA);
+  writeFileSync(join(limitRepoA, ".gitignore"), ".env\nignored*.bin\nignored*.png\n");
+  writeFileSync(join(limitRepoA, "modified.txt"), "base\n");
+  writeFileSync(join(limitRepoA, "tracked-big.txt"), "base-big\n");
+  commitAll(limitRepoA, "base");
+  const limitSession = await hA!.client.createSession({
+    location: { directory: limitRepoA },
+    title: "Limits session",
+  });
+  const limitSessionID = String(limitSession.id);
+  const limitPrompt = await postJson(`${hA!.proxy.url}/api/session/${limitSessionID}/prompt`, {
+    text: "A_LIMITS_WORK",
+  });
+  await hA!.client.waitIdle(limitSessionID, { requireRunning: true, timeoutMs: 60_000 });
+  await hA!.client.waitIdle(limitSessionID, { requireRunning: false, timeoutMs: 60_000 });
+  writeFileSync(join(limitRepoA, "modified.txt"), "dirty on A\n");
+  writeFileSync(join(limitRepoA, "tracked-big.txt"), Buffer.alloc(2 * 1024 * 1024, 5));
+  writeFileSync(join(limitRepoA, "small.txt"), "small kept\n");
+  writeFileSync(join(limitRepoA, "big.bin"), Buffer.alloc(2 * 1024 * 1024, 7));
+  writeFileSync(join(limitRepoA, "photo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]));
+  writeFileSync(join(limitRepoA, "ignored-big.bin"), Buffer.alloc(2 * 1024 * 1024, 9));
+  writeFileSync(join(limitRepoA, "ignored-pic.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 4, 5]));
+  const limitMove = await postJson(`${hA!.proxy.url}/api/webui/machines/move`, {
+    sessionID: limitSessionID,
+    to: idB,
+    by: "user",
+    limits: { maxFileBytes: 1024 * 1024, maxTotalBytes: 4 * 1024 * 1024, excludeImages: true },
+  });
+  const limitDone = await waitMoveDone(hA!, limitSessionID, "user", 60_000);
+  const limitExpB = await getExport(hB!.proxy.url, limitSessionID);
+  const limitLocB = String(
+    (limitExpB.data?.info.location as Record<string, unknown> | undefined)?.directory ?? "",
+  );
+  const limitInboxB = await fetchJson(`${hB!.proxy.url}/api/session/${limitSessionID}/inbox`);
+  const limitSummary = Array.isArray(limitDone?.notTransferredSummary)
+    ? (limitDone?.notTransferredSummary as unknown[]).join(" | ")
+    : "";
+  check(
+    "real limited move A->B leaves large/image files on A, lists them, and keeps the notice",
+    limitPrompt.status === 200 &&
+      limitMove.status === 200 &&
+      limitDone?.step === "done" &&
+      limitLocB.length > 0 &&
+      existsSync(join(limitLocB, "small.txt")) &&
+      readFileSync(join(limitLocB, "small.txt"), "utf8") === "small kept\n" &&
+      readFileSync(join(limitLocB, "modified.txt"), "utf8") === "dirty on A\n" &&
+      readFileSync(join(limitLocB, "tracked-big.txt"), "utf8") === "base-big\n" &&
+      !existsSync(join(limitLocB, "big.bin")) &&
+      !existsSync(join(limitLocB, "photo.png")) &&
+      !existsSync(join(limitLocB, "ignored-big.bin")) &&
+      !existsSync(join(limitLocB, "ignored-pic.png")) &&
+      existsSync(join(limitRepoA, "big.bin")) &&
+      existsSync(join(limitRepoA, "photo.png")) &&
+      existsSync(join(limitRepoA, "ignored-big.bin")) &&
+      existsSync(join(limitRepoA, "ignored-pic.png")) &&
+      limitSummary.includes("image files left out") &&
+      limitSummary.includes("single-file limit") &&
+      limitInboxB.status === 200 &&
+      limitInboxB.text.includes("⟦webui-move⟧") &&
+      limitInboxB.text.includes("Not here:") &&
+      limitInboxB.text.includes("webui-move"),
+    `step=${String(limitDone?.step)} err=${String(limitDone?.error ?? "")} loc=${limitLocB} summary=${limitSummary.slice(0, 240)} inbox=${limitInboxB.text.slice(0, 200)}`,
+  );
+  const limitBack = await postJson(`${hB!.proxy.url}/api/webui/machines/move`, {
+    sessionID: limitSessionID,
+    to: idA,
+    by: "user",
+  });
+  const limitBackDone = await waitMoveDone(hB!, limitSessionID, "user", 60_000);
+  const limitExpA2 = await getExport(hA!.proxy.url, limitSessionID);
+  const limitLocA2 = String(
+    (limitExpA2.data?.info.location as Record<string, unknown> | undefined)?.directory ?? "",
+  );
+  check(
+    "real limited move B->A comes home without overwriting the complete original (left-out files still there)",
+    limitBack.status === 200 &&
+      limitBackDone?.step === "done" &&
+      limitLocA2.length > 0 &&
+      existsSync(join(limitRepoA, "big.bin")) &&
+      readFileSync(join(limitRepoA, "big.bin")).length === 2 * 1024 * 1024 &&
+      readFileSync(join(limitRepoA, "tracked-big.txt")).length === 2 * 1024 * 1024 &&
+      existsSync(join(limitRepoA, "photo.png")) &&
+      existsSync(join(limitRepoA, "ignored-big.bin")) &&
+      existsSync(join(limitRepoA, "ignored-pic.png")) &&
+      existsSync(join(limitLocA2, "small.txt")) &&
+      readFileSync(join(limitLocA2, "small.txt"), "utf8") === "small kept\n",
+    `step=${String(limitBackDone?.step)} err=${String(limitBackDone?.error ?? "")} locA=${limitLocA2} original=${limitRepoA}`,
   );
 } catch (err) {
   failed++;

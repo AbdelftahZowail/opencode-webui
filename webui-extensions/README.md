@@ -126,6 +126,7 @@ with rich props, so wraps and value-overrides stay surgical.
 | `message.tokens` | `tokens` |
 | `message.cost` | `cost: number` |
 | `message.copyButton` | `variant: "user" \| "assistant"`, `text` |
+| `message.moveNotice` | `message: MessageInfo` — the quiet in-chat move divider (not-sent list on click) |
 | `message:<type>` / `message:*` | replace-with-fall-through per message type |
 | `tool.card` | `part: ToolPart`, `stateKey?` |
 | `tool.edit` / `write` / `shell` / `subagent` / `execute` / `read` / `generic` | per-tool view props |
