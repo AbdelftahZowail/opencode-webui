@@ -130,7 +130,7 @@ Control messages:
 | `http.res { sid, status, statusText, headers }` | response head (headers as `[name, value][]`) |
 | `http.end { sid }` | body end in the sender's direction |
 | `http.cancel { sid }` | abort/cancel in either direction (aborts the other side's fetch/signal) |
-| `flow { sid, bytes }` | body credit |
+| `flow { sid, bytes }` | body credit (`bytes` a positive integer) |
 | `ws.open { sid, path, headers, target? }`, `ws.open.ok`, `ws.open.err` | WebSocket stream open/ack |
 | `ws.text { sid, data }` | text message |
 | `ws.bin { sid, len }` followed by binary frames | binary message of `len` bytes |

@@ -422,13 +422,12 @@ export class Link {
     }
     if (t === "pong") return;
     if (t === "flow") {
-      const sid = msg.sid;
       const bytes = msg.bytes;
-      if (typeof sid !== "number" || typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return;
-      const stream = this.streams.get(sid);
+      if (typeof bytes !== "number" || !Number.isInteger(bytes) || bytes <= 0) return;
+      const stream = this.streamBySid(msg.sid);
       if (!stream || stream.kind !== "http") return;
-      stream.sendCredit = Math.min(STREAM_WINDOW * 2, stream.sendCredit + Math.floor(bytes));
-      this.wakeSendWaiters(stream, true);
+      stream.sendCredit = Math.min(STREAM_WINDOW * 2, stream.sendCredit + bytes);
+      if (stream.sendCredit > 0) this.wakeSendWaiters(stream, true);
       return;
     }
     if (t === "http.req") {
@@ -552,7 +551,7 @@ export class Link {
     if (stream.sendCredit > 0) return Promise.resolve(true);
     return new Promise<boolean>((resolve) => {
       stream.sendWaiters.push((granted) => {
-        resolve(granted && !stream.sendCanceled && !stream.removed && this.opened);
+        resolve(granted && stream.sendCredit > 0 && !stream.sendCanceled && !stream.removed && this.opened);
       });
     });
   }
