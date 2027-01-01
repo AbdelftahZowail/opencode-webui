@@ -108,6 +108,7 @@ import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager
 import { createSessionFlags, parseFlagsBody, sessionFlagsPath, type SessionFlagsManager } from "./sessionFlags";
 import { readBodyLimited } from "./machines/transport";
 import { xdgStateHome } from "./xdg";
+import { packageVersion } from "./version";
 
 // `sandbox` argv — one command, every runtime: `bun run sandbox` (repo, the
 // script adds Vite), `bunx opencode-webui sandbox`, `./opencode-webui sandbox`
@@ -1165,17 +1166,7 @@ const EXPOSURE = analyzeExposure(CONFIG);
 const SECRET = loadSecret();
 const SKILL = await syncSkill(); // best-effort — never blocks the banner below it
 
-function readVersion(): string {
-  try {
-    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
-      version?: string;
-    };
-    return pkg.version ?? "0.0.0";
-  } catch {
-    return "0.0.0";
-  }
-}
-const PKG_VERSION = readVersion();
+const PKG_VERSION = packageVersion();
 
 // ---------------------------------------------------------------------------
 // R11b — update check + channel detection

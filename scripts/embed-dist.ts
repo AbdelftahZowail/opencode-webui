@@ -100,6 +100,7 @@ files.forEach((full, i) => {
   lines.push(`import f${i} from "../../dist/${rel}" with { type: "file" };`);
 });
 lines.push(...shippedImports);
+lines.push('import packageJson from "../../package.json" with { type: "file" };');
 // The agent skills ride along so compiled binaries can still sync them to
 // ~/.config/opencode/skills/<id>/ (node:fs cannot read the binary's virtual FS).
 const hasSkill = existsSync(join(repoRoot, "skills", "webui", "SKILL.md"));
@@ -118,6 +119,9 @@ lines.push("/** Embedded copy of skills/webui/SKILL.md, or null when it was miss
 lines.push(`export const embeddedSkill: string | null = ${hasSkill ? "skill" : "null"};`);
 /** Embedded copy of skills/testkit/SKILL.md, or null when it was missing at build time. */
 lines.push(`export const embeddedTestkitSkill: string | null = ${hasTestkitSkill ? "testkitSkill" : "null"};`);
+lines.push("");
+lines.push("/** Embedded package.json path so compiled binaries report the real version. */");
+lines.push("export const embeddedPackageJson: string = packageJson;");
 lines.push("");
 lines.push("/** Embedded shipped extension folders: folder -> relative file -> embedded asset URL. */");
 lines.push("export const embeddedShipped: Record<string, Record<string, string>> = {");

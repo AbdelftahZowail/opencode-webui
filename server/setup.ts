@@ -81,6 +81,7 @@ import {
 } from "./shelfEnginePlugin";
 import { runConfigCli } from "./config";
 import { xdgConfigHome, xdgPath, xdgStateHome } from "./xdg";
+import { packageVersion } from "./version";
 
 export const SERVICE_NAME = "opencode-webui";
 const REPO_URL = "https://github.com/AbdelftahZowail/opencode-webui";
@@ -305,14 +306,7 @@ export function stabilizeEntryUrl(
 }
 
 function readOwnVersion(): string {
-  try {
-    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
-      version?: string;
-    };
-    return pkg.version ?? "0.0.0";
-  } catch {
-    return "0.0.0";
-  }
+  return packageVersion();
 }
 
 function isDevCheckout(): boolean {
