@@ -13,13 +13,59 @@
  * the real folder unchanged.
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 type EmbeddedShipped = Record<string, Record<string, string>>;
 
+const SHIPPED_PREFIX = "opencode-webui-shipped-";
 let materialized: string | null | undefined;
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && (err as NodeJS.ErrnoException).code === "EPERM");
+  }
+}
+
+/**
+ * Remove leftover unpack dirs from earlier crashed processes: only our prefix,
+ * only directories owned by this user, and only when the pid is dead.
+ */
+function sweepStaleShippedDirs(): void {
+  let names: string[];
+  try {
+    names = readdirSync(tmpdir());
+  } catch {
+    return;
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  for (const name of names) {
+    if (!name.startsWith(SHIPPED_PREFIX)) continue;
+    const match = new RegExp("^" + SHIPPED_PREFIX + "(\\d+)-").exec(name);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    if (pidAlive(pid)) continue;
+    const full = join(tmpdir(), name);
+    let st;
+    try {
+      st = lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) continue;
+    if (uid !== null && typeof st.uid === "number" && st.uid !== uid) continue;
+    try {
+      rmSync(full, { recursive: true, force: true });
+    } catch {
+      /* best effort cleanup of dead leftovers */
+    }
+  }
+}
 
 export function embeddedShippedExtensionsDir(): string | null {
   if (materialized !== undefined) return materialized;
@@ -30,7 +76,8 @@ export function embeddedShippedExtensionsDir(): string | null {
   }
   let dir: string | null = null;
   try {
-    dir = mkdtempSync(join(tmpdir(), "opencode-webui-shipped-"));
+    sweepStaleShippedDirs();
+    dir = mkdtempSync(join(tmpdir(), SHIPPED_PREFIX + process.pid + "-"));
     for (const folder of Object.keys(map)) {
       const files = map[folder];
       if (!files || typeof files !== "object") continue;
@@ -44,24 +91,19 @@ export function embeddedShippedExtensionsDir(): string | null {
     }
     const created = dir;
     materialized = created;
-    const cleanup = () => {
+    process.once("exit", () => {
       try {
         rmSync(created, { recursive: true, force: true });
       } catch {
         /* best effort on shutdown */
       }
-    };
-    process.once("exit", cleanup);
-    process.once("SIGTERM", () => {
-      cleanup();
-      process.exit(0);
-    });
-    process.once("SIGINT", () => {
-      cleanup();
-      process.exit(0);
     });
     return created;
-  } catch {
+  } catch (err) {
+    console.error(
+      "[webui] could not unpack embedded shipped extensions: " +
+        (err instanceof Error ? err.message : String(err)),
+    );
     if (dir) {
       try {
         rmSync(dir, { recursive: true, force: true });
