@@ -528,9 +528,13 @@ When the session directory is inside a git repository:
   removes staging files, removes created files whose recorded content still
   matches, removes an empty target folder only when its recorded device+inode
   still matches (or an originally empty created repo's contents), and marks
-  the move failed interrupted. Upload-phase incoming moves stay resumable for
-  a source retry; an empty staging folder is removed and recreated on demand.
-  A move that later finishes `done` clears its old `error` and `reason`. Move
+  the move failed interrupted. A repository created by the move is deleted
+  only when HEAD, the index tree, and every file (including untracked and
+  ignored files/symlinks with hashes and modes) exactly equal what the move
+  wrote; otherwise it is left and the move card names its path. Upload-phase
+  incoming moves stay resumable for a source retry; an empty staging folder is
+  removed and recreated on demand. A move that later finishes `done` clears
+  its old `error` and `reason`. Move
   records carry an optional `reason` field: `interrupted` (stopped by a proxy
   restart), `refused` (a deliberate precondition refusal), or `error` (any
   other failure).

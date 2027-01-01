@@ -162,6 +162,7 @@ interface Journal {
     preexistedEmpty: boolean;
     sourceHead?: string;
     workCommit?: string;
+    stagedTree?: string;
     createdInode?: { dev: number; ino: number };
   };
   /** Inodes of session directories this move created. */
@@ -4356,38 +4357,145 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  function createdRepoHasOnlyExpectedPaths(
-    repoRoot: string,
-    created: NonNullable<Journal["createdRepo"]>,
-    manifestPath: string | undefined,
-  ): boolean {
-    const expected = new Set<string>();
-    const workCommit = created.workCommit;
-    if (!workCommit || !/^[0-9a-f]{40,64}$/i.test(workCommit)) return false;
-    const tree = gitSync(["ls-tree", "-r", "--name-only", "-z", workCommit], repoRoot);
-    if (tree.code !== 0) return false;
-    for (const rel of new TextDecoder().decode(tree.stdout).split("\0")) {
-      if (rel) expected.add(rel);
+  function gitFileHashSync(abs: string, algo: "sha1" | "sha256", withGitHeader: boolean): string | null {
+    let st;
+    try {
+      st = lstatSync(abs);
+    } catch {
+      return null;
     }
+    if (!st.isFile()) return null;
+    let fd = -1;
+    try {
+      fd = openSync(abs, "r");
+      const hash = createHash(algo);
+      if (withGitHeader) hash.update(`blob ${st.size}\0`);
+      const buf = Buffer.allocUnsafe(1024 * 1024);
+      for (;;) {
+        const n = readSync(fd, buf, 0, buf.length, null);
+        if (n <= 0) break;
+        hash.update(buf.subarray(0, n));
+      }
+      return hash.digest("hex");
+    } catch {
+      return null;
+    } finally {
+      if (fd >= 0) closeSync(fd);
+    }
+  }
+
+  function readStageModesSync(stageDir: string | undefined): {
+    files: Record<string, number>;
+    dirs: Record<string, number>;
+  } {
+    const files: Record<string, number> = {};
+    const dirs: Record<string, number> = {};
+    if (!stageDir) return { files, dirs };
+    let text = "";
+    try {
+      text = readFileSync(join(stageDir, "modes.jsonl"), "utf8");
+    } catch {
+      return { files, dirs };
+    }
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      let obj: Record<string, unknown>;
+      try {
+        obj = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return { files: {}, dirs: {} };
+      }
+      if (obj.kind !== "mode" || typeof obj.path !== "string" || typeof obj.mode !== "number") continue;
+      if (obj.dir === true) dirs[obj.path] = obj.mode;
+      else files[obj.path] = obj.mode;
+    }
+    return { files, dirs };
+  }
+
+  /** Compare a working tree to a recorded git snapshot commit plus recorded ignored manifest. */
+  function verifyWorktreeExactSync(
+    root: string,
+    workCommit: string | undefined,
+    manifestPath: string | undefined,
+    stageDir: string | undefined,
+  ): { ok: boolean; reason?: string } {
+    if (!workCommit || !/^[0-9a-f]{40,64}$/i.test(workCommit)) return { ok: false, reason: "missing recorded commit" };
+    const tree = gitSync(["ls-tree", "-r", "-z", workCommit], root);
+    if (tree.code !== 0) return { ok: false, reason: "recorded commit unavailable" };
+    interface ExpectedEntry {
+      kind: "file" | "symlink";
+      hashAlgo: "sha1" | "sha256";
+      hash: string;
+      gitHeader: boolean;
+    }
+    const expected = new Map<string, ExpectedEntry>();
+    const parseTree = (raw: string, add: boolean): boolean => {
+      for (const rec of raw.split("\0")) {
+        if (!rec) continue;
+        const tab = rec.indexOf("\t");
+        if (tab < 0) return false;
+        const meta = rec.slice(0, tab).split(" ");
+        const mode = meta[0] ?? "";
+        const type = meta[1] ?? "";
+        const oid = meta[2] ?? "";
+        const rel = rec.slice(tab + 1);
+        if (type !== "blob") return false;
+        if (mode === "120000") {
+          const blob = gitSync(["cat-file", "blob", oid], root);
+          if (blob.code !== 0) return false;
+          expected.set(rel, {
+            kind: "symlink",
+            hashAlgo: "sha1",
+            hash: new TextDecoder().decode(blob.stdout),
+            gitHeader: false,
+          });
+        } else if (mode === "100644" || mode === "100755") {
+          expected.set(rel, {
+            kind: "file",
+            hashAlgo: oid.length === 64 ? "sha256" : "sha1",
+            hash: oid,
+            gitHeader: true,
+          });
+        } else {
+          return false;
+        }
+        if (!add) return false;
+      }
+      return true;
+    };
+    if (!parseTree(new TextDecoder().decode(tree.stdout), true)) return { ok: false, reason: "unsupported recorded tree" };
     if (manifestPath && existsSync(manifestPath)) {
       const manifest = readCreatedManifestSync(manifestPath);
-      if (manifest) {
-        for (const e of manifest.entries) expected.add(e.path);
+      if (!manifest) return { ok: false, reason: "unreadable ignored manifest" };
+      if (resolve(manifest.root) !== resolve(root)) return { ok: false, reason: "manifest root mismatch" };
+      for (const e of manifest.entries) {
+        if (e.kind === "file") {
+          if (!e.sha256) return { ok: false, reason: "manifest hash missing" };
+          expected.set(e.path, { kind: "file", hashAlgo: "sha256", hash: e.sha256, gitHeader: false });
+        } else if (e.kind === "symlink") {
+          expected.set(e.path, { kind: "symlink", hashAlgo: "sha1", hash: e.link ?? "", gitHeader: false });
+        }
       }
     }
     const allowedDirs = new Set<string>();
-    for (const rel of expected) {
+    for (const rel of expected.keys()) {
       const parts = rel.split("/");
       for (let i = 1; i < parts.length; i++) allowedDirs.add(parts.slice(0, i).join("/"));
     }
-    let onlyExpected = true;
+    if (manifestPath && existsSync(manifestPath)) {
+      const manifest = readCreatedManifestSync(manifestPath);
+      if (manifest) for (const e of manifest.entries) if (e.kind === "dir") allowedDirs.add(e.path);
+    }
+    const modes = readStageModesSync(stageDir);
+    const seen = new Set<string>();
+    let failure = "";
     const visit = (dir: string, relDir: string): void => {
-      if (!onlyExpected) return;
-      let names: string[] = [];
+      if (failure) return;
+      let names: string[];
       try {
-        names = readdirSync(dir);
+        names = readdirSync(dir).sort();
       } catch {
-        onlyExpected = false;
+        failure = "unreadable directory";
         return;
       }
       for (const name of names) {
@@ -4398,56 +4506,97 @@ export function createMoves(deps: MoveDeps): MovesManager {
         try {
           st = lstatSync(abs);
         } catch {
-          onlyExpected = false;
+          failure = `missing ${rel}`;
           return;
         }
         if (st.isDirectory() && !st.isSymbolicLink()) {
-          if (!allowedDirs.has(rel) && !expected.has(rel)) {
-            onlyExpected = false;
+          if (!allowedDirs.has(rel)) {
+            failure = `extra directory ${rel}`;
+            return;
+          }
+          const wantDirMode = modes.dirs[rel];
+          if (typeof wantDirMode === "number" && (st.mode & 0o777) !== (wantDirMode & 0o777)) {
+            failure = `changed directory mode ${rel}`;
             return;
           }
           visit(abs, rel);
-        } else if (st.isFile() || st.isSymbolicLink()) {
-          if (!expected.has(rel)) {
-            onlyExpected = false;
+        } else {
+          const exp = expected.get(rel);
+          if (!exp) {
+            failure = `extra file ${rel}`;
             return;
           }
-        } else {
-          onlyExpected = false;
-          return;
+          seen.add(rel);
+          if (exp.kind === "symlink") {
+            if (!st.isSymbolicLink() || readlinkSync(abs) !== exp.hash) {
+              failure = `changed symlink ${rel}`;
+              return;
+            }
+          } else {
+            if (!st.isFile() || st.isSymbolicLink()) {
+              failure = `changed file type ${rel}`;
+              return;
+            }
+            const wantFileMode = modes.files[rel];
+            if (typeof wantFileMode === "number" && (st.mode & 0o777) !== wantFileMode) {
+              failure = `changed file mode ${rel}`;
+              return;
+            }
+            if (gitFileHashSync(abs, exp.hashAlgo, exp.gitHeader) !== exp.hash) {
+              failure = `changed file ${rel}`;
+              return;
+            }
+          }
         }
       }
     };
-    visit(repoRoot, "");
-    return onlyExpected;
+    visit(root, "");
+    if (failure) return { ok: false, reason: failure };
+    for (const rel of expected.keys()) {
+      if (!seen.has(rel)) return { ok: false, reason: `missing file ${rel}` };
+    }
+    return { ok: true };
   }
 
-  function cleanupCreatedRepoSync(created: NonNullable<Journal["createdRepo"]>, manifestPath: string | undefined): void {
+  function cleanupCreatedRepoSync(
+    created: NonNullable<Journal["createdRepo"]>,
+    manifestPath: string | undefined,
+    stageDir: string | undefined,
+  ): { removed: boolean; reason?: string } {
     let st;
     try {
       st = lstatSync(created.path);
     } catch {
-      return;
+      return { removed: true };
     }
-    if (!st.isDirectory() || st.isSymbolicLink()) return;
-    if (created.createdInode && (created.createdInode.dev !== st.dev || created.createdInode.ino !== st.ino)) return;
-    if (!createdRepoHasOnlyExpectedPaths(created.path, created, manifestPath)) return;
-    if (created.preexistedEmpty) {
-      try {
+    if (!st.isDirectory() || st.isSymbolicLink()) return { removed: false, reason: "folder changed" };
+    if (created.createdInode && (created.createdInode.dev !== st.dev || created.createdInode.ino !== st.ino)) {
+      return { removed: false, reason: "folder inode changed" };
+    }
+    if (!created.preexistedEmpty && !created.createdInode) return { removed: false, reason: "folder provenance unknown" };
+    const head = gitSync(["rev-parse", "HEAD"], created.path);
+    if (head.code !== 0 || new TextDecoder().decode(head.stdout).trim() !== created.sourceHead) {
+      return { removed: false, reason: "HEAD changed" };
+    }
+    if (created.stagedTree) {
+      const idx = gitSync(["write-tree"], created.path);
+      if (idx.code !== 0 || new TextDecoder().decode(idx.stdout).trim() !== created.stagedTree) {
+        return { removed: false, reason: "index changed" };
+      }
+    }
+    const exact = verifyWorktreeExactSync(created.path, created.workCommit, manifestPath, stageDir);
+    if (!exact.ok) return { removed: false, reason: exact.reason ?? "files changed" };
+    try {
+      if (created.preexistedEmpty) {
         for (const name of readdirSync(created.path)) {
           rmSync(join(created.path, name), { recursive: true, force: true });
         }
-      } catch {
-        /* best effort */
+      } else {
+        rmSync(created.path, { recursive: true, force: true });
       }
-      return;
-    }
-    // Only remove a folder this move created (recorded inode must still match).
-    if (!created.createdInode) return;
-    try {
-      rmSync(created.path, { recursive: true, force: true });
-    } catch {
-      /* best effort */
+      return { removed: true };
+    } catch (err) {
+      return { removed: false, reason: err instanceof Error ? err.message : String(err) };
     }
   }
 
@@ -4552,8 +4701,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
           }
         }
       }
+      const leftoverNotes: string[] = [];
       if (incoming.plan.fileKind === "git") {
-        if (j.createdManifestPath && existsSync(j.createdManifestPath)) {
+        if (j.createdManifestPath && existsSync(j.createdManifestPath) && !j.createdRepo) {
           try {
             removeManifestCreatedSync(j.createdManifestPath);
           } catch {
@@ -4562,9 +4712,12 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
         if (j.createdRepo) {
           try {
-            cleanupCreatedRepoSync(j.createdRepo, j.createdManifestPath);
+            const res = cleanupCreatedRepoSync(j.createdRepo, j.createdManifestPath, j.stageDir);
+            if (!res.removed) {
+              leftoverNotes.push(`repository left at ${j.createdRepo.path} (${res.reason ?? "changed after the move"})`);
+            }
           } catch {
-            /* best effort */
+            leftoverNotes.push(`repository left at ${j.createdRepo.path}`);
           }
         }
         for (const p of j.createdPaths ?? []) {
@@ -4601,6 +4754,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           : rec.error && /interrupted by proxy restart/.test(rec.error)
             ? rec.error
             : "interrupted by proxy restart";
+        for (const note of leftoverNotes) appendRecordNote(rec, note);
         rec.updatedAt = Date.now();
       }
       touched = true;
@@ -5477,7 +5631,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const existed = pathExists(target);
       const preexistedEmpty = existed && lstatSync(target).isDirectory() && readdirSync(target).length === 0;
       if (existed && !preexistedEmpty) throw new Error(`target repository path is not empty: ${target}`);
-      j.createdRepo = { path: target, preexistedEmpty, sourceHead, workCommit };
+      j.createdRepo = { path: target, preexistedEmpty, sourceHead, workCommit, stagedTree };
       saveMoves();
       await initRepoFromBundle(target, bundlePath, sourceHead, plan.sourceBranch ?? null);
       if (!preexistedEmpty) {
