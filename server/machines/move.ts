@@ -206,6 +206,12 @@ interface IncomingRecord {
   backupPath?: string;
 }
 
+export interface ReuseAppliedExpectation {
+  kind: "file" | "symlink" | "deleted";
+  sha256?: string;
+  link?: string;
+}
+
 export interface ReuseBackupEntry {
   path: string;
   kind: "file" | "symlink";
@@ -214,6 +220,8 @@ export interface ReuseBackupEntry {
   sha256: string;
   link?: string;
   backupFile: string;
+  /** What this apply writes (or null for deletion), recorded before mutation. */
+  after?: ReuseAppliedExpectation;
 }
 
 export interface ReuseCreatedEntry {
@@ -2775,6 +2783,25 @@ export function createMoves(deps: MoveDeps): MovesManager {
       (a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b),
     );
 
+    const workByPath = new Map(plan.work.map((w) => [w.path, w]));
+    const ignoredByPath = new Map(plan.ignored.map((g) => [g.path, g]));
+    const deletedPaths = new Set(plan.deletions.map((d) => d.path));
+    const expectedAfter = async (rel: string): Promise<ReuseAppliedExpectation> => {
+      const w = workByPath.get(rel);
+      const ig = ignoredByPath.get(rel);
+      if (w) {
+        if (w.kind === "symlink") {
+          return { kind: "symlink", link: new TextDecoder().decode(await gitReadBlob(repoRoot, w.sha)) };
+        }
+        return { kind: "file", sha256: await gitBlobSha256(repoRoot, w.sha) };
+      }
+      if (ig) {
+        if (ig.kind === "symlink") return { kind: "symlink", link: ig.link ?? "" };
+        return { kind: "file", sha256: await hashFile(ig.srcAbs) };
+      }
+      if (deletedPaths.has(rel)) return { kind: "deleted" };
+      throw new ReuseConflictError(`cannot record expected result for path ${rel}`);
+    };
     const entries: ReuseBackupEntry[] = [];
     let counter = 0;
     for (const rel of [...existingPaths].sort()) {
@@ -2799,7 +2826,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
         const copied = await copyFileStreaming(abs, destBackup, { mode: 0o600, hash: true });
         if (copied !== digest) throw new Error(`reuse backup verification failed for ${rel}`);
-        entries.push({ path: rel, kind: "file", mode, size: st.size, sha256: digest, backupFile });
+        entries.push({
+          path: rel,
+          kind: "file",
+          mode,
+          size: st.size,
+          sha256: digest,
+          backupFile,
+          after: await expectedAfter(rel),
+        });
         await yieldEventLoop();
       } else if (st.isSymbolicLink()) {
         const link = readlinkSync(abs);
@@ -2809,14 +2844,20 @@ export function createMoves(deps: MoveDeps): MovesManager {
         writeFileSync(destBackup, link, { mode: 0o600 });
         chmodSync(destBackup, 0o600);
         if (readFileSync(destBackup, "utf8") !== link) throw new Error(`reuse symlink backup verification failed for ${rel}`);
-        entries.push({ path: rel, kind: "symlink", mode, sha256: sha256Data(link), link, backupFile });
+        entries.push({
+          path: rel,
+          kind: "symlink",
+          mode,
+          sha256: sha256Data(link),
+          link,
+          backupFile,
+          after: await expectedAfter(rel),
+        });
       } else {
         throw new ReuseConflictError(`unsupported entry type at ${rel}`);
       }
     }
 
-    const workByPath = new Map(plan.work.map((w) => [w.path, w]));
-    const ignoredByPath = new Map(plan.ignored.map((g) => [g.path, g]));
     const createdEntries: ReuseCreatedEntry[] = [];
     for (const rel of createdPaths) {
       const w = workByPath.get(rel);
@@ -2977,6 +3018,14 @@ export function createMoves(deps: MoveDeps): MovesManager {
       ) {
         return null;
       }
+      let after: ReuseAppliedExpectation | undefined;
+      if (e.after && typeof e.after === "object" && !Array.isArray(e.after)) {
+        const a = e.after as Record<string, unknown>;
+        if (a.kind === "deleted") after = { kind: "deleted" };
+        else if (a.kind === "file" && typeof a.sha256 === "string") after = { kind: "file", sha256: a.sha256 };
+        else if (a.kind === "symlink" && typeof a.link === "string") after = { kind: "symlink", link: a.link };
+        else return null;
+      }
       entries.push({
         path: e.path,
         kind: e.kind,
@@ -2985,6 +3034,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         sha256: e.sha256,
         ...(typeof e.link === "string" ? { link: e.link } : {}),
         backupFile: e.backupFile,
+        ...(after ? { after } : {}),
       });
     }
     const createdPaths = (m.createdPaths as unknown[]).filter((v): v is string => typeof v === "string");
@@ -3077,13 +3127,37 @@ export function createMoves(deps: MoveDeps): MovesManager {
           console.error(`[webui] reuse rollback backup hash mismatch for ${entry.path}`);
           continue;
         }
-        mkdirSync(dirname(abs), { recursive: true, mode: 0o755 });
         let st = null;
         try {
           st = lstatSync(abs);
         } catch {
           st = null;
         }
+        if (entry.after) {
+          const a = entry.after;
+          let matchesAfter = false;
+          let matchesBackup = false;
+          if (a.kind === "deleted") {
+            matchesAfter = st === null;
+          } else if (a.kind === "file") {
+            matchesAfter = !!st && st.isFile() && !!a.sha256 && sha256FileSync(abs) === a.sha256;
+          } else if (a.kind === "symlink") {
+            matchesAfter = !!st && st.isSymbolicLink() && readlinkSync(abs) === (a.link ?? "");
+          }
+          if (entry.kind === "file") {
+            matchesBackup = !!st && st.isFile() && sha256FileSync(abs) === entry.sha256;
+          } else {
+            matchesBackup = !!st && st.isSymbolicLink() && readlinkSync(abs) === (entry.link ?? "");
+          }
+          if (!matchesAfter) {
+            // Already original, or the user changed it meanwhile: never overwrite.
+            if (!matchesBackup) {
+              console.error(`[webui] reuse rollback left user-changed path ${entry.path} untouched`);
+            }
+            continue;
+          }
+        }
+        mkdirSync(dirname(abs), { recursive: true, mode: 0o755 });
         if (entry.kind === "file") {
           if (st && st.isDirectory()) continue;
           if (st && st.isSymbolicLink()) unlinkSync(abs);
