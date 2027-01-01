@@ -85,6 +85,9 @@ export interface MachinesDeps {
   emitEvent: (event: { type: string; data?: unknown }) => void;
   forwardRemoteEvent: (machineId: string, event: Record<string, unknown>) => void;
   hasBrowserClients: () => boolean;
+  onPeerLink?: (peerId: string) => void;
+  onPeerClose?: (peerId: string) => void;
+  onPeerRemoved?: (peerId: string) => void;
 }
 
 export interface MachinesManager {
@@ -103,6 +106,10 @@ export interface MachinesManager {
   onMachineWsClose: (ws: BunWs) => void;
   onBrowserClientsChanged: () => void;
   setServer: (server: BunServer) => void;
+  getSelfIdentity: () => { id: string; name: string };
+  listDirectPeers: () => Array<{ id: string; name: string; online: boolean; encrypted: boolean }>;
+  getPeerLinkInfo: (peerId: string) => { known: boolean; online: boolean; encrypted: boolean; name: string };
+  peerRequest: (peerId: string, method: string, path: string, body?: string) => Promise<Response>;
 }
 
 interface InviteEntry {
@@ -158,6 +165,12 @@ export function isDeniedOverLink(method: string, path: string): boolean {
   if (path === "/api/webui/update" && m === "POST") return true;
   if (path === "/api/webui/telemetry" && m === "PUT") return true;
   if (path === "/api/webui/machines" || path.startsWith("/api/webui/machines/")) return true;
+  if (
+    (path === "/api/webui/shared-settings" || path.startsWith("/api/webui/shared-settings/")) &&
+    !path.startsWith("/api/webui/shared-settings/peer/")
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -487,6 +500,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
+    if (peer) deps.onPeerLink?.(peerId);
     return link;
   }
 
@@ -502,6 +516,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
+    deps.onPeerClose?.(link.peerId);
   }
 
   function onAppControl(link: Link, msg: Record<string, unknown>): void {
@@ -582,6 +597,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
+    deps.onPeerRemoved?.(peerId);
   }
 
   function waitForUnpairAck(link: Link, timeoutMs: number): Promise<boolean> {
@@ -629,6 +645,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
+    deps.onPeerRemoved?.(peerId);
     if (!tell) {
       if (link) link.close(4002, "unpaired");
       return { removed: true, notified: false };
@@ -1945,6 +1962,66 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     return linksByPeer.get(machineId)?.encrypted === true;
   }
 
+  function getSelfIdentity(): { id: string; name: string } {
+    return { id: state.self.id, name: state.self.name };
+  }
+
+  function listDirectPeers(): Array<{ id: string; name: string; online: boolean; encrypted: boolean }> {
+    const out = Object.values(state.peers).map((peer) => {
+      const link = linksByPeer.get(peer.id);
+      return {
+        id: peer.id,
+        name: peer.name,
+        online: !!link,
+        encrypted: link?.encrypted === true,
+      };
+    });
+    out.sort((a, b) => a.id.localeCompare(b.id));
+    return out;
+  }
+
+  function getPeerLinkInfo(peerId: string): { known: boolean; online: boolean; encrypted: boolean; name: string } {
+    const peer = state.peers[peerId];
+    if (!peer) return { known: false, online: false, encrypted: false, name: "" };
+    const link = linksByPeer.get(peerId);
+    // Transport classification is read from the live connection, never from
+    // the stored pairing record.
+    return {
+      known: true,
+      online: !!link,
+      encrypted: link?.encrypted === true,
+      name: peer.name,
+    };
+  }
+
+  async function peerRequest(peerId: string, method: string, path: string, body?: string): Promise<Response> {
+    const peer = state.peers[peerId];
+    if (!peer) return Response.json({ error: "unknown machine" }, { status: 404 });
+    const link = linksByPeer.get(peerId);
+    if (!link) return Response.json({ error: "machine offline", offline: true }, { status: 503 });
+    if (link.encrypted !== true) {
+      return Response.json({ error: "encrypted link required" }, { status: 403 });
+    }
+    const verb = method.toUpperCase();
+    const hasBody = verb !== "GET" && verb !== "HEAD" && body != null;
+    try {
+      const res = await link.openHttp({
+        method: verb,
+        path,
+        headers: { "content-type": "application/json" },
+        body: hasBody ? requestBodyStream(body) : null,
+      });
+      const responseHeaders = new Headers();
+      for (const [k, v] of res.headers) responseHeaders.append(k, v);
+      return new Response(res.body, { status: res.status, statusText: res.statusText, headers: responseHeaders });
+    } catch (err) {
+      return Response.json(
+        { error: err instanceof Error ? err.message : "machine unreachable", offline: true },
+        { status: 503 },
+      );
+    }
+  }
+
   // ---- Since self-loop + machine requests ---------------------------------
 
   function headersFromEntries(entries: Array<[string, string]>): Headers {
@@ -2310,5 +2387,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     onMachineWsClose,
     onBrowserClientsChanged,
     setServer,
+    getSelfIdentity,
+    listDirectPeers,
+    getPeerLinkInfo,
+    peerRequest,
   };
 }
