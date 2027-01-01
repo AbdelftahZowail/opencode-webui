@@ -44,6 +44,9 @@ const DEFAULTS: Prefs = {
   attention: { enabled: false, notifications: true, sound: true, volume: 0.6 },
 };
 const STORAGE_KEY = "webui.prefs";
+/** Stored-shape marker: v2 drops the old default `showTimestamps: false` once. */
+const PREFS_VERSION_KEY = "prefsVersion";
+const PREFS_VERSION = 2;
 
 export const STREAM_MODES: readonly StreamMode[] = ["full", "relaxed", "off"];
 
@@ -69,7 +72,23 @@ function load(): Prefs {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...DEFAULTS };
-    const merged: Prefs = { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Prefs>) };
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ...DEFAULTS };
+    if (parsed[PREFS_VERSION_KEY] !== PREFS_VERSION) {
+      // Older versions persisted the whole object, so even users who never
+      // touched timestamps carry the old default `false`. Drop it once (the
+      // new default true applies) and persist immediately so collectSeed does
+      // not see the stale false; after the marker, an explicit off stays off.
+      delete parsed.showTimestamps;
+      parsed[PREFS_VERSION_KEY] = PREFS_VERSION;
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed));
+      } catch {
+        /* storage full/denied — still use the migrated in-memory value */
+      }
+    }
+    const { [PREFS_VERSION_KEY]: _version, ...stored } = parsed;
+    const merged: Prefs = { ...DEFAULTS, ...(stored as Partial<Prefs>) };
     // Guard a hand-edited/garbage value; anything unknown falls back to full.
     if (!STREAM_MODES.includes(merged.streamMode)) merged.streamMode = "full";
     // R5: coerce a stored/partial attention config into a complete, valid one.
@@ -89,7 +108,10 @@ export function getPrefs(): Prefs {
 
 function persist(): void {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ ...prefs, [PREFS_VERSION_KEY]: PREFS_VERSION }),
+    );
   } catch {
     void 0;
   }
