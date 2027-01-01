@@ -4,6 +4,7 @@
  */
 
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { networkInterfaces } from "node:os";
 
 export const INVITE_PREFIX = "ocm1.";
 
@@ -151,6 +152,27 @@ function isTailscaleHost(hostname: string): boolean {
   return false;
 }
 
+function isTailscaleAddress(hostname: string): boolean {
+  const h = stripBrackets(hostname.toLowerCase());
+  const v4 = v4Of(h);
+  if (v4) return v4[0] === 100 && v4[1]! >= 64 && v4[1]! <= 127;
+  const v6 = parseIPv6(h);
+  if (!v6 || v4Of(h)) return false;
+  const prefix = [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0];
+  return prefix.every((b, i) => v6[i] === b);
+}
+
+function localHasTailscaleIPv6(): boolean {
+  const prefix = [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0];
+  for (const entries of Object.values(networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      const v6 = parseIPv6(entry.address);
+      if (v6 && prefix.every((b, i) => v6[i] === b)) return true;
+    }
+  }
+  return false;
+}
+
 function isPrivateLanHost(hostname: string): boolean {
   const h = stripBrackets(hostname.toLowerCase());
   const v4 = v4Of(h);
@@ -176,12 +198,19 @@ export function isEncryptedPeerAddress(address: string): boolean {
   return isLoopbackHost(address.trim()) || isTailscaleHost(address.trim());
 }
 
+export interface DialTransportOptions {
+  /** Test-only: allow loopback HTTP to count as encrypted (sandbox loopback only). */
+  testLoopbackEncrypted?: boolean;
+}
+
 /**
- * Classify a peer base URL. HTTPS/WSS, loopback and Tailscale count as
- * encrypted; plain HTTP to a private LAN address is allowed but unencrypted;
- * plain HTTP to anything else is refused.
+ * Classify a peer base URL. HTTPS/WSS verifies a certificate and counts as
+ * encrypted; plain HTTP to a Tailscale address counts as encrypted only when
+ * this machine holds an fd7a:115c:a1e0::/48 address; loopback, host names and
+ * private LAN over plain HTTP are allowed but unencrypted. Plain HTTP to
+ * anything else is refused.
  */
-export function checkPeerUrl(raw: string): UrlCheck {
+export function checkPeerUrl(raw: string, opts: DialTransportOptions = {}): UrlCheck {
   if (typeof raw !== "string" || raw.trim() === "") return { ok: false, error: "empty url" };
   let u: URL;
   try {
@@ -196,8 +225,11 @@ export function checkPeerUrl(raw: string): UrlCheck {
   const hostname = u.hostname.toLowerCase();
   const base = u.href.replace(/\/+$/, "");
   if (u.protocol === "https:") return { ok: true, url: base, encrypted: true };
-  if (isLoopbackHost(hostname) || isTailscaleHost(hostname)) {
-    return { ok: true, url: base, encrypted: true };
+  if (isLoopbackHost(hostname)) {
+    return { ok: true, url: base, encrypted: opts.testLoopbackEncrypted === true };
+  }
+  if (isTailscaleHost(hostname)) {
+    return { ok: true, url: base, encrypted: isTailscaleAddress(hostname) && localHasTailscaleIPv6() };
   }
   if (isPrivateLanHost(hostname)) return { ok: true, url: base, encrypted: false };
   return {
@@ -214,16 +246,13 @@ function lastHeaderValue(req: Request, name: string): string | undefined {
 }
 
 /**
- * Whether a request arrived over a transport we treat as encrypted: verified
- * TLS reported by a trusted reverse proxy, or a loopback/Tailscale client
- * address. Host and X-Forwarded-Host headers never influence this.
+ * Whether a request arrived over verified TLS through a trusted reverse proxy.
+ * Loopback/Tailscale peer addresses, Host and X-Forwarded-Host headers are
+ * never proof of the external leg.
  */
-export function requestTransportEncrypted(req: Request, peerAddress: string, trustProxy: boolean): boolean {
-  if (trustProxy) {
-    const forwardedProto = lastHeaderValue(req, "x-forwarded-proto")?.toLowerCase();
-    if (forwardedProto === "https") return true;
-  }
-  return isEncryptedPeerAddress(peerAddress);
+export function requestTransportEncrypted(req: Request, _peerAddress: string, trustProxy: boolean): boolean {
+  if (!trustProxy) return false;
+  return lastHeaderValue(req, "x-forwarded-proto")?.toLowerCase() === "https";
 }
 
 export { isLoopbackHost, isTailscaleHost, isPrivateLanHost };
@@ -234,7 +263,11 @@ export function toWsUrl(baseUrl: string): string {
   return baseUrl;
 }
 
-/** Mutual-HMAC proof domain string (versioned). */
+/**
+ * Mutual-HMAC proof domain string (versioned). Passing the dialer's transport
+ * statement selects v2, which binds the encrypted bit into both proofs;
+ * omitting it keeps the old v1 proof for older peers.
+ */
 export function linkProof(
   secret: Buffer,
   role: "server" | "client",
@@ -242,10 +275,13 @@ export function linkProof(
   nonceS: string,
   clientId: string,
   serverId: string,
+  transportedEncrypted?: boolean,
 ): string {
-  return createHmac("sha256", secret)
-    .update(`ocm-link-v1|${role}|${nonceC}|${nonceS}|${clientId}|${serverId}`, "utf8")
-    .digest("base64url");
+  const payload =
+    transportedEncrypted === undefined
+      ? `ocm-link-v1|${role}|${nonceC}|${nonceS}|${clientId}|${serverId}`
+      : `ocm-link-v2|${role}|${nonceC}|${nonceS}|${clientId}|${serverId}|enc=${transportedEncrypted ? 1 : 0}`;
+  return createHmac("sha256", secret).update(payload, "utf8").digest("base64url");
 }
 
 export function proofEquals(a: unknown, b: string): boolean {
