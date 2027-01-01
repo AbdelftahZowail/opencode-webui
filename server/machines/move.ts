@@ -3100,6 +3100,18 @@ export function createMoves(deps: MoveDeps): MovesManager {
       return Response.json({ error: "invalid move plan payload" }, { status: 400 });
     }
     if (incomingMap[moveID]) return Response.json({ error: "move already planned" }, { status: 409 });
+    for (const [oldID, oldRaw] of [...Object.entries(incomingMap)]) {
+      if (oldID === moveID) continue;
+      const old = oldRaw as IncomingRecord;
+      if (!old || old.sessionID !== sessionID || old.fromId !== fromId) continue;
+      await cleanupIncoming(
+        old,
+        "superseded by a newer move of this chat from the same machine",
+        true,
+        false,
+        "interrupted",
+      );
+    }
     const self = deps.self();
     const destHome = self.home;
     const list = deps.machineList();
@@ -5095,7 +5107,137 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return { note: branchNote ? `worktree removed; ${branchNote}` : "worktree rolled back" };
   }
 
+  const INCOMING_SILENT_RETENTION_MS = 24 * 60 * 60 * 1000;
+
+  function incomingHasAppliedState(j: Journal): boolean {
+    return (
+      !!j.applied ||
+      !!j.importing ||
+      !!j.reuse ||
+      !!j.createdRoot ||
+      !!j.createdRepo ||
+      !!j.worktreeAttempt ||
+      !!j.worktree ||
+      (Array.isArray(j.createdPaths) && j.createdPaths.length > 0) ||
+      !!j.createdManifestPath
+    );
+  }
+
+  function moveStagingRoot(): string {
+    return join(dirname(movesFilePath(deps.sandbox, deps.port)), "move-staging");
+  }
+
+  /** Remove only the staging folder of this move id (path + recorded identity checked). */
+  function removeOwnStagingDir(moveID: string, incoming: IncomingRecord): string | null {
+    if (!MOVE_ID_RE.test(moveID)) return null;
+    const expected = resolve(moveStagingRoot(), moveID);
+    const rec = findMoveRecord(moveID);
+    const dir = incoming.journal.stageDir ? resolve(incoming.journal.stageDir) : expected;
+    if (dir !== expected) {
+      return `staging folder not removed (${incoming.journal.stageDir} is not this move's staging path)`;
+    }
+    let st = null;
+    try {
+      st = lstatSync(expected);
+    } catch {
+      st = null;
+    }
+    if (!st) {
+      if (rec) delete rec.stagingDir;
+      incoming.journal.stageDir = undefined;
+      return null;
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) {
+      return `staging path ${expected} left (not a folder)`;
+    }
+    const id = rec?.stagingDir;
+    if (id && (resolve(id.path) !== expected || id.dev !== st.dev || id.ino !== st.ino)) {
+      return `staging folder left at ${expected} (changed since recorded)`;
+    }
+    try {
+      rmSync(expected, { recursive: true, force: true });
+      if (rec) delete rec.stagingDir;
+      incoming.journal.stageDir = undefined;
+      return null;
+    } catch {
+      return `staging folder left at ${expected}`;
+    }
+  }
+
+  /** At start, remove partial upload files of our exact naming; never folders or other files. */
+  function sweepStagingPartials(): void {
+    const root = moveStagingRoot();
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(root);
+    } catch {
+      return;
+    }
+    const partRe = /^[A-Za-z0-9._-]{1,80}\.part-[0-9a-f]{12}$/;
+    for (const dirName of entries) {
+      if (!MOVE_ID_RE.test(dirName)) continue;
+      const dir = join(root, dirName);
+      let st;
+      try {
+        st = lstatSync(dir);
+      } catch {
+        continue;
+      }
+      if (!st.isDirectory() || st.isSymbolicLink()) continue;
+      let names: string[] = [];
+      try {
+        names = readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        if (!partRe.test(name)) continue;
+        const p = join(dir, name);
+        try {
+          const fst = lstatSync(p);
+          if (fst.isFile() && !fst.isSymbolicLink()) rmSync(p, { force: true });
+        } catch {
+          /* absent or unreadable */
+        }
+      }
+    }
+  }
+
+  // A destination record still waiting for a source that went silent for 24 h is retired.
+  function retireStaleWaiting(now = Date.now()): boolean {
+    let changed = false;
+    for (const [moveID, raw] of Object.entries(incomingMap)) {
+      const incoming = raw as IncomingRecord;
+      if (!incoming || activeMoves.has(moveID)) continue;
+      const j = incoming.journal;
+      if (!j || incomingHasAppliedState(j)) continue;
+      const rec = findMoveRecord(moveID);
+      const created = typeof incoming.createdAt === "number" ? incoming.createdAt : 0;
+      const updated = rec && typeof rec.updatedAt === "number" ? rec.updatedAt : 0;
+      const last = Math.max(created, updated);
+      if (now - last < INCOMING_SILENT_RETENTION_MS) continue;
+      const note = removeOwnStagingDir(moveID, incoming);
+      releaseImportGates(moveID);
+      releaseIndexLock(j.indexLock);
+      j.indexLock = undefined;
+      delete incomingMap[moveID];
+      if (rec && rec.step !== "done") {
+        rec.step = "failed";
+        rec.reason = "interrupted";
+        appendRecordNote(rec, note ?? `source stayed silent for 24 hours; unfinished upload staging removed (${moveID})`);
+        rec.updatedAt = now;
+      }
+      changed = true;
+    }
+    if (changed) saveMoves();
+    return changed;
+  }
+
   function recoverInterruptedReuseAtBoot(): void {
+    // Upload partials never survive a restart (an upload never resumes), and
+    // records waiting for a source silent for 24 hours are retired.
+    sweepStagingPartials();
+    retireStaleWaiting();
     let touched = false;
     for (const [moveID, raw] of Object.entries(incomingMap)) {
       const incoming = raw as IncomingRecord;
@@ -5116,16 +5258,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         j.createdRootTemp = undefined;
         changed = true;
       }
-      const appliedOrImporting =
-        !!j.applied ||
-        !!j.importing ||
-        !!j.reuse ||
-        !!j.createdRoot ||
-        !!j.createdRepo ||
-        !!j.worktreeAttempt ||
-        !!j.worktree ||
-        (Array.isArray(j.createdPaths) && j.createdPaths.length > 0) ||
-        !!j.createdManifestPath;
+      const appliedOrImporting = incomingHasAppliedState(j);
       if (!appliedOrImporting) {
         // Upload/plan phase: keep the incoming record for a source retry, but
         // remove an empty staging folder and let ensureStageDir recreate it.
@@ -7449,6 +7582,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (j.stageDir) {
       try {
         rmSync(j.stageDir, { recursive: true, force: true });
+        const recStage = findMoveRecord(moveID);
+        if (recStage) delete recStage.stagingDir;
       } catch {
         /* ignore */
       }
@@ -7710,6 +7845,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       if (path === "/api/webui/machines/moves") {
         if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+        retireStaleWaiting();
         const moves = movesFile.moves
           .slice()
           .sort((a, b) => b.updatedAt - a.updatedAt)

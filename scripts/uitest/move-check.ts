@@ -3013,6 +3013,176 @@ async function run(): Promise<void> {
     }
   }
 
+  // ---- Scenario 6e (R16 R4-1/R4-2): staging cleanup and silent source ------
+  {
+    const waitOnline = async (): Promise<boolean> =>
+      pollUntil(async () => {
+        const la = await machines(A.base);
+        const lb = await machines(B.base);
+        return (
+          la.machines.some((m) => m.id === idB && m.online === true) &&
+          lb.machines.some((m) => m.id === idA && m.online === true)
+        );
+      }, 20_000, 100);
+    const stopAndSpawn = async (h: ProxyHandle): Promise<ProxyHandle> => {
+      await stopProxy(h.name);
+      const env: Record<string, string> = { ...h.env };
+      const proc = Bun.spawn(["bun", "run", "server/index.ts"], { cwd: ROOT, stdio: ["ignore", "pipe", "pipe"], env });
+      const next: ProxyHandle = { ...h, env, proc, log: "" };
+      proxies.set(h.name, next);
+      void capture(proc.stdout, next);
+      void capture(proc.stderr, next);
+      const ready = await pollUntil(async () => {
+        try {
+          const res = await fetch(`${next.base}/api/webui/config`, { signal: AbortSignal.timeout(1000) });
+          await res.text();
+          return res.ok;
+        } catch {
+          return false;
+        }
+      }, 30_000, 150);
+      if (!ready) throw new Error(`proxy ${h.name} not ready: ${next.log.slice(-1200)}`);
+      return next;
+    };
+    const stateDirB = join(B.env.XDG_STATE_HOME!, "opencode-webui");
+    const movesFileB = join(stateDirB, `moves.sandbox-${B.port}.json`);
+    const stagingRootB = join(stateDirB, "move-staging");
+    const readMovesFile = (): { moves: Array<Record<string, unknown>>; incoming: Record<string, unknown>; departures: Record<string, unknown> } =>
+      JSON.parse(readFileSync(movesFileB, "utf8"));
+    const makeOldIncoming = (moveID: string, sessionID: string, dir: string, createdOld?: number) => {
+      const stage = join(stagingRootB, moveID);
+      mkdirSync(stage, { recursive: true });
+      writeFileSync(join(stage, "non-git.tar"), "staged partial content\n");
+      const st = statSync(stage);
+      const now = Date.now();
+      return {
+        incoming: {
+          moveID,
+          sessionID,
+          fromId: idA,
+          fromName: "laptop",
+          fromHome: A.home,
+          sourceSessionDir: dir,
+          sourceHome: A.home,
+          sessionRelHome: null,
+          targetSessionDir: join(B.home, "work", `target-${moveID}`),
+          noFiles: true,
+          by: "user",
+          continue: false,
+          createdAt: createdOld ?? now,
+          plan: { fileKind: "none", targetSessionDir: join(B.home, "work", `target-${moveID}`) },
+          knownShas: [],
+          journal: { stagedFiles: ["non-git.tar"], createdPaths: [], stageDir: stage },
+        },
+        record: {
+          moveID,
+          sessionID,
+          from: idA,
+          to: idB,
+          fromName: "laptop",
+          toName: "laptop",
+          by: "user",
+          continue: false,
+          step: "preflight",
+          progress: 10,
+          phase: "receiving non-git.tar",
+          role: "destination",
+          startedAt: createdOld ?? now,
+          updatedAt: createdOld ?? now,
+          stagingDir: { path: stage, dev: st.dev, ino: st.ino },
+        } as Record<string, unknown>,
+      };
+    };
+    // 6e-1: destination start removes partial .part-* files of our naming only.
+    {
+      await stopProxy(B.name);
+      mkdirSync(stagingRootB, { recursive: true });
+      const pdir = join(stagingRootB, "mov_PARTIALTEST1");
+      mkdirSync(pdir, { recursive: true });
+      writeFileSync(join(pdir, "data.tar.part-abcdef012345"), "partial bytes\n");
+      writeFileSync(join(pdir, "keep.txt"), "kept\n");
+      mkdirSync(join(pdir, "folder.part-abcdef012346"), { recursive: true });
+      const otherDir = join(stagingRootB, "not-a-move-id");
+      mkdirSync(otherDir, { recursive: true });
+      writeFileSync(join(otherDir, "x.part-abcdef012347"), "kept because not our move-staging dir\n");
+      B = await stopAndSpawn(B);
+      if (!(await waitOnline())) throw new Error("B did not reconnect after partial sweep");
+      const partGone = !existsSync(join(pdir, "data.tar.part-abcdef012345"));
+      const keepKept = existsSync(join(pdir, "keep.txt"));
+      const folderKept = existsSync(join(pdir, "folder.part-abcdef012346"));
+      const otherKept = existsSync(join(otherDir, "x.part-abcdef012347"));
+      check(
+        "destination start removes partial .part-* upload files of our naming only",
+        partGone && keepKept && folderKept && otherKept,
+        `partGone=${partGone} keep=${keepKept} folder=${folderKept} other=${otherKept}`,
+      );
+      try { rmSync(pdir, { recursive: true, force: true }); rmSync(otherDir, { recursive: true, force: true }); } catch { /* cleanup */ }
+    }
+    // 6e-2: a new move of the same chat from the same source retires the old unfinished record.
+    {
+      const sid = "ses_move_stale_new";
+      const dirA = join(A.home, "work", "stale-new");
+      mkdirSync(dirA, { recursive: true });
+      writeFileSync(join(dirA, "f.txt"), "new move content\n");
+      engA.createSession(sid, dirA);
+      await stopProxy(B.name);
+      const oldID = "mov_OLDRETIRE0001";
+      const old = makeOldIncoming(oldID, sid, dirA);
+      const st = readMovesFile();
+      st.moves.unshift(old.record);
+      st.incoming[oldID] = old.incoming;
+      writeFileSync(movesFileB, JSON.stringify(st, null, 2));
+      B = await stopAndSpawn(B);
+      if (!(await waitOnline())) throw new Error("B did not reconnect before new move retirement");
+      const res = await startMove(A.base, { sessionID: sid, to: idB, continue: false, by: "user" });
+      const newID = String(res.body.moveID ?? "");
+      const done = await waitStep(A.base, newID, (m) => m.step === "done" || m.step === "failed", 40_000);
+      const after = readMovesFile();
+      const oldRec = after.moves.find((m) => m.moveID === oldID);
+      const oldStage = join(stagingRootB, oldID);
+      const loc = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+      check(
+        "new move of same chat from same source retires old unfinished record (staging gone, incoming gone, record failed)",
+        done?.step === "done" &&
+          !existsSync(oldStage) &&
+          after.incoming[oldID] === undefined &&
+          oldRec?.step === "failed" &&
+          String(oldRec?.error ?? "").includes("superseded") &&
+          existsSync(join(loc, "f.txt")),
+        `step=${done?.step} err=${done?.error ?? ""} oldStage=${existsSync(oldStage)} incoming=${Object.keys(after.incoming).join(",")} oldRec=${JSON.stringify(oldRec?.step)}/${String(oldRec?.error ?? "")} loc=${loc}`,
+      );
+    }
+    // 6e-3: a record waiting for a silent source is retired after 24 hours at start.
+    {
+      const sid = "ses_move_stale_24h";
+      const dirA = join(A.home, "work", "stale-24h");
+      mkdirSync(dirA, { recursive: true });
+      writeFileSync(join(dirA, "f.txt"), "x\n");
+      engA.createSession(sid, dirA);
+      await stopProxy(B.name);
+      const oldID = "mov_OLD24H000001";
+      const oldTime = Date.now() - 25 * 60 * 60 * 1000;
+      const old = makeOldIncoming(oldID, sid, dirA, oldTime);
+      const st = readMovesFile();
+      st.moves.unshift(old.record);
+      st.incoming[oldID] = old.incoming;
+      writeFileSync(movesFileB, JSON.stringify(st, null, 2));
+      B = await stopAndSpawn(B);
+      if (!(await waitOnline())) throw new Error("B did not reconnect after 24h retirement");
+      const after = readMovesFile();
+      const oldRec = after.moves.find((m) => m.moveID === oldID);
+      const oldStage = join(stagingRootB, oldID);
+      check(
+        "record waiting for a silent source is retired after 24 hours (staging gone, incoming gone, failed)",
+        !existsSync(oldStage) &&
+          after.incoming[oldID] === undefined &&
+          oldRec?.step === "failed" &&
+          /stayed silent for 24 hours/.test(String(oldRec?.error ?? "")),
+        `oldStage=${existsSync(oldStage)} incoming=${Object.keys(after.incoming).join(",")} step=${String(oldRec?.step ?? "")} err=${String(oldRec?.error ?? "")}`,
+      );
+    }
+  }
+
   // ---- Scenario 6c: interrupted card shows leftAt visibly ----------------
   {
     const leftPath = "/tmp/t3os-home/work/left-project";

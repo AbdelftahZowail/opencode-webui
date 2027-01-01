@@ -553,6 +553,12 @@ latest values. Cancelling aborts the active upload within a couple of seconds
 and removes the destination's partial staging file; a dropped link mid-upload
 retries cleanly from byte zero (the destination writes to a temporary name and
 renames only a complete staging file, so a half-written result is never used).
+An upload never continues across a restart: at destination start all
+`.part-*` files of our exact staging naming are removed at once (folders and
+other files are not touched). A new move of the same chat from the same source
+retires the older unfinished record there (staging removed, incoming entry
+gone, record `failed`), and a record still waiting for a source that stays
+silent for 24 hours is retired the same way.
 
 ### Steps and failure cleanup
 
@@ -600,7 +606,8 @@ file with the move id when created and are removed only when that directory
 still matches its recorded path+device+inode and the marker names this move
 (otherwise left); a destination `move-staging/<moveID>` dir is removed only
 when its recorded path+device+inode matches. Unowned or same-looking
-directories are never touched and there is no age/wall-clock heuristic. Every
+directories are never touched (the only age rule is the 24-hour retirement of
+an upload-phase incoming record whose source stayed silent). Every
 move record stores the proxy's pid and process start time; a record whose
 owner process is still alive (or unproven, e.g. missing owner fields) is never
 touched by another process at boot. A permission error (`EPERM`) on the
@@ -780,8 +787,10 @@ When the session directory is inside a git repository:
   chat's title and every one of its messages unchanged; otherwise the
   existing copy is kept as its own chat (`older copy from this machine`) and
   the new chat is imported beside it. Upload-phase
-  incoming moves stay resumable for a source retry; an empty staging folder is
-  removed and recreated on demand. A move that later finishes `done` clears
+  incoming moves stay for a source retry; partial `.part-*` upload files are
+  removed at start, an empty staging folder is removed and recreated on
+  demand, a new move of the same chat from the same source retires the older
+  unfinished record, and a source silent for 24 hours is retired. A move that later finishes `done` clears
   its old `error` and `reason`. Move
   records carry an optional `reason` field: `interrupted` (stopped by a proxy
   restart), `refused` (a deliberate precondition refusal), or `error` (any
