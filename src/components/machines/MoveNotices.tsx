@@ -1,30 +1,38 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowRight, RefreshCw, X } from "lucide-react";
+import { ArrowRight, ChevronDown, ChevronUp, RefreshCw, X } from "lucide-react";
 import { autoRegister } from "../../extensions/registry";
 import { cancelMove, startMove, useMachines, useMoves, type Move } from "../../lib/machines";
 import {
   describeMove,
+  finishedMovesLabel,
   formatMoveBytes,
+  loadClosedMoveIDs,
   machineDisplayName,
+  resultStays,
+  saveClosedMoveIDs,
   type MoveCardContext,
+  type MoveDescription,
 } from "../../lib/moveCard";
 import { notify } from "../../lib/notify";
 import { loadSessionDetail, selectSession, useStore } from "../../store";
 import { Button } from "../ui/button";
 
 const TERMINAL = new Set(["done", "failed", "cancelled"]);
+const SUCCESS_HIDE_MS = 8_000;
 
 /**
- * Progress and result card for moves, plus notices for agent-made moves.
- * Targets: `move.notices`.
+ * Single move card: running moves first, finished results grouped behind a
+ * count. Targets: `move.notices`.
  */
 export function MoveNotices() {
-  const raw = useMoves();
-  const moves = raw as Move[];
+  const moves = useMoves() as Move[];
   const { self, machines } = useMachines();
-  const [dismissed, setDismissed] = useState<Set<string>>(() => new Set());
+  const [closed, setClosed] = useState<Set<string>>(() => loadClosedMoveIDs());
+  const [expanded, setExpanded] = useState(false);
+  const [sheetOpen, setSheetOpen] = useState(false);
   const [canceling, setCanceling] = useState<string | null>(null);
   const [retrying, setRetrying] = useState<string | null>(null);
+  const [, setTick] = useState(0);
   const sessions = useStore((s) => s.sessions);
   const sessionDetails = useStore((s) => s.sessionDetails);
 
@@ -55,33 +63,71 @@ export function MoveNotices() {
   });
   const infoFor = (m: Move) => describeMove(m, contextFor(m));
 
-  const active = moves.filter((m) => !TERMINAL.has(m.step));
-  const outcomes = moves.filter(
-    (m) =>
-      m.by !== "agent" &&
-      TERMINAL.has(m.step) &&
-      !dismissed.has(m.moveID) &&
-      Date.now() - (m.updatedAt ?? 0) < 10 * 60_000 &&
-      (m.step === "failed" ||
-        (m.step === "done" && (infoFor(m).stayed.length > 0 || infoFor(m).olderCopies.length > 0))),
-  );
-  const agentDone = moves.filter(
-    (m) => m.by === "agent" && TERMINAL.has(m.step) && !dismissed.has(m.moveID) && Date.now() - (m.updatedAt ?? 0) < 10 * 60_000,
-  );
+  const closeMoves = (ids: Iterable<string>) => {
+    const add = [...ids].filter(Boolean);
+    if (add.length === 0) return;
+    setClosed((prev) => {
+      const next = new Set(prev);
+      for (const id of add) next.add(id);
+      saveClosedMoveIDs(next);
+      return next;
+    });
+  };
 
-  // Resolve a chat title for moves whose session is outside the current list.
+  // A successful result hides itself after 8 s unless files stayed behind.
+  useEffect(() => {
+    const now = Date.now();
+    const expired: string[] = [];
+    let earliest = Infinity;
+    for (const m of moves) {
+      if (m.step !== "done" || closed.has(m.moveID) || resultStays(m)) continue;
+      const at = (m.updatedAt ?? now) + SUCCESS_HIDE_MS;
+      if (at <= now) expired.push(m.moveID);
+      else earliest = Math.min(earliest, at);
+    }
+    if (expired.length > 0) {
+      closeMoves(expired);
+      return;
+    }
+    if (!Number.isFinite(earliest)) return;
+    const timer = setTimeout(() => setTick((n) => n + 1), Math.max(50, earliest - now + 25));
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [moves, closed]);
+
+  const now = Date.now();
+  const active = moves
+    .filter((m) => !TERMINAL.has(m.step))
+    .slice()
+    .sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0) || a.moveID.localeCompare(b.moveID));
+  const finished = moves
+    .filter((m) => {
+      if (!TERMINAL.has(m.step) || closed.has(m.moveID)) return false;
+      if (m.step === "done" && !resultStays(m)) {
+        return now - (m.updatedAt ?? now) < SUCCESS_HIDE_MS;
+      }
+      return true;
+    })
+    .slice()
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.moveID.localeCompare(b.moveID));
+
   const visibleSessionIDs = useMemo(() => {
     const ids = new Set<string>();
-    for (const m of [...active, ...outcomes, ...agentDone]) ids.add(m.sessionID);
+    for (const m of [...active, ...finished]) ids.add(m.sessionID);
     return [...ids];
-  }, [active, outcomes, agentDone]);
+  }, [active, finished]);
   useEffect(() => {
     for (const id of visibleSessionIDs) {
       if (!titles.has(id)) void loadSessionDetail(id);
     }
   }, [visibleSessionIDs, titles]);
 
-  if (active.length === 0 && outcomes.length === 0 && agentDone.length === 0) return null;
+  useEffect(() => {
+    if (finished.length === 0 && expanded) setExpanded(false);
+    if (active.length + finished.length === 0 && sheetOpen) setSheetOpen(false);
+  }, [active.length, finished.length, expanded, sheetOpen]);
+
+  if (active.length === 0 && finished.length === 0) return null;
 
   const cancel = async (moveID: string) => {
     setCanceling(moveID);
@@ -105,7 +151,7 @@ export function MoveNotices() {
         continue: m.continue,
         ...(m.instruction !== undefined ? { instruction: m.instruction } : {}),
       });
-      setDismissed((prev) => new Set(prev).add(m.moveID));
+      closeMoves([m.moveID]);
     } catch (err) {
       notify({
         title: "Could not try the move again",
@@ -117,210 +163,261 @@ export function MoveNotices() {
     }
   };
 
+  const renderRunning = (m: Move) => {
+    const info = infoFor(m);
+    const pct = Math.max(0, Math.min(100, typeof m.progress === "number" ? m.progress : 0));
+    const bytes =
+      typeof m.bytesTotal === "number" && m.bytesTotal > 0
+        ? `${formatMoveBytes(m.bytesDone ?? 0)} / ${formatMoveBytes(m.bytesTotal)}`
+        : null;
+    return (
+      <div
+        key={m.moveID}
+        data-oc-move-progress={m.moveID}
+        data-oc-move-step={m.step}
+        className="rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-float-base)] p-3 text-sm text-[var(--text-base)]"
+      >
+        <div className="flex items-center gap-2">
+          <RefreshCw className="size-4 shrink-0 animate-spin text-[var(--text-interactive-base)]" aria-hidden />
+          <span className="min-w-0 flex-1 break-words text-sm font-medium text-[var(--text-strong)]">
+            {info.title}
+          </span>
+          {m.cancelable && (
+            <Button
+              data-oc-move-cancel={m.moveID}
+              size="xs"
+              variant="ghost"
+              disabled={canceling === m.moveID}
+              onClick={() => void cancel(m.moveID)}
+            >
+              {canceling === m.moveID ? "Cancelling…" : "Cancel"}
+            </Button>
+          )}
+        </div>
+        <div
+          className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-base)]"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(pct)}
+          aria-label={info.title}
+        >
+          <div
+            className="h-full rounded-full bg-[var(--surface-brand-base)] transition-[width] duration-300"
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--text-weak)]">
+          <span data-oc-move-phase>{info.phase}</span>
+          <span>{Math.round(pct)}%</span>
+          {bytes && <span>{bytes}</span>}
+        </div>
+      </div>
+    );
+  };
+
+  const renderOutcome = (m: Move, info: MoveDescription = infoFor(m)) => (
+    <div
+      key={m.moveID}
+      data-oc-move-outcome={m.moveID}
+      data-oc-move-outcome-step={m.step}
+      className="rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-float-base)] p-3 text-sm text-[var(--text-base)]"
+    >
+      <div className="flex items-start gap-2">
+        <span
+          aria-hidden
+          className={`mt-1.5 size-2 shrink-0 rounded-full ${
+            info.tone === "error"
+              ? "bg-[var(--surface-critical-strong)]"
+              : info.tone === "warning"
+                ? "bg-[var(--surface-warning-strong)]"
+                : "bg-[var(--surface-brand-base)]"
+          }`}
+        />
+        <div className="min-w-0 flex-1">
+          <p className="text-sm font-medium text-[var(--text-strong)]" data-oc-move-outcome-title>
+            {info.title}
+          </p>
+          {info.detail && <p className="mt-1 text-sm text-[var(--text-weak)]">{info.detail}</p>}
+          {info.rawError && (
+            <details className="mt-1.5 text-xs text-[var(--text-weak)]" data-oc-move-details>
+              <summary className="cursor-pointer text-xs text-[var(--text-base)]">Details</summary>
+              <p className="mt-1 break-words" data-oc-move-outcome-error>
+                {info.rawError}
+              </p>
+            </details>
+          )}
+          {info.canRetry && (
+            <Button
+              data-oc-move-try-again={m.moveID}
+              size="sm"
+              variant="outline"
+              className="mt-2"
+              disabled={retrying === m.moveID}
+              onClick={() => void tryAgain(m)}
+            >
+              {retrying === m.moveID ? "Trying…" : "Try again"}
+            </Button>
+          )}
+          {info.stayed.length > 0 && (
+            <div className="mt-2 text-xs text-[var(--surface-warning-strong)]" data-oc-move-outcome-stayed>
+              <p>{info.stayedLabel}</p>
+              <ul className="mt-1 list-disc pl-5">
+                {info.stayed.map((line, i) => (
+                  <li key={i}>{line}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {info.olderCopies.length > 0 && (
+            <div className="mt-2 text-xs text-[var(--text-weak)]" data-oc-move-outcome-older-copy>
+              <p>{info.olderCopiesLabel}</p>
+              <ul className="mt-1 list-disc pl-5">
+                {info.olderCopies.map((copy) => (
+                  <li key={copy.sessionID} data-oc-move-older-copy={copy.sessionID}>
+                    {copy.line}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {info.canOpenSession && (
+            <Button
+              data-oc-move-notice-open={m.moveID}
+              size="sm"
+              variant="outline"
+              className="mt-2"
+              onClick={() => {
+                void selectSession(m.sessionID);
+                closeMoves([m.moveID]);
+              }}
+            >
+              Open session <ArrowRight />
+            </Button>
+          )}
+        </div>
+        <button
+          type="button"
+          data-oc-move-notice-dismiss={m.moveID}
+          aria-label={`Close move result for ${titleFor(m)}`}
+          title="Close"
+          onClick={() => closeMoves([m.moveID])}
+          className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+        >
+          <X className="size-4" />
+        </button>
+      </div>
+    </div>
+  );
+
+  const showList = expanded || active.length === 0;
+  const summaryLabel = finishedMovesLabel(finished.length);
+  const firstActive = active[0];
+
   return (
     <div
       data-oc-move-notices
-      className="pointer-events-none fixed right-4 bottom-20 z-40 flex w-[min(22rem,calc(100vw-2rem))] flex-col gap-2"
+      className="pointer-events-none fixed right-4 bottom-20 z-40 flex w-[min(23rem,calc(100vw-2rem))] flex-col"
     >
-      {active.map((m) => {
-        const info = infoFor(m);
-        const pct = Math.max(0, Math.min(100, typeof m.progress === "number" ? m.progress : 0));
-        const bytes =
-          typeof m.bytesTotal === "number" && m.bytesTotal > 0
-            ? `${formatMoveBytes(m.bytesDone ?? 0)} / ${formatMoveBytes(m.bytesTotal)}`
-            : null;
-        return (
-          <div
-            key={m.moveID}
-            role="status"
-            aria-live="polite"
-            data-oc-move-progress={m.moveID}
-            data-oc-move-step={m.step}
-            className="pointer-events-auto rounded-lg border border-[var(--border-weak-base)] bg-[var(--surface-float-base)] p-2.5 text-xs text-[var(--text-base)] shadow-md"
-          >
-            <div className="flex items-center gap-2">
-              <RefreshCw className="size-3.5 shrink-0 animate-spin text-[var(--text-interactive-base)]" />
-              <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-[var(--text-strong)]">
-                {info.title}
-              </span>
-              {m.cancelable && (
-                <Button
-                  data-oc-move-cancel={m.moveID}
-                  size="xs"
-                  variant="ghost"
-                  disabled={canceling === m.moveID}
-                  onClick={() => void cancel(m.moveID)}
-                >
-                  {canceling === m.moveID ? "Cancelling…" : "Cancel"}
-                </Button>
-              )}
-            </div>
-            <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-[var(--surface-base)]">
-              <div
-                className="h-full rounded-full bg-[var(--surface-brand-base)] transition-[width] duration-300"
-                style={{ width: `${pct}%` }}
-              />
-            </div>
-            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-[var(--text-weaker)]">
-              <span data-oc-move-phase>{info.phase}</span>
-              <span>{Math.round(pct)}%</span>
-              {bytes && <span>{bytes}</span>}
-            </div>
-            {info.rawError && (
-              <details className="mt-1 text-[10px] text-[var(--text-weak)]" data-oc-move-details>
-                <summary className="cursor-pointer">Details</summary>
-                <p className="mt-0.5 break-words">{info.rawError}</p>
-              </details>
+      <div
+        data-oc-move-card
+        className="pointer-events-auto rounded-lg border border-[var(--border-base)] bg-[var(--surface-float-base)] p-2 text-sm text-[var(--text-base)] shadow-lg"
+      >
+        {!showList && firstActive ? (
+          <div className="space-y-2">
+            {renderRunning(firstActive)}
+            {active.length > 1 && (
+              <button
+                type="button"
+                data-oc-move-show-list
+                aria-expanded={expanded}
+                onClick={() => setExpanded(true)}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-sm text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+              >
+                <span>{active.length - 1} more moving</span>
+                <ChevronDown className="size-4" aria-hidden />
+              </button>
             )}
-            {info.stayed.length > 0 && (
-              <div className="mt-1 text-[10px] text-[var(--surface-warning-strong)]">
-                <p>{info.stayedLabel}</p>
-                <ul className="mt-0.5 list-disc pl-4">
-                  {info.stayed.map((line, i) => (
-                    <li key={i}>{line}</li>
-                  ))}
-                </ul>
+            {finished.length > 0 && (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  data-oc-move-summary
+                  aria-expanded={expanded}
+                  onClick={() => setExpanded(true)}
+                  className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm text-[var(--text-base)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+                >
+                  <span>{summaryLabel}</span>
+                  <ChevronDown className="size-4 shrink-0" aria-hidden />
+                </button>
+                <button
+                  type="button"
+                  data-oc-move-dismiss-all
+                  aria-label="Close finished move results"
+                  title="Close finished moves"
+                  onClick={() => closeMoves(finished.map((m) => m.moveID))}
+                  className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+                >
+                  <X className="size-4" />
+                </button>
               </div>
             )}
           </div>
-        );
-      })}
-      {outcomes.map((m) => {
-        const info = infoFor(m);
-        return (
-          <div
-            key={m.moveID}
-            role="status"
-            data-oc-move-outcome={m.moveID}
-            data-oc-move-outcome-step={m.step}
-            className="pointer-events-auto rounded-lg border border-[var(--border-weak-base)] bg-[var(--surface-float-base)] p-2.5 text-xs text-[var(--text-base)] shadow-md"
-          >
-            <div className="flex items-start gap-2">
-              <span
-                aria-hidden
-                className={`mt-1 size-1.5 shrink-0 rounded-full ${
-                  info.tone === "error"
-                    ? "bg-[var(--surface-critical-strong)]"
-                    : info.tone === "warning"
-                      ? "bg-[var(--surface-warning-strong)]"
-                      : "bg-[var(--surface-brand-base)]"
-                }`}
-              />
-              <div className="min-w-0 flex-1">
-                <p className="text-[12px] font-medium text-[var(--text-strong)]" data-oc-move-outcome-title>
-                  {info.title}
-                </p>
-                {info.detail && (
-                  <p className="mt-0.5 text-[10px] text-[var(--text-weak)]">{info.detail}</p>
-                )}
-                {info.rawError && (
-                  <details className="mt-1 text-[10px] text-[var(--text-weak)]" data-oc-move-details>
-                    <summary className="cursor-pointer">Details</summary>
-                    <p className="mt-0.5 break-words" data-oc-move-outcome-error>
-                      {info.rawError}
-                    </p>
-                  </details>
-                )}
-                {info.canRetry && (
-                  <Button
-                    data-oc-move-try-again={m.moveID}
-                    size="xs"
-                    variant="outline"
-                    className="mt-1.5"
-                    disabled={retrying === m.moveID}
-                    onClick={() => void tryAgain(m)}
+        ) : (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2 px-1">
+              <span className="text-sm font-medium text-[var(--text-strong)]">Moves</span>
+              <div className="flex items-center gap-1">
+                {finished.length > 0 && (
+                  <button
+                    type="button"
+                    data-oc-move-dismiss-all
+                    aria-label="Close finished move results"
+                    title="Close finished moves"
+                    onClick={() => closeMoves(finished.map((m) => m.moveID))}
+                    className="flex size-7 cursor-pointer items-center justify-center rounded-md text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
                   >
-                    {retrying === m.moveID ? "Trying…" : "Try again"}
-                  </Button>
+                    <X className="size-4" />
+                  </button>
                 )}
-                {info.stayed.length > 0 && (
-                  <div className="mt-1 text-[10px] text-[var(--surface-warning-strong)]" data-oc-move-outcome-stayed>
-                    <p>{info.stayedLabel}</p>
-                    <ul className="mt-0.5 list-disc pl-4">
-                      {info.stayed.map((line, i) => (
-                        <li key={i}>{line}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-                {info.olderCopies.length > 0 && (
-                  <div className="mt-1 text-[10px] text-[var(--text-weak)]" data-oc-move-outcome-older-copy>
-                    <p>{info.olderCopiesLabel}</p>
-                    <ul className="mt-0.5 list-disc pl-4">
-                      {info.olderCopies.map((copy) => (
-                        <li key={copy.sessionID} data-oc-move-older-copy={copy.sessionID}>
-                          {copy.line}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
+                {expanded && (
+                  <button
+                    type="button"
+                    data-oc-move-collapse
+                    aria-expanded={expanded}
+                    aria-label="Collapse move list"
+                    title="Collapse"
+                    onClick={() => setExpanded(false)}
+                    className="flex size-7 cursor-pointer items-center justify-center rounded-md text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
+                  >
+                    <ChevronUp className="size-4" />
+                  </button>
                 )}
               </div>
-              <button
-                type="button"
-                data-oc-move-notice-dismiss={m.moveID}
-                aria-label="Dismiss move notice"
-                title="Dismiss"
-                onClick={() => setDismissed((prev) => new Set(prev).add(m.moveID))}
-                className="flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-weaker)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
-              >
-                <X className="size-3.5" />
-              </button>
             </div>
-          </div>
-        );
-      })}
-      {agentDone.map((m) => {
-        const info = infoFor(m);
-        return (
-          <div
-            key={m.moveID}
-            data-oc-move-agent-notice={m.moveID}
-            className="pointer-events-auto rounded-lg border border-[var(--border-weak-base)] bg-[var(--surface-float-base)] p-2.5 text-xs text-[var(--text-base)] shadow-md"
-          >
-            <div className="flex items-start gap-2">
-              <span className="mt-1 size-1.5 shrink-0 rounded-full bg-[var(--surface-brand-base)]" aria-hidden />
-              <div className="min-w-0 flex-1">
-                <p className="text-[12px] font-medium text-[var(--text-strong)]">{info.title}</p>
-                {info.detail && (
-                  <p className="mt-0.5 text-[10px] text-[var(--text-weak)]">{info.detail}</p>
-                )}
-                {info.rawError && (
-                  <details className="mt-1 text-[10px] text-[var(--text-weak)]" data-oc-move-details>
-                    <summary className="cursor-pointer">Details</summary>
-                    <p className="mt-0.5 break-words">{info.rawError}</p>
-                  </details>
-                )}
+            {active.map(renderRunning)}
+            {finished.length > 0 && active.length > 0 && (
+              <div className="px-1 pt-1 text-xs font-medium text-[var(--text-weak)]">
+                {summaryLabel}
               </div>
-              <button
-                type="button"
-                data-oc-move-notice-dismiss={m.moveID}
-                aria-label="Dismiss move notice"
-                title="Dismiss"
-                onClick={() => setDismissed((prev) => new Set(prev).add(m.moveID))}
-                className="flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-weaker)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
-              >
-                <X className="size-3.5" />
-              </button>
-            </div>
-            {info.canOpenSession && (
-              <div className="mt-1.5 flex justify-end">
-                <Button
-                  data-oc-move-notice-open={m.moveID}
-                  size="xs"
-                  variant="outline"
-                  onClick={() => {
-                    void selectSession(m.sessionID);
-                    setDismissed((prev) => new Set(prev).add(m.moveID));
-                  }}
+            )}
+            {finished.map((m) => renderOutcome(m))}
+            {finished.length > 0 && (
+              <div className="flex items-center justify-end">
+                <button
+                  type="button"
+                  data-oc-move-dismiss-all
+                  aria-label="Close finished move results"
+                  onClick={() => closeMoves(finished.map((m) => m.moveID))}
+                  className="cursor-pointer rounded-md px-2 py-1 text-xs text-[var(--text-weak)] hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)]"
                 >
-                  Open session <ArrowRight />
-                </Button>
+                  Close finished
+                </button>
               </div>
             )}
           </div>
-        );
-      })}
+        )}
+      </div>
     </div>
   );
 }

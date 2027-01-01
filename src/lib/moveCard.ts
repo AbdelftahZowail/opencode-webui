@@ -281,3 +281,53 @@ export function describeMove(move: Move, ctx: MoveCardContext): MoveDescription 
     canOpenSession: false,
   };
 }
+
+// ---- closed/finished card state (this browser) ----------------------------
+// The server list has no per-device dismissal, so closing a result is stored
+// in this browser and survives reloads.
+const CLOSED_KEY = "webui.moveCard.closed.v1";
+const CLOSED_CAP = 500;
+
+export function loadClosedMoveIDs(): Set<string> {
+  try {
+    if (typeof localStorage === "undefined") return new Set();
+    const raw = localStorage.getItem(CLOSED_KEY);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    const ids = new Set<string>();
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) if (typeof item === "string" && item) ids.add(item);
+    } else if (parsed && typeof parsed === "object") {
+      const entries = Object.entries(parsed as Record<string, unknown>)
+        .filter(([id, ts]) => typeof id === "string" && id && typeof ts === "number")
+        .sort((a, b) => (b[1] as number) - (a[1] as number))
+        .slice(0, CLOSED_CAP);
+      for (const [id] of entries) ids.add(id);
+    }
+    return ids;
+  } catch {
+    return new Set();
+  }
+}
+
+export function saveClosedMoveIDs(ids: Set<string>): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    const now = Date.now();
+    const entries = [...ids]
+      .slice(-CLOSED_CAP)
+      .map((id) => [id, now] as const);
+    localStorage.setItem(CLOSED_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    /* private mode / storage unavailable */
+  }
+}
+
+export function finishedMovesLabel(count: number): string {
+  return count === 1 ? "1 finished move" : `${count} finished moves`;
+}
+
+/** Results that stay until the user closes them (not auto-hidden successes). */
+export function resultStays(result: Move): boolean {
+  return result.step !== "done" || stayedHomeLines(result).length > 0;
+}
