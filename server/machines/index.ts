@@ -41,7 +41,7 @@ import {
   type RankCandidate,
 } from "./load";
 import { createMoves, type MovesManager } from "./move";
-import { createNotesManager, type NotesManager } from "./notes";
+import { createNotesManager, remoteChangedBy, type NotesManager } from "./notes";
 import {
   Link,
   type IncomingHttpRequest,
@@ -424,19 +424,22 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     machines: () => {
       const list = listPayload();
       return [
-        { id: state.self.id, name: state.self.name, online: true, self: true },
+        { id: state.self.id, name: state.self.name, online: true, self: true, encrypted: true },
         ...list.machines.map((m) => ({
           id: String(m.id),
           name: String(m.name ?? m.id),
           online: m.online === true,
           self: false,
+          encrypted: m.encrypted === true,
         })),
       ];
     },
     peerFetch: (machineId, path, init) => peerFetch(machineId, path, init),
     onLocalChange: () => {
       const msg = noteControlMessage();
-      for (const link of linksByPeer.values()) link.sendControl(msg);
+      for (const link of linksByPeer.values()) {
+        if (link.encrypted === true) link.sendControl(msg);
+      }
     },
   });
   notes.prunePeers(Object.keys(state.peers));
@@ -446,6 +449,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   }
 
   function sendNoteToLink(link: Link): void {
+    if (link.encrypted !== true) return;
     link.sendControl(noteControlMessage());
   }
 
@@ -599,6 +603,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       return;
     }
     if (t === "note") {
+      if (link.encrypted !== true) return;
       notes.onPeerControl(link.peerId, msg);
       return;
     }
@@ -2594,12 +2599,12 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         }
         const res = await notes.agentWrite(input);
         if (res.status === 200) {
-          const note = res.body.note as { version?: number } | undefined;
+          const note = res.body.note as { version?: number; updatedBy?: string } | undefined;
           const markdown = typeof res.body.markdown === "string" ? res.body.markdown : "";
           return Response.json({
             ...res.body,
             output:
-              `Saved section "${input.section ?? "(sections)"}" on ${machine || state.self.id} as version ${note?.version ?? "?"} (changed by ${by}).\n` +
+              `Saved section "${input.section ?? "(sections)"}" on ${machine || state.self.id} as version ${note?.version ?? "?"} (changed by ${note?.updatedBy ?? by}).\n` +
               markdown,
           });
         }
@@ -2645,6 +2650,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       if (!peer || typeof peer.id !== "string" || peer.id.length === 0) {
         return Response.json({ error: "peer identity is required" }, { status: 403 });
       }
+      if (peer.encrypted !== true) {
+        return Response.json({ error: "connect encrypted to see notes", encrypted: false }, { status: 403 });
+      }
       if (method === "GET") {
         return Response.json(notes.ownerPayload());
       }
@@ -2660,7 +2668,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         } catch {
           return Response.json({ error: "JSON body required" }, { status: 400 });
         }
-        const by = typeof parsed.by === "string" ? parsed.by : "you";
+        const peerName = state.peers[peer.id]?.name ?? peer.id;
+        const by = remoteChangedBy(peerName, parsed.by);
         if (parsed.op === "restore") {
           const version = typeof parsed.version === "number" ? parsed.version : -1;
           const baseVersion = typeof parsed.baseVersion === "number" ? parsed.baseVersion : -1;

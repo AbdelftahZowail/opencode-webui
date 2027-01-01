@@ -92,6 +92,8 @@ export interface MachineNoteView {
   name: string;
   owner: boolean;
   online: boolean;
+  encrypted: boolean;
+  unavailable?: string;
   stale: boolean;
   ageMs: number | null;
   receivedAt: number | null;

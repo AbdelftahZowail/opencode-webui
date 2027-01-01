@@ -726,6 +726,13 @@ function MachineNotePanel({ machineId }: { machineId: string }) {
     );
   }
 
+  if (!view.encrypted) {
+    return (
+      <p data-oc-machine-note-locked={machineId} className="mt-2 text-[13px] text-[var(--text-weak)]">
+        {view.unavailable ?? "connect encrypted to see notes"}
+      </p>
+    );
+  }
   const presentGuidance = view.guidance.filter((g) => g.exists);
   const facts = view.facts;
 

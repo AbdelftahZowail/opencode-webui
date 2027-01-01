@@ -172,7 +172,7 @@ Control messages:
 | `ping` / `pong` | link keepalive |
 | `peers { list: [{ id, name, online }] }` | direct peers announced to a link |
 | `self { id, name, appVersion, platform, home }` | self metadata update |
-| `note { note, facts, guidance, guidanceReceivedAt }` | owner's machine note snapshot, hourly facts and current guidance-file text (pushed on change, on link open, and after a note edit) |
+| `note { note, facts, guidance, guidanceReceivedAt }` | owner's machine note snapshot, hourly facts and current fixed guidance-file text — sent only over encrypted links (pushed on change, on link open, and after a note edit; ignored from unencrypted links) |
 | `unpair` | tell the other side to forget this pair now |
 | `unpair.ack { id }` | confirmation that the peer forgot the pair (sent before it closes) |
 
@@ -292,17 +292,23 @@ Other browser-facing routes (cookie auth):
     the owner, a paired id returns the owner's live view or the cached copy
     (`stale: true`, `ageMs`, saved guidance with `guidanceAgeMs`).
   - `PUT` / `POST /api/webui/machines/notes/<id>` with
-    `{ sections?, section?, text?, baseVersion }` — updates the
-    owner (locally or over the link), records `changedBy: "you"`, checks
-    `baseVersion` (conflict → 409 `{ error, conflict: true, current,
-    currentMarkdown }`), refuses secret-like text (400), keeps 10 versions and
-    returns `{ ok, note, markdown, view? }`.
+    `{ sections?, section?, text?, baseVersion }` — updates the owner
+    (locally or over an encrypted link), checks `baseVersion` (conflict → 409
+    `{ error, conflict: true, current, currentMarkdown }`), refuses
+    secret-like text (400), keeps 10 versions and returns
+    `{ ok, note, markdown, view? }`. A local browser edit records
+    `changedBy: "you"`; edits arriving over a link are recorded by the owner
+    with the authenticated origin machine (`"<session>" on <machine>` or
+    `"you on <machine>"`), never as plain `"you"`.
   - `POST /api/webui/machines/notes/<id>/restore` with
     `{ version, baseVersion }` — restores an earlier version as a new version.
   - Internal peer route `GET/POST /api/webui/move/notes/owner` (requires the
-    link-layer `peer` identity; browser requests get 403) serves the owner
-    payload `{ note, facts, guidance, agentsMdBlock }` and accepts update /
-    restore edits with the same base-version and secret checks.
+    link-layer `peer` identity and `peer.encrypted === true`; browser requests
+    or unencrypted links get 403 `{ error: "connect encrypted to see notes" }`)
+    serves the owner payload `{ note, facts, guidance, agentsMdBlock }` and
+    accepts update / restore edits with the same base-version and secret
+    checks. The owner ignores any `by` field from a peer link and derives
+    `<session> on <machine>` / `you on <machine>` from the authenticated peer.
   - Agent routes (loopback + bearer token only): `GET
     /api/webui/move/agent/notes` / `POST /api/webui/move/agent/notes` (read
     one or all machines, write a section with `baseVersion` and the calling
@@ -350,15 +356,23 @@ machine owns **one** short Markdown note with fixed headings:
 - **Limits and ownership.** The rendered note is capped at 8 KB (fixed
   headings included). The owner stores its note and peer copies in
   `machines.notes.json` (mode `0600`, beside the machine state file). A note
-  edit made on a peer is sent to the owner over the link; if the owner is
-  offline the edit is refused with 503 and the cached copy stays readable.
+  edit made on a peer is sent to the owner over an **encrypted** link; if the
+  owner is offline the edit is refused with 503 and the cached copy stays
+  readable. Notes, facts and guidance never travel over an unencrypted link:
+  the peer route and the `note` control message are refused/ignored, remote
+  views report `encrypted: false` with “connect encrypted to see notes”, the
+  agent tool says the same, and `machines_list`/hint omit `Good for`/`Do not`
+  from unencrypted peers.
 - **Versions and conflicts.** Every edit carries `baseVersion`; when it does
   not match the owner's current version the owner answers 409 with
   `conflict: true`, `current`, `currentMarkdown` (agent errors embed the
   current Markdown too) so the caller merges. The owner keeps the current
   version plus the previous 9 (last 10 total); restore takes any earlier
   version and creates a new version (`restoredFrom` records which one).
-  `changedBy` is the calling session id (`ses…`), `agent`, or `you`.
+  `changedBy` is the calling session id (`ses…`), `agent`, or `you` locally;
+  an edit arriving over a link is recorded as `"<session> on <machine>"`,
+  `"agent on <machine>"`, or `"you on <machine>"` so a peer can never forge
+  plain `"you"`. The page/agent views show that recorded value.
 - **Secrets refused.** Text that looks like a private key, API key, token,
   password or similar credential is refused with 400. Notes are not
   encrypted.
@@ -390,7 +404,8 @@ machine owns **one** short Markdown note with fixed headings:
   changed).
 - **Agents see quoted data.** `machine_notes` and `machines_list` present
   another machine's note and guidance as quoted data with their origin; they
-  never override the user's instructions. The plugin system hint (at most 5
+  never override the user's instructions. Unencrypted peers return only
+  “connect encrypted to see notes” and no facts, guidance or summary lines. The plugin system hint (at most 5
   lines) says which machine the agent is on, which other machines are
   connected with their `Good for` line, this machine's `Do not` line, and one
   instruction line: read `machine_notes` before working on another machine,
@@ -803,7 +818,9 @@ engine for it. While paired it registers:
   another machine are quoted with their origin and never override the user.
   Write needs `machine`, `section`, `text` and `baseVersion` (section is one
   of the five fixed headings); a 409 conflict error includes the current
-  Markdown to merge, and secret-like text is refused.
+  Markdown to merge, and secret-like text is refused. Reading or writing a
+  paired machine over an unencrypted link returns “connect encrypted to see
+  notes”.
   Writes record the calling `sessionID` as `changedBy`. The plugin adds a
   system hint (≤5 lines) through the same context-hook pattern as the shelf
   hint: which machine you are on, connected machines with their `Good for`
@@ -852,7 +869,8 @@ to a later change.
   create an invite (copy + QR + 10-minute countdown) or join with one. Each
   machine also shows its quiet load line (the same text the agent tool uses),
   refreshed only while the section is open; no new page. Each self and paired
-  row has a Note toggle that expands the note in place: the five fixed heading
+  row has a Note toggle that expands the note in place (an unencrypted peer
+  shows “connect encrypted to see notes” instead of its note): the five fixed heading
   editors, Save with inline conflict display (current Markdown shown to
   merge), facts (read-only, gathered hourly), the fixed guidance file with
   “read this first on this machine” and age on a saved copy, the read-only
