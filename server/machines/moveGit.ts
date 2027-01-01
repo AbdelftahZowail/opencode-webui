@@ -2484,13 +2484,38 @@ export async function chooseWorktreePath(repoRoot: string, branch: string | null
   return candidate;
 }
 
-export async function chooseNewBranchName(repoRoot: string, sourceBranch: string, fromMachine: string): Promise<string> {
+async function isValidBranchName(repoRoot: string, name: string): Promise<boolean> {
+  if (!name) return false;
+  const r = await gitRun(["check-ref-format", "--branch", name], { cwd: repoRoot, allowFail: true });
+  return r.code === 0;
+}
+
+export async function chooseNewBranchName(
+  repoRoot: string,
+  sourceBranch: string,
+  fromMachine: string,
+  fromMachineId = "",
+): Promise<string> {
   const from = sanitizePathPart(fromMachine);
-  let name = `${sourceBranch}-from-${from}`;
+  let base = `${sourceBranch}-from-${from}`;
+  if (!(await isValidBranchName(repoRoot, base))) {
+    // The name itself is not a valid ref name: fall back to the machine id.
+    const idPart = sanitizePathPart(
+      fromMachineId || `m${createHash("sha256").update(fromMachine).digest("hex").slice(0, 8)}`,
+    );
+    base = `${sourceBranch}-from-${idPart}`;
+    if (!(await isValidBranchName(repoRoot, base))) {
+      base = `move-from-${idPart}`;
+      if (!(await isValidBranchName(repoRoot, base))) {
+        throw new Error(`cannot form a valid branch name for ${sourceBranch}`);
+      }
+    }
+  }
+  let name = base;
   for (let i = 2; ; i++) {
     const r = await gitRun(["show-ref", "--verify", "--quiet", `refs/heads/${name}`], { cwd: repoRoot, allowFail: true });
     if (r.code !== 0) return name;
-    name = `${sourceBranch}-from-${from}-${i}`;
+    name = `${base}-${i}`;
   }
 }
 

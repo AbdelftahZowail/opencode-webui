@@ -221,7 +221,14 @@ export function describeMove(move: Move, ctx: MoveCardContext): MoveDescription 
           ? `${base} was interrupted: the project folder stayed on ${toName} at ${leftAt} because you changed it`
           : `${base} was interrupted: the chat and files are still on ${fromName}`,
         ...(leftAt || unfinished
-          ? { detail: [leftAt ? `The chat and files are still on ${fromName}.` : "", unfinished].filter(Boolean).join(" ") }
+          ? {
+              detail: [
+                leftAt ? `Your own chat and files are still on ${fromName}.` : "",
+                unfinished,
+              ]
+                .filter(Boolean)
+                .join(" "),
+            }
           : {}),
         ...(rawError ? { rawError } : {}),
         stayed,

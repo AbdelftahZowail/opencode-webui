@@ -515,7 +515,9 @@ When the session directory is inside a git repository:
   an existing branch with the source branch's name is used only when it
   already points at the source commit; otherwise the worktree gets a new
   branch `<branch>-from-<source machine name>` (suffixed `-2`, `-3`, ... on
-  collisions). Uncommitted changes are restored as uncommitted (index set to
+  collisions). Every such name is checked with `git check-ref-format --branch`;
+  a name that is not valid (odd machine names like `..` or `foo.lock`) falls
+  back to `<branch>-from-<machine id>`. Uncommitted changes are restored as uncommitted (index set to
   the staged tree, working tree materialized, exact file modes restored).
   Directory modes of the working tree (tracked and untracked directories,
   recorded next to file modes in the modes file; ignored directories in their

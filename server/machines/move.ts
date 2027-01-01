@@ -3197,7 +3197,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           let branchName: string | null = null;
           if (branchAction === "detached" || !sourceBranch) branchName = null;
           else if (branchAction === "existing-branch" || branchAction === "create-branch") branchName = sourceBranch;
-          else branchName = await chooseNewBranchName(repoRoot, sourceBranch, fromName);
+          else branchName = await chooseNewBranchName(repoRoot, sourceBranch, fromName, fromId);
           const target = join(worktreePath, sessionRelInRepo);
           if (!isInside(worktreePath, target)) return Response.json({ error: "invalid session path in worktree" }, { status: 400 });
           targetSessionDir = target;
@@ -5167,16 +5167,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (rec && rec.step !== "done") {
         rec.step = "failed";
         rec.reason = "interrupted";
-        const restored = hadReuse && !leftNote;
-        rec.error = restored
-          ? rec.error && rec.error.includes("checkout restored from backup")
-            ? rec.error
-            : rec.error
-              ? `${rec.error}; interrupted by proxy restart; checkout restored from backup`
-              : "interrupted by proxy restart; checkout restored from backup"
-          : rec.error && /interrupted by proxy restart/.test(rec.error)
-            ? rec.error
-            : "interrupted by proxy restart";
+        const parts = [rec.error ?? "interrupted by proxy restart"];
+        if (!parts[0]!.includes("interrupted by proxy restart")) parts.push("interrupted by proxy restart");
+        if (hadReuse && !leftNote && !parts[0]!.includes("checkout restored")) parts.push("checkout restored from backup");
+        rec.error = parts.join("; ");
         for (const note of leftoverNotes) appendRecordNote(rec, note);
         if (leftAtPath) rec.leftAt = leftAtPath;
         rec.updatedAt = Date.now();
@@ -5203,7 +5197,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     let branchName: string | null = null;
     if (branchAction === "detached" || !branch) branchName = null;
     else if (branchAction === "existing-branch" || branchAction === "create-branch") branchName = branch;
-    else branchName = await chooseNewBranchName(repoRoot, branch, incoming.fromName);
+    else branchName = await chooseNewBranchName(repoRoot, branch, incoming.fromName, incoming.fromId);
     const target = join(worktreePath, plan.sessionRelInRepo ?? "");
     if (!isInside(worktreePath, target)) throw new Error("invalid session path in worktree");
     plan.gitMode = "worktree";

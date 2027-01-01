@@ -30,7 +30,7 @@ import { basename, dirname, join } from "node:path";
 import { createRequire } from "node:module";
 import { MACHINE_ENGINE_PLUGIN_SOURCE } from "../../server/machineEnginePlugin";
 import { MOVE_PROTOCOL_VERSION } from "../../server/machines/move";
-import { parseIncomingRemotes, sanitizeMoveRemoteUrl } from "../../server/machines/moveGit";
+import { chooseNewBranchName, parseIncomingRemotes, sanitizeMoveRemoteUrl } from "../../server/machines/moveGit";
 import { describeMove } from "../../src/lib/moveCard";
 
 const ROOT = join(import.meta.dir, "..", "..");
@@ -1350,6 +1350,33 @@ async function run(): Promise<void> {
         runGit(repoB2, ["rev-parse", "refs/heads/main"]) === srcHead2 &&
         runGit(repoB2, ["symbolic-ref", "--short", "HEAD"], true) === "other",
       `step=${done2?.step} err=${done2?.error ?? ""} loc=${loc2} branch=${loc2 ? runGit(loc2, ["symbolic-ref", "--short", "HEAD"], true) : "-"}`,
+    );
+  }
+
+  // ---- Scenario 3c (Later): odd machine names never make invalid branches ---
+  {
+    const repo = join(SCRATCH, "branch-names");
+    initRepo(repo);
+    writeFileSync(join(repo, "base.txt"), "base\n");
+    const base = commitAll(repo, "base");
+    runGit(repo, ["branch", "main-from-mch_ODDID", base]);
+    const results: Array<{ name: string; chosen: string; valid: boolean }> = [];
+    for (const odd of ["..", "a..b", "name.", "foo.lock", "git@github.com"]) {
+      const chosen = await chooseNewBranchName(repo, "main", odd, "mch_ODDID");
+      const valid = runGit(repo, ["check-ref-format", "--branch", chosen], true) === chosen;
+      results.push({ name: odd, chosen, valid });
+    }
+    const plain = await chooseNewBranchName(repo, "main", "laptop", "mch_ODDID");
+    const collided = await chooseNewBranchName(repo, "main", "mch_ODDID", "mch_ODDID");
+    const expectFallback = ["..", "a..b", "name.", "foo.lock"];
+    check(
+      "odd machine names fall back to the machine id and every new branch name passes check-ref-format",
+      results.every((r) => r.valid) &&
+        results.filter((r) => expectFallback.includes(r.name)).every((r) => r.chosen === "main-from-mch_ODDID-2") &&
+        results.find((r) => r.name === "git@github.com")?.chosen === "main-from-git-github.com" &&
+        plain === "main-from-laptop" &&
+        collided === "main-from-mch_ODDID-2",
+      JSON.stringify({ results, plain, collided }),
     );
   }
 
