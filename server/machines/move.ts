@@ -18,6 +18,7 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmdirSync,
   rmSync,
@@ -67,6 +68,7 @@ import {
   deleteTempRef,
   fetchBundleToTempRef,
   gitBlobSha256,
+  gitCommonDir,
   gitHeadExists,
   gitIndexPath,
   gitIsAncestor,
@@ -537,6 +539,85 @@ export interface MoveAuthedOpts {
 export interface MovesManager {
   handlePublicRoute: (req: Request, url: URL, srv: { requestIP(req: Request): { address: string } | null }) => Promise<Response | null>;
   handleAuthedRoute: (req: Request, url: URL, srv: unknown, opts: MoveAuthedOpts) => Promise<Response | null>;
+}
+
+const repoLockChains = new Map<string, Promise<void>>();
+
+async function repoLockKeyFor(repoRoot: string): Promise<string> {
+  let base = repoRoot;
+  try {
+    const common = await gitCommonDir(repoRoot);
+    if (common) base = common;
+  } catch {
+    /* fall back to the repository root */
+  }
+  try {
+    return realpathSync(base);
+  } catch {
+    return resolve(base);
+  }
+}
+
+/**
+ * One in-process mutex per real repository common dir (shared by all linked
+ * worktrees of the same git dir). Waiting is abortable so cancels/timeouts
+ * never deadlock; the lock is always released in finally.
+ */
+async function withRepoLock<T>(
+  repoRoot: string | undefined,
+  signal: AbortSignal | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (!repoRoot) return fn();
+  if (signal?.aborted) throw new MoveHttpError(409, "move cancelled while waiting for repository lock");
+  const key = await repoLockKeyFor(repoRoot);
+  const prev = repoLockChains.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const mine = new Promise<void>((res) => {
+    release = res;
+  });
+  const chained = prev.catch(() => undefined).then(() => mine);
+  repoLockChains.set(key, chained);
+  let cleanup = (): void => {};
+  let acquired = false;
+  try {
+    await new Promise<void>((resolveWait, rejectWait) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        resolveWait();
+      };
+      const abort = (): void => {
+        if (settled) return;
+        settled = true;
+        rejectWait(new MoveHttpError(409, "move cancelled while waiting for repository lock"));
+      };
+      if (signal) {
+        if (signal.aborted) {
+          abort();
+          return;
+        }
+        signal.addEventListener("abort", abort, { once: true });
+        cleanup = () => signal.removeEventListener("abort", abort);
+      }
+      prev.catch(() => undefined).then(() => {
+        if (settled) return;
+        if (signal?.aborted) {
+          abort();
+          return;
+        }
+        finish();
+      });
+    });
+    if (signal?.aborted) throw new MoveHttpError(409, "move cancelled while waiting for repository lock");
+    acquired = true;
+    return await fn();
+  } finally {
+    cleanup();
+    release();
+    if (acquired && repoLockChains.get(key) === chained) repoLockChains.delete(key);
+  }
 }
 
 export function createMoves(deps: MoveDeps): MovesManager {
@@ -2210,6 +2291,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (!repoRoot || resolve(repoRoot) !== resolve(repoRootRaw)) {
           return Response.json({ error: "selected destination repository no longer exists" }, { status: 409 });
         }
+        const lockedResponse = await withRepoLock(repoRoot, req.signal, async (): Promise<Response | null> => {
         const inspection = await inspectDestinationRepo(repoRoot);
         if (!inspection) return Response.json({ error: "destination repository is unreadable" }, { status: 409 });
         const expectedHead = typeof repoChoice.expectedHead === "string" ? repoChoice.expectedHead : null;
@@ -2298,6 +2380,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
             targetRepoRoot: worktreePath,
           });
         }
+          return null;
+        });
+        if (lockedResponse) return lockedResponse;
       } else if (kind === "create") {
         const repoRelHomeRaw = typeof repoChoice.repoRelHome === "string" ? repoChoice.repoRelHome : (typeof gitBody.repoRelHome === "string" ? gitBody.repoRelHome : null);
         const repoRelHome = repoRelHomeRaw !== null ? safeRelativePath(repoRelHomeRaw, { allowEmpty: true }) : null;
@@ -3758,7 +3843,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  async function applyGitFiles(incoming: IncomingRecord, git: Record<string, unknown>, gitSignal?: AbortSignal): Promise<void> {
+  async function applyGitFiles(
+    incoming: IncomingRecord,
+    git: Record<string, unknown>,
+    gitSignal?: AbortSignal,
+    lockHeld = false,
+  ): Promise<void> {
+    void lockHeld;
     const plan = incoming.plan;
     const stageDir = incoming.journal.stageDir;
     if (!stageDir) throw new Error("no staged bundle was uploaded");
@@ -3806,7 +3897,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const ffNotSent = await loadNotSentFromStage(stageDir, git);
       if (ffNotSent.complete && ffNotSent.paths.some((p) => pathExists(join(repoRoot, p)))) {
         await switchPlanToWorktree(incoming, sourceHead);
-        return await applyGitFiles(incoming, git, gitSignal);
+        return await applyGitFiles(incoming, git, gitSignal, true);
       }
       const tempRef = await fetchBundleToTempRef(repoRoot, bundlePath, incoming.moveID);
       j.tempRef = { repoRoot, ref: tempRef };
@@ -3952,7 +4043,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const dep = depRaw ? await loadDepartureRecord(depRaw, { signal: gitSignal }) : undefined;
       if (!dep) {
         await switchPlanToWorktree(incoming, sourceHead);
-        return await applyGitFiles(incoming, git, gitSignal);
+        return await applyGitFiles(incoming, git, gitSignal, true);
       }
       const sourceBranch = plan.sourceBranch ?? null;
       let branchChange: { branch: string; existed: boolean; oldHead: string | null } | undefined;
@@ -4203,7 +4294,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           j.reuse = undefined;
           saveMoves();
           await switchPlanToWorktree(incoming, sourceHead);
-          return await applyGitFiles(incoming, git, gitSignal);
+          return await applyGitFiles(incoming, git, gitSignal, true);
         }
         if (!mutated && !j.reuse && backupDir) {
           try {
@@ -4281,8 +4372,35 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (!incoming) return Response.json({ error: "unknown move" }, { status: 404 });
     const rec = findMoveRecord(moveID);
     if (rec) updateMove(rec, { step: "files", progress: 30, phase: "applying files" });
+    const kind = incoming.plan.fileKind;
+    if (kind === "git") {
+      const gitMeta = body.git && typeof body.git === "object" ? (body.git as Record<string, unknown>) : null;
+      const repoRoot = incoming.plan.repoRoot ?? "";
+      return await withRepoLock(repoRoot, req.signal, async () => {
+        try {
+          if (!gitMeta) throw new Error("git metadata is required");
+          await applyGitFiles(incoming, gitMeta, req.signal, true);
+          saveMoves();
+          if (rec) {
+            updateMove(rec, {
+              step: "files",
+              progress: 50,
+              ...(incoming.backupPath ? { backupPath: incoming.backupPath } : {}),
+            }, false);
+          }
+          return Response.json({
+            ok: true,
+            targetSessionDir: incoming.targetSessionDir,
+            ...(incoming.backupPath ? { backupPath: incoming.backupPath } : {}),
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await cleanupIncoming(incoming, msg, true, true);
+          return Response.json({ error: msg }, { status: 400 });
+        }
+      });
+    }
     try {
-      const kind = incoming.plan.fileKind;
       if (kind === "none") {
         if (rec) updateMove(rec, { step: "files", progress: 50 });
         return Response.json({ ok: true, targetSessionDir: incoming.targetSessionDir });
@@ -4314,29 +4432,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (rec) updateMove(rec, { step: "files", progress: 50 });
         return Response.json({ ok: true, targetSessionDir: target });
       }
-      const gitMeta = body.git && typeof body.git === "object" ? (body.git as Record<string, unknown>) : null;
-      if (!gitMeta) throw new Error("git metadata is required");
-      await applyGitFiles(incoming, gitMeta, req.signal);
-      saveMoves();
-      if (rec) {
-        updateMove(rec, {
-          step: "files",
-          progress: 50,
-          ...(incoming.backupPath ? { backupPath: incoming.backupPath } : {}),
-        }, false);
-      }
-      return Response.json({
-        ok: true,
-        targetSessionDir: incoming.targetSessionDir,
-        ...(incoming.backupPath ? { backupPath: incoming.backupPath } : {}),
-      });
+      throw new Error("unknown file kind");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       await cleanupIncoming(incoming, msg, true);
       return Response.json({ error: msg }, { status: 400 });
     }
   }
-
   async function rollbackImported(incoming: IncomingRecord): Promise<string | null> {
     const imp = incoming.journal.imported;
     if (!imp) return null;
@@ -5039,7 +5141,28 @@ export function createMoves(deps: MoveDeps): MovesManager {
     return unexpected;
   }
 
-  async function cleanupIncoming(incoming: IncomingRecord, error: string | undefined, updateRecord = true): Promise<void> {
+  async function cleanupIncoming(
+    incoming: IncomingRecord,
+    error: string | undefined,
+    updateRecord = true,
+    lockHeld = false,
+  ): Promise<void> {
+    if (incoming.plan.fileKind === "git" && !lockHeld) {
+      const j0 = incoming.journal;
+      const lockRepo =
+        j0.reuse?.repoRoot ??
+        j0.ff?.repoRoot ??
+        j0.worktreeAttempt?.repoRoot ??
+        j0.worktree?.repoRoot ??
+        j0.createdRepo?.path ??
+        incoming.plan.repoRoot ??
+        "";
+      if (lockRepo) {
+        return await withRepoLock(lockRepo, undefined, () =>
+          cleanupIncoming(incoming, error, updateRecord, true),
+        );
+      }
+    }
     const moveID = incoming.moveID;
     const impBefore = incoming.journal.imported;
     // Session rollback first (so restored backups don't get removed with files).

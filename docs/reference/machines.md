@@ -320,7 +320,11 @@ before it is created, fsynced, then renamed into place; temp files are excluded
 from snapshots, walks and not-sent lists, and boot recovery removes exactly the
 recorded temp paths. Rename replaces a symlink target itself and never follows
 it; replacing a hardlinked file breaks the link (other links keep the old
-inode). Rollback removes only paths this apply created
+inode). Destination planning and apply/rollback take one in-process lock per
+real repository common git dir (shared by linked worktrees), covering the
+checkout check, backup, mutation, commit and failure rollback; a second move
+waits (abortably) and re-checks the checkout, falling back to a worktree if it
+no longer matches. Rollback removes only paths this apply created
 (recorded with their expected content before writing) whose content still
 matches; a path the user changed meanwhile is never overwritten or deleted, and
 fast-forward rollback is content/mode-checked the same way. Protocol version
