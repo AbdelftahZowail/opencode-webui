@@ -30,12 +30,14 @@ users don't pay for `bunx` on every start and the webui comes up with OpenCode.
     the renderer is core (which also accepts the `live-*` aliases), the hint is
     what makes it used.
   - `opencode-webui-machines/` — the machine tools plugin
-    (`server/machineEnginePlugin.ts`): `machines_list`, `session_move` and
-    `machine_get_files` over the move agent bridge. It is always installed and
-    reads only `<state>/opencode-webui/move-agent.json`; that bridge names the
-    state file of the same proxy (normally `machines.json`; a sandbox writes
+    (`server/machineEnginePlugin.ts`): `machines_list`, `session_move`,
+    `machine_get_files` and `machine_notes` over the move agent bridge, plus
+    the machine-notes system hint (pushed only while machines are paired). It
+    is always installed and reads only
+    `<state>/opencode-webui/move-agent.json`; that bridge names the state file
+    of the same proxy (normally `machines.json`; a sandbox writes
     `move-agent.sandbox-<port>.json` naming `machines.sandbox-<port>.json` and
-    never touches the normal bridge). It registers its three tools when at
+    never touches the normal bridge). It registers its four tools when at
     least one machine is paired in that one state file and unregisters them
     when the last pair is removed, live without an engine restart. A missing or
     broken bridge or state file counts as unpaired (no tools); a broken file
