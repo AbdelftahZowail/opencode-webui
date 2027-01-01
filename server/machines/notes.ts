@@ -10,18 +10,19 @@
  *
  * Facts (OS, cores, memory, free disk, installed tools found in PATH without
  * running them) are gathered on the owner at most once an hour and are never
- * mixed into the note. Guidance files (fixed list + the note's own
- * "guidance files" field) are compared by mtime+size+inode on every read and
- * on a 10-minute tick on the owner; changed text is pushed to connected
- * machines over the link control channel (and sent again on link open), so an
- * update such as /etc/t3os/AGENTS.md reaches every machine without a restart.
- * Offline copies keep the last pushed text with its age. Guidance text is
- * never stored in the note itself and is read-only through machine_notes.
+ * mixed into the note. The ONE guidance file is fixed in code
+ * (/etc/t3os/AGENTS.md, realpath confined below /etc/t3os, regular file,
+ * bounded size); it is compared by mtime+size+inode on every read and on a
+ * 10-minute tick on the owner; changed text is pushed to connected machines
+ * over the link control channel (and sent again on link open), so an update
+ * reaches every machine without a restart. Offline copies keep the last
+ * pushed text with its age. Guidance text is never stored in the note itself
+ * and is read-only through machine_notes.
  */
 
-import { accessSync, chmodSync, constants, mkdirSync, readFileSync, renameSync, statfsSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statfsSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { cpus, freemem, homedir, release, totalmem } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { randomBytes } from "node:crypto";
 import { MACHINE_ID_RE } from "./state";
 
@@ -36,16 +37,14 @@ export type NoteSection = (typeof NOTE_SECTIONS)[number];
 
 export const NOTE_MAX_BYTES = 8 * 1024;
 export const FACTS_TTL_MS = 60 * 60 * 1000;
-export const NOTE_GUIDANCE_FIELD = "guidance files";
+export const GUIDANCE_PATH = "/etc/t3os/AGENTS.md";
+const GUIDANCE_ROOT = "/etc/t3os";
 const MAX_PREVIOUS_VERSIONS = 9;
 const GUIDANCE_MAX_BYTES = 32 * 1024;
-const GUIDANCE_TOTAL_MAX_BYTES = 256 * 1024;
-const MAX_GUIDANCE_FILES = 8;
 
 export interface NoteHistoryEntry {
   version: number;
   sections: Record<string, string>;
-  guidanceFiles: string[];
   changedAt: number;
   changedBy: string;
   restoredFrom?: number;
@@ -54,7 +53,6 @@ export interface NoteHistoryEntry {
 export interface NoteSnapshot {
   version: number;
   sections: Record<string, string>;
-  guidanceFiles: string[];
   updatedAt: number | null;
   updatedBy: string | null;
   history: NoteHistoryEntry[];
@@ -97,7 +95,6 @@ export interface NoteView {
   exists: boolean;
   version: number;
   sections: Record<string, string>;
-  guidanceFiles: string[];
   markdown: string;
   updatedAt: number | null;
   updatedBy: string | null;
@@ -120,7 +117,6 @@ export interface NoteUpdateInput {
   section?: string;
   text?: string;
   sections?: Record<string, string>;
-  guidanceFiles?: string[] | string;
   baseVersion: number;
   by?: string;
 }
@@ -199,8 +195,6 @@ export interface NotesManager {
   prunePeers: (keepIds: Iterable<string>) => void;
 }
 
-const FIXED_GUIDANCE_FILES = ["/etc/t3os/AGENTS.md", "~/.config/opencode/AGENTS.md"];
-
 const TOOL_BINS: Array<{ name: string; bins: string[] }> = [
   { name: "git", bins: ["git"] },
   { name: "docker", bins: ["docker"] },
@@ -241,7 +235,6 @@ function emptySnapshot(): NoteSnapshot {
   return {
     version: 0,
     sections: emptySections(),
-    guidanceFiles: [],
     updatedAt: null,
     updatedBy: null,
     history: [],
@@ -249,10 +242,9 @@ function emptySnapshot(): NoteSnapshot {
   };
 }
 
-function normalizeSectionName(raw: unknown): NoteSection | typeof NOTE_GUIDANCE_FIELD | null {
+function normalizeSectionName(raw: unknown): NoteSection | null {
   if (typeof raw !== "string") return null;
   const norm = raw.trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
-  if (norm === "guidance files" || norm === "guidance file") return NOTE_GUIDANCE_FIELD;
   for (const h of NOTE_SECTIONS) {
     if (h.toLowerCase() === norm) return h;
   }
@@ -290,24 +282,8 @@ function cleanSections(raw: unknown): Record<string, string> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     const name = normalizeSectionName(k);
-    if (!name || name === NOTE_GUIDANCE_FIELD) continue;
+    if (!name) continue;
     out[name] = typeof v === "string" ? v : "";
-  }
-  return out;
-}
-
-function cleanGuidanceFiles(raw: unknown): string[] {
-  let list: unknown[] = [];
-  if (Array.isArray(raw)) list = raw;
-  else if (typeof raw === "string") list = raw.split(/\r?\n/);
-  const out: string[] = [];
-  for (const item of list) {
-    if (typeof item !== "string") continue;
-    const s = item.trim();
-    if (!s || s.includes("\0")) continue;
-    if (s.length > 512) continue;
-    if (!out.includes(s)) out.push(s);
-    if (out.length >= MAX_GUIDANCE_FILES) break;
   }
   return out;
 }
@@ -323,7 +299,6 @@ function sanitizeHistory(raw: unknown): NoteHistoryEntry[] {
     const entry: NoteHistoryEntry = {
       version,
       sections: cleanSections(r.sections),
-      guidanceFiles: cleanGuidanceFiles(r.guidanceFiles),
       changedAt: typeof r.changedAt === "number" && Number.isFinite(r.changedAt) ? r.changedAt : 0,
       changedBy: typeof r.changedBy === "string" && r.changedBy ? r.changedBy.slice(0, 160) : "you",
     };
@@ -342,7 +317,6 @@ function sanitizeSnapshot(raw: unknown): NoteSnapshot | null {
   return {
     version,
     sections: cleanSections(r.sections),
-    guidanceFiles: cleanGuidanceFiles(r.guidanceFiles),
     updatedAt: typeof r.updatedAt === "number" && Number.isFinite(r.updatedAt) ? r.updatedAt : null,
     updatedBy: typeof r.updatedBy === "string" && r.updatedBy ? r.updatedBy.slice(0, 160) : null,
     history: sanitizeHistory(r.history),
@@ -376,32 +350,25 @@ function sanitizeFacts(raw: unknown): MachineFacts | null {
 
 export function sanitizeGuidance(raw: unknown): GuidanceFile[] {
   if (!Array.isArray(raw)) return [];
-  const out: GuidanceFile[] = [];
   for (const g of raw) {
     if (!g || typeof g !== "object" || Array.isArray(g)) continue;
     const gr = g as Record<string, unknown>;
-    if (typeof gr.path !== "string" || !gr.path) continue;
+    // Only the fixed guidance file is allowed; anything else from a peer or
+    // an older state file is dropped.
+    if (gr.path !== GUIDANCE_PATH) continue;
     const entry: GuidanceFile = {
-      path: gr.path.slice(0, 1024),
+      path: GUIDANCE_PATH,
       readFirst: "read this first on this machine",
       exists: gr.exists === true,
+      fixed: true,
     };
     if (typeof gr.content === "string") entry.content = gr.content.slice(0, GUIDANCE_MAX_BYTES + 16);
     if (typeof gr.size === "number" && Number.isFinite(gr.size)) entry.size = gr.size;
     if (typeof gr.mtime === "number" && Number.isFinite(gr.mtime)) entry.mtime = gr.mtime;
     if (gr.truncated === true) entry.truncated = true;
-    if (gr.fixed === true) entry.fixed = true;
-    out.push(entry);
-    if (out.length >= MAX_GUIDANCE_FILES + 2) break;
+    return [entry];
   }
-  return out;
-}
-
-function expandHome(path: string, home: string): string {
-  if (path === "~") return home;
-  if (path.startsWith("~/")) return join(home, path.slice(2));
-  if (isAbsolute(path)) return path;
-  return resolve(home, path);
+  return [];
 }
 
 function readOsName(): string {
@@ -543,6 +510,7 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
       const r = raw as Record<string, unknown>;
       const note = sanitizeSnapshot(r.note);
       const peers: Record<string, PeerCopy> = {};
+      let migrated = JSON.stringify(raw).includes('"guidanceFiles"');
       if (r.peers && typeof r.peers === "object" && !Array.isArray(r.peers)) {
         for (const [id, val] of Object.entries(r.peers as Record<string, unknown>)) {
           if (!MACHINE_ID_RE.test(id) || !val || typeof val !== "object" || Array.isArray(val)) continue;
@@ -554,16 +522,19 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
             typeof p.guidanceReceivedAt === "number" && Number.isFinite(p.guidanceReceivedAt) && p.guidanceReceivedAt > 0
               ? p.guidanceReceivedAt
               : 0;
+          const guidance = sanitizeGuidance(p.guidance);
+          if (Array.isArray(p.guidance) && p.guidance.length !== guidance.length) migrated = true;
           peers[id] = {
             snapshot: snap,
             facts: sanitizeFacts(p.facts),
-            guidance: sanitizeGuidance(p.guidance),
+            guidance,
             guidanceReceivedAt,
             receivedAt,
           };
         }
       }
       data = { version: 1, note, peers };
+      if (migrated) saveFile();
     } catch {
       /* first run or unreadable */
     }
@@ -600,7 +571,6 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
     return {
       version: data.note.version,
       sections: cleanSections(data.note.sections),
-      guidanceFiles: cleanGuidanceFiles(data.note.guidanceFiles),
       updatedAt: data.note.updatedAt,
       updatedBy: data.note.updatedBy,
       history: sanitizeHistory(data.note.history),
@@ -616,70 +586,49 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
     return factsCache;
   }
 
-  function guidancePaths(noteGuidanceFiles: string[]): string[] {
-    const out: string[] = [];
-    for (const p of [...FIXED_GUIDANCE_FILES, ...noteGuidanceFiles]) {
-      const abs = expandHome(p, deps.home || homedir());
-      if (!out.includes(abs)) out.push(abs);
-    }
-    return out;
-  }
-
-  function readGuidanceWithSig(noteGuidanceFiles: string[]): { entries: GuidanceFile[]; sig: string } {
-    const root = deps.home || homedir();
-    const fixed = new Set(FIXED_GUIDANCE_FILES.map((p) => expandHome(p, root)));
-    const out: GuidanceFile[] = [];
-    const sigParts: string[] = [];
-    let total = 0;
-    for (const abs of guidancePaths(noteGuidanceFiles)) {
-      let exists = false;
-      let size: number | undefined;
-      let mtime: number | undefined;
+  function readFixedGuidance(): { entry: GuidanceFile; sig: string } {
+    const entry: GuidanceFile = {
+      path: GUIDANCE_PATH,
+      readFirst: "read this first on this machine",
+      exists: false,
+      fixed: true,
+    };
+    try {
+      // Fixed file: resolve symlinks and refuse anything whose
+      // real path leaves /etc/t3os, anything not a regular file, and read at
+      // most GUIDANCE_MAX_BYTES.
+      const rootReal = realpathSync(GUIDANCE_ROOT);
+      const real = realpathSync(GUIDANCE_PATH);
+      if (!real.startsWith(rootReal + sep)) return { entry, sig: "outside-root" };
+      const st = statSync(real);
+      if (!st.isFile()) return { entry, sig: "notfile" };
+      entry.exists = true;
+      entry.size = st.size;
+      entry.mtime = st.mtimeMs;
+      const fd = openSync(real, "r");
       try {
-        // mtime + size + inode: a changed guidance file is detected even when
-        // only the timestamp or the inode changed.
-        const st = statSync(abs);
-        exists = st.isFile();
-        if (exists) {
-          size = st.size;
-          mtime = st.mtimeMs;
-          sigParts.push(`${abs}:${st.ino}:${st.size}:${st.mtimeMs}`);
-        } else {
-          sigParts.push(`${abs}:notfile`);
+        const want = Math.min(GUIDANCE_MAX_BYTES, Math.max(0, st.size));
+        const buf = Buffer.alloc(want);
+        let off = 0;
+        while (off < want) {
+          const n = readSync(fd, buf, off, want - off, off);
+          if (n <= 0) break;
+          off += n;
         }
-      } catch {
-        exists = false;
-        sigParts.push(`${abs}:missing`);
+        entry.content = buf.subarray(0, off).toString("utf8");
+        if (st.size > GUIDANCE_MAX_BYTES) entry.truncated = true;
+      } finally {
+        closeSync(fd);
       }
-      const entry: GuidanceFile = {
-        path: abs,
-        readFirst: "read this first on this machine",
-        exists,
-        ...(size !== undefined ? { size } : {}),
-        ...(mtime !== undefined ? { mtime } : {}),
-        fixed: fixed.has(abs),
-      };
-      if (exists) {
-        try {
-          const raw = readFileSync(abs);
-          const room = Math.max(0, Math.min(GUIDANCE_MAX_BYTES, GUIDANCE_TOTAL_MAX_BYTES - total));
-          const truncated = raw.byteLength > room;
-          const buf = truncated ? raw.subarray(0, room) : raw;
-          entry.content = buf.toString("utf8");
-          total += buf.byteLength;
-          if (truncated) entry.truncated = true;
-        } catch {
-          entry.exists = false;
-          delete entry.content;
-        }
-      }
-      out.push(entry);
+      return { entry, sig: `${GUIDANCE_PATH}:${st.ino}:${st.size}:${st.mtimeMs}` };
+    } catch {
+      return { entry, sig: "missing" };
     }
-    return { entries: out, sig: sigParts.join("|") };
   }
 
   function refreshLocalGuidance(broadcast: boolean): GuidanceFile[] {
-    const { entries, sig } = readGuidanceWithSig(localSnapshot().guidanceFiles);
+    const { entry, sig } = readFixedGuidance();
+    const entries = [entry];
     if (lastGuidanceSig === null) {
       lastGuidanceSig = sig;
       lastGuidanceReceivedAt = now();
@@ -718,22 +667,17 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
     }
   }
 
-  function validateCandidate(
-    nextSections: Record<string, string>,
-    nextGuidance: string[],
-  ): string | null {
+  function validateCandidate(nextSections: Record<string, string>): string | null {
     for (const h of NOTE_SECTIONS) {
       const text = nextSections[h] ?? "";
       if (looksLikeSecret(text)) {
         return "Refused: the note text looks like a key, token or password. Notes are not encrypted; never write secrets.";
       }
     }
-    if (looksLikeSecret(nextGuidance.join("\n"))) {
-      return "Refused: the guidance files field looks like it contains a key, token or password.";
-    }
     const md = renderNoteMarkdown(nextSections);
-    const total = Buffer.byteLength(md, "utf8") + Buffer.byteLength(nextGuidance.join("\n"), "utf8");
-    if (total > NOTE_MAX_BYTES) return `Refused: the note is larger than ${NOTE_MAX_BYTES} bytes (8 KB max).`;
+    if (Buffer.byteLength(md, "utf8") > NOTE_MAX_BYTES) {
+      return `Refused: the note is larger than ${NOTE_MAX_BYTES} bytes (8 KB max).`;
+    }
     return null;
   }
 
@@ -757,38 +701,21 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
       };
     }
     const nextSections = { ...current.sections };
-    const nextGuidance = [...current.guidanceFiles];
     if (input.sections && typeof input.sections === "object") {
       for (const [k, v] of Object.entries(input.sections)) {
         const name = normalizeSectionName(k);
         if (!name) return { ok: false, status: 400, error: `unknown note section: ${k}` };
-        if (name === NOTE_GUIDANCE_FIELD) {
-          nextGuidance.splice(0, nextGuidance.length, ...cleanGuidanceFiles(v));
-        } else {
-          nextSections[name] = typeof v === "string" ? v : String(v ?? "");
-        }
+        nextSections[name] = typeof v === "string" ? v : String(v ?? "");
       }
     }
     if (input.section !== undefined || input.text !== undefined) {
       const name = normalizeSectionName(input.section);
       if (!name) {
-        return {
-          ok: false,
-          status: 400,
-          error: `section must be one of: ${NOTE_SECTIONS.join(", ")} (or "guidance files")`,
-        };
+        return { ok: false, status: 400, error: `section must be one of: ${NOTE_SECTIONS.join(", ")}` };
       }
-      const text = typeof input.text === "string" ? input.text : "";
-      if (name === NOTE_GUIDANCE_FIELD) {
-        nextGuidance.splice(0, nextGuidance.length, ...cleanGuidanceFiles(text));
-      } else {
-        nextSections[name] = text;
-      }
+      nextSections[name] = typeof input.text === "string" ? input.text : "";
     }
-    if (input.guidanceFiles !== undefined) {
-      nextGuidance.splice(0, nextGuidance.length, ...cleanGuidanceFiles(input.guidanceFiles));
-    }
-    const invalid = validateCandidate(nextSections, nextGuidance);
+    const invalid = validateCandidate(nextSections);
     if (invalid) return { ok: false, status: 400, error: invalid };
     const by = cleanBy(changedByRaw);
     const t = now();
@@ -797,7 +724,6 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
       history.push({
         version: current.version,
         sections: current.sections,
-        guidanceFiles: current.guidanceFiles,
         changedAt: current.updatedAt ?? t,
         changedBy: current.updatedBy ?? "you",
         ...(current.restoredFrom !== undefined ? { restoredFrom: current.restoredFrom } : {}),
@@ -810,7 +736,6 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
     const next: NoteSnapshot = {
       version: current.version + 1,
       sections: nextSections,
-      guidanceFiles: nextGuidance,
       updatedAt: t,
       updatedBy: by,
       history: history.slice(0, MAX_PREVIOUS_VERSIONS),
@@ -853,7 +778,6 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
       {
         version: current.version,
         sections: current.sections,
-        guidanceFiles: current.guidanceFiles,
         changedAt: current.updatedAt ?? t,
         changedBy: current.updatedBy ?? "you",
         ...(current.restoredFrom !== undefined ? { restoredFrom: current.restoredFrom } : {}),
@@ -863,7 +787,6 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
     const next: NoteSnapshot = {
       version: current.version + 1,
       sections: cleanSections(old.sections),
-      guidanceFiles: cleanGuidanceFiles(old.guidanceFiles),
       updatedAt: t,
       updatedBy: by,
       history,
@@ -921,7 +844,6 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
       exists: snap.exists,
       version: snap.version,
       sections: snap.sections,
-      guidanceFiles: snap.guidanceFiles,
       markdown: renderNoteMarkdown(snap.sections),
       updatedAt: snap.updatedAt,
       updatedBy: snap.updatedBy,

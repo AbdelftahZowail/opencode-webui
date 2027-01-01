@@ -587,7 +587,6 @@ function mergeAgentsMdBlock(block: string, draft: Record<string, string>): Recor
 function MachineNotePanel({ machineId }: { machineId: string }) {
   const [view, setView] = useState<MachineNoteView | null>(null);
   const [draft, setDraft] = useState<Record<string, string>>({});
-  const [guidanceDraft, setGuidanceDraft] = useState("");
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -601,7 +600,6 @@ function MachineNotePanel({ machineId }: { machineId: string }) {
     setHistory(next.history ?? []);
     if (!keepDraft) {
       setDraft(draftFromView(next));
-      setGuidanceDraft((next.guidanceFiles ?? []).join("\n"));
     }
   }
 
@@ -632,13 +630,8 @@ function MachineNotePanel({ machineId }: { machineId: string }) {
     setSavedMsg(null);
     setConflict(null);
     try {
-      const files = guidanceDraft
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean);
       const res = await saveMachineNote(machineId, {
         sections: draft,
-        guidanceFiles: files,
         baseVersion: view.version,
       });
       if (res.status === 200) {
@@ -657,7 +650,6 @@ function MachineNotePanel({ machineId }: { machineId: string }) {
               ...view,
               version: typeof current.version === "number" ? current.version : view.version,
               sections: current.sections ?? view.sections,
-              guidanceFiles: current.guidanceFiles ?? view.guidanceFiles,
               markdown: typeof currentMarkdown === "string" ? currentMarkdown : view.markdown,
               updatedAt: current.updatedAt ?? view.updatedAt,
               updatedBy: current.updatedBy ?? view.updatedBy,
@@ -806,7 +798,7 @@ function MachineNotePanel({ machineId }: { machineId: string }) {
           className="rounded border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2 py-1 text-[10px] text-[var(--text-weak)]"
         >
           {view.guidanceAgeMs !== null && view.guidanceAgeMs !== undefined
-            ? `Saved copy from ${Math.max(0, Math.round(view.guidanceAgeMs / 1000))} s ago; guidance files are read fresh from the owner when it answers.`
+            ? `Saved copy from ${Math.max(0, Math.round(view.guidanceAgeMs / 1000))} s ago; the guidance file is read fresh from the owner when it answers.`
             : view.guidanceError ?? "Guidance files are read fresh from the owner when it answers."}
         </p>
       )}
@@ -835,7 +827,7 @@ function MachineNotePanel({ machineId }: { machineId: string }) {
         </div>
       ) : (
         <p data-oc-machine-note-guidance-none className="text-[10px] text-[var(--text-weaker)]">
-          {view.guidanceFresh ? "No guidance files present on this machine." : "No saved guidance copy yet."}
+          {view.guidanceFresh ? "No guidance file present on this machine." : "No saved guidance copy yet."}
         </p>
       )}
 
@@ -883,18 +875,6 @@ function MachineNotePanel({ machineId }: { machineId: string }) {
             />
           </label>
         ))}
-        <label className="block space-y-0.5">
-          <span className="font-mono text-[10px] text-[var(--text-weak)]">guidance files (one path per line)</span>
-          <textarea
-            data-oc-machine-note-guidance-files
-            value={guidanceDraft}
-            onChange={(e) => setGuidanceDraft(e.target.value)}
-            rows={2}
-            spellCheck={false}
-            placeholder="~/.config/opencode/AGENTS.md"
-            className="w-full resize-y rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2 py-1 font-mono text-[11px] text-[var(--text-strong)] outline-none focus:border-[var(--border-selected)]"
-          />
-        </label>
       </div>
 
       <div className="flex flex-wrap items-center gap-2">

@@ -2572,7 +2572,6 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           sections: parsed.sections && typeof parsed.sections === "object" && !Array.isArray(parsed.sections)
             ? (parsed.sections as Record<string, string>)
             : undefined,
-          guidanceFiles: parsed.guidanceFiles as string[] | string | undefined,
           baseVersion: typeof parsed.baseVersion === "number" ? parsed.baseVersion : -1,
           by,
         };
@@ -2683,7 +2682,6 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           sections: parsed.sections && typeof parsed.sections === "object" && !Array.isArray(parsed.sections)
             ? (parsed.sections as Record<string, string>)
             : undefined,
-          guidanceFiles: parsed.guidanceFiles as string[] | string | undefined,
           baseVersion: typeof parsed.baseVersion === "number" ? parsed.baseVersion : -1,
           by,
         });
@@ -2767,7 +2765,6 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           sections: parsed.sections && typeof parsed.sections === "object" && !Array.isArray(parsed.sections)
             ? (parsed.sections as Record<string, string>)
             : undefined,
-          guidanceFiles: parsed.guidanceFiles as string[] | string | undefined,
           baseVersion: typeof parsed.baseVersion === "number" ? parsed.baseVersion : -1,
           by: "you",
         });

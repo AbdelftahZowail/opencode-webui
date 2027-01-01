@@ -82,7 +82,6 @@ export interface GuidanceFileView {
 export interface NoteHistoryView {
   version: number;
   sections: Record<string, string>;
-  guidanceFiles: string[];
   changedAt: number;
   changedBy: string;
   restoredFrom?: number;
@@ -99,7 +98,6 @@ export interface MachineNoteView {
   exists: boolean;
   version: number;
   sections: Record<string, string>;
-  guidanceFiles: string[];
   markdown: string;
   updatedAt: number | null;
   updatedBy: string | null;
@@ -129,7 +127,6 @@ export async function fetchMachineNote(machineId: string): Promise<MachineNoteVi
 
 export interface NoteSavePayload {
   sections?: Record<string, string>;
-  guidanceFiles?: string[];
   baseVersion: number;
 }
 

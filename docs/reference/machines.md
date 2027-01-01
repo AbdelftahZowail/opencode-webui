@@ -292,7 +292,7 @@ Other browser-facing routes (cookie auth):
     the owner, a paired id returns the owner's live view or the cached copy
     (`stale: true`, `ageMs`, saved guidance with `guidanceAgeMs`).
   - `PUT` / `POST /api/webui/machines/notes/<id>` with
-    `{ sections?, section?, text?, guidanceFiles?, baseVersion }` — updates the
+    `{ sections?, section?, text?, baseVersion }` — updates the
     owner (locally or over the link), records `changedBy: "you"`, checks
     `baseVersion` (conflict → 409 `{ error, conflict: true, current,
     currentMarkdown }`), refuses secret-like text (400), keeps 10 versions and
@@ -347,8 +347,8 @@ machine owns **one** short Markdown note with fixed headings:
 ## Notes
 ```
 
-- **Limits and ownership.** The rendered note plus the `guidance files` field
-  is capped at 8 KB. The owner stores its note and peer copies in
+- **Limits and ownership.** The rendered note is capped at 8 KB (fixed
+  headings included). The owner stores its note and peer copies in
   `machines.notes.json` (mode `0600`, beside the machine state file). A note
   edit made on a peer is sent to the owner over the link; if the owner is
   offline the edit is refused with 503 and the cached copy stays readable.
@@ -360,26 +360,29 @@ machine owns **one** short Markdown note with fixed headings:
   version and creates a new version (`restoredFrom` records which one).
   `changedBy` is the calling session id (`ses…`), `agent`, or `you`.
 - **Secrets refused.** Text that looks like a private key, API key, token,
-  password or similar credential is refused with 400 (both note sections and
-  the guidance files field). Notes are not encrypted.
+  password or similar credential is refused with 400. Notes are not
+  encrypted.
 - **Facts are gathered, not typed.** The owner collects OS, cores, memory,
   free disk and a fixed PATH tool list (`git`, `docker`, `bun`, `node`,
   `python3`, `go`, `gh`, `chrome`, `claude`, `codex`, `opencode`, `cargo`,
   `make`, `rg`, `jq`, `curl`) without starting any of them. Facts are cached
   for at most one hour (`FACTS_TTL_MS`), are never mixed into the note text,
   and stale peer facts are labelled `factsStale`.
-- **Guidance files.** A fixed list (`/etc/t3os/AGENTS.md`,
-  `~/.config/opencode/AGENTS.md`) plus any paths in the note's
-  `guidance files` field are shown as “read this first on this machine”.
-  They are read-only (the field edits the list of paths, never the file
-  contents) and their text is never written into the note. The owner compares
-  each file's **mtime + size + inode on every read** and on a 10-minute
-  unref'd server timer; when it changed it pushes the new text to connected
-  machines over the `note` control message, offline machines get the current
-  text on link open, and a cached copy read while the owner is unreachable is
-  shown with its age (`guidanceAgeMs`). Online reads always fetch live from
-  the owner, so editing a guidance file on one machine is visible on another
-  without a restart.
+- **Guidance file.** The only guidance file is the fixed
+  `/etc/t3os/AGENTS.md` (no free path field in the tool, page, state or API;
+  `~/.config/opencode/AGENTS.md` is not repeated because every agent already
+  reads it). It is resolved with `realpath` and must stay below
+  `/etc/t3os`, be a regular file, and is read with a 32 KB cap; anything else
+  is ignored. It is shown as “read this first on this machine”, is read-only
+  and its text is never written into the note. The owner compares the file's
+  **mtime + size + inode on every read** and on a 10-minute unref'd server
+  timer; when it changed it pushes the new text to connected machines over
+  the `note` control message, offline machines get the current text on link
+  open, and a cached copy read while the owner is unreachable is shown with
+  its age (`guidanceAgeMs`). Online reads always fetch live from the owner,
+  so editing `/etc/t3os/AGENTS.md` on one machine is visible on another
+  without a restart. Old state files carrying the removed `guidanceFiles`
+  field are rewritten without it on load.
 - **Starting text.** A machine without a note sees facts only and the empty
   fixed headings. If `~/.config/opencode/AGENTS.md` contains a
   `MACHINES_START..MACHINES_END` block, the Settings panel offers to copy
@@ -793,15 +796,14 @@ engine for it. While paired it registers:
   skipped and reported. The skipped list is returned in the files-info JSON
   body, never in an HTTP response header (the link layer bounds control
   frames). Destination cleanup is idempotent even for an unknown move.
-- `machine_notes { action?, machine?, section?, text?, baseVersion?,
-  guidanceFiles? }` — the ONE new tool in the same plugin. Read (default;
-  `machine` omitted means every machine) returns the note Markdown, gathered
-  facts and fresh guidance-file text labelled “read this first on this
-  machine”; notes from another machine are quoted with their origin and never
-  override the user. Write needs `machine`, `section`, `text` and
-  `baseVersion` (section is one of the five fixed headings or `guidance
-  files`; `guidanceFiles` optionally sets the list); a 409 conflict error
-  includes the current Markdown to merge, and secret-like text is refused.
+- `machine_notes { action?, machine?, section?, text?, baseVersion? }` —
+  the ONE new tool in the same plugin. Read (default; `machine` omitted means
+  every machine) returns the note Markdown, gathered facts and the fixed
+  guidance file text labelled “read this first on this machine”; notes from
+  another machine are quoted with their origin and never override the user.
+  Write needs `machine`, `section`, `text` and `baseVersion` (section is one
+  of the five fixed headings); a 409 conflict error includes the current
+  Markdown to merge, and secret-like text is refused.
   Writes record the calling `sessionID` as `changedBy`. The plugin adds a
   system hint (≤5 lines) through the same context-hook pattern as the shelf
   hint: which machine you are on, connected machines with their `Good for`
@@ -851,11 +853,11 @@ to a later change.
   machine also shows its quiet load line (the same text the agent tool uses),
   refreshed only while the section is open; no new page. Each self and paired
   row has a Note toggle that expands the note in place: the five fixed heading
-  editors, the guidance files list, Save with inline conflict display (current
-  Markdown shown to merge), facts (read-only, gathered hourly), guidance files
-  with “read this first on this machine” and age on a saved copy, the
-  read-only `MACHINES_START..MACHINES_END` takeover offer when no note exists,
-  and the last 10 versions with Restore. After unpairing, the notice follows
+  editors, Save with inline conflict display (current Markdown shown to
+  merge), facts (read-only, gathered hourly), the fixed guidance file with
+  “read this first on this machine” and age on a saved copy, the read-only
+  `MACHINES_START..MACHINES_END` takeover offer when no note exists, and the
+  last 10 versions with Restore. After unpairing, the notice follows
   the server's `notified` value: when false it says the other machine has not
   confirmed and will be told as soon as it is reachable. It states plainly
   that a paired machine gets full control.
@@ -911,8 +913,7 @@ to a later change.
   `data-oc-machine-note-guidance` (`= path`), `data-oc-machine-note-guidance-none`,
   `data-oc-machine-note-guidance-stale`, `data-oc-machine-note-offer-agents-md`,
   `data-oc-machine-note-take-agents-md`, `data-oc-machine-note-conflict`,
-  `data-oc-machine-note-section` (`= heading`),
-  `data-oc-machine-note-guidance-files`, `data-oc-machine-note-save`,
+  `data-oc-machine-note-section` (`= heading`), `data-oc-machine-note-save`,
   `data-oc-machine-note-saved`, `data-oc-machine-note-history`,
   `data-oc-machine-note-history-empty`,
   `data-oc-machine-note-history-row` (`= version`),
