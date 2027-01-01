@@ -214,16 +214,13 @@ function lastHeaderValue(req: Request, name: string): string | undefined {
 }
 
 /**
- * Whether a request arrived over a transport we treat as encrypted: verified
- * TLS reported by a trusted reverse proxy, or a loopback/Tailscale client
- * address. Host and X-Forwarded-Host headers never influence this.
+ * Whether a request arrived over verified TLS through a trusted reverse proxy.
+ * Loopback/Tailscale peer addresses, Host and X-Forwarded-Host headers are
+ * never proof of the external leg.
  */
-export function requestTransportEncrypted(req: Request, peerAddress: string, trustProxy: boolean): boolean {
-  if (trustProxy) {
-    const forwardedProto = lastHeaderValue(req, "x-forwarded-proto")?.toLowerCase();
-    if (forwardedProto === "https") return true;
-  }
-  return isEncryptedPeerAddress(peerAddress);
+export function requestTransportEncrypted(req: Request, _peerAddress: string, trustProxy: boolean): boolean {
+  if (!trustProxy) return false;
+  return lastHeaderValue(req, "x-forwarded-proto")?.toLowerCase() === "https";
 }
 
 export { isLoopbackHost, isTailscaleHost, isPrivateLanHost };
@@ -234,7 +231,11 @@ export function toWsUrl(baseUrl: string): string {
   return baseUrl;
 }
 
-/** Mutual-HMAC proof domain string (versioned). */
+/**
+ * Mutual-HMAC proof domain string (versioned). Passing the dialer's transport
+ * statement selects v2, which binds the encrypted bit into both proofs;
+ * omitting it keeps the old v1 proof for older peers.
+ */
 export function linkProof(
   secret: Buffer,
   role: "server" | "client",
@@ -242,10 +243,13 @@ export function linkProof(
   nonceS: string,
   clientId: string,
   serverId: string,
+  transportedEncrypted?: boolean,
 ): string {
-  return createHmac("sha256", secret)
-    .update(`ocm-link-v1|${role}|${nonceC}|${nonceS}|${clientId}|${serverId}`, "utf8")
-    .digest("base64url");
+  const payload =
+    transportedEncrypted === undefined
+      ? `ocm-link-v1|${role}|${nonceC}|${nonceS}|${clientId}|${serverId}`
+      : `ocm-link-v2|${role}|${nonceC}|${nonceS}|${clientId}|${serverId}|enc=${transportedEncrypted ? 1 : 0}`;
+  return createHmac("sha256", secret).update(payload, "utf8").digest("base64url");
 }
 
 export function proofEquals(a: unknown, b: string): boolean {

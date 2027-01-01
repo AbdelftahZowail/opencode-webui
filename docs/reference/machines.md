@@ -74,15 +74,19 @@ Plain HTTP to a private LAN address is allowed but reported as
 laptop dialing a server) works because the joining side always makes the
 outbound connection; the accepting side never needs to reach back.
 
-The `encrypted` flag reflects the real connection, never the Host or
-`X-Forwarded-Host` header: verified TLS reported by a trusted reverse proxy
-(`trustProxy` + `X-Forwarded-Proto: https`), or an actual loopback/Tailscale
-peer address. The joining side refreshes it from its dial URL on every link
-connect; the accepting side refreshes it from the WebSocket upgrade
-connection on every link connect. Stored old `encrypted: true` values that
-cannot be verified are cleared at startup (accepting-side peers stay false
-until their next authenticated connect), so a stale flag can never unlock
-ignored-file transfers over a plaintext link.
+The `encrypted` flag is stated by the dialing side from `checkPeerUrl` of the
+URL it actually dialed (verified HTTPS/WSS, loopback or Tailscale = true;
+private-LAN plain HTTP = false) and that bit is bound into the mutual-HMAC
+proof (`ocm-link-v2|…|enc=0|1`); the accepting side records only that
+authenticated statement and never infers it from a loopback/Tailscale peer
+address or forwarding headers. Pairing starts with `encrypted: false` until
+the first authenticated link states it; a peer that omits the statement
+(older build) gets `false`. The value lives on the `Link` instance; request
+identity (`opts.peer`) and outgoing file-transfer decisions read the live
+link's value, not the stored peer record. Stored old `encrypted: true` values
+that cannot be verified are cleared at startup (accepting-side peers stay
+false until their next authenticated connect). Older peers still link with
+the v1 proof domain and no statement.
 
 ## Link authentication and protocol
 
@@ -94,12 +98,16 @@ Handshake (JSON text frames, protocol version `v: 1`, app versions exchanged):
 
 1. Client sends `hello` with its machine id, target machine id, a fresh 32-byte
    nonce, protocol version and app version/name/platform/home.
+   An updated dialer also sends `pv: 2` and `enc: true|false` in `hello`;
+   the acceptor uses the v2 proof and echoes them in `challenge`. An older
+   dialer (no `pv`) uses v1.
 2. Server looks up the peer by id. If it has no record for that id it answers
    `{ t: "unpaired", id: <server id> }` and closes (the dialing side then
    forgets the pair). Otherwise it sends `challenge` with its own nonce and
-   `HMAC-SHA256(secret, "ocm-link-v1|server|<nonceC>|<nonceS>|<clientId>|<serverId>")`.
+   `HMAC-SHA256(secret, "ocm-link-v1|server|<nonceC>|<nonceS>|<clientId>|<serverId>")`
+   (or `"ocm-link-v2|server|<nonceC>|<nonceS>|<clientId>|<serverId>|enc=<0|1>"`).
 3. Client verifies the server proof, then sends
-   `auth` with the matching `"client"` proof.
+   `auth` with the matching `"client"` proof (same domain version/bit).
 4. Server verifies the client proof (constant-time), sends `ready`, and both
    sides consider the link authenticated. The secret itself is never
    transmitted.

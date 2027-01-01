@@ -96,6 +96,8 @@ export interface LinkOptions {
   peerId: string;
   socket: LinkSocket;
   handlers: LinkHandlers;
+  /** Authenticated transport classification stored on this connection. */
+  encrypted?: boolean;
 }
 
 class FlowReceiver {
@@ -232,6 +234,8 @@ function toBytes(data: unknown): Uint8Array | null {
 export class Link {
   readonly peerId: string;
   readonly role: "client" | "server";
+  /** Transport classification authenticated for this specific link. */
+  readonly encrypted: boolean;
   private readonly socket: LinkSocket;
   private readonly handlers: LinkHandlers;
   private readonly streams = new Map<number, StreamState>();
@@ -246,6 +250,7 @@ export class Link {
   constructor(opts: LinkOptions) {
     this.role = opts.role;
     this.peerId = opts.peerId;
+    this.encrypted = opts.encrypted === true;
     this.socket = opts.socket;
     this.handlers = opts.handlers;
     this.nextSid = opts.role === "client" ? 1 : 2;

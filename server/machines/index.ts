@@ -50,7 +50,6 @@ import {
   linkProof,
   proofEquals,
   readBodyLimited,
-  requestTransportEncrypted,
   toWsUrl,
 } from "./transport";
 
@@ -385,11 +384,14 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     for (const link of linksByPeer.values()) link.sendControl(msg);
   }
 
-  function linkPeerIdentity(incoming: { peerId: string; relayedFrom?: string }): PeerIdentity {
-    if (incoming.relayedFrom && MACHINE_ID_RE.test(incoming.relayedFrom)) {
+  function linkPeerIdentity(
+    link: Link,
+    incoming: { peerId: string; relayed?: boolean; relayedFrom?: string },
+  ): PeerIdentity {
+    if (incoming.relayed && incoming.relayedFrom && MACHINE_ID_RE.test(incoming.relayedFrom)) {
       return { id: incoming.relayedFrom, encrypted: false };
     }
-    return { id: incoming.peerId, encrypted: state.peers[incoming.peerId]?.encrypted === true };
+    return { id: incoming.peerId, encrypted: link.encrypted };
   }
 
   function resolveMachine(
@@ -428,17 +430,17 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     role: "client" | "server",
     socket: LinkSocket,
     info: PeerInfo,
-    encrypted?: boolean,
+    encrypted: boolean,
   ): Link {
     const old = linksByPeer.get(peerId);
-    const link = new Link({ role, peerId, socket, handlers: linkHandlers });
+    const link = new Link({ role, peerId, socket, handlers: linkHandlers, encrypted });
     linksByPeer.set(peerId, link);
     link.start();
     if (old && old !== link) old.close(4000, "replaced");
     const peer = state.peers[peerId];
     if (peer) {
       applyPeerInfo(peer, info);
-      if (typeof encrypted === "boolean") peer.encrypted = encrypted;
+      peer.encrypted = encrypted;
       peer.lastSeen = Date.now();
       save();
     }
@@ -613,14 +615,18 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         conn.socket.close(1008, "bad peer");
         return;
       }
+      const proofV2 = msg.pv === 2 && typeof msg.enc === "boolean";
+      const statedEncrypted = proofV2 && msg.enc === true;
       const nonceS = randomBytes(32).toString("base64url");
       conn.peerId = clientId;
       conn.secret = secretText;
       conn.revoking = !!revocation;
+      conn.encrypted = statedEncrypted;
       conn.nonceC = nonceC;
-      conn.expectedProof = linkProof(secret, "client", nonceC, nonceS, clientId, state.self.id);
+      const proofEnc = proofV2 ? statedEncrypted : undefined;
+      conn.expectedProof = linkProof(secret, "client", nonceC, nonceS, clientId, state.self.id, proofEnc);
       conn.helloInfo = parsePeerInfo(msg);
-      const proof = linkProof(secret, "server", nonceC, nonceS, clientId, state.self.id);
+      const proof = linkProof(secret, "server", nonceC, nonceS, clientId, state.self.id, proofEnc);
       conn.socket.send(
         JSON.stringify({
           t: "challenge",
@@ -628,6 +634,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           id: state.self.id,
           nonce: nonceS,
           proof,
+          ...(proofV2 ? { pv: 2, enc: statedEncrypted } : {}),
           appVersion: deps.selfInfo.version,
           name: state.self.name,
           platform: deps.selfInfo.platform,
@@ -844,6 +851,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       let link: Link | null = null;
       let settled = false;
       let nonceC = "";
+      const dialCheck = checkPeerUrl(dialUrl);
+      const dialEncrypted = dialCheck.ok && dialCheck.encrypted === true;
       const serverInfo: PeerInfo = { name: null, version: null, platform: null, home: null };
 
       const timer = setTimeout(() => fail("handshake timeout"), 12_000);
@@ -869,6 +878,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           JSON.stringify({
             t: "hello",
             v: PROTOCOL_VERSION,
+            pv: 2,
+            enc: dialEncrypted,
             id: state.self.id,
             target: peerId,
             nonce: nonceC,
@@ -922,7 +933,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
             return;
           }
           const nonceS = msg.nonce;
-          const expected = linkProof(secret, "server", nonceC, nonceS, state.self.id, peerId);
+          const supportsV2 = msg.pv === 2;
+          if (supportsV2 && msg.enc !== dialEncrypted) {
+            fail("bad transport statement");
+            return;
+          }
+          const proofEnc = supportsV2 ? dialEncrypted : undefined;
+          const expected = linkProof(secret, "server", nonceC, nonceS, state.self.id, peerId, proofEnc);
           if (!proofEquals(msg.proof, expected)) {
             fail("bad server proof");
             return;
@@ -932,7 +949,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           serverInfo.version = info.version;
           serverInfo.platform = info.platform;
           serverInfo.home = info.home;
-          const proofC = linkProof(secret, "client", nonceC, nonceS, state.self.id, peerId);
+          const proofC = linkProof(secret, "client", nonceC, nonceS, state.self.id, peerId, proofEnc);
           socket.send(JSON.stringify({ t: "auth", proof: proofC }));
           return;
         }
@@ -948,8 +965,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           }
           clearTimeout(timer);
           settled = true;
-          const urlCheck = checkPeerUrl(dialUrl);
-          link = activateLink(peerId, "client", socket, serverInfo, urlCheck.ok && urlCheck.encrypted === true);
+          link = activateLink(peerId, "client", socket, serverInfo, dialEncrypted);
           resolve(link);
           return;
         }
@@ -1129,10 +1145,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       })();
       return;
     }
-    void handleLocalLinkHttp(incoming);
+    void handleLocalLinkHttp(link, incoming);
   }
 
-  async function handleLocalLinkHttp(incoming: IncomingHttpRequest): Promise<void> {
+  async function handleLocalLinkHttp(link: Link, incoming: IncomingHttpRequest): Promise<void> {
     if (!server) {
       incoming.respondJson(503, { error: "server not ready" });
       return;
@@ -1152,7 +1168,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         (init as RequestInit & { duplex?: string }).duplex = "half";
       }
       const req = new Request(url, init);
-      const res = await deps.handleRequest(req, server, { trusted: true, peer: linkPeerIdentity(incoming) });
+      const res = await deps.handleRequest(req, server, { trusted: true, peer: linkPeerIdentity(link, incoming) });
       if (!res) {
         incoming.respondJson(500, { error: "no response" });
         return;
@@ -1484,7 +1500,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       name: name.trim().slice(0, 100),
       secret,
       dialUrl: null,
-      encrypted: requestTransportEncrypted(req, ip, deps.trustProxy),
+      encrypted: false,
       addedAt: Date.now(),
       lastSeen: null,
       version: null,
@@ -1797,8 +1813,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   }
 
   function machineEncrypted(machineId: string): boolean {
-    const peer = state.peers[machineId];
-    return peer?.encrypted === true && linksByPeer.has(machineId);
+    return linksByPeer.get(machineId)?.encrypted === true;
   }
 
   // ---- Since self-loop + machine requests ---------------------------------
@@ -1921,9 +1936,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       if (req.method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
       const upgrade = (req.headers.get("upgrade") ?? "").toLowerCase();
       if (upgrade !== "websocket") return Response.json({ error: "websocket required" }, { status: 426 });
-      const peerAddress = peerIP(req, srv, deps.trustProxy);
-      const encrypted = requestTransportEncrypted(req, peerAddress, deps.trustProxy);
-      const ok = srv.upgrade(req, { data: { kind: "machine-link", encrypted } });
+      const ok = srv.upgrade(req, { data: { kind: "machine-link" } });
       if (!ok) return Response.json({ error: "websocket upgrade failed" }, { status: 400 });
       return undefined;
     }
@@ -2017,7 +2030,6 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function onLinkOpen(ws: BunWs): void {
     const socket = wrapServerWs(ws);
-    const data = ws.data as unknown as { encrypted?: unknown } | undefined;
     const conn: IncomingConn = {
       ws,
       socket,
@@ -2026,7 +2038,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       nonceC: null,
       expectedProof: null,
       helloInfo: null,
-      encrypted: data?.encrypted === true,
+      encrypted: false,
       revoking: false,
       link: null,
       timer: null,
