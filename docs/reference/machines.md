@@ -327,7 +327,10 @@ waits (abortably) and re-checks the checkout, falling back to a worktree if it
 no longer matches. Rollback removes only paths this apply created
 (recorded with their expected content before writing) whose content still
 matches; a path the user changed meanwhile is never overwritten or deleted, and
-fast-forward rollback is content/mode-checked the same way. Protocol version
+fast-forward rollback is content/mode-checked the same way. Before a
+fast-forward apply, the original mode is recorded for every path in the
+incoming modes list; rollback restores a mode-only change when the current
+mode still equals the applied mode. Protocol version
 is `1`.
 
 Lists that permit deletion or overwrite — the not-sent list, departure
