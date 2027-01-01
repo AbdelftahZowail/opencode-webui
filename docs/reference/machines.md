@@ -134,6 +134,43 @@ encrypted path. It takes effect only when `WEBUI_SANDBOX=1` and the bind host
 is loopback; it is read from the process environment only and is never
 accepted from a request or config file.
 
+### Network mode (per machine)
+
+Settings › Machines has a per-machine **Machine connections** mode:
+**All** (default, today's behaviour), **Tailscale only** (loopback + Tailscale
+addresses), and **This network only** (loopback + private LAN addresses). It is
+stored locally beside the machine state (`machines.network.json` /
+`machines.sandbox-<port>.network.json`, never exchanged with peers) and
+governs machine connections only: the browser login and its port are
+unchanged. It is enforced on incoming pair requests and link upgrades using
+the real socket address (the rightmost `X-Forwarded-For` only when
+`trustProxy` is on, never an untrusted header), on accepted links and on every
+machine-to-machine request over them, and on outgoing pair/join, link dial and
+revocation URLs using their resolved address(es) rather than a host header.
+Loopback always works. Changing the mode closes links (including relayed
+machines reached through them) that are no longer allowed and names them;
+`PATCH /api/webui/machines/network { mode, preview?: true }` returns the
+`cut` list before applying, or `{ ok, mode, changed, dropped }` when applied.
+OpenTunnel links count as not loopback and are refused outside **All**.
+
+### OpenTunnel fallback
+
+Settings › Machines can start **Connect through OpenTunnel** for a machine
+without Tailscale or a reachable address. It is off by default, starts only on
+a logged-in user click (`POST /api/webui/machines/tunnel/start`), shows its
+public address, has a Stop button (`POST /api/webui/machines/tunnel/stop`),
+and its connection/identity live only in this proxy process/session. The
+proxy runs a small loopback listener that serves only
+`POST /api/webui/machines/pair` and the `/api/webui/machines/link` WebSocket —
+never the WebUI login or pages — and exposes only that listener through the
+OpenTunnel SDK (`@opentunnel/client`, MIT; hosted relay `opentunnel.xyz`). The
+tunnel address is added last to invite `urls` (only in **All** mode), so a
+joining machine uses it only when no better direct address works; links made
+through it are marked `encrypted: false` for .env files, keys, accounts and
+notes, and the UI says so. The hosted relay is blind TLS (client terminates
+TLS), but it sees metadata and controls DNS/ACME, so per the security rule it
+does not count as encrypted for sensitive features.
+
 ## Link authentication and protocol
 
 The joining side is the WebSocket client (stream ids odd), the accepting side
@@ -257,7 +294,8 @@ machine id.
 
 ```json
 {
-  "self": { "id": "mch_…", "name": "…", "version": "…", "platform": "…", "home": "…" },
+  "self": { "id": "mch_…", "name": "…", "version": "…", "platform": "…", "home": "…",
+    "networkMode": "all" },
   "machines": [
     { "id": "mch_…", "name": "…", "online": true, "via": null, "encrypted": true,
       "everyHopEncrypted": true, "version": "…", "platform": "…", "home": "…",
@@ -266,7 +304,8 @@ machine id.
   "connectNotices": [
     { "id": "cn_…", "machineId": "mch_…", "machineName": "…", "at": 1730000000000,
       "encrypted": true, "by": { "kind": "you" } }
-  ]
+  ],
+  "tunnel": { "state": "off", "url": null, "error": null, "stage": null, "allowed": true }
 }
 ```
 
@@ -278,6 +317,11 @@ encrypted); only the notes feature reads it.
 
 Other browser-facing routes (cookie auth):
 
+- `PATCH /api/webui/machines/network { mode, preview? }` → `{ ok, mode,
+  changed, dropped }` (set the local network mode; `preview: true` returns
+  `{ ok, preview: true, mode, cut }` without applying)
+- `POST /api/webui/machines/tunnel/start` / `.../tunnel/stop` → `{ ok, tunnel }`
+  (OpenTunnel fallback; start is refused with 409 outside **All**)
 - `POST /api/webui/machines/invite` → `{ invite, expiresAt }`
 - `POST /api/webui/machines/join { invite }` → `{ ok, machine: { id, name } }`
 - `DELETE /api/webui/machines/connect-notices/<noticeId>` → `{ ok, dismissed }`

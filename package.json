@@ -1,6 +1,6 @@
 {
   "name": "opencode-webui",
-  "description": "Web UI for the OpenCode coding agent \u2014 chat, streaming, tool cards, and extensions over the OpenCode engine's HTTP API.",
+  "description": "Web UI for the OpenCode coding agent — chat, streaming, tool cards, and extensions over the OpenCode engine's HTTP API.",
   "private": false,
   "type": "module",
   "version": "3.4.2",
@@ -65,11 +65,13 @@
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",
     "@opencode/client": "2.0.3",
+    "@opentunnel/client": "0.7.0",
     "@shadcn/react": "^0.3.0",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
+    "effect": "4.0.2",
     "jsonc-parser": "3.3.1",
     "katex": "^0.19.0",
     "lucide-react": "^1.31.0",
