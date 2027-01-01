@@ -970,6 +970,8 @@ function parsePax(data: Uint8Array): { path?: string; linkpath?: string; size?: 
 
 export interface ExtractResult {
   created: string[];
+  /** Absolute paths of directories explicitly present as tar entries. */
+  explicitDirs: string[];
   entries: number;
   bytes: number;
 }
@@ -1005,6 +1007,7 @@ export async function extractTarSafely(
 ): Promise<ExtractResult> {
   const root = resolve(destRoot);
   const created: string[] = [];
+  const explicitDirs: string[] = [];
   let handle;
   try {
     handle = await open(tarPath, "r");
@@ -1200,6 +1203,7 @@ export async function extractTarSafely(
         await mkdir(dest, { mode: (mode & 0o777) || 0o755 });
         chmodSync(dest, (mode & 0o7777) || 0o755);
         created.push(dest);
+        explicitDirs.push(dest);
         entries++;
         if (entries % 64 === 0) await yieldEventLoop();
         continue;
@@ -1364,7 +1368,7 @@ export async function extractTarSafely(
     throw err;
   }
   await handle.close().catch(() => undefined);
-  return { created, entries, bytes: totalBytes };
+  return { created, explicitDirs, entries, bytes: totalBytes };
 }
 
 /** Remove created files/symlinks first, then directories only if still empty. */

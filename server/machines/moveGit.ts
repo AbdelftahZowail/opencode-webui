@@ -458,6 +458,7 @@ export interface GitSnapshot {
   stagedTree: string;
   stagedCommit: string;
   workModes: Record<string, number>;
+  workDirModes: Record<string, number>;
   bundlePath: string;
   bundleBytes: number;
   /** Untracked .env* paths left out when the link is unencrypted. */
@@ -764,6 +765,37 @@ export async function buildGitSnapshot(
       /* deleted */
     }
   }
+  // Directory modes are not part of a git tree; capture the real mode of
+  // every working-tree directory (tracked and untracked) so they travel too.
+  const workDirModes: Record<string, number> = {};
+  const workPathsRes = await gitRun(["ls-tree", "-r", "--name-only", "-z", workCommit], {
+    cwd: repoRoot,
+    env: baseEnv,
+    allowFail: true,
+  });
+  if (workPathsRes.code === 0) {
+    const dirs = new Set<string>();
+    for (const rel of text(workPathsRes).split("\0")) {
+      if (!rel) continue;
+      const parts = rel.split("/");
+      for (let i = 1; i < parts.length; i++) {
+        const prefix = parts.slice(0, i).join("/");
+        if (prefix === ".git" || prefix.startsWith(".git/") || prefix.endsWith("/.git") || prefix.includes("/.git/")) continue;
+        dirs.add(prefix);
+      }
+    }
+    for (const rel of [...dirs].sort()) {
+      const abs = resolve(repoRoot, rel);
+      if (!isInside(repoRoot, abs) || abs === repoRoot) continue;
+      try {
+        const st = lstatSync(abs);
+        if (st.isDirectory() && !st.isSymbolicLink()) workDirModes[rel] = st.mode & 0o777;
+      } catch {
+        /* directory disappeared */
+      }
+      await yieldEventLoop();
+    }
+  }
   // Advertise the snapshot chain from the same throwaway bare repo the
   // history check will inspect; both use the same bundleEnv object.
   const tipRef = "refs/heads/opencode-webui-move-bundle";
@@ -805,6 +837,7 @@ export async function buildGitSnapshot(
     stagedTree,
     stagedCommit,
     workModes,
+    workDirModes,
     bundlePath,
     bundleBytes,
     prerequisites: prereqs,
@@ -1464,6 +1497,20 @@ async function sentRecordForPath(abs: string, relPath: string, ignored: boolean,
   return null;
 }
 
+function collectParentDirs(paths: string[]): string[] {
+  const dirs = new Set<string>();
+  for (const rel of paths) {
+    if (!rel) continue;
+    const parts = rel.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const prefix = parts.slice(0, i).join("/");
+      if (prefix === ".git" || prefix.startsWith(".git/") || prefix.includes("/.git/") || prefix.endsWith("/.git")) continue;
+      dirs.add(prefix);
+    }
+  }
+  return [...dirs].sort();
+}
+
 export async function buildDepartureRecord(
   repoRoot: string,
   sessionID: string,
@@ -1501,6 +1548,17 @@ export async function buildDepartureRecord(
   const sentFiles = [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
   const modes: Record<string, number> = {};
   for (const rec of sentFiles) if (!rec.ignored) modes[rec.path] = rec.mode;
+  const dirModes: Record<string, number> = {};
+  for (const rel of collectParentDirs(sentFiles.map((r) => r.path))) {
+    const abs = resolve(root, rel);
+    if (!isInside(root, abs) || abs === root) continue;
+    try {
+      const st = lstatSync(abs);
+      if (st.isDirectory() && !st.isSymbolicLink()) dirModes[rel] = st.mode & 0o777;
+    } catch {
+      /* absent */
+    }
+  }
   return {
     version: 1,
     sessionID,
@@ -1509,6 +1567,7 @@ export async function buildDepartureRecord(
     createdAt: Date.now(),
     ...fp,
     modes,
+    dirModes,
     sentFiles,
   };
 }
@@ -1548,6 +1607,7 @@ export async function writeDepartureRecordFile(
   let lineBytes = 0;
   let fileCount = 0;
   let recordLines = 0;
+  const sentPaths: string[] = [];
   const writeRecordLine = async (obj: unknown): Promise<void> => {
     await writeLine(obj);
     recordLines++;
@@ -1573,6 +1633,7 @@ export async function writeDepartureRecordFile(
       const rec = await sentRecordForPath(abs, rel, false, opts.signal);
       if (!rec) continue;
       seen.add(rec.path);
+      sentPaths.push(rec.path);
       await writeRecordLine({ kind: "mode", path: rec.path, mode: rec.mode });
       await writeRecordLine({ kind: "sent", rec });
       fileCount++;
@@ -1597,11 +1658,24 @@ export async function writeDepartureRecordFile(
       const rec = await sentRecordForPath(abs, rel, true, opts.signal);
       if (!rec) continue;
       seen.add(rec.path);
+      sentPaths.push(rec.path);
       await writeRecordLine({ kind: "sent", rec });
       fileCount++;
       lineBytes += rec.size ?? 0;
       opts.onBytes?.(lineBytes);
       if (fileCount % 50 === 0) await yieldEventLoop();
+    }
+    for (const dirRel of collectParentDirs(sentPaths)) {
+      if (opts.signal?.aborted) throw new Error("aborted");
+      const abs = resolve(root, dirRel);
+      if (!isInside(root, abs) || abs === root) continue;
+      try {
+        const st = lstatSync(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        await writeRecordLine({ kind: "mode", path: dirRel, mode: st.mode & 0o777, dir: true });
+      } catch {
+        /* directory disappeared */
+      }
     }
     await writeLine({ kind: "end", count: recordLines });
   } finally {
@@ -1628,6 +1702,7 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
   if (!departure.filesPath) return departure;
   const fh = await open(departure.filesPath, "r");
   const modes: Record<string, number> = {};
+  const dirModes: Record<string, number> = {};
   const sentFiles: SentFileRecord[] = [];
   let textBuf = "";
   const decoder = new TextDecoder();
@@ -1673,7 +1748,8 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
         } else {
           recordLines++;
           if (obj.kind === "mode" && typeof obj.path === "string" && typeof obj.mode === "number") {
-            modes[obj.path] = obj.mode;
+            if (obj.dir === true) dirModes[obj.path] = obj.mode;
+            else modes[obj.path] = obj.mode;
           } else if (obj.kind === "sent" && obj.rec && typeof obj.rec === "object") {
             sentFiles.push(obj.rec as SentFileRecord);
           } else {
@@ -1701,7 +1777,8 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
         } else {
           recordLines++;
           if (obj.kind === "mode" && typeof obj.path === "string" && typeof obj.mode === "number") {
-            modes[obj.path] = obj.mode;
+            if (obj.dir === true) dirModes[obj.path] = obj.mode;
+            else modes[obj.path] = obj.mode;
           } else if (obj.kind === "sent" && obj.rec && typeof obj.rec === "object") {
             sentFiles.push(obj.rec as SentFileRecord);
           } else {
@@ -1725,6 +1802,7 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
       stagedTree: departure.stagedTree,
       workTree: departure.workTree,
       modes: {},
+      dirModes: {},
       sentFiles: [],
       incomplete: true,
     };
@@ -1736,6 +1814,7 @@ export async function loadDepartureRecord(departure: DepartureRecord, opts: { si
     stagedTree: typeof meta.stagedTree === "string" ? meta.stagedTree : departure.stagedTree,
     workTree: typeof meta.workTree === "string" ? meta.workTree : departure.workTree,
     modes,
+    dirModes,
     sentFiles,
   };
 }

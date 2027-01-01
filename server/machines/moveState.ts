@@ -84,6 +84,8 @@ export interface CheckoutFingerprint {
   stagedTree: string;
   workTree: string;
   modes: Record<string, number>;
+  /** Directory modes keyed by repo-relative directory path. */
+  dirModes?: Record<string, number>;
 }
 
 export interface DepartureRecord extends CheckoutFingerprint {

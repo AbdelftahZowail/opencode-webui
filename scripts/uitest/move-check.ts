@@ -1472,6 +1472,9 @@ async function run(): Promise<void> {
     writeFileSync(join(repoA, "extra-untracked.txt"), "extra untracked\n");
     writeFileSync(join(repoA, "build.log"), "build log\n");
     writeFileSync(join(repoA, ".env"), "SECRET=made-up-env-value-123\n");
+    mkdirSync(join(repoA, "dir-775"), { recursive: true });
+    chmodSync(join(repoA, "dir-775"), 0o775);
+    writeFileSync(join(repoA, "dir-775", "inside.txt"), "inside 775\n");
     const sourceTree = hashTree(repoA, { excludeGit: true });
     engA.createSession(sid, repoA);
     const linkA = (await machines(A.base)).machines.find((m) => m.id === idB) as Record<string, unknown> | undefined;
@@ -1484,11 +1487,16 @@ async function run(): Promise<void> {
       linkA?.encrypted === true &&
         toBDone?.step === "done" &&
         !existsSync(join(B.home, "work", "noremote-project-2")) &&
+        existsSync(join(repoB, "dir-775")) &&
+        (lstatSync(join(repoB, "dir-775")).mode & 0o777) === 0o775 &&
         mapsEqual(bTree, sourceTree),
       `encrypted=${String(linkA?.encrypted)} step=${toBDone?.step} err=${toBDone?.error ?? ""} diff=${mapDiff(bTree, sourceTree)}`,
     );
     // Work added on B; bring back must match A's untouched original checkout (no remote on both sides).
     writeFileSync(join(repoB, "new-on-t3.txt"), "new from t3\n");
+    mkdirSync(join(repoB, "new-dir-on-t3"), { recursive: true });
+    chmodSync(join(repoB, "new-dir-on-t3"), 0o775);
+    writeFileSync(join(repoB, "new-dir-on-t3", "file.txt"), "new dir file\n");
     writeFileSync(join(repoB, "staged.txt"), "staged from B\n");
     runGit(repoB, ["add", "staged.txt"]);
     writeFileSync(join(repoB, "app.txt"), "unstaged from B\n");
@@ -1511,6 +1519,8 @@ async function run(): Promise<void> {
         loc === repoA &&
         JSON.stringify(siblingsAfter) === JSON.stringify(siblingsBefore) &&
         !existsSync(join(A.home, "work", "noremote-project-2")) &&
+        existsSync(join(repoA, "new-dir-on-t3")) &&
+        (lstatSync(join(repoA, "new-dir-on-t3")).mode & 0o777) === 0o775 &&
         mapsEqual(aTreeAfter, bTreeBefore) &&
         aStatusAfter === bStatusBefore,
       `step=${backDone?.step} err=${backDone?.error ?? ""} loc=${loc} dirs=${siblingsAfter.join(",")} diff=${mapDiff(aTreeAfter, bTreeBefore)} status=${aStatusAfter.replace(/\n/g, " | ")}`,

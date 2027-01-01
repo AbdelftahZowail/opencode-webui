@@ -464,7 +464,11 @@ When the session directory is inside a git repository:
   and used. Otherwise a new git worktree is created beside it as
   `<repo>-<branch>-<short id>`, with a new branch if the branch is checked out
   or diverged. Uncommitted changes are restored as uncommitted (index set to
-  the staged tree, working tree patched, exact file modes restored).
+  the staged tree, working tree patched, exact file modes restored). Directory
+  modes of the working tree (tracked and untracked directories, recorded next
+  to file modes in the modes file; ignored directories in their tar) are
+  restored on create, worktree, fast-forward and in-place reuse too, and
+  existing directory modes changed by in-place reuse are restored on rollback.
 - When moving back, the source machine records a departure fingerprint of the
   checkout the session sent: HEAD, branch, staged tree, working-tree tree,
   every tracked/untracked file mode, and the exact list of files actually sent

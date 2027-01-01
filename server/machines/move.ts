@@ -161,6 +161,8 @@ interface Journal {
     addedPaths: string[];
     originalModes?: Record<string, number>;
     appliedModes?: Record<string, number>;
+    originalDirModes?: Record<string, number>;
+    appliedDirModes?: Record<string, number>;
   };
   reuse?: {
     repoRoot: string;
@@ -284,6 +286,8 @@ export interface ReuseBackupManifest {
   /** Expected content of paths this apply creates, recorded before writing. */
   createdEntries?: ReuseCreatedEntry[];
   createdDirs: string[];
+  /** Original/applied modes of existing directories this apply changes. */
+  dirModes?: Record<string, { original: number; applied: number }>;
   end: { kind: "end"; count: number };
 }
 
@@ -1286,11 +1290,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  async function loadModesFromStage(stageDir: string): Promise<Record<string, number>> {
+  async function loadModesFromStage(
+    stageDir: string,
+  ): Promise<{ modes: Record<string, number>; dirModes: Record<string, number> }> {
     const modes: Record<string, number> = {};
+    const dirModes: Record<string, number> = {};
     const jsonl = join(stageDir, "modes.jsonl");
     if (existsSync(jsonl)) {
       const parsedModes: Record<string, number> = {};
+      const parsedDirModes: Record<string, number> = {};
       let sawMeta = false;
       let sawEnd = false;
       let endCount = -1;
@@ -1327,11 +1335,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const rel = safeRelativePath(relRaw);
         const modeRaw = obj.mode;
         if (!rel || typeof modeRaw !== "number" || !Number.isInteger(modeRaw) || modeRaw < 0 || modeRaw > 0o777) continue;
-        parsedModes[rel] = modeRaw;
+        if (obj.dir === true) parsedDirModes[rel] = modeRaw;
+        else parsedModes[rel] = modeRaw;
       }
       // A cut/legacy list without the matching end marker behaves like a missing one.
       if (!bad && sawMeta && sawEnd && endCount === recordLines) {
         Object.assign(modes, parsedModes);
+        Object.assign(dirModes, parsedDirModes);
       }
     }
     const legacy = join(stageDir, "modes.json");
@@ -1349,7 +1359,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         modes[rel] = modeRaw;
       }
     }
-    return modes;
+    return { modes, dirModes };
   }
   interface NotSentList {
     /** True only when the source side supplied a complete not-sent list. */
@@ -3200,7 +3210,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const dirs: ReuseDirItem[] = [];
     if (stageHasIgnored(stageDir)) {
       extractDir = mkdtempSync(join(stageDir, "reuse-ignored-"));
-      await extractTarSafely(join(stageDir, "ignored.tar"), extractDir);
+      const extractedIgnored = await extractTarSafely(join(stageDir, "ignored.tar"), extractDir);
+      const explicitDirs = new Set(extractedIgnored.explicitDirs);
       const found: Array<{ path: string; abs: string; kind: "file" | "symlink"; mode: number; link?: string }> = [];
       const visit = (dirRel: string, dirAbs: string): void => {
         let names: string[];
@@ -3215,7 +3226,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           const st = lstatSync(abs);
           if (st.isDirectory()) {
             const normDir = safeRelativePath(rel);
-            if (normDir && normDir === rel && rel !== ".git" && !rel.startsWith(".git/")) {
+            if (explicitDirs.has(abs) && normDir && normDir === rel && rel !== ".git" && !rel.startsWith(".git/")) {
               dirs.push({ path: normDir, mode: st.mode & 0o7777 });
             }
             visit(rel, abs);
@@ -3263,8 +3274,27 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const filteredDirs = notSent.complete
       ? dirs.filter((d) => !notSent.paths.some((p) => d.path === p || d.path.startsWith(p + "/")))
       : dirs;
-    const workModes = await loadModesFromStage(stageDir);
-    return { work, ignored, dirs: filteredDirs, deletions, returning, extractDir, workModes };
+    const { modes: workModes, dirModes: stageDirModes } = await loadModesFromStage(stageDir);
+    // Untracked/tracked working-tree directory modes come from the source's
+    // directory map, limited to directories that hold returning paths.
+    const returningDirs = new Set<string>();
+    for (const rel of returning) {
+      const parts = rel.split("/");
+      for (let i = 1; i < parts.length; i++) returningDirs.add(parts.slice(0, i).join("/"));
+    }
+    const dirByPath = new Map<string, ReuseDirItem>();
+    for (const d of filteredDirs) dirByPath.set(d.path, d);
+    for (const [rel, mode] of Object.entries(stageDirModes)) {
+      if (!returningDirs.has(rel)) continue;
+      if (notSent.complete && notSent.paths.some((p) => rel === p || rel.startsWith(p + "/"))) continue;
+      const norm = safeRelativePath(rel);
+      if (!norm || norm !== rel || rel === ".git" || rel.startsWith(".git/") || rel.split("/").includes(".git")) continue;
+      if (!dirByPath.has(norm)) dirByPath.set(norm, { path: norm, mode });
+    }
+    const dirsWithModes = [...dirByPath.values()].sort(
+      (a, b) => a.path.split("/").length - b.path.split("/").length || a.path.localeCompare(b.path),
+    );
+    return { work, ignored, dirs: dirsWithModes, deletions, returning, extractDir, workModes };
   }
 
   function checkReuseParentChain(repoRoot: string, rel: string): void {
@@ -3427,6 +3457,20 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const createdDirs = [...missingDirs].sort(
       (a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b),
     );
+    const dirModeChanges: Record<string, { original: number; applied: number }> = {};
+    for (const dir of plan.dirs) {
+      const abs = resolve(repoRoot, dir.path);
+      try {
+        const st = lstatSync(abs);
+        if (st.isDirectory() && !st.isSymbolicLink()) {
+          const applied = (dir.mode & 0o777) || 0o755;
+          const original = st.mode & 0o7777;
+          if (original !== applied) dirModeChanges[dir.path] = { original, applied };
+        }
+      } catch {
+        /* newly created */
+      }
+    }
 
     const workByPath = new Map(plan.work.map((w) => [w.path, w]));
     const ignoredByPath = new Map(plan.ignored.map((g) => [g.path, g]));
@@ -3560,6 +3604,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       createdPaths,
       createdEntries,
       createdDirs,
+      ...(Object.keys(dirModeChanges).length > 0 ? { dirModes: dirModeChanges } : {}),
       end: {
         kind: "end",
         count: entries.length + createdEntries.length + createdPaths.length + createdDirs.length,
@@ -3725,6 +3770,17 @@ export function createMoves(deps: MoveDeps): MovesManager {
         });
       }
     }
+    let dirModes: ReuseBackupManifest["dirModes"];
+    if (m.dirModes !== undefined) {
+      if (!m.dirModes || typeof m.dirModes !== "object" || Array.isArray(m.dirModes)) return null;
+      dirModes = {};
+      for (const [rel, raw] of Object.entries(m.dirModes as Record<string, unknown>)) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+        const d = raw as Record<string, unknown>;
+        if (typeof d.original !== "number" || typeof d.applied !== "number") return null;
+        dirModes[rel] = { original: d.original, applied: d.applied };
+      }
+    }
     let branchChange: ReuseBackupManifest["branchChange"];
     if (m.branchChange && typeof m.branchChange === "object" && !Array.isArray(m.branchChange)) {
       const b = m.branchChange as Record<string, unknown>;
@@ -3759,6 +3815,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       createdPaths,
       ...(createdEntries ? { createdEntries } : {}),
       createdDirs,
+      ...(dirModes ? { dirModes } : {}),
       end: { kind: "end", count: endRaw.count },
     };
   }
@@ -3859,6 +3916,18 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (st.isDirectory()) rmdirSync(abs);
       } catch {
         /* absent or non-empty */
+      }
+    }
+    // Restore original modes of existing directories this apply changed.
+    for (const [rel, dm] of Object.entries(manifest.dirModes ?? {})) {
+      const abs = resolve(root, rel);
+      if (!isInside(root, abs) || abs === root) continue;
+      try {
+        const st = lstatSync(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        if ((st.mode & 0o7777) === dm.applied && dm.original !== dm.applied) chmodSync(abs, dm.original);
+      } catch {
+        /* absent */
       }
     }
     // Restore the original index.
@@ -4293,7 +4362,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       throw new Error("invalid git commit metadata");
     }
     const j = incoming.journal;
-    const modes = await loadModesFromStage(stageDir);
+    const { modes, dirModes } = await loadModesFromStage(stageDir);
     let mode = plan.gitMode;
     let repoRoot = plan.repoRoot ?? "";
     let targetWorkingDir = "";
@@ -4383,6 +4452,21 @@ export function createMoves(deps: MoveDeps): MovesManager {
           /* absent or not a regular file */
         }
       }
+      const originalDirModes: Record<string, number> = {};
+      const appliedDirModes: Record<string, number> = {};
+      for (const [rel, mode] of Object.entries(dirModes)) {
+        const norm = safeRelativePath(rel);
+        if (!norm || norm !== rel || rel.split("/").includes(".git")) continue;
+        const abs = resolve(repoRoot, rel);
+        if (!isInside(repoRoot, abs) || abs === repoRoot) continue;
+        try {
+          const st = lstatSync(abs);
+          if (st.isDirectory() && !st.isSymbolicLink()) originalDirModes[rel] = st.mode & 0o7777;
+        } catch {
+          /* absent (new directory) */
+        }
+        appliedDirModes[rel] = mode;
+      }
       j.ff = {
         repoRoot,
         originalHead,
@@ -4391,6 +4475,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
         addedPaths,
         originalModes,
         appliedModes,
+        originalDirModes,
+        appliedDirModes,
       };
       saveMoves();
       await materializeDiffAtomic(incoming, repoRoot, originalHead, workCommit, modes, gitSignal);
@@ -4643,6 +4729,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           const abs = resolve(repoRoot, dir.path);
           if (!isInside(repoRoot, abs) || abs === repoRoot) throw new Error(`unsafe reuse directory ${dir.path}`);
           checkReuseParentChain(repoRoot, dir.path);
+          const targetMode = (dir.mode & 0o777) || 0o755;
           let existingDir = null;
           try {
             existingDir = lstatSync(abs);
@@ -4653,9 +4740,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
             if (!existingDir.isDirectory() || existingDir.isSymbolicLink()) {
               throw new Error(`reuse directory target is not a directory: ${dir.path}`);
             }
+            if ((existingDir.mode & 0o7777) !== targetMode) chmodSync(abs, targetMode);
           } else {
-            mkdirSync(abs, { recursive: true, mode: (dir.mode & 0o777) || 0o755 });
-            chmodSync(abs, (dir.mode & 0o7777) || 0o755);
+            mkdirSync(abs, { recursive: true, mode: targetMode });
+            chmodSync(abs, targetMode);
           }
         }
         for (const del of reusePlan.deletions) {
@@ -4778,6 +4866,22 @@ export function createMoves(deps: MoveDeps): MovesManager {
         j.createdManifestPath = manifestPath;
         saveMoves();
       }
+    }
+    // Directory modes travel too (tracked/untracked working-tree directories).
+    let dirModeCount = 0;
+    for (const [rel, mode] of Object.entries(dirModes)) {
+      if (gitSignal?.aborted) throw new Error("aborted");
+      const norm = safeRelativePath(rel);
+      if (!norm || norm !== rel || rel === ".git" || rel.startsWith(".git/") || rel.split("/").includes(".git")) continue;
+      const abs = resolve(targetWorkingDir, rel);
+      if (!isInside(targetWorkingDir, abs) || abs === targetWorkingDir) continue;
+      try {
+        const st = lstatSync(abs);
+        if (st.isDirectory() && !st.isSymbolicLink() && (st.mode & 0o7777) !== mode) chmodSync(abs, mode);
+      } catch {
+        /* absent */
+      }
+      if (++dirModeCount % 100 === 0) await yieldEventLoop();
     }
     // Ensure target session directory exists (empty subdirectory edge case).
     if (!pathExists(plan.targetSessionDir)) {
@@ -5819,6 +5923,27 @@ export function createMoves(deps: MoveDeps): MovesManager {
         } else if (original.mode !== "160000") {
           await writeRollbackFile(original.oid, abs, origMode ?? (original.mode === "100755" ? 0o755 : 0o644));
         }
+      }
+    }
+    const dirModePaths = new Set([
+      ...Object.keys(ff.originalDirModes ?? {}),
+      ...Object.keys(ff.appliedDirModes ?? {}),
+    ]);
+    for (const rel of dirModePaths) {
+      const norm = safeRelativePath(rel);
+      if (!norm || norm !== rel) continue;
+      const abs = resolve(repoRoot, norm);
+      if (!isInside(repoRoot, abs) || abs === repoRoot) continue;
+      const applied = ff.appliedDirModes?.[norm];
+      const orig = ff.originalDirModes?.[norm];
+      if (applied === undefined || orig === undefined) continue;
+      try {
+        const st = lstatSync(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        const cur = st.mode & 0o7777;
+        if (cur === (applied & 0o7777) && cur !== orig) chmodSync(abs, orig);
+      } catch {
+        /* absent */
       }
     }
     if (ff.originalBranch) {
