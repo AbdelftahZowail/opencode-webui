@@ -380,11 +380,15 @@ machine owns **one** short Markdown note with fixed headings:
   B's own link to A encrypted, announced by B in its peers list as
   `encrypted`); mixed chains stay as above. The relayed note is read live via
   the normal owner route (GET only), labelled `via <B>` in the note view,
-  agent output, hint and `machines_list`, and cached with its age. A machine
-  in the middle cannot be proven honest, so edits (browser PUT/POST, restore,
-  agent write) over a relay are refused with a clear sentence; keys, files,
-  moves, remote agents and accounts never use the relay fact and stay
-  limited to direct encrypted links.
+  agent output, hint and `machines_list`, and cached with its age. An explicit
+  `machine_notes` read waits for the owner; `hintText` and `machines_list`
+  never wait for a relayed machine: they answer synchronously from the saved
+  copy (or say “not loaded yet” the first time) and start a background
+  refresh at most once per minute per machine, single-flight. A machine in the
+  middle cannot be proven honest, so edits (browser PUT/POST, restore, agent
+  write) over a relay are refused with a clear sentence; keys, files, moves,
+  remote agents and accounts never use the relay fact and stay limited to
+  direct encrypted links.
 - **Versions and conflicts.** Every edit carries `baseVersion`; when it does
   not match the owner's current version the owner answers 409 with
   `conflict: true`, `current`, `currentMarkdown` (agent errors embed the

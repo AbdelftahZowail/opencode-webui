@@ -282,6 +282,52 @@ try {
   const listChain = await j(`${C.base}/api/webui/move/agent/machines`, { headers: authC });
   check("chain machines_list shows relayed Good for with via", listChain.status === 200 && String(listChain.body.output).includes("via beta") && String(listChain.body.output).includes("chain good build"), String(listChain.body.output).split("\n").find((l: string) => l.includes("chain good build")) ?? "");
 
+  // Fresh C (no saved peer copies): a slow relayed owner must not delay hint/machines_list.
+  await stopProxy("c");
+  rmSync(join(C.dir, "state", "opencode-webui", `machines.sandbox-${C.port}.notes.json`), { force: true });
+  await restartProxy("c", true);
+  authC = bridgeAuth(C);
+  const chainBack = await pollUntil(async () => {
+    const mc = await machines(C);
+    const row = mc.machines.find((m) => m.id === chainA);
+    const rowB = mc.machines.find((m) => m.id === chainB);
+    return rowB?.online === true && rowB?.encrypted === true && row?.via === chainB && row?.online === true && row?.everyHopEncrypted === true;
+  });
+  const aPid = proxies.get("a")!.proc.pid;
+  process.kill(aPid, "SIGSTOP");
+  let hintMs = 0;
+  let listMs = 0;
+  let hintFirst = "";
+  let listFirst = "";
+  try {
+    await sleep(200);
+    const th0 = Date.now();
+    const hSlow = await j(`${C.base}/api/webui/move/agent/notes/hint`, { headers: authC });
+    hintMs = Date.now() - th0;
+    hintFirst = String(hSlow.body.output ?? "");
+    const tl0 = Date.now();
+    const lSlow = await j(`${C.base}/api/webui/move/agent/machines`, { headers: authC });
+    listMs = Date.now() - tl0;
+    listFirst = String(lSlow.body.output ?? "");
+    await sleep(300);
+  } finally {
+    try { process.kill(aPid, "SIGCONT"); } catch { /* gone */ }
+  }
+  const nextHintHas = await pollUntil(async () => {
+    const h = await j(`${C.base}/api/webui/move/agent/notes/hint`, { headers: authC });
+    return String(h.body.output ?? "").includes("chain good build");
+  }, 8_000);
+  const nextListHas = await pollUntil(async () => {
+    const l = await j(`${C.base}/api/webui/move/agent/machines`, { headers: authC });
+    return String(l.body.output ?? "").includes("chain good build");
+  }, 8_000);
+  check("slow relayed machine does not delay hint/machines_list; first says not loaded yet, next has note",
+    chainBack && hintMs < 800 && listMs < 800 &&
+      hintFirst.includes("not loaded yet") && !hintFirst.includes("chain good build") &&
+      listFirst.includes("not loaded yet") && !listFirst.includes("chain good build") &&
+      nextHintHas && nextListHas,
+    `chainBack=${chainBack} hintMs=${hintMs} listMs=${listMs} hintHasNotLoaded=${hintFirst.includes("not loaded yet")} listHasNotLoaded=${listFirst.includes("not loaded yet")} nextHint=${nextHintHas} nextList=${nextListHas}`);
+
   // Mixed chain (C-B unencrypted, A-B encrypted): as today.
   await stopProxy("c");
   await restartProxy("c", false);

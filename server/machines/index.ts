@@ -2329,13 +2329,14 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       linkSlow: linkIsSlow(String(m.id), m.via),
     });
 
-    await notes.refreshRelayed();
+    notes.refreshRelayed();
     const relayName = (via: unknown): string => (typeof via === "string" && via ? state.peers[via]?.name ?? via : "");
     const appendNoteSummary = (line: string, id: string, encrypted: boolean, everyHopEncrypted: boolean, via: unknown): string => {
       if (!encrypted && !everyHopEncrypted) return `${line}; notes: connect encrypted to see notes`;
-      const sum = notes.summaryFor(id);
       const relayed = !encrypted && everyHopEncrypted;
       const viaName = relayed ? relayName(via) : "";
+      if (relayed && !notes.hasPeerCopy(id)) return `${line}; notes: not loaded yet${viaName ? ` (via ${viaName})` : ""}`;
+      const sum = notes.summaryFor(id);
       const suffix = relayed && viaName ? ` (via ${viaName})` : "";
       return `${line}; Good for: ${sum.goodFor || "—"}; Do not: ${sum.doNot || "—"}${suffix}`;
     };
@@ -2651,7 +2652,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       const denied = verifyAgentRequest(req, srv);
       if (denied) return denied;
       if (req.method.toUpperCase() !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
-      const text = await notes.hintText();
+      const text = notes.hintText();
       return Response.json({ output: text, text });
     }
     if (url.pathname === "/api/webui/move/agent/notes") {

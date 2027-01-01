@@ -149,8 +149,10 @@ export interface NotesManager {
   snapshotForPeer: () => { note: NoteSnapshot; facts: MachineFacts; guidance: GuidanceFile[]; guidanceReceivedAt: number };
   tickGuidance: () => boolean;
   summaryFor: (machineId: string) => { goodFor: string; doNot: string };
-  hintText: () => Promise<string>;
-  refreshRelayed: () => Promise<void>;
+  hasPeerCopy: (machineId: string) => boolean;
+  hintText: () => string;
+  /** Start background refreshes for relayed machines (sync, single-flight, once per minute each). */
+  refreshRelayed: () => void;
   agentRead: (machineId?: string | null) => Promise<{ output: string; views: NoteView[] }>;
   agentWrite: (input: NoteUpdateInput & { machine?: string }) => Promise<MutationResponse>;
   prunePeers: (keepIds: Iterable<string>) => void;
@@ -716,14 +718,29 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
     return snap ? { goodFor: firstSummaryLine(snap.sections, "Good for"), doNot: firstSummaryLine(snap.sections, "Do not") } : { goodFor: "", doNot: "" };
   }
 
-  async function refreshRelayed(): Promise<void> {
+  const relayedRefreshAt = new Map<string, number>();
+  const relayedRefreshInFlight = new Set<string>();
+  function refreshRelayed(): void {
     const self = deps.self();
-    const relayed = deps.machines().filter((m) => m.id !== self.id && m.self !== true && !m.encrypted && m.everyHopEncrypted === true && m.via);
-    if (relayed.length === 0) return;
-    await Promise.all(relayed.map((m) => read(m.id).catch(() => [])));
+    const t = now();
+    for (const m of deps.machines()) {
+      if (m.id === self.id || m.self === true || m.encrypted || m.everyHopEncrypted !== true || !m.via) continue;
+      if (relayedRefreshInFlight.has(m.id)) continue;
+      if (t - (relayedRefreshAt.get(m.id) ?? 0) < 60_000) continue;
+      relayedRefreshAt.set(m.id, t);
+      relayedRefreshInFlight.add(m.id);
+      void (async () => {
+        try { await read(m.id); } catch { /* best effort background refresh */ }
+        finally { relayedRefreshInFlight.delete(m.id); }
+      })();
+    }
   }
 
-  async function hintText(): Promise<string> {
+  function hasPeerCopy(machineId: string): boolean {
+    return !!data.peers[machineId];
+  }
+
+  function hintText(): string {
     const self = deps.self();
     const doNot = hintSnippet(firstSummaryLine(localSnapshot().sections, "Do not"));
     const peers = deps.machines().filter((m) => m.id !== self.id && m.self !== true);
@@ -734,7 +751,7 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
       if (doNot) lines.push(`Do not (this machine): ${doNot}.`);
       return lines.slice(0, 2).join("\n");
     }
-    await refreshRelayed();
+    refreshRelayed();
     const connected = peers.filter((m) => m.online);
     const lines = [`Machine notes: you are on ${hintSnippet(self.name, 80)} (${self.id}).${hasGuidance ? ` Read ${GUIDANCE_PATH} before working on this machine.` : ""}`];
     if (connected.length === 0) lines.push("Other connected machines: none.");
@@ -743,7 +760,9 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
       if (!m.encrypted) {
         if (m.everyHopEncrypted === true && m.via) {
           const viaName = hintSnippet(m.viaName || m.via, 40);
-          return `${name} (${m.id}, via ${viaName}): Good for — noted there: ${hintSnippet(summaryFor(m.id).goodFor) || "not noted"}`;
+          const loaded = hasPeerCopy(m.id);
+          const good = loaded ? (hintSnippet(summaryFor(m.id).goodFor) || "not noted") : "";
+          return `${name} (${m.id}, via ${viaName}): Good for — ${loaded ? `noted there: ${good}` : "not loaded yet"}`;
         }
         return `${name} (${m.id}): Good for — connect encrypted to see notes`;
       }
@@ -817,5 +836,5 @@ export function createNotesManager(deps: NotesManagerDeps): NotesManager {
     if (changed) saveFile();
   }
 
-  return { read, ownerPayload, updateSelf, restoreSelf, updateMachine, restoreMachine, onPeerControl, snapshotForPeer, tickGuidance, summaryFor, hintText, refreshRelayed, agentRead, agentWrite, prunePeers, facts };
+  return { read, ownerPayload, updateSelf, restoreSelf, updateMachine, restoreMachine, onPeerControl, snapshotForPeer, tickGuidance, summaryFor, hasPeerCopy, hintText, refreshRelayed, agentRead, agentWrite, prunePeers, facts };
 }
