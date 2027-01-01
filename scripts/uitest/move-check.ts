@@ -395,6 +395,9 @@ class FakeMoveEngine {
         return Response.json({ data: { id: "msg_ok" } });
       }
     }
+    // Drain any request body before answering, or a kept-alive connection
+    // stays desynced for the next request (this is what broke the older-copy import).
+    await req.text().catch(() => undefined);
     return Response.json({ error: `not found: ${method} ${path}` }, { status: 404 });
   }
 
@@ -2502,7 +2505,7 @@ async function run(): Promise<void> {
     );
   }
 
-  // ---- Scenario 6b: killed during import -> imported chat cleaned; changed kept
+  // ---- Scenario 6b: killed during import -> nothing is deleted on start -----
   {
     const crashProxy = async (h: ProxyHandle): Promise<void> => {
       try {
@@ -2522,82 +2525,74 @@ async function run(): Promise<void> {
           lb.machines.some((m) => m.id === idA && m.online === true)
         );
       }, 20_000, 100);
-    // 6b-1: destination killed while the engine import is in flight; engine
-    // finishes it, boot/conflict removes it, Try again succeeds.
-    {
-      const sid = "ses_move_import_kill";
-      const dirA = join(A.home, "work", "import-kill");
+    // Kill B while its engine import is in flight, let the engine finish it, restart B.
+    const interruptedImport = async (sid: string, name: string) => {
+      const dirA = join(A.home, "work", name);
       mkdirSync(dirA, { recursive: true });
-      writeFileSync(join(dirA, "file.txt"), "import kill file\n");
+      writeFileSync(join(dirA, "file.txt"), `${name} file\n`);
       engA.createSession(sid, dirA);
       engB.holdImport = true;
       engB.importReached = false;
-      const start1 = await startMove(A.base, { sessionID: sid, to: idB, continue: false, by: "user" });
-      const moveID1 = String(start1.body.moveID ?? "");
+      const start = await startMove(A.base, { sessionID: sid, to: idB, continue: false, by: "user" });
+      const moveID = String(start.body.moveID ?? "");
       const reached = await pollUntil(() => engB.importReached, 20_000, 50);
       await crashProxy(B);
       engB.releaseHeldImport();
-      const importedBeforeRestart = await pollUntil(() => engB.hasSession(sid), 5_000, 50);
-      await waitStep(A.base, moveID1, (m) => m.step === "failed", 15_000);
+      const imported = await pollUntil(() => engB.hasSession(sid), 5_000, 50);
+      const failed = await waitStep(A.base, moveID, (m) => m.step === "failed", 15_000);
       B = await restartProxy(B, {});
-      const online1 = await waitOnlineAfterRestart();
-      const retry1 = await startMove(A.base, { sessionID: sid, to: idB, continue: false, by: "user" });
-      const retryID1 = String(retry1.body.moveID ?? "");
-      const done1 = await waitStep(A.base, retryID1, (m) => m.step === "done" || m.step === "failed", 40_000);
-      const loc1 = String((engB.sessions.get(sid)?.info.location as Record<string, unknown> | undefined)?.directory ?? "");
+      const online = await waitOnlineAfterRestart();
+      await sleep(1500);
+      return { ok: reached && imported && online, failed, keptAfterStart: engB.hasSession(sid) };
+    };
+    const tryAgain = async (sid: string) => {
+      const res = await startMove(A.base, { sessionID: sid, to: idB, continue: false, by: "user" });
+      return waitStep(A.base, String(res.body.moveID ?? ""), (m) => m.step === "done" || m.step === "failed", 40_000);
+    };
+    // 6b-1: untouched unfinished copy: kept on start, said on the card, replaced by Try again.
+    {
+      const sid = "ses_move_import_kill";
+      const first = await interruptedImport(sid, "import-kill");
+      const card = first.failed
+        ? describeMove(first.failed as never, { chatTitle: "my chat", fromName: "A", toName: "B" })
+        : null;
+      const done = await tryAgain(sid);
+      const olderCopies = (done as { olderCopies?: unknown[] } | null)?.olderCopies ?? [];
       check(
-        "killed during import: engine finished it, restart cleans it up and Try again succeeds",
-        reached && importedBeforeRestart && online1 && done1?.step === "done" && engB.hasSession(sid) && existsSync(join(loc1, "file.txt")),
-        `reached=${reached} imported=${importedBeforeRestart} online=${online1} retry=${done1?.step}/${done1?.error ?? ""} loc=${loc1}`,
+        "killed during import: the copy survives the restart, the card says so, Try again replaces it",
+        first.ok &&
+          first.keptAfterStart &&
+          /unfinished copy may be on/.test(card?.detail ?? "") &&
+          card?.canRetry === true &&
+          done?.step === "done" &&
+          olderCopies.length === 0 &&
+          engB.hasSession(sid),
+        `ok=${first.ok} kept=${first.keptAfterStart} card=${card?.detail ?? ""} retry=${done?.step}/${done?.error ?? ""} older=${olderCopies.length}`,
       );
     }
-    // 6b-2: a message was added to the imported chat after the crash -> kept,
-    // card says so, and Try again is refused instead of deleting it.
+    // 6b-2: the unfinished copy was changed (same message id, other text) or is
+    // running: never lost.
     {
       const sid = "ses_move_import_kill_kept";
-      const dirA = join(A.home, "work", "import-kept");
-      mkdirSync(dirA, { recursive: true });
-      writeFileSync(join(dirA, "file.txt"), "import kept file\n");
-      engA.createSession(sid, dirA);
-      engB.holdImport = true;
-      engB.importReached = false;
-      const start2 = await startMove(A.base, { sessionID: sid, to: idB, continue: false, by: "user" });
-      const moveID2 = String(start2.body.moveID ?? "");
-      const reached2 = await pollUntil(() => engB.importReached, 20_000, 50);
-      await crashProxy(B);
-      engB.releaseHeldImport();
-      const imported2 = await pollUntil(() => engB.hasSession(sid), 5_000, 50);
-      engB.appendMessage(sid, {
-        id: "msg_added_after_import_crash",
-        time: { created: Date.now() },
-        type: "user",
-        text: "added after the crash",
-      });
-      await waitStep(A.base, moveID2, (m) => m.step === "failed", 15_000);
-      B = await restartProxy(B, {});
-      await waitOnlineAfterRestart();
-      const keptOk = await pollUntil(async () => {
-        const rec = (await listMoves(B.base)).find((m) => m.moveID === moveID2);
-        return !!rec && typeof rec.error === "string" && /was kept/.test(rec.error);
-      }, 10_000, 100);
-      const retry2 = await startMove(A.base, { sessionID: sid, to: idB, continue: false, by: "user" });
-      const retryID2 = String(retry2.body.moveID ?? "");
-      const retryDone2 = await waitStep(A.base, retryID2, (m) => m.step === "failed" || m.step === "done", 20_000);
-      const keptMsgs = engB.cloneMessages(sid);
-      const keptRec = (await listMoves(B.base)).find((m) => m.moveID === moveID2);
-      const keptError = keptRec && typeof keptRec.error === "string" ? keptRec.error : "";
+      const first = await interruptedImport(sid, "import-kept");
+      engB.sessions.get(sid)!.messages[0]!.text = "edited on the destination (same id)";
+      engB.setActive(sid, true);
+      const refused = await tryAgain(sid);
+      const keptWhileRunning = engB.cloneMessages(sid)[0]?.text;
+      engB.setActive(sid, false);
+      const done = await tryAgain(sid);
+      const older = ((done as { olderCopies?: Array<{ sessionID: string }> } | null)?.olderCopies ?? [])[0];
+      const olderText = older ? engB.cloneMessages(older.sessionID)[0]?.text : undefined;
       check(
-        "killed during import, message added: imported chat kept, card says kept, retry refused",
-        reached2 &&
-          imported2 &&
-          keptOk &&
-          keptError.includes("messages were added") &&
-          engB.hasSession(sid) &&
-          keptMsgs.some((m) => m.id === "msg_added_after_import_crash") &&
-          retryDone2?.step === "failed" &&
-          retryDone2.reason === "refused" &&
-          /already has session/.test(retryDone2.error ?? ""),
-        `reached=${reached2} imported=${imported2} kept=${keptError || "none"} exists=${engB.hasSession(sid)} retry=${retryDone2?.step}/${retryDone2?.reason ?? ""}/${retryDone2?.error ?? ""}`,
+        "killed during import, copy edited: refused while running, then kept as its own chat",
+        first.ok &&
+          first.keptAfterStart &&
+          refused?.step === "failed" &&
+          refused.reason === "refused" &&
+          keptWhileRunning === "edited on the destination (same id)" &&
+          done?.step === "done" &&
+          olderText === "edited on the destination (same id)",
+        `ok=${first.ok} refused=${refused?.step}/${refused?.error ?? ""} retry=${done?.step}/${done?.error ?? ""} older=${older?.sessionID ?? "none"} text=${olderText ?? ""}`,
       );
     }
   }

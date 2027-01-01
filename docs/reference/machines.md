@@ -580,15 +580,15 @@ When the session directory is inside a git repository:
   folder, repository or worktree is left behind because it changed, the move
   record also carries `leftAt` (absolute path) and the interrupted card shows
   that the folder stayed on the destination at that path because it was
-  changed. Before importing chats that did not exist on the destination, the
-  destination journals their ids, titles and exact message ids on the move
-  record. If the proxy dies while the engine import is still running, start
-  looks again in the background (bounded to two minutes, not blocking start)
-  and before any 409 for the same session id: when the engine chat still has
-  exactly those messages and title it is removed; when a message was added,
-  removed or reordered, or the chat was renamed, the chat is kept and the
-  card says so. A chat is never deleted without that pre-import journal
-  entry. Upload-phase
+  changed. Nothing deletes a chat automatically: a chat imported by an
+  interrupted move stays on the destination, and the source card says that an
+  unfinished copy may be there and that Try again replaces it. Only an
+  explicit retry (or a new move of the same chat from the same source) may
+  replace it, through the same older-copy routine used for bring-back, and
+  only while the copy is still running-free, unmarked and holds the arriving
+  chat's title and every one of its messages unchanged; otherwise the
+  existing copy is kept as its own chat (`older copy from this machine`) and
+  the new chat is imported beside it. Upload-phase
   incoming moves stay resumable for a source retry; an empty staging folder is
   removed and recreated on demand. A move that later finishes `done` clears
   its old `error` and `reason`. Move
@@ -679,16 +679,19 @@ small `{ version: 2, sessions: [{ info, messagesFile }] }` index, so very long
 chats never have to fit in a JSON control message. The destination imports the
 messages by streaming each file as the import request body with the new
 directory as its location (legacy v1 `sessions.json` exports are still
-accepted). If the destination already has one of those
-session ids, it is replaced only when its copy is marked as moved away to the
-source machine (`{ movedTo: <source id> }`; a child of a moved root inherits
-that rule); otherwise the move fails with a clear 409 message.
+accepted). If the destination already has one of those session ids, it never
+deletes it and never fails for that reason alone: a copy that is running there
+refuses the move (`stop it and try again`); any other copy is replaced or kept
+as its own chat first, as below.
 
-Before replacing an existing destination chat, the move compares the
-destination copy with the `sessions` snapshot taken when it left this machine
-(message count, last message id, last update; move-generated synthetic notes
-are ignored). An unchanged copy is replaced as before. A changed copy, or one
-with no departure record, is first preserved as its own chat: the move uses
+An existing destination copy is replaced in place only when nothing in it can
+be lost: either it is marked as moved away to the source machine
+(`{ movedTo: <source id> }`; a child of a moved root inherits that rule) and
+still matches the `sessions` snapshot taken when it left (message count, last
+message id, last update; move-generated synthetic notes are ignored), or it
+has no mark at all (an unfinished copy of an interrupted import from this
+machine) and the arriving chat holds its title and every one of its messages
+unchanged. Every other copy is first preserved as its own chat: the move uses
 the engine's fork endpoint (`/api/session/<id>/fork`) when exporting the fork
 proves it has the complete text; if the fork fails, has a different parent, or
 does not match the backup, it is deleted and the move falls back to importing

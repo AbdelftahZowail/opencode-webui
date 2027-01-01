@@ -137,7 +137,7 @@ function isInterruptedError(err: string): boolean {
 }
 
 function isRefusalError(err: string): boolean {
-  return /refus|unencrypted link cannot carry repository history|protocol version mismatch|marked as moved|not marked as moved away|not moved from|already in progress|same machine|has no directory|outside the home directory|too old|older version|cannot determine|session not found|reclaim it/i.test(
+  return /refus|unencrypted link cannot carry repository history|protocol version mismatch|marked as moved|already in progress|same machine|has no directory|outside the home directory|too old|older version|cannot determine|session not found|reclaim it/i.test(
     err,
   );
 }
@@ -150,8 +150,8 @@ function refusalDetail(err: string, toName: string): string {
       paths ? `secret files (${paths})` : "secret files"
     }, and a link that is not encrypted cannot carry them. Connect over HTTPS or Tailscale and try again.`;
   }
-  if (/refusing to overwrite|destination already has session|already has.*refusing/i.test(err)) {
-    return `There is already a copy of this chat on ${toName} that was not moved from here, so nothing was overwritten.`;
+  if (/is still running/i.test(err)) {
+    return `The copy of this chat on ${toName} is still running. Stop it there, then try again.`;
   }
   if (/protocol version mismatch|older version|too old|does not support/i.test(err)) {
     return "The two machines are running different versions of the webui.";
@@ -209,6 +209,9 @@ export function describeMove(move: Move, ctx: MoveCardContext): MoveDescription 
   }
   if (move.step === "failed") {
     const err = rawError ?? "";
+    const unfinished =
+      !incoming && move.unfinishedCopy ? `An unfinished copy may be on ${toName}. Try again replaces it.` : "";
+    const canTryAgain = !incoming && !!move.sessionID && !!move.to;
     if (isInterruptedError(err)) {
       const leftAt = typeof move.leftAt === "string" ? move.leftAt.trim() : "";
       return {
@@ -217,13 +220,15 @@ export function describeMove(move: Move, ctx: MoveCardContext): MoveDescription 
         title: leftAt
           ? `${base} was interrupted: the project folder stayed on ${toName} at ${leftAt} because you changed it`
           : `${base} was interrupted: the chat and files are still on ${fromName}`,
-        ...(leftAt ? { detail: `The chat and files are still on ${fromName}.` } : {}),
+        ...(leftAt || unfinished
+          ? { detail: [leftAt ? `The chat and files are still on ${fromName}.` : "", unfinished].filter(Boolean).join(" ") }
+          : {}),
         ...(rawError ? { rawError } : {}),
         stayed,
         ...(stayedLabel ? { stayedLabel } : {}),
         olderCopies,
         ...(olderCopiesLabel ? { olderCopiesLabel } : {}),
-        canRetry: !incoming && !!move.sessionID && !!move.to,
+        canRetry: canTryAgain,
         canOpenSession: false,
       };
     }
@@ -246,13 +251,13 @@ export function describeMove(move: Move, ctx: MoveCardContext): MoveDescription 
       kind: "failed",
       tone: "error",
       title: `${base} failed`,
-      detail: "The move did not finish.",
+      detail: unfinished ? `The move did not finish. ${unfinished}` : "The move did not finish.",
       ...(rawError ? { rawError } : {}),
       stayed,
       ...(stayedLabel ? { stayedLabel } : {}),
       olderCopies,
       ...(olderCopiesLabel ? { olderCopiesLabel } : {}),
-      canRetry: false,
+      canRetry: !!unfinished && canTryAgain,
       canOpenSession: false,
     };
   }

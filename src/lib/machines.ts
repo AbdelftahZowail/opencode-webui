@@ -70,6 +70,8 @@ export interface Move {
   olderCopies?: OlderCopyInfo[];
   /** Absolute path of a project folder left behind on the destination because it changed. */
   leftAt?: string;
+  /** An import that did not finish may have left a copy on the destination. */
+  unfinishedCopy?: boolean;
   /** Alias for the not-sent summary used by the move worker (wt/move). */
   notSent?: string[];
 }
