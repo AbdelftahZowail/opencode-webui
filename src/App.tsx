@@ -7,6 +7,7 @@ import { machineOfSession, useMachines } from "./lib/machines";
 // Side-effect: self-register the machine badge + move notice targets.
 import "./components/machines/MachineBadge";
 import "./components/machines/MoveNotices";
+import "./components/machines/ConnectNotices";
 
 const CommandPalette = lazy(() =>
   import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })),
@@ -474,6 +475,7 @@ export default function App() {
         <Toasts />
       </Suspense>
       <ImageViewer />
+      <Target id="connect.notices" />
       <ConnectDialog />
       <Suspense fallback={null}>
         <HelpDialog />

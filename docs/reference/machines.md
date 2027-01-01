@@ -22,7 +22,10 @@ $XDG_STATE_HOME/opencode-webui/machines.sandbox-<port>.json   # sandbox mode
 
 Machine notes and cached peer note copies live beside it in
 `machines.notes.json` / `machines.sandbox-<port>.notes.json` (`0600`, derived
-from the machine state filename; see Machine notes below).
+from the machine state filename; see Machine notes below). Open connect
+notices live beside it in `connect-notices.json` /
+`connect-notices.sandbox-<port>.json`, derived the same way from the machine
+state filename.
 
 Each proxy instance also writes a per-boot agent bridge file in the same
 directory: `move-agent.json` for normal mode and
@@ -69,6 +72,24 @@ always use their own per-port file.
    and keeps it open. Reconnect back-off starts at 1 s, doubles and is jittered
    up to 60 s. The link pings every 25 s and is considered dead after 60 s of
    silence.
+
+### Connect notices
+
+A successful new pairing writes one durable notice on **both** machines (the
+joining side in `handleJoin`, the accepting side in `handlePair`): machine id
+and name, `at`, `encrypted`, and `by` (`{ kind: "you" }`, or
+`{ kind: "agent", chatTitle }` when an agent's approved `machine_join` did it;
+`null` when an older peer did not say). They appear on every open browser of
+that machine, survive a proxy restart and browser reload, and stay until
+dismissed. Dismissing one (`DELETE
+/api/webui/machines/connect-notices/<noticeId>`) removes it on the server and
+broadcasts `webui.machines.changed`, so every open tab of that machine drops
+it; dismissed is gone for good. The accepting side learns the joining side's
+encrypted statement in the pair body and both sides refresh the open notice
+from the authenticated link bit. Unpairing removes any open notice for that
+machine. Reconnecting after being offline or a rename never creates a notice;
+only a new pair (a peer that was not already paired) does. The list is capped
+at 20 stored; the browser stacks at most 3.
 
 ### Transport rules
 
@@ -241,6 +262,10 @@ machine id.
     { "id": "mch_…", "name": "…", "online": true, "via": null, "encrypted": true,
       "everyHopEncrypted": true, "version": "…", "platform": "…", "home": "…",
       "lastSeen": 1730000000000 }
+  ],
+  "connectNotices": [
+    { "id": "cn_…", "machineId": "mch_…", "machineName": "…", "at": 1730000000000,
+      "encrypted": true, "by": { "kind": "you" } }
   ]
 }
 ```
@@ -255,6 +280,8 @@ Other browser-facing routes (cookie auth):
 
 - `POST /api/webui/machines/invite` → `{ invite, expiresAt }`
 - `POST /api/webui/machines/join { invite }` → `{ ok, machine: { id, name } }`
+- `DELETE /api/webui/machines/connect-notices/<noticeId>` → `{ ok, dismissed }`
+  (dismisses that notice on all open browsers of this machine; idempotent)
 - `PATCH /api/webui/machines/self { name }` → `{ ok, self }`
 - `DELETE /api/webui/machines/<id>` → unpairs a direct peer
   (`{ ok: true, notified: boolean }`). `notified` says whether the other side
@@ -1496,6 +1523,12 @@ to a later change.
   "Bring back" (newer work comes home via a normal move); "Use the old copy
   here" stays as the second action with one sentence on what is left behind.
   Offline offers only the old copy and says why.
+- `connect.notices` — no props. App-wide stack (max 3, top-right on desktop,
+  top on phone) of open connect notices: `<name> is now connected to this
+  machine`, connected time, encrypted or not, and by you / the agent's chat
+  when known, with **Machines** (opens Settings › Machines) and **OK**
+  (dismisses for every browser of this machine). Non-blocking; the message box
+  stays usable.
 - `move.notices` — no props. Rendered in normal flow above the focused pane's
   composer (never over the composer, Send/Stop or header; works with split view
   and the runs panel open). One card only: running moves first, finished
@@ -1564,6 +1597,10 @@ to a later change.
   `data-oc-composer-send[disabled]`.
 - Pending confirmation (config tools): `data-oc-confirmation-summary`,
   `data-oc-confirmation-approve`, `data-oc-confirmation-deny`.
+- Connect notices: `data-oc-connect-notices`, `data-oc-connect-notice`
+  (`= notice id`), `data-oc-connect-title`, `data-oc-connect-meta`,
+  `data-oc-connect-machines` (`= notice id`), `data-oc-connect-ok`
+  (`= notice id`).
 - Move UI: `data-oc-move-menu`, `data-oc-move-to` (`= target machine id`),
   `data-oc-move-dialog`, `data-oc-move-target`, `data-oc-move-continue`,
   `data-oc-move-instruction`, `data-oc-move-start`, `data-oc-move-error`,
