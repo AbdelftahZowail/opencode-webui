@@ -679,7 +679,12 @@ engine for it. While paired it registers:
   first (under 1.5 GB available or memory pressure is never first), then free
   cores, battery below 30 % goes last, the machine that already has the
   project wins unless busy, and for `files` a slow/relayed link counts
-  against it. The tool text and output state the truth: agents mostly wait
+  against it. For `agent` many helpers fit: reservations do not make a
+  machine busy, the project machine keeps winning until memory is low, CPU
+  reaches 90 %, or chats + subagents + reservations exceed the memory limit
+  (28 MB per active helper, measured from the engine v2.7.0, after keeping
+  the 1.5 GB free-memory floor); `build`/`browser`/`files` keep the stricter
+  rules. The tool text and output state the truth: agents mostly wait
   for the model, so many fit on a small machine; builds, tests and browsers
   fill a machine; account limits (Go, Claude) belong to the account, not the
   machine, so moving work does not save them.

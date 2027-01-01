@@ -76,6 +76,14 @@ export const MIN_AVAILABLE_MEMORY_BYTES = 1.5 * 1024 * 1024 * 1024;
 export const LOW_BATTERY_PCT = 30;
 export const MEMORY_PRESSURE_SOME_PCT = 10;
 export const MEMORY_PRESSURE_FULL_PCT = 1;
+/**
+ * Memory reserved per active agent helper, measured from the engine:
+ * 8 concurrent streaming mock-model turns on engine v2.7.0 added 220 MB RSS
+ * (27.5 MB per active turn), so 28 MB is used and the 1.5 GB free-memory
+ * floor is kept as headroom.
+ */
+export const AGENT_MEMORY_COST_BYTES = 28 * 1024 * 1024;
+export const AGENT_CPU_BUSY_PCT = 90;
 
 export interface LoadSamplerOptions {
   procRoot?: string;
@@ -616,7 +624,33 @@ export function machineFreeCores(load: MachineLoadSnapshot | null): number | nul
   return null;
 }
 
-export function machineIsBusy(load: MachineLoadSnapshot | null, reservationCount = 0): boolean {
+/** How many agent helpers fit in the memory this machine still has free. */
+export function agentCapacity(load: MachineLoadSnapshot | null): number | null {
+  if (!load || load.memAvailableBytes === null) return null;
+  const usable = Math.max(0, load.memAvailableBytes - MIN_AVAILABLE_MEMORY_BYTES);
+  return Math.floor(usable / AGENT_MEMORY_COST_BYTES);
+}
+
+export function machineIsBusy(
+  load: MachineLoadSnapshot | null,
+  reservationCount = 0,
+  purpose?: LoadPurpose | null,
+): boolean {
+  if (purpose === "agent") {
+    // Many agents mostly wait on the model: a reservation alone is not busy.
+    if (!load) return true;
+    if (machineMemoryLow(load)) return true;
+    if (load.cpuPct !== null && load.cpuPct >= AGENT_CPU_BUSY_PCT) return true;
+    const capacity = agentCapacity(load);
+    if (capacity !== null) {
+      const countsKnown = load.chatsRunning !== null && load.subagentsRunning !== null;
+      const active = countsKnown
+        ? load.chatsRunning! + load.subagentsRunning! + reservationCount
+        : reservationCount;
+      if (active > capacity) return true;
+    }
+    return false;
+  }
   if (reservationCount > 0) return true;
   if (!load) return true;
   if (machineMemoryLow(load)) return true;
@@ -648,7 +682,10 @@ export interface RankResult {
  *    pressure is never first; offline/unknown-load machines are not chosen.
  * 2. A laptop below 30 % on battery goes last.
  * 3. The machine that already has the project wins unless it is busy
- *    (reserved, low memory, high CPU/load).
+ *    (reserved, low memory, high CPU/load). For "agent" many helpers fit:
+ *    reservations do not make it busy, busy is memory-low, CPU >= 90 %, or
+ *    chats+subagents+reservations over agentCapacity() (28 MB each measured
+ *    from the engine, after keeping the 1.5 GB memory floor).
  * 4. Active reservations count next, so several picks spread out.
  * 5. Then free cores; for "files" a slow/relayed link loses first.
  */
@@ -665,8 +702,14 @@ export function rankMachines(candidates: RankCandidate[], opts: { for?: LoadPurp
       load.batteryPct < LOW_BATTERY_PCT;
     const offlineOrUnknown = !c.online || c.unknown || !load;
     const reservations = c.reservationCount ?? 0;
-    const busy = machineIsBusy(load, reservations);
-    const projectWin = c.hasProject === true && !offlineOrUnknown && !memoryLow && !lowBattery && !busy;
+    const agent = purpose === "agent";
+    const busy = machineIsBusy(load, reservations, purpose);
+    const projectWin =
+      c.hasProject === true &&
+      !offlineOrUnknown &&
+      !memoryLow &&
+      !busy &&
+      (agent || !lowBattery);
     const free = machineFreeCores(load);
     const slowForFiles = purpose === "files" && c.linkSlow === true;
 
@@ -700,17 +743,26 @@ export function rankMachines(candidates: RankCandidate[], opts: { for?: LoadPurp
   });
 
   rows.sort((a, b) => {
-    const key = (r: typeof a): [number, number, number, number, number, number, number, number, string] => [
-      r.offlineOrUnknown ? 1 : 0,
-      r.memoryLow ? 1 : 0,
-      r.lowBattery ? 1 : 0,
-      r.projectWin ? 0 : 1,
-      r.reservations,
-      r.slowForFiles ? 1 : 0,
-      r.free === null ? 1 : 0,
-      r.free === null ? 0 : -r.free,
-      r.id,
-    ];
+    const key = (r: typeof a): [number, number, number, number, number, number, number, number, string] => {
+      const head = [
+        r.offlineOrUnknown ? 1 : 0,
+        r.memoryLow ? 1 : 0,
+      ];
+      const projectRank = r.projectWin ? 0 : r.hasProject ? 2 : 1;
+      const middle =
+        purpose === "agent"
+          ? [projectRank, r.lowBattery ? 1 : 0]
+          : [r.lowBattery ? 1 : 0, projectRank];
+      return [
+        ...(head as [number, number]),
+        ...(middle as [number, number]),
+        r.reservations,
+        r.slowForFiles ? 1 : 0,
+        r.free === null ? 1 : 0,
+        r.free === null ? 0 : -r.free,
+        r.id,
+      ];
+    };
     const ka = key(a);
     const kb = key(b);
     for (let i = 0; i < ka.length; i++) {
