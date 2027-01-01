@@ -9,17 +9,18 @@
  * never stored in state, returned by any API, sent to webhooks, or logged.
  */
 
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import {
-  chmodSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
+import {
+  ensureDir,
+  extensionStateRoot,
+  readJson,
+  startExtensionBridge,
+  writeAtomic,
+  xdgPath,
+} from "../_shared/serverShared";
 
 type Kind = "info" | "secret" | "action";
 type Status = "open" | "answered" | "timed_out" | "forgotten" | "cancelled";
@@ -93,60 +94,14 @@ const RESOLVED_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_BODY_BYTES = 1_000_000;
 const DEFAULT_TIMEOUT_MIN = 30;
 
-function xdgPath(value: string | undefined, fallback: string): string {
-  return typeof value === "string" && value.length > 0 && isAbsolute(value) ? value : fallback;
-}
-
 function stateRoot(): string {
-  const base = xdgPath(process.env.XDG_STATE_HOME, join(homedir(), ".local", "state"));
-  return join(base, "opencode-webui", "ask-user");
+  return extensionStateRoot("ask-user");
 }
 function stateFile(): string {
   return join(stateRoot(), "state.json");
 }
 function secretsDir(): string {
   return join(stateRoot(), "secrets");
-}
-function bridgeFileName(): string {
-  return process.env.WEBUI_SANDBOX === "1" ? "bridge.sandbox.json" : "bridge.json";
-}
-function bridgeFile(): string {
-  return join(stateRoot(), bridgeFileName());
-}
-function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException | null)?.code === "EPERM";
-  }
-}
-
-function ensureDir(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(dir, 0o700);
-  } catch {
-    /* best effort */
-  }
-}
-
-function writeAtomic(file: string, content: string): void {
-  ensureDir(stateRoot());
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, content, { mode: 0o600 });
-  try {
-    chmodSync(tmp, 0o600);
-  } catch {
-    /* best effort */
-  }
-  renameSync(tmp, file);
-  try {
-    chmodSync(file, 0o600);
-  } catch {
-    /* best effort */
-  }
 }
 
 function loadState(): State {
@@ -250,10 +205,6 @@ function cleanupState(state: State, now = Date.now()): boolean {
     changed = true;
   }
   return changed;
-}
-
-function seedDir(): void {
-  ensureDir(stateRoot());
 }
 
 function appBaseUrl(): string {
@@ -482,18 +433,6 @@ function parseFields(raw: unknown): FieldDef[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
-async function readJson(req: Request): Promise<Record<string, unknown> | null> {
-  try {
-    const text = await req.text();
-    if (text.length > MAX_BODY_BYTES) return null;
-    const parsed: unknown = text ? JSON.parse(text) : {};
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
-  } catch {
-    /* invalid body */
-  }
-  return null;
-}
-
 function writeSecretFile(value: string): string {
   ensureDir(secretsDir());
   const name = `${randomBytes(12).toString("hex")}.secret`;
@@ -588,24 +527,7 @@ async function deliverAnswer(id: string): Promise<void> {
 // Loopback bridge (engine half <-> proxy half)
 // ---------------------------------------------------------------------------
 
-const BRIDGE_TOKEN = randomBytes(32).toString("hex");
-
-function tokenMatches(req: Request): boolean {
-  const header = req.headers.get("authorization") ?? "";
-  const supplied = header.startsWith("Bearer ") ? header.slice(7).trim() : (req.headers.get("x-ask-user-token") ?? "").trim();
-  if (!supplied) return false;
-  const a = Buffer.from(supplied);
-  const b = Buffer.from(BRIDGE_TOKEN);
-  if (a.length !== b.length) return false;
-  try {
-    return timingSafeEqual(a, b);
-  } catch {
-    return false;
-  }
-}
-
 async function handleBridge(req: Request, url: URL): Promise<Response> {
-  if (!tokenMatches(req)) return Response.json({ error: "forbidden" }, { status: 403 });
   markEngineCall();
   const path = url.pathname.replace(/\/+$/, "") || "/";
 
@@ -711,70 +633,12 @@ async function handleBridge(req: Request, url: URL): Promise<Response> {
   return Response.json({ error: "not found" }, { status: 404 });
 }
 
-let bridgeServer: ReturnType<typeof Bun.serve> | null = null;
-let bridgeUrl = "";
-
-function ensureBridge(): void {
-  if (!bridgeServer || !bridgeUrl) return;
-  const file = bridgeFile();
-  try {
-    const current = JSON.parse(readFileSync(file, "utf8")) as { pid?: unknown };
-    if (
-      typeof current?.pid === "number" &&
-      current.pid !== process.pid &&
-      pidAlive(current.pid)
-    ) {
-      // Another live instance of the same kind owns this file; leave it alone.
-      return;
-    }
-  } catch {
-    /* missing or invalid — rewrite our own */
-  }
-  try {
-    writeAtomic(file, JSON.stringify({ url: bridgeUrl, token: BRIDGE_TOKEN, pid: process.pid }));
-  } catch (err) {
-    console.error(`[ask-user] bridge file write failed:`, err instanceof Error ? err.message : err);
-  }
-}
-
-function startBridge(): void {
-  seedDir();
-  try {
-    bridgeServer = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      async fetch(req) {
-        try {
-          return await handleBridge(req, new URL(req.url));
-        } catch (err) {
-          return Response.json({ error: err instanceof Error ? err.message.slice(0, 200) : "bridge error" }, { status: 500 });
-        }
-      },
-    });
-    const port = Number(bridgeServer.port);
-    bridgeUrl = `http://127.0.0.1:${port}`;
-    ensureBridge();
-  } catch (err) {
-    console.error(`[ask-user] loopback bridge failed to start:`, err instanceof Error ? err.message : err);
-  }
-}
-
-function stopBridge(): void {
-  try {
-    bridgeServer?.stop(true);
-  } catch {
-    /* already stopped */
-  }
-  bridgeServer = null;
-  try {
-    const current = JSON.parse(readFileSync(bridgeFile(), "utf8")) as { token?: unknown };
-    if (current?.token === BRIDGE_TOKEN) unlinkSync(bridgeFile());
-  } catch {
-    /* already gone or replaced by a newer hot-swapped module */
-  }
-}
-
-startBridge();
+const bridge = startExtensionBridge({
+  name: "ask-user",
+  stateDir: stateRoot(),
+  headerName: "x-ask-user-token",
+  onRequest: handleBridge,
+});
 
 // ---------------------------------------------------------------------------
 // Browser routes (normal auth-gated /api/webui/ext/ask-user/* mount)
@@ -991,7 +855,7 @@ export default {
       id: "bridge-recovery",
       intervalMs: 1_000,
       run: () => {
-        ensureBridge();
+        bridge.ensure();
       },
     },
     {
@@ -1004,6 +868,6 @@ export default {
     },
   ],
   dispose: () => {
-    stopBridge();
+    bridge.stop();
   },
 };

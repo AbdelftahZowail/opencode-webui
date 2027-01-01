@@ -13,17 +13,19 @@
  * or followed. Secret-looking values are blanked before anything is stored.
  */
 
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import {
-  chmodSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
+import {
+  extensionStateRoot,
+  readJson,
+  redactSecrets,
+  startExtensionBridge,
+  truncateUtf8,
+  writeAtomic,
+  xdgPath,
+} from "../_shared/serverShared";
 
 type Kind = "broken" | "unexpected" | "hard";
 type Status = "open" | "fixed" | "wontfix";
@@ -97,34 +99,21 @@ const MAX_OCCURRENCES = 20;
 const LIMIT_PER_HOUR = 20;
 const HOUR_MS = 60 * 60_000;
 const MAX_BODY_BYTES = 100_000;
-const BRIDGE_TOKEN = randomBytes(32).toString("hex");
 
 // ---------------------------------------------------------------------------
 // Paths / persistence
 // ---------------------------------------------------------------------------
-
-function xdgPath(value: string | undefined, fallback: string): string {
-  return typeof value === "string" && value.length > 0 && isAbsolute(value) ? value : fallback;
-}
 
 function stateBase(): string {
   return xdgPath(process.env.XDG_STATE_HOME, join(homedir(), ".local", "state"));
 }
 
 function stateRoot(): string {
-  return join(stateBase(), "opencode-webui", "complaints");
+  return extensionStateRoot("complaints");
 }
 
 function stateFile(): string {
   return join(stateRoot(), "state.json");
-}
-
-function bridgeFileName(): string {
-  return process.env.WEBUI_SANDBOX === "1" ? "bridge.sandbox.json" : "bridge.json";
-}
-
-function bridgeFile(): string {
-  return join(stateRoot(), bridgeFileName());
 }
 
 function sandboxMode(): boolean {
@@ -138,42 +127,6 @@ function proxyPort(): number {
 
 function instanceFile(base: string): string {
   return join(stateBase(), "opencode-webui", sandboxMode() ? `${base}.sandbox-${proxyPort()}.json` : `${base}.json`);
-}
-
-function ensureDir(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(dir, 0o700);
-  } catch {
-    /* best effort */
-  }
-}
-
-function writeAtomic(file: string, content: string): void {
-  ensureDir(stateRoot());
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, content, { mode: 0o600 });
-  try {
-    chmodSync(tmp, 0o600);
-  } catch {
-    /* best effort */
-  }
-  renameSync(tmp, file);
-  try {
-    chmodSync(file, 0o600);
-  } catch {
-    /* best effort */
-  }
-}
-
-function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException | null)?.code === "EPERM";
-  }
 }
 
 function emptyState(): State {
@@ -390,53 +343,6 @@ function readMovedMarks(sessionIDs?: Set<string>): Record<string, MovedMark> {
 // ---------------------------------------------------------------------------
 // Text hygiene: secret blanking, size limits, ids
 // ---------------------------------------------------------------------------
-
-const BLANK = "[blanked]";
-
-/** Blank values that look like keys, tokens or passwords before storing. */
-function redactSecrets(raw: string): string {
-  let s = raw;
-  if (!s) return "";
-  // PEM blocks
-  s = s.replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g, BLANK);
-  // scheme://user:password@host
-  s = s.replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^\s/@:]+):([^\s/@]+)@/gi, `$1$2:${BLANK}@`);
-  // Authorization / bearer / basic tokens
-  s = s.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, `$1 ${BLANK}`);
-  s = s.replace(
-    /(\bauthorization\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\r\n,;]+)/gi,
-    (_m, key: string) => `${key}${BLANK}`,
-  );
-  // key=value / key: value / key is value
-  s = s.replace(
-    /\b(password|passwd|pwd|pass|secret|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|refresh[_-]?token|session[_-]?token|private[_-]?key|credentials?)\b(\s*(?:[:=]|\bis\b|\bwas\b)\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
-    (_m, key: string, sep: string) => `${key}${sep}${BLANK}`,
-  );
-  // --password x / --token=x flags
-  s = s.replace(
-    /(--?[a-z0-9-]*(?:password|passwd|secret|token|api-?key|access-?key)[a-z0-9-]*)(\s*=\s*|\s+)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
-    (_m, flag: string, sep: string) => `${flag}${sep}${BLANK}`,
-  );
-  // Well-known key/token shapes
-  s = s.replace(
-    /\b(sk-[A-Za-z0-9_-]{8,}|sk_(?:live|test)_[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,}|ya29\.[A-Za-z0-9_-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,})\b/g,
-    BLANK,
-  );
-  return s;
-}
-
-function truncateUtf8(s: string, maxBytes: number): string {
-  if (Buffer.byteLength(s, "utf8") <= maxBytes) return s;
-  let out = "";
-  let bytes = 0;
-  for (const ch of s) {
-    const n = Buffer.byteLength(ch, "utf8");
-    if (bytes + n > maxBytes) break;
-    out += ch;
-    bytes += n;
-  }
-  return out;
-}
 
 function cleanText(value: unknown, maxBytes: number): string {
   if (typeof value !== "string") return "";
@@ -991,114 +897,28 @@ function handleBridgeList(body: Record<string, unknown>): Record<string, unknown
 // Loopback bridge (engine half <-> proxy half)
 // ---------------------------------------------------------------------------
 
-function tokenMatches(req: Request): boolean {
-  const header = req.headers.get("authorization") ?? "";
-  const supplied = header.startsWith("Bearer ")
-    ? header.slice(7).trim()
-    : (req.headers.get("x-complaints-token") ?? "").trim();
-  if (!supplied) return false;
-  const a = Buffer.from(supplied);
-  const b = Buffer.from(BRIDGE_TOKEN);
-  if (a.length !== b.length) return false;
-  try {
-    return timingSafeEqual(a, b);
-  } catch {
-    return false;
-  }
-}
-
-async function readJson(req: Request): Promise<Record<string, unknown> | null> {
-  try {
-    const text = await req.text();
-    if (text.length > MAX_BODY_BYTES) return null;
-    const parsed: unknown = text ? JSON.parse(text) : {};
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
-  } catch {
-    /* invalid */
-  }
-  return null;
-}
-
 async function handleBridge(req: Request, url: URL): Promise<Response> {
-  if (!tokenMatches(req)) return Response.json({ error: "forbidden" }, { status: 403 });
   markEngineCall();
   const path = url.pathname.replace(/\/+$/, "") || "/";
   if (req.method === "POST" && path === "/add") {
-    const body = await readJson(req);
+    const body = await readJson(req, MAX_BODY_BYTES);
     if (!body) return Response.json({ error: "invalid body" }, { status: 400 });
     const result = await handleBridgeAdd(body);
     return Response.json(result);
   }
   if (req.method === "POST" && path === "/list") {
-    const body = (await readJson(req)) ?? {};
+    const body = (await readJson(req, MAX_BODY_BYTES)) ?? {};
     return Response.json(handleBridgeList(body));
   }
   return Response.json({ error: "not found" }, { status: 404 });
 }
 
-let bridgeServer: ReturnType<typeof Bun.serve> | null = null;
-let bridgeUrl = "";
-
-function ensureBridge(): void {
-  if (!bridgeServer || !bridgeUrl) return;
-  const file = bridgeFile();
-  try {
-    const current = JSON.parse(readFileSync(file, "utf8")) as { pid?: unknown };
-    if (typeof current?.pid === "number" && current.pid !== process.pid && pidAlive(current.pid)) {
-      // Another live instance of the same kind owns this file; leave it alone.
-      return;
-    }
-  } catch {
-    /* missing or invalid — rewrite our own */
-  }
-  try {
-    writeAtomic(file, JSON.stringify({ url: bridgeUrl, token: BRIDGE_TOKEN, pid: process.pid }));
-  } catch (err) {
-    console.error(`[complaints] bridge file write failed:`, err instanceof Error ? err.message : err);
-  }
-}
-
-function startBridge(): void {
-  ensureDir(stateRoot());
-  try {
-    bridgeServer = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      async fetch(req) {
-        try {
-          return await handleBridge(req, new URL(req.url));
-        } catch (err) {
-          return Response.json(
-            { error: err instanceof Error ? err.message.slice(0, 200) : "bridge error" },
-            { status: 500 },
-          );
-        }
-      },
-    });
-    const port = Number(bridgeServer.port);
-    bridgeUrl = `http://127.0.0.1:${port}`;
-    ensureBridge();
-  } catch (err) {
-    console.error(`[complaints] loopback bridge failed to start:`, err instanceof Error ? err.message : err);
-  }
-}
-
-function stopBridge(): void {
-  try {
-    bridgeServer?.stop(true);
-  } catch {
-    /* already stopped */
-  }
-  bridgeServer = null;
-  try {
-    const current = JSON.parse(readFileSync(bridgeFile(), "utf8")) as { token?: unknown };
-    if (current?.token === BRIDGE_TOKEN) unlinkSync(bridgeFile());
-  } catch {
-    /* already gone or replaced */
-  }
-}
-
-startBridge();
+const bridge = startExtensionBridge({
+  name: "complaints",
+  stateDir: stateRoot(),
+  headerName: "x-complaints-token",
+  onRequest: handleBridge,
+});
 
 // ---------------------------------------------------------------------------
 // Browser routes (auth-gated `/api/webui/ext/complaints/*`; remote via machine route)
@@ -1143,7 +963,7 @@ async function handleBrowser(req: Request, url: URL): Promise<Response> {
   }
 
   if (req.method === "POST" && suffix === "update") {
-    const body = await readJson(req);
+    const body = await readJson(req, MAX_BODY_BYTES);
     if (!body) return Response.json({ error: "invalid body" }, { status: 400 });
     const id = cleanId(body.id);
     if (!id) return Response.json({ error: "id required" }, { status: 400 });
@@ -1197,11 +1017,11 @@ export default {
       id: "bridge-recovery",
       intervalMs: 3_000,
       run: () => {
-        ensureBridge();
+        bridge.ensure();
       },
     },
   ],
   dispose: () => {
-    stopBridge();
+    bridge.stop();
   },
 };

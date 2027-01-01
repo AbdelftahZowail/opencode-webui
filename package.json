@@ -28,6 +28,7 @@
     "skills",
     "scripts/testkit",
     "webui-extensions/README.md",
+    "webui-extensions/_shared",
     "webui-extensions/ask-user",
     "webui-extensions/complaints",
     "webui-extensions/report",
