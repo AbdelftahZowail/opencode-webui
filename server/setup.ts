@@ -58,7 +58,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   LIFECYCLE_PLUGIN_PACKAGE_JSON,
@@ -509,6 +509,34 @@ function isRegularFileOrAbsent(file: string): boolean {
   }
 }
 
+const LEGACY_PLUGIN_PACKAGE_NAMES: Record<string, string> = {
+  [SERVICE_NAME]: "opencode-webui-lifecycle",
+  [SHELF_ENGINE_PLUGIN_ID]: "opencode-webui-shelf",
+  [PREVIEW_ENGINE_PLUGIN_ID]: "opencode-webui-preview",
+  [MACHINE_ENGINE_PLUGIN_ID]: "opencode-webui-machines",
+};
+
+/** 3.4.2 markers only carried { managed: true, version }; trust that form
+ * only when the folder name, package.json and index.js header are ours. */
+function legacyPluginLayoutIsOurs(dir: string): boolean {
+  const expectedPackage = LEGACY_PLUGIN_PACKAGE_NAMES[basename(dir)];
+  if (!expectedPackage) return false;
+  try {
+    const pkgPath = join(dir, "package.json");
+    const index = join(dir, "index.js");
+    for (const file of [pkgPath, index]) {
+      const st = lstatSync(file);
+      if (!st.isFile() || st.isSymbolicLink()) return false;
+    }
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown; description?: unknown };
+    if (pkg?.name !== expectedPackage) return false;
+    if (typeof pkg.description !== "string" || !pkg.description.includes("Managed by opencode-webui")) return false;
+    return readFileSync(index, "utf8").slice(0, 1024).includes("Managed by opencode-webui");
+  } catch {
+    return false;
+  }
+}
+
 /** Read the marker only when it is a regular file whose content names us. */
 function readManagedMarker(dir: string): ManagedMarker | null {
   if (!isRealDir(dir)) return null;
@@ -519,8 +547,10 @@ function readManagedMarker(dir: string): ManagedMarker | null {
     const parsed: unknown = JSON.parse(readFileSync(marker, "utf8"));
     if (!parsed || typeof parsed !== "object") return null;
     const rec = parsed as ManagedMarker;
-    if (rec.managed !== true || rec.managedBy !== SERVICE_NAME) return null;
-    return rec;
+    if (rec.managed !== true) return null;
+    if (rec.managedBy === SERVICE_NAME) return rec;
+    if (rec.managedBy === undefined && typeof rec.version === "string" && legacyPluginLayoutIsOurs(dir)) return rec;
+    return null;
   } catch {
     return null;
   }

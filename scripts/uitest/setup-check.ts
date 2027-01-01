@@ -13,8 +13,8 @@
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   ensureSetup,
@@ -45,8 +45,29 @@ import {
   SHELF_ENGINE_PLUGIN_ID,
   SHELF_ENGINE_PLUGIN_SOURCE,
 } from "../../server/shelfEnginePlugin";
+import { xdgPath } from "../../server/xdg";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const REAL_HOME = resolve(homedir());
+
+function assertIsolatedSetupEnv(env: Record<string, string | undefined>, what: string): void {
+  const config = xdgPath(env.XDG_CONFIG_HOME, join(REAL_HOME, ".config"));
+  const state = xdgPath(env.XDG_STATE_HOME, join(REAL_HOME, ".local", "state"));
+  const bin = xdgPath(env.WEBUI_BIN_DIR, join(REAL_HOME, ".local", "bin"));
+  const underReal = (p: string): boolean => {
+    const r = resolve(p);
+    return r === REAL_HOME || r.startsWith(REAL_HOME + sep);
+  };
+  if (!isAbsolute(config) || !isAbsolute(state) || !isAbsolute(bin) || underReal(config) || underReal(state) || underReal(bin)) {
+    throw new Error(
+      `refusing ${what}: resolved setup dirs are inside the real home (${REAL_HOME}): config=${config} state=${state} bin=${bin}`,
+    );
+  }
+}
+
+function assertIsolatedCurrentEnv(what: string): void {
+  assertIsolatedSetupEnv(process.env as Record<string, string | undefined>, what);
+}
 
 let passed = 0;
 let failed = 0;
@@ -427,6 +448,7 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
         const pluginIndex = join(config, "opencode", "plugins", "opencode-webui", "index.js");
         const launch = join(state, "opencode-webui", "launch.json");
 
+        assertIsolatedCurrentEnv("ensureSetup");
         const res = ensureSetup({ entryUrl: "file:///opt/app/server/index.ts", port: 4097, version: "9.9.9", force: true, quiet: true });
         check("install: first run installed", res.status === "installed", res.status);
         check("install: wrapper written", existsSync(wrapper), wrapper);
@@ -451,10 +473,12 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
         check("install: launch handoff written", readLaunchConfig()?.version === "9.9.9" && readLaunchConfig()?.port === 4097);
         check("install: status reports present", setupStatus().wrapperPresent && setupStatus().pluginPresent);
 
+        assertIsolatedCurrentEnv("ensureSetup (idempotent)");
         const again = ensureSetup({ entryUrl: "file:///opt/app/server/index.ts", port: 4097, version: "9.9.9", force: true, quiet: true });
         check("idempotent: second run is a no-op", again.status === "present", again.status);
 
         // A bunx install must never be baked into the wrapper / launch handoff.
+        assertIsolatedCurrentEnv("ensureSetup (bunx)");
         ensureSetup({ entryUrl: pathToFileURL(bunxEntry).href, port: 4097, version: "9.9.9", force: true, quiet: true });
         const mirrorEntry = join(state, "opencode-webui", "entry", "9.9.9", "node_modules", "opencode-webui", "server", "index.ts");
         check("bunx: setup launches the stable mirror, not the temp path", readLaunchConfig()?.cmd[1] === mirrorEntry && readFileSync(wrapper, "utf8").includes(mirrorEntry), readLaunchConfig()?.cmd.join(" ") ?? "(none)");
@@ -474,6 +498,7 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
           };
           let code = -1;
           try {
+            assertIsolatedCurrentEnv("internal:setup");
             code = await runSetupCli("internal:setup", pathToFileURL(bunxEntry).href);
           } finally {
             console.log = original;
@@ -490,6 +515,7 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
         rmSync(bunx, { recursive: true, force: true });
         check("bunx: mirror survives the temp dir being wiped", existsSync(mirrorEntry));
 
+        assertIsolatedCurrentEnv("uninstallSetup");
         const un = uninstallSetup();
         check(
           "uninstall: removed wrapper + every managed plugin dir",
@@ -503,6 +529,7 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
         check("uninstall: mirror gone", !existsSync(join(state, "opencode-webui", "entry")));
         check("uninstall: decline recorded", setupStatus().declined);
 
+        assertIsolatedCurrentEnv("runSetupCli setup");
         await runSetupCli("setup", "file:///opt/app/server/index.ts");
         check("setup: re-enables after uninstall", existsSync(wrapper) && existsSync(pluginIndex) && existsSync(previewIndex) && existsSync(machineIndex) && !setupStatus().declined);
       },
@@ -531,6 +558,7 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
     await withEnv(
       { XDG_CONFIG_HOME: config, XDG_STATE_HOME: state, HOME: tmp, WEBUI_BIN_DIR: bin },
       () => {
+        assertIsolatedCurrentEnv("ensureSetup (foreign)");
         ensureSetup({ entryUrl: "file:///opt/app/server/index.ts", port: 4097, version: "9.9.9", force: true, quiet: true });
         check("foreign: wrapper untouched", readFileSync(foreign, "utf8").includes("not ours"));
         check("foreign: plugin untouched", readFileSync(join(config, "opencode", "plugins", "opencode-webui", "index.js"), "utf8").includes("someone else"));
@@ -562,6 +590,7 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
   const run = (action: string) =>
     Bun.spawnSync(["bun", "server/index.ts", action], { cwd: ROOT, env: childEnv, stdout: "pipe", stderr: "pipe" });
   try {
+    assertIsolatedSetupEnv(childEnv, "cli internal:setup");
     const internal = run("internal:setup");
     const out = internal.stdout.toString();
     const line = out.split(/\r?\n/).find((l) => l.startsWith("WEBUI_LAUNCH_JSON="));
