@@ -12,6 +12,7 @@ import { stateBaseDir } from "../auth";
 import {
   MAX_SHARED_FILE_BYTES,
   SHARED_FILE_V,
+  defaultLocalOnlyForItem,
   isSharedIdShape,
   isSharedItemId,
 } from "./contract";
@@ -246,7 +247,9 @@ function normalizeSharedState(input: Record<string, unknown>): SharedState {
   if (Array.isArray(input.localOnlyHints)) {
     const hints = new Set<string>();
     for (const raw of input.localOnlyHints) {
-      if (typeof raw === "string" && isSharedItemId(raw)) hints.add(raw);
+      // Drop hints for items that no longer start local-only under the current
+      // defaults (old auto-accept / secret hints); explicit item flags stay.
+      if (typeof raw === "string" && isSharedItemId(raw) && defaultLocalOnlyForItem(raw)) hints.add(raw);
     }
     state.localOnlyHints = [...hints].sort();
   }

@@ -3,7 +3,7 @@
   "description": "Web UI for the OpenCode coding agent \u2014 chat, streaming, tool cards, and extensions over the OpenCode engine's HTTP API.",
   "private": false,
   "type": "module",
-  "version": "3.4.2",
+  "version": "3.5.0",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -30,7 +30,6 @@
     "webui-extensions/README.md",
     "webui-extensions/_shared",
     "webui-extensions/ask-user",
-    "webui-extensions/complaints",
     "webui-extensions/groq-voice",
     "webui-extensions/report",
     "webui-extensions/status"

@@ -313,7 +313,13 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
     const created = await engineJson("/api/credential", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
     if (!created.ok || !isObject(created.body) || !isObject(created.body.data) || typeof created.body.data.id !== "string") return null;
     const active = created.body.data.active === true;
-    if (active) lastActiveCred.set(meta.integrationID, created.body.data.id);
+    if (active) {
+      // Creating the first key of a provider makes the engine activate it by
+      // itself (activate:false is honored only when another key is active).
+      // That activation is ours, not the person's switch.
+      recordActivation(meta.integrationID, created.body.data.id);
+      lastActiveCred.set(meta.integrationID, created.body.data.id);
+    }
     return {
       id: created.body.data.id, integrationID: meta.integrationID, label, active,
       value: { type: "key", key: value.key as string, ...(value.metadata !== undefined ? { metadata: value.metadata } : {}), ...(value.configuration !== undefined ? { configuration: value.configuration } : {}) },
@@ -665,11 +671,16 @@ export function createAccounts(deps: AccountsDeps): AccountsManager {
       markActiveInCache(integrationID, activeCred.id);
     }
   }
-  async function syncActiveBaseline(integrationID: string): Promise<void> {
+  async function syncActiveBaseline(integrationID: string, createdKey?: string): Promise<void> {
     const fresh = await listCredentials();
     if (!fresh) return;
     const active = fresh.find((c) => c.integrationID === integrationID && c.active);
     if (active) {
+      if (createdKey && isShareableKeyValue(active.value) && active.value.key === createdKey) {
+        // connect/key activates the key it just created; that activation is
+        // caused by adding a key, not a switch by the person.
+        recordActivation(integrationID, active.id);
+      }
       lastActiveCred.set(integrationID, active.id);
       markActiveInCache(integrationID, active.id);
     }

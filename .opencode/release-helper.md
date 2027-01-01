@@ -9,7 +9,7 @@ the repo beats this file.
 > skill looks for exactly this path. The dated **Entries** below refer to the
 > docs layout at the time of that release.
 
-- **Last released version:** `3.4.2` (tag `v3.4.2`) — tag pushed, GitHub Release
+- **Last released version:** `3.5.0` (tag `v3.5.0`); before it `3.4.2` (tag `v3.4.2`) — tag pushed, GitHub Release
   Latest, and **published to npm from the owner's shell (`HOME=/home/zowail`,
   where `npm whoami` → `zowail`)** with `WEBUI_TELEMETRY_KEY` sourced from
   `~/.config/opencode/webui/telemetry.env` (see Credentials + the 3.4.2 entry).
@@ -65,7 +65,7 @@ From the repo root, on `master`, with a clean release scope:
    - the four batteries **sequentially and alone** (see gotchas):
      `bun run scripts/uitest/ext-battery-browser.ts`,
      `…-dom.ts`, `…-proxy.ts`, `…-acceptance.ts` → expect **77/0**
-   - `bun run check:setup` → expect **61/0**
+   - `bun run check:setup` → expect **71/0**
    - `bun run check:notices` → expect **47/0** and `bun run check:telemetry`
      → expect **63/0** (both offline; the `:live` variants read the real hub)
    - `npm pack --dry-run` for the packed file list
@@ -307,6 +307,21 @@ reproduced (4 consecutive 202s after, hub container never restarted) — if you 
 it again, capture the response body: the repo's `check:telemetry:live` swallows it.
 
 ## Entries
+
+### 3.5.0 — 2027-01-02
+- **Type:** minor (`EXT_API_VERSION` 4, additive only; no id, anchor or kind removed).
+- **Shipped:** several machines as one (pairing, remote chats, moving chats with files,
+  shared settings/extensions/accounts, machine notes and load, helpers on other machines),
+  shipped extensions ask-user, status and voice input, compressed and lazy-loaded UI,
+  bounded transcript, exact streaming, @machine/@model, reply/ask aside on selected text,
+  context use as a progress circle. Complaints was removed before the release: it is a
+  personal extension and does not ship.
+- **Gates:** typecheck, build, batteries 35/10/17/15 = 77/0 (own throwaway engine, so other
+  agents cannot disturb them), `check:setup` 71/0, `check:notices` 47/0, `check:telemetry` 63/0.
+- **Gotcha:** release from a clean worktree. An untracked folder in `webui-extensions/`
+  (here `ttft/`) is picked up by the build glob and would ship inside `dist/`.
+- **Gotcha:** the npm token had expired (`npm whoami` → E401); `npm login --auth-type=web`
+  needs the owner's click.
 
 ### 3.4.2 — 2026-10-18
 - **Type:** patch (fixes; no extension-contract change).

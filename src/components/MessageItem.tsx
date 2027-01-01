@@ -31,6 +31,7 @@ import {
 } from "../lib/grouping";
 import { Spinner } from "./ui";
 import "./composer/CollapsibleUserText";
+import "./composer/SelectionMenu";
 import { Marker, MarkerContent } from "./ui/marker";
 import { getPrefs, subscribePrefs } from "../prefs";
 import {
@@ -418,6 +419,11 @@ export const MessageItem = memo(function MessageItem({ message, compact = false,
         </div>
       )}
       </>
+      <FastTarget
+        id="message.selectionMenu"
+        sessionID={sessionID}
+        messageID={effectiveMessage.id}
+      />
       </div>
     </MessageContextMenu>
   );
