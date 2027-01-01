@@ -492,7 +492,9 @@ Files, tar archives, git bundles, hashes, uploads and session exports/imports
 are streamed in constant memory with event-loop yields, and tar supports
 8 GB+ sizes (GNU base-256) and long names/links. Every incoming archive path is
 validated entry by entry: absolute paths, `..`, symlink escapes, special files
-and overwrites are rejected; modes are preserved; git runs with hooks disabled
+and overwrites are rejected; sparse tar maps are capped at 65,536 extents and a
+bounded number of extension blocks with event-loop yields between blocks; modes
+are preserved; git runs with hooks disabled
 (`-c core.hooksPath=/dev/null`) and no shell. Staging uploads have no fixed
 byte cap (only JSON control messages are capped) and are removed on
 finish/cleanup. Large checkouts use staged line-oriented files for modes,

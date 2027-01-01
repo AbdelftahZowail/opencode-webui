@@ -588,6 +588,9 @@ const SPARSE_CHUNK = 1024 * 1024;
 const ZERO_CHUNK = Buffer.alloc(SPARSE_CHUNK);
 const SPARSE_HEADER_ENTRIES = 4;
 const SPARSE_EXT_ENTRIES = 21;
+const MAX_SPARSE_EXTENTS = 65536;
+const MAX_SPARSE_EXT_BLOCKS =
+  Math.ceil((MAX_SPARSE_EXTENTS - SPARSE_HEADER_ENTRIES) / SPARSE_EXT_ENTRIES) + 1;
 
 /** Scan a sparse file for its non-zero 1 MB extents (keeps holes as holes). */
 async function scanSparseExtents(
@@ -1075,6 +1078,7 @@ export async function extractTarSafely(
           const last = sparseMap![sparseMap!.length - 1];
           if (last && eOff < last.offset + last.length) throw new Error("overlapping sparse tar entry");
           sparseMap!.push({ offset: eOff, length: eLen });
+          if (sparseMap!.length > MAX_SPARSE_EXTENTS) throw new Error("too many sparse extents in tar entry");
           return true;
         };
         for (let i = 0; i < SPARSE_HEADER_ENTRIES; i++) {
@@ -1084,7 +1088,12 @@ export async function extractTarSafely(
           }
         }
         let isext = !headerFull && hdr[482] !== 0;
+        let extBlocks = 0;
         while (isext) {
+          if (++extBlocks > MAX_SPARSE_EXT_BLOCKS) {
+            throw new Error("too many sparse extension blocks in tar entry");
+          }
+          await yieldEventLoop();
           const ext = await readBlock();
           if (!ext) throw new Error("truncated sparse tar header");
           let full = false;
