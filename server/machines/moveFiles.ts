@@ -1,39 +1,14 @@
 /**
- * File movement helpers: safe tar read/write, path validation, directory
- * walks for non-git folders and ignored files, and exclusive copy helpers.
- * No shell, no tar binary — incoming archives are validated entry by entry.
+ * File movement helpers: streaming safe tar read/write, path validation,
+ * async directory walks for non-git folders and ignored files, streaming
+ * hashing/copying, and exclusive cleanup. No shell, no tar binary — incoming
+ * archives are validated entry by entry.
  */
 
-import { lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmdirSync, rmSync, symlinkSync } from "node:fs";
-import { open } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstatSync, readdirSync, readlinkSync, realpathSync, rmdirSync, rmSync, chmodSync, symlinkSync } from "node:fs";
+import { lstat, mkdir, open, readdir, readlink } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
-
-export const SKIP_DIRS = new Set([
-  "node_modules",
-  "dist",
-  "build",
-  "target",
-  ".venv",
-  "venv",
-  "__pycache__",
-  ".next",
-  ".nuxt",
-  ".cache",
-  ".turbo",
-  ".parcel-cache",
-  ".svelte-kit",
-  ".angular",
-  ".gradle",
-  ".mypy_cache",
-  ".pytest_cache",
-  ".ruff_cache",
-  "coverage",
-  "out",
-]);
-
-export const MAX_IGNORED_FILE_BYTES = 1024 * 1024;
-export const MAX_IGNORED_TOTAL_BYTES = 20 * 1024 * 1024;
-export const MAX_NONGIT_BYTES = 500 * 1024 * 1024;
 
 export interface SkippedItem {
   path: string;
@@ -48,6 +23,11 @@ export interface ArchiveEntry {
 
 export function isEnvName(name: string): boolean {
   return name.startsWith(".env");
+}
+
+/** Yield to the event loop so large walks/hashes never starve the proxy. */
+export async function yieldEventLoop(): Promise<void> {
+  await new Promise<void>((res) => setImmediate(res));
 }
 
 /** Normalize a home-relative path to forward slashes; reject escapes above home. */
@@ -87,6 +67,14 @@ export function isInside(root: string, candidate: string): boolean {
   const r = resolve(root);
   const c = resolve(candidate);
   return c === r || c.startsWith(r + sep);
+}
+
+/** A symlink target is safe when it is relative and resolves inside root. */
+export function isSafeSymlinkTarget(root: string, linkAbs: string, target: string): boolean {
+  if (target === "" || target.includes("\0")) return false;
+  if (target.startsWith("/") || target.startsWith("\\") || /^[A-Za-z]:/.test(target)) return false;
+  const resolved = resolve(dirname(linkAbs), target.replace(/\\/g, "/"));
+  return isInside(root, resolved);
 }
 
 /** Resolve a user-supplied relative path inside a base directory without escapes. */
@@ -152,37 +140,128 @@ export interface WalkResult {
 
 export interface WalkOptions {
   root: string;
-  includeEnv: boolean;
-  limitBytes?: number;
-  skipDirs?: Set<string>;
+  /** Optional repository/project root used to validate symlink targets (defaults to root). */
+  linkRoot?: string;
+  /** Whether `.env*` files may be archived (true only for encrypted links). */
+  includeEnv?: boolean;
+  signal?: AbortSignal;
+  /** Called for every entry the walker skips (complete report list). */
+  onSkipped?: (item: SkippedItem) => void | Promise<void>;
+  /** Optional progress callback with bytes of regular files seen so far. */
+  onBytes?: (bytes: number) => void | Promise<void>;
 }
 
-/** Walk a directory for archiving, skipping unsafe symlinks and special files. */
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new Error("aborted");
+}
+
+/**
+ * Streaming directory walk: yields directory (including empty directories),
+ * regular file and safe symlink entries, and reports every skipped item to
+ * onSkipped. No dependency/cache directory is skipped and no size limit applies.
+ */
+export async function* streamDirectoryForArchive(opts: WalkOptions): AsyncGenerator<ArchiveEntry> {
+  const root = resolve(opts.root);
+  const linkRoot = resolve(opts.linkRoot ?? opts.root);
+  const includeEnv = opts.includeEnv !== false;
+  const signal = opts.signal;
+  let seenEntries = 0;
+  let totalBytes = 0;
+  const reportSkip = async (path: string, reason: string): Promise<void> => {
+    await opts.onSkipped?.({ path, reason });
+  };
+  const visit = async function* (dir: string, rel: string): AsyncGenerator<ArchiveEntry> {
+    throwIfAborted(signal);
+    let list;
+    try {
+      list = await readdir(dir, { withFileTypes: true });
+    } catch {
+      await reportSkip(rel || ".", "unreadable directory");
+      return;
+    }
+    list.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of list) {
+      throwIfAborted(signal);
+      const abs = join(dir, ent.name);
+      const childRel = rel === "" ? ent.name : `${rel}/${ent.name}`;
+      let st;
+      try {
+        st = await lstat(abs);
+      } catch {
+        await reportSkip(childRel, "unreadable entry");
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        let target: string;
+        try {
+          target = await readlink(abs);
+        } catch {
+          await reportSkip(childRel, "unreadable symlink");
+          continue;
+        }
+        if (!isSafeSymlinkTarget(linkRoot, abs, target)) {
+          await reportSkip(childRel, "symlink escapes the moved directory");
+          continue;
+        }
+        yield { abs, name: childRel };
+        seenEntries++;
+        if (seenEntries % 128 === 0) await yieldEventLoop();
+        continue;
+      }
+      if (st.isDirectory()) {
+        yield { abs, name: childRel };
+        seenEntries++;
+        if (seenEntries % 128 === 0) await yieldEventLoop();
+        yield* visit(abs, childRel);
+        continue;
+      }
+      if (!st.isFile()) {
+        await reportSkip(childRel, "not a regular file");
+        continue;
+      }
+      if (!includeEnv && isEnvName(ent.name)) {
+        await reportSkip(childRel, "needs an encrypted link");
+        continue;
+      }
+      totalBytes += st.size;
+      await opts.onBytes?.(totalBytes);
+      yield { abs, name: childRel };
+      seenEntries++;
+      if (seenEntries % 128 === 0) await yieldEventLoop();
+    }
+  };
+  yield* visit(root, "");
+}
+
+/** Synchronous wrapper for small fixtures/tests (source moves use the streaming walker). */
 export function walkDirectoryForArchive(opts: WalkOptions): WalkResult {
   const root = resolve(opts.root);
-  const skipDirs = opts.skipDirs ?? SKIP_DIRS;
+  const linkRoot = resolve(opts.linkRoot ?? opts.root);
+  const includeEnv = opts.includeEnv !== false;
   const entries: ArchiveEntry[] = [];
   const skipped: SkippedItem[] = [];
   let totalBytes = 0;
-
+  const reportSkip = (path: string, reason: string): void => {
+    skipped.push({ path, reason });
+    opts.onSkipped?.({ path, reason });
+  };
   const visit = (dir: string, rel: string): void => {
     let list;
     try {
       list = readdirSync(dir, { withFileTypes: true });
     } catch {
-      skipped.push({ path: rel || ".", reason: "unreadable directory" });
+      reportSkip(rel || ".", "unreadable directory");
       return;
     }
     list.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of list) {
-      const name = ent.name;
-      const abs = join(dir, name);
-      const childRel = rel === "" ? name : `${rel}/${name}`;
+      const abs = join(dir, ent.name);
+      const childRel = rel === "" ? ent.name : `${rel}/${ent.name}`;
       let st;
       try {
         st = lstatSync(abs);
       } catch {
-        skipped.push({ path: childRel, reason: "unreadable entry" });
+        reportSkip(childRel, "unreadable entry");
         continue;
       }
       if (st.isSymbolicLink()) {
@@ -190,43 +269,31 @@ export function walkDirectoryForArchive(opts: WalkOptions): WalkResult {
         try {
           target = readlinkSync(abs);
         } catch {
-          skipped.push({ path: childRel, reason: "unreadable symlink" });
+          reportSkip(childRel, "unreadable symlink");
           continue;
         }
-        const bad =
-          target === "" ||
-          target.includes("\0") ||
-          target.startsWith("/") ||
-          target.split(/[\\/]/).includes("..") ||
-          !isInside(root, resolve(dirname(abs), target));
-        if (bad) {
-          skipped.push({ path: childRel, reason: "symlink escapes the moved directory" });
+        if (!isSafeSymlinkTarget(linkRoot, abs, target)) {
+          reportSkip(childRel, "symlink escapes the moved directory");
           continue;
         }
         entries.push({ abs, name: childRel });
         continue;
       }
       if (st.isDirectory()) {
-        if (skipDirs.has(name)) {
-          skipped.push({ path: childRel, reason: "dependency/build/cache directory" });
-          continue;
-        }
         entries.push({ abs, name: childRel });
         visit(abs, childRel);
         continue;
       }
       if (!st.isFile()) {
-        skipped.push({ path: childRel, reason: "not a regular file" });
+        reportSkip(childRel, "not a regular file");
         continue;
       }
-      if (!opts.includeEnv && isEnvName(name)) {
-        skipped.push({ path: childRel, reason: "needs an encrypted link" });
+      if (!includeEnv && isEnvName(ent.name)) {
+        reportSkip(childRel, "needs an encrypted link");
         continue;
       }
       totalBytes += st.size;
-      if (opts.limitBytes !== undefined && totalBytes > opts.limitBytes) {
-        throw new Error(`directory exceeds the ${Math.floor(opts.limitBytes / (1024 * 1024))} MB limit`);
-      }
+      opts.onBytes?.(totalBytes);
       entries.push({ abs, name: childRel });
     }
   };
@@ -234,7 +301,65 @@ export function walkDirectoryForArchive(opts: WalkOptions): WalkResult {
   return { entries, skipped, totalBytes };
 }
 
-/** Rough byte estimate for preflight disk checks. */
+/** Streaming SHA-256 of a file (constant memory, yields between chunks). */
+export async function hashFile(abs: string, opts: { signal?: AbortSignal; onBytes?: (n: number) => void } = {}): Promise<string> {
+  const fh = await open(abs, "r");
+  const hash = createHash("sha256");
+  const buf = new Uint8Array(1024 * 1024);
+  let total = 0;
+  try {
+    for (;;) {
+      throwIfAborted(opts.signal);
+      const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+      if (bytesRead <= 0) break;
+      hash.update(buf.subarray(0, bytesRead));
+      total += bytesRead;
+      opts.onBytes?.(total);
+      await yieldEventLoop();
+    }
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+  return hash.digest("hex");
+}
+
+/** Streaming copy with optional hash and exact final mode (constant memory). */
+export async function copyFileStreaming(
+  src: string,
+  dest: string,
+  opts: { mode?: number; signal?: AbortSignal; hash?: boolean; onBytes?: (n: number) => void } = {},
+): Promise<string | null> {
+  const srcFh = await open(src, "r");
+  const destFh = await open(dest, "w", opts.mode ?? 0o600);
+  const hash = opts.hash ? createHash("sha256") : null;
+  const buf = new Uint8Array(1024 * 1024);
+  let total = 0;
+  try {
+    for (;;) {
+      throwIfAborted(opts.signal);
+      const { bytesRead } = await srcFh.read(buf, 0, buf.length, null);
+      if (bytesRead <= 0) break;
+      const chunk = buf.subarray(0, bytesRead);
+      hash?.update(chunk);
+      let written = 0;
+      while (written < bytesRead) {
+        const res = await destFh.write(buf, written, bytesRead - written, null);
+        if (res.bytesWritten <= 0) throw new Error("could not write file copy");
+        written += res.bytesWritten;
+      }
+      total += bytesRead;
+      opts.onBytes?.(total);
+      await yieldEventLoop();
+    }
+  } finally {
+    await srcFh.close().catch(() => undefined);
+    await destFh.close().catch(() => undefined);
+  }
+  if (opts.mode !== undefined) chmodSync(dest, opts.mode);
+  return hash ? hash.digest("hex") : null;
+}
+
+/** Rough byte estimate for preflight disk checks (sync for small callers). */
 export function estimateDirectoryBytes(root: string, opts: { skipGit?: boolean } = {}): number {
   let total = 0;
   const visit = (dir: string): void => {
@@ -246,7 +371,6 @@ export function estimateDirectoryBytes(root: string, opts: { skipGit?: boolean }
     }
     for (const ent of list) {
       const name = ent.name;
-      if (SKIP_DIRS.has(name)) continue;
       if (opts.skipGit && name === ".git") continue;
       const abs = join(dir, name);
       let st;
@@ -260,6 +384,46 @@ export function estimateDirectoryBytes(root: string, opts: { skipGit?: boolean }
     }
   };
   visit(resolve(root));
+  return total;
+}
+
+/** Async yielding byte estimate (used by source preflight for large trees). */
+export async function estimateTreeBytes(
+  root: string,
+  opts: { skipRootGit?: boolean; signal?: AbortSignal; onBytes?: (n: number) => void } = {},
+): Promise<number> {
+  const rootAbs = resolve(root);
+  let total = 0;
+  let seen = 0;
+  const visit = async (dir: string): Promise<void> => {
+    throwIfAborted(opts.signal);
+    let list;
+    try {
+      list = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of list) {
+      if (opts.skipRootGit && dir === rootAbs && ent.name === ".git") continue;
+      const abs = join(dir, ent.name);
+      let st;
+      try {
+        st = await lstat(abs);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) await visit(abs);
+      else if (st.isFile()) {
+        total += st.size;
+        if (total > Number.MAX_SAFE_INTEGER) total = Number.MAX_SAFE_INTEGER;
+        if (++seen % 200 === 0) {
+          opts.onBytes?.(total);
+          await yieldEventLoop();
+        }
+      }
+    }
+  };
+  await visit(rootAbs);
   return total;
 }
 
@@ -292,12 +456,6 @@ export function estimateGitExtraBytes(repoRoot: string): number {
 // Tar writer
 // ---------------------------------------------------------------------------
 
-function octal(value: number, width: number): string {
-  const s = Math.max(0, Math.floor(value)).toString(8);
-  if (s.length > width - 1) return s.slice(-(width - 1));
-  return s.padStart(width - 1, "0") + "\0";
-}
-
 const UTF8_ENCODER = new TextEncoder();
 
 /** Longest valid UTF-8 prefix of `str` whose encoded size is <= max bytes. */
@@ -307,6 +465,29 @@ function truncateUtf8(str: string, max: number): string {
   let end = max;
   while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
   return new TextDecoder().decode(bytes.subarray(0, end));
+}
+
+/** Write an octal field, or GNU base-256 when the value does not fit octal. */
+function putNumericField(buf: Uint8Array, offset: number, width: number, value: number): void {
+  const maxOctal = 8 ** (width - 1) - 1;
+  if (Number.isFinite(value) && value >= 0 && value <= maxOctal) {
+    const s = Math.floor(value).toString(8).padStart(width - 1, "0") + "\0";
+    buf.set(UTF8_ENCODER.encode(s), offset);
+    return;
+  }
+  let v = BigInt(Math.max(0, Math.floor(value)));
+  for (let i = width - 1; i >= 1; i--) {
+    buf[offset + i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  const high = Number(v & 0x7fn);
+  if (v > 0x7fn) throw new Error("tar numeric field overflow");
+  buf[offset] = 0x80 | high;
+}
+
+/** Build one 512-byte tar header (pure; used by the writer and header unit checks). */
+export function makeTarHeader(name: string, size: number, mode: number, type: string, linkname = "", mtime = 0): Uint8Array {
+  return makeHeader(name, size, mode, type, linkname, mtime);
 }
 
 function makeHeader(name: string, size: number, mode: number, type: string, linkname = "", mtime = 0): Uint8Array {
@@ -319,21 +500,26 @@ function makeHeader(name: string, size: number, mode: number, type: string, link
     buf.set(bytes, offset);
   };
   put(0, name, 100);
-  put(100, octal(mode & 0o7777, 8), 8);
-  put(108, octal(0, 8), 8);
-  put(116, octal(0, 8), 8);
-  put(124, octal(size, 12), 12);
-  put(136, octal(mtime, 12), 12);
+  putNumericField(buf, 100, 8, mode & 0o7777);
+  putNumericField(buf, 108, 8, 0);
+  putNumericField(buf, 116, 8, 0);
+  putNumericField(buf, 124, 12, size);
+  putNumericField(buf, 136, 12, mtime);
   put(148, "        ", 8);
   buf[156] = type.charCodeAt(0);
   put(157, linkname, 100);
   put(257, "ustar", 6);
   put(263, "00", 2);
+  finalizeHeaderChecksum(buf);
+  return buf;
+}
+
+function finalizeHeaderChecksum(buf: Uint8Array): void {
+  for (let i = 148; i < 156; i++) buf[i] = 0x20;
   let sum = 0;
   for (let i = 0; i < 512; i++) sum += buf[i]!;
   const chk = sum.toString(8).padStart(6, "0") + "\0 ";
-  put(148, chk, 8);
-  return buf;
+  buf.set(UTF8_ENCODER.encode(chk), 148);
 }
 
 function splitUstarName(name: string): { name: string; prefix: string } | null {
@@ -356,28 +542,84 @@ function splitUstarName(name: string): { name: string; prefix: string } | null {
   return null;
 }
 
-export interface WriteTarOptions {
-  mtime?: number;
+interface SparseExtent {
+  offset: number;
+  length: number;
 }
 
-/** Write a tar archive from explicit file/dir/symlink entries. */
-export async function writeTarFile(outPath: string, entries: ArchiveEntry[], opts: WriteTarOptions = {}): Promise<number> {
+const SPARSE_CHUNK = 1024 * 1024;
+const ZERO_CHUNK = Buffer.alloc(SPARSE_CHUNK);
+const SPARSE_HEADER_ENTRIES = 4;
+const SPARSE_EXT_ENTRIES = 21;
+
+/** Scan a sparse file for its non-zero 1 MB extents (keeps holes as holes). */
+async function scanSparseExtents(
+  fh: Awaited<ReturnType<typeof open>>,
+  fileSize: number,
+  signal?: AbortSignal,
+): Promise<SparseExtent[] | null> {
+  const buf = Buffer.allocUnsafe(SPARSE_CHUNK);
+  const extents: SparseExtent[] = [];
+  let pos = 0;
+  while (pos < fileSize) {
+    throwIfAborted(signal);
+    const want = Math.min(SPARSE_CHUNK, fileSize - pos);
+    let got = 0;
+    while (got < want) {
+      const { bytesRead } = await fh.read(buf, got, want - got, pos + got);
+      if (bytesRead <= 0) break;
+      got += bytesRead;
+    }
+    if (got === 0) return null;
+    const allZero = buf.subarray(0, got).equals(ZERO_CHUNK.subarray(0, got));
+    if (!allZero) {
+      const last = extents[extents.length - 1];
+      if (last && last.offset + last.length === pos) last.length += got;
+      else extents.push({ offset: pos, length: got });
+      if (extents.length > 50000) return null;
+    }
+    pos += got;
+    if (pos < fileSize) await yieldEventLoop();
+  }
+  return pos === fileSize ? extents : null;
+}
+
+function putSparseEntry(buf: Uint8Array, offset: number, extent: SparseExtent | undefined): void {
+  putNumericField(buf, offset, 12, extent?.offset ?? 0);
+  putNumericField(buf, offset + 12, 12, extent?.length ?? 0);
+}
+
+export interface WriteTarOptions {
+  mtime?: number;
+  signal?: AbortSignal;
+  onBytes?: (bytes: number) => void;
+}
+
+/** Write a tar archive from file/dir/symlink entries (sync or async iterable). */
+export async function writeTarFile(
+  outPath: string,
+  entries: Iterable<ArchiveEntry> | AsyncIterable<ArchiveEntry>,
+  opts: WriteTarOptions = {},
+): Promise<number> {
   const handle = await open(outPath, "w", 0o600);
   let bytes = 0;
   const write = async (data: Uint8Array): Promise<void> => {
     if (data.byteLength === 0) return;
     let written = 0;
     while (written < data.byteLength) {
+      throwIfAborted(opts.signal);
       const res = await handle.write(data, written, data.byteLength - written, null);
       if (res.bytesWritten <= 0) throw new Error("could not write tar archive");
       written += res.bytesWritten;
       bytes += res.bytesWritten;
+      opts.onBytes?.(bytes);
     }
   };
   const mtime = opts.mtime ?? Math.floor(Date.now() / 1000);
   let completed = false;
   try {
-    for (const entry of entries) {
+    for await (const entry of entries) {
+      throwIfAborted(opts.signal);
       let st;
       try {
         st = lstatSync(entry.abs);
@@ -401,6 +643,7 @@ export async function writeTarFile(outPath: string, entries: ArchiveEntry[], opt
       let fileSize = 0;
       let openedMtime = 0;
       let openedCtime = 0;
+      let sparseEligible = false;
       if (type === "0") {
         try {
           fh = await open(entry.abs, "r");
@@ -422,6 +665,8 @@ export async function writeTarFile(outPath: string, entries: ArchiveEntry[], opt
         mode = fst.mode & 0o7777;
         openedMtime = fst.mtimeMs;
         openedCtime = fst.ctimeMs;
+        sparseEligible =
+          fileSize >= 64 * 1024 && typeof fst.blocks === "number" && fst.blocks * 512 < fileSize;
       }
       try {
         const split = splitUstarName(name);
@@ -454,24 +699,65 @@ export async function writeTarFile(outPath: string, entries: ArchiveEntry[], opt
           if (pref.byteLength > 155) throw new Error("tar prefix exceeds 155 bytes");
           hdr.set(pref, 345);
         }
-        await write(hdr);
-        if (type === "0") {
-          const buf = new Uint8Array(64 * 1024);
-          let remaining = fileSize;
-          while (remaining > 0) {
-            const { bytesRead } = await fh!.read(buf, 0, Math.min(buf.length, remaining), null);
-            if (bytesRead <= 0) {
-              throw new Error(
-                `source file truncated while archiving: ${entry.name} (expected ${fileSize} bytes, read ${fileSize - remaining})`,
-              );
-            }
-            await write(buf.subarray(0, bytesRead));
-            remaining -= bytesRead;
+        let sparseExtents: SparseExtent[] | null = null;
+        let sparseStoredSize = 0;
+        if (type === "0" && sparseEligible) {
+          sparseExtents = await scanSparseExtents(fh!, fileSize, opts.signal);
+          if (sparseExtents) {
+            sparseStoredSize = sparseExtents.reduce((sum, e) => sum + e.length, 0);
+            if (sparseStoredSize >= fileSize) sparseExtents = null;
           }
-          const probe = new Uint8Array(1);
-          const extra = await fh!.read(probe, 0, 1, null);
-          if (extra.bytesRead > 0) {
-            throw new Error(`source file changed while archiving: ${entry.name} (grew past ${fileSize} bytes)`);
+        }
+        if (type === "0" && sparseExtents) {
+          // Old GNU sparse header ('S'): map in the header (+ extension blocks).
+          // Its sparse entries overlap the USTAR prefix area, so names that
+          // would need a prefix use a GNU long-name record instead.
+          let sparseHeaderName = split ? split.name : truncateUtf8(name, 100);
+          if (split && split.prefix) {
+            const longName = UTF8_ENCODER.encode(name + "\0");
+            await write(makeHeader("././@LongLink", longName.byteLength, 0o644, "L", "", mtime));
+            await write(longName);
+            const pad = (512 - (longName.byteLength % 512)) % 512;
+            if (pad) await write(new Uint8Array(pad));
+            sparseHeaderName = truncateUtf8(name, 100);
+          }
+          const hsparse = makeHeader(
+            sparseHeaderName,
+            sparseStoredSize,
+            mode,
+            "S",
+            "",
+            mtime,
+          );
+          for (let i = 0; i < SPARSE_HEADER_ENTRIES; i++) {
+            putSparseEntry(hsparse, 386 + i * 24, sparseExtents[i]);
+          }
+          hsparse[482] = sparseExtents.length > SPARSE_HEADER_ENTRIES ? 1 : 0;
+          putNumericField(hsparse, 483, 12, fileSize);
+          finalizeHeaderChecksum(hsparse);
+          await write(hsparse);
+          for (let base = SPARSE_HEADER_ENTRIES; base < sparseExtents.length; base += SPARSE_EXT_ENTRIES) {
+            const block = new Uint8Array(512);
+            for (let i = 0; i < SPARSE_EXT_ENTRIES; i++) {
+              putSparseEntry(block, i * 24, sparseExtents[base + i]);
+            }
+            block[504] = base + SPARSE_EXT_ENTRIES < sparseExtents.length ? 1 : 0;
+            await write(block);
+          }
+          const buf = new Uint8Array(1024 * 1024);
+          for (const extent of sparseExtents) {
+            let extPos = 0;
+            while (extPos < extent.length) {
+              throwIfAborted(opts.signal);
+              const want = Math.min(buf.length, extent.length - extPos);
+              const { bytesRead } = await fh!.read(buf, 0, want, extent.offset + extPos);
+              if (bytesRead <= 0) {
+                throw new Error(`source file truncated while archiving: ${entry.name}`);
+              }
+              await write(buf.subarray(0, bytesRead));
+              extPos += bytesRead;
+              await yieldEventLoop();
+            }
           }
           let after;
           try {
@@ -484,12 +770,51 @@ export async function writeTarFile(outPath: string, entries: ArchiveEntry[], opt
               `source file changed while archiving: ${entry.name} (size ${after.size}, expected ${fileSize})`,
             );
           }
-          const pad = (512 - (fileSize % 512)) % 512;
+          const pad = (512 - (sparseStoredSize % 512)) % 512;
           if (pad) await write(new Uint8Array(pad));
+        } else {
+          await write(hdr);
+          if (type === "0") {
+            const buf = new Uint8Array(1024 * 1024);
+            let remaining = fileSize;
+            let pos = 0;
+            while (remaining > 0) {
+              throwIfAborted(opts.signal);
+              const { bytesRead } = await fh!.read(buf, 0, Math.min(buf.length, remaining), pos);
+              if (bytesRead <= 0) {
+                throw new Error(
+                  `source file truncated while archiving: ${entry.name} (expected ${fileSize} bytes, read ${fileSize - remaining})`,
+                );
+              }
+              await write(buf.subarray(0, bytesRead));
+              pos += bytesRead;
+              remaining -= bytesRead;
+              await yieldEventLoop();
+            }
+            const probe = new Uint8Array(1);
+            const extra = await fh!.read(probe, 0, 1, fileSize);
+            if (extra.bytesRead > 0) {
+              throw new Error(`source file changed while archiving: ${entry.name} (grew past ${fileSize} bytes)`);
+            }
+            let after;
+            try {
+              after = await fh!.stat();
+            } catch {
+              throw new Error(`source file disappeared while archiving: ${entry.name}`);
+            }
+            if (after.size !== fileSize || after.mtimeMs !== openedMtime || after.ctimeMs !== openedCtime) {
+              throw new Error(
+                `source file changed while archiving: ${entry.name} (size ${after.size}, expected ${fileSize})`,
+              );
+            }
+            const pad = (512 - (fileSize % 512)) % 512;
+            if (pad) await write(new Uint8Array(pad));
+          }
         }
       } finally {
         if (fh) await fh.close().catch(() => undefined);
       }
+      await yieldEventLoop();
     }
     await write(new Uint8Array(1024));
     completed = true;
@@ -534,8 +859,8 @@ function parseOctalOrBase256(buf: Uint8Array, offset: number, length: number): n
   return Number.parseInt(text, 8);
 }
 
-function parsePax(data: Uint8Array): { path?: string; linkpath?: string } {
-  const out: { path?: string; linkpath?: string } = {};
+function parsePax(data: Uint8Array): { path?: string; linkpath?: string; size?: number } {
+  const out: { path?: string; linkpath?: string; size?: number } = {};
   const decoder = new TextDecoder();
   let pos = 0;
   while (pos < data.byteLength) {
@@ -556,6 +881,10 @@ function parsePax(data: Uint8Array): { path?: string; linkpath?: string } {
       const value = decoder.decode(record.subarray(eq + 1));
       if (key === "path") out.path = value;
       else if (key === "linkpath") out.linkpath = value;
+      else if (key === "size" && /^[0-9]+$/.test(value)) {
+        const n = Number(value);
+        if (Number.isSafeInteger(n) && n >= 0) out.size = n;
+      }
     }
     pos = end;
   }
@@ -565,14 +894,25 @@ function parsePax(data: Uint8Array): { path?: string; linkpath?: string } {
 export interface ExtractResult {
   created: string[];
   entries: number;
+  bytes: number;
+}
+
+export interface ExtractOptions {
+  signal?: AbortSignal;
+  onBytes?: (bytes: number) => void;
 }
 
 /**
  * Transactional safe extraction: validates every incoming path/link before
- * touching disk and refuses to overwrite anything. On failure removes only
+ * touching disk and refuses to overwrite existing non-directory paths. Streams
+ * file data in chunks (no whole-file buffering). On failure removes only
  * entries created during this extraction.
  */
-export async function extractTarSafely(tarPath: string, destRoot: string): Promise<ExtractResult> {
+export async function extractTarSafely(
+  tarPath: string,
+  destRoot: string,
+  opts: ExtractOptions = {},
+): Promise<ExtractResult> {
   const root = resolve(destRoot);
   const created: string[] = [];
   let handle;
@@ -584,6 +924,7 @@ export async function extractTarSafely(tarPath: string, destRoot: string): Promi
   let position = 0;
   const fileSize = (await handle.stat()).size;
   const block = new Uint8Array(512);
+  let totalBytes = 0;
   const readBlock = async (): Promise<Uint8Array | null> => {
     if (position >= fileSize) return null;
     const { bytesRead } = await handle.read(block, 0, 512, position);
@@ -594,6 +935,7 @@ export async function extractTarSafely(tarPath: string, destRoot: string): Promi
   };
   const readData = async (size: number): Promise<Uint8Array> => {
     if (size < 0 || position + size > fileSize) throw new Error("truncated tar entry");
+    if (size > 16 * 1024 * 1024) throw new Error("tar metadata entry too large");
     const out = new Uint8Array(size);
     let off = 0;
     while (off < size) {
@@ -615,16 +957,16 @@ export async function extractTarSafely(tarPath: string, destRoot: string): Promi
     if (position + padded > fileSize) throw new Error("truncated tar entry");
     position += padded;
   };
-  const ensureParents = (rel: string): void => {
+  const ensureParents = async (rel: string): Promise<void> => {
     const parts = rel.split("/");
     let cur = root;
     for (let i = 0; i < parts.length - 1; i++) {
       cur = join(cur, parts[i]!);
       let st;
       try {
-        st = lstatSync(cur);
+        st = await lstat(cur);
       } catch {
-        mkdirSync(cur, { mode: 0o755 });
+        await mkdir(cur, { mode: 0o755 });
         created.push(cur);
         continue;
       }
@@ -635,10 +977,11 @@ export async function extractTarSafely(tarPath: string, destRoot: string): Promi
 
   let longName: string | null = null;
   let longLink: string | null = null;
-  let pax: { path?: string; linkpath?: string } | null = null;
+  let pax: { path?: string; linkpath?: string; size?: number } | null = null;
   let entries = 0;
   try {
     for (;;) {
+      throwIfAborted(opts.signal);
       const hdr = await readBlock();
       if (!hdr) throw new Error("tar archive has no end marker");
       let allZero = true;
@@ -649,7 +992,6 @@ export async function extractTarSafely(tarPath: string, destRoot: string): Promi
         }
       }
       if (allZero) {
-        // A second zero block ends the archive; tolerate EOF right after.
         const second = await readBlock().catch(() => null);
         if (second) {
           let zeros = true;
@@ -671,23 +1013,58 @@ export async function extractTarSafely(tarPath: string, destRoot: string): Promi
       const prefix = readString(hdr, 345, 155);
       const typeflag = String.fromCharCode(hdr[156]!);
       const linknameField = readString(hdr, 157, 100);
-      const size = parseOctalOrBase256(hdr, 124, 12);
+      let size = parseOctalOrBase256(hdr, 124, 12);
       const mode = parseOctalOrBase256(hdr, 100, 8);
+      let sparseRealSize = 0;
+      let sparseMap: SparseExtent[] | null = null;
+      if (typeflag === "S") {
+        sparseRealSize = parseOctalOrBase256(hdr, 483, 12);
+        sparseMap = [];
+        let headerFull = false;
+        const readEntry = (buf: Uint8Array, off: number): boolean => {
+          const eOff = parseOctalOrBase256(buf, off, 12);
+          const eLen = parseOctalOrBase256(buf, off + 12, 12);
+          if (eLen <= 0) return false;
+          if (eOff < 0 || eLen < 0 || eOff + eLen > sparseRealSize) throw new Error("invalid sparse tar entry");
+          const last = sparseMap![sparseMap!.length - 1];
+          if (last && eOff < last.offset + last.length) throw new Error("overlapping sparse tar entry");
+          sparseMap!.push({ offset: eOff, length: eLen });
+          return true;
+        };
+        for (let i = 0; i < SPARSE_HEADER_ENTRIES; i++) {
+          if (!readEntry(hdr, 386 + i * 24)) {
+            headerFull = true;
+            break;
+          }
+        }
+        let isext = !headerFull && hdr[482] !== 0;
+        while (isext) {
+          const ext = await readBlock();
+          if (!ext) throw new Error("truncated sparse tar header");
+          let full = false;
+          for (let i = 0; i < SPARSE_EXT_ENTRIES; i++) {
+            if (!readEntry(ext, i * 24)) {
+              full = true;
+              break;
+            }
+          }
+          isext = !full && ext[504] !== 0;
+        }
+      }
       if (typeflag === "L") {
         const data = await readData(size);
-        if (data.byteLength > 64 * 1024) throw new Error("tar long name too long");
+        if (data.byteLength > 16 * 1024 * 1024) throw new Error("tar long name too long");
         longName = new TextDecoder().decode(data).replace(/\0+$/, "");
         continue;
       }
       if (typeflag === "K") {
         const data = await readData(size);
-        if (data.byteLength > 64 * 1024) throw new Error("tar long link too long");
+        if (data.byteLength > 16 * 1024 * 1024) throw new Error("tar long link too long");
         longLink = new TextDecoder().decode(data).replace(/\0+$/, "");
         continue;
       }
       if (typeflag === "x") {
         const data = await readData(size);
-        if (data.byteLength > 256 * 1024) throw new Error("tar PAX header too long");
         const parsed = parsePax(data);
         pax = { ...(pax ?? {}), ...parsed };
         continue;
@@ -698,59 +1075,107 @@ export async function extractTarSafely(tarPath: string, destRoot: string): Promi
       }
       const rawName = longName ?? pax?.path ?? (prefix ? `${prefix}/${nameField}` : nameField);
       const rawLink = longLink ?? pax?.linkpath ?? linknameField;
+      if (pax?.size !== undefined) size = pax.size;
       longName = null;
       longLink = null;
       pax = null;
       const rel = safeRelativePath(rawName, { allowEmpty: typeflag === "5" ? true : false });
       if (rel === null) throw new Error(`unsafe path in tar: ${rawName.slice(0, 80)}`);
-      if (typeflag !== "0" && typeflag !== "\0" && typeflag !== "5" && typeflag !== "2") {
+      if (typeflag !== "0" && typeflag !== "\0" && typeflag !== "5" && typeflag !== "2" && typeflag !== "S") {
         throw new Error(`unsupported tar entry type: ${typeflag}`);
       }
       if (rel === "" && typeflag !== "5") throw new Error("empty tar entry path");
       const dest = rel === "" ? root : resolve(root, rel);
-      if (!isInside(root, dest) || dest === root && typeflag !== "5") throw new Error("tar path escapes destination");
+      if (!isInside(root, dest) || (dest === root && typeflag !== "5")) throw new Error("tar path escapes destination");
       if (typeflag === "5") {
         if (size !== 0) await skipData(size);
-        if (rel === "" || pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
-        ensureParents(rel);
-        mkdirSync(dest, { mode: (mode & 0o777) || 0o755 });
+        if (rel === "") continue;
+        let existing = null;
+        try {
+          existing = await lstat(dest);
+        } catch {
+          existing = null;
+        }
+        if (existing) {
+          if (existing.isDirectory() && !existing.isSymbolicLink()) continue;
+          throw new Error(`refusing to overwrite existing path: ${rel}`);
+        }
+        await ensureParents(rel);
+        await mkdir(dest, { mode: (mode & 0o777) || 0o755 });
+        chmodSync(dest, (mode & 0o7777) || 0o755);
         created.push(dest);
         entries++;
+        if (entries % 64 === 0) await yieldEventLoop();
         continue;
       }
       if (typeflag === "2") {
         if (size !== 0) await skipData(size);
         if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
         if (rawLink === "" || rawLink.includes("\0") || rawLink.startsWith("/")) throw new Error("unsafe symlink target");
-        if (rawLink.replace(/\\/g, "/").split("/").includes("..")) throw new Error("symlink target contains ..");
-        const resolvedLink = resolve(dirname(dest), rawLink);
-        if (!isInside(root, resolvedLink) || resolvedLink === root) throw new Error("symlink escapes destination");
-        ensureParents(rel);
+        const resolvedLink = resolve(dirname(dest), rawLink.replace(/\\/g, "/"));
+        if (!isInside(root, resolvedLink)) throw new Error("symlink escapes destination");
+        await ensureParents(rel);
         symlinkSync(rawLink, dest);
         created.push(dest);
         entries++;
+        if (entries % 64 === 0) await yieldEventLoop();
         continue;
       }
       if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
-      ensureParents(rel);
-      if (size > 1024 * 1024 * 1024) throw new Error("tar entry too large");
+      await ensureParents(rel);
       const fh = await open(dest, "wx", (mode & 0o777) || 0o644);
       created.push(dest);
       try {
-        const chunk = new Uint8Array(64 * 1024);
-        let remaining = size;
-        while (remaining > 0) {
-          const chunkSize = Math.min(chunk.length, remaining);
-          const { bytesRead } = await handle.read(chunk, 0, chunkSize, position);
-          if (bytesRead <= 0) throw new Error("truncated tar entry data");
-          let written = 0;
-          while (written < bytesRead) {
-            const res = await fh.write(chunk, written, bytesRead - written);
-            if (res.bytesWritten <= 0) throw new Error("could not write extracted file");
-            written += res.bytesWritten;
+        const chunk = new Uint8Array(1024 * 1024);
+        if (typeflag === "S") {
+          const map = sparseMap ?? [];
+          const mapBytes = map.reduce((sum, e) => sum + e.length, 0);
+          if (mapBytes !== size) throw new Error("invalid sparse tar entry size");
+          await fh.truncate(sparseRealSize);
+          let remaining = size;
+          for (const extent of map) {
+            let extRemaining = extent.length;
+            let extPos = extent.offset;
+            while (extRemaining > 0) {
+              throwIfAborted(opts.signal);
+              const chunkSize = Math.min(chunk.length, extRemaining);
+              const { bytesRead } = await handle.read(chunk, 0, chunkSize, position);
+              if (bytesRead <= 0) throw new Error("truncated tar entry data");
+              let written = 0;
+              while (written < bytesRead) {
+                const res = await fh.write(chunk, written, bytesRead - written, extPos + written);
+                if (res.bytesWritten <= 0) throw new Error("could not write extracted file");
+                written += res.bytesWritten;
+              }
+              position += bytesRead;
+              extPos += bytesRead;
+              extRemaining -= bytesRead;
+              remaining -= bytesRead;
+              totalBytes += bytesRead;
+              opts.onBytes?.(totalBytes);
+              await yieldEventLoop();
+            }
           }
-          position += bytesRead;
-          remaining -= bytesRead;
+          if (remaining !== 0) throw new Error("truncated tar entry data");
+        } else {
+          let remaining = size;
+          while (remaining > 0) {
+            throwIfAborted(opts.signal);
+            const chunkSize = Math.min(chunk.length, remaining);
+            const { bytesRead } = await handle.read(chunk, 0, chunkSize, position);
+            if (bytesRead <= 0) throw new Error("truncated tar entry data");
+            let written = 0;
+            while (written < bytesRead) {
+              const res = await fh.write(chunk, written, bytesRead - written);
+              if (res.bytesWritten <= 0) throw new Error("could not write extracted file");
+              written += res.bytesWritten;
+            }
+            position += bytesRead;
+            remaining -= bytesRead;
+            totalBytes += bytesRead;
+            opts.onBytes?.(totalBytes);
+            await yieldEventLoop();
+          }
         }
         const pad = (512 - (size % 512)) % 512;
         if (pad) position += pad;
@@ -758,7 +1183,9 @@ export async function extractTarSafely(tarPath: string, destRoot: string): Promi
       } finally {
         await fh.close();
       }
+      chmodSync(dest, (mode & 0o7777) || 0o644);
       entries++;
+      if (entries % 64 === 0) await yieldEventLoop();
     }
   } catch (err) {
     await handle.close().catch(() => undefined);
@@ -766,7 +1193,7 @@ export async function extractTarSafely(tarPath: string, destRoot: string): Promi
     throw err;
   }
   await handle.close().catch(() => undefined);
-  return { created, entries };
+  return { created, entries, bytes: totalBytes };
 }
 
 /** Remove created files/symlinks first, then directories only if still empty. */

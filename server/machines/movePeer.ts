@@ -5,16 +5,18 @@
  * exclusively into a new path under the session directory.
  */
 
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { MoveHttpError } from "./moveErrors";
 import {
+  copyFileStreaming,
   expandHomePath,
   extractTarSafely,
   isEnvName,
   isInside,
+  isSafeSymlinkTarget,
   pathExists,
   realInside,
   removeCreated,
@@ -57,7 +59,7 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
     if (!requester) throw new MoveHttpError(404, "unknown requester machine");
     const encrypted = deps.machineEncrypted(requesterId);
     const rawPaths = Array.isArray(body.paths) ? body.paths : null;
-    if (!rawPaths || rawPaths.length === 0 || rawPaths.length > 500 || !rawPaths.every((p) => typeof p === "string" && p.length > 0)) {
+    if (!rawPaths || rawPaths.length === 0 || !rawPaths.every((p) => typeof p === "string" && p.length > 0)) {
       throw new MoveHttpError(400, "paths must be a non-empty array of strings");
     }
     const sourceHome = self.home;
@@ -109,7 +111,22 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
     const considerFile = async (abs: string, relOut: string): Promise<void> => {
       const st = lstatSync(abs);
       if (st.isSymbolicLink()) {
-        skipped.push({ path: relOut, reason: "symlink not copied" });
+        let target = "";
+        try {
+          target = readlinkSync(abs);
+        } catch {
+          skipped.push({ path: relOut, reason: "unreadable symlink" });
+          return;
+        }
+        if (!isSafeSymlinkTarget(sourceHome, abs, target)) {
+          skipped.push({ path: relOut, reason: "symlink escapes the source home" });
+          return;
+        }
+        if (!encrypted && (await isIgnoredFile(abs))) {
+          skipped.push({ path: relOut, reason: "needs an encrypted link" });
+          return;
+        }
+        archiveEntries.push({ rel: relOut, abs, kind: "symlink" });
         return;
       }
       if (!st.isFile()) {
@@ -139,7 +156,7 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
         const rel = relPrefix === "" ? ent.name : `${relPrefix}/${ent.name}`;
         const st = lstatSync(abs);
         if (st.isSymbolicLink()) {
-          skipped.push({ path: rel, reason: "symlink not copied" });
+          await considerFile(abs, rel);
           continue;
         }
         if (st.isDirectory()) {
@@ -159,7 +176,7 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
         seenNames.add(baseName);
         const st = lstatSync(abs);
         if (st.isSymbolicLink()) {
-          skipped.push({ path: baseName, reason: "symlink not copied" });
+          await considerFile(abs, baseName);
           continue;
         }
         if (st.isDirectory()) {
@@ -199,7 +216,7 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
     try {
       const entries: ArchiveEntry[] = [];
       for (const e of plan.archiveRelPaths) {
-        if (e.kind === "file" || e.kind === "dir") entries.push({ abs: e.abs, name: e.rel });
+        if (e.kind === "file" || e.kind === "dir" || e.kind === "symlink") entries.push({ abs: e.abs, name: e.rel });
       }
       await writeTarFile(tarPath, entries);
     } catch (err) {
@@ -358,16 +375,21 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
       const entries = readdirSync(extracted).filter((n) => n !== "." && n !== "..");
       if (mode === "file") {
         const srcFile = entries.length === 1 ? join(extracted, entries[0]!) : null;
-        if (!srcFile || !lstatSync(srcFile).isFile()) throw new Error("source archive did not contain one file");
+        if (!srcFile) throw new Error("source archive did not contain one entry");
         const st = lstatSync(srcFile);
-        const data = readFileSync(srcFile);
-        writeFileSync(destAbs.abs, data, { flag: "wx", mode: st.mode & 0o777 });
+        if (st.isSymbolicLink()) {
+          symlinkSync(readlinkSync(srcFile), destAbs.abs);
+        } else if (st.isFile()) {
+          await copyFileStreaming(srcFile, destAbs.abs, { mode: st.mode & 0o7777 });
+        } else {
+          throw new Error("source archive did not contain one file");
+        }
         created.push(destAbs.abs);
       } else {
         mkdirSync(destAbs.abs, { mode: 0o755 });
         created.push(destAbs.abs);
         for (const name of entries) {
-          await copyTreeEntry(join(extracted, name), join(destAbs.abs, name), created);
+          await copyTreeEntry(join(extracted, name), join(destAbs.abs, name), created, destAbs.abs);
         }
       }
       const skippedText = skipped.length > 0 ? ` Skipped: ${skipped.map((s) => `${s.path} (${s.reason})`).join(", ")}.` : "";
@@ -382,20 +404,26 @@ export function createPeerFiles(deps: PeerFilesDeps): PeerFilesApi {
     }
   }
 
-  async function copyTreeEntry(src: string, dest: string, created: string[]): Promise<void> {
+  async function copyTreeEntry(src: string, dest: string, created: string[], base: string): Promise<void> {
     const st = lstatSync(src);
-    if (st.isSymbolicLink()) return;
+    if (st.isSymbolicLink()) {
+      const target = readlinkSync(src);
+      if (!isSafeSymlinkTarget(base, dest, target)) return;
+      symlinkSync(target, dest);
+      created.push(dest);
+      return;
+    }
     if (st.isDirectory()) {
       mkdirSync(dest, { mode: st.mode & 0o777 });
+      chmodSync(dest, st.mode & 0o7777);
       created.push(dest);
-      for (const name of readdirSync(src)) {
-        await copyTreeEntry(join(src, name), join(dest, name), created);
+      for (const name of readdirSync(src).sort()) {
+        await copyTreeEntry(join(src, name), join(dest, name), created, base);
       }
       return;
     }
     if (!st.isFile()) return;
-    const data = readFileSync(src);
-    writeFileSync(dest, data, { flag: "wx", mode: st.mode & 0o777 });
+    await copyFileStreaming(src, dest, { mode: st.mode & 0o7777 });
     created.push(dest);
   }
   return { handlePeerFilesInfo, handlePeerFilesArchive, agentGetFiles };
