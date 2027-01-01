@@ -1,103 +1,110 @@
 /**
- * Shared file items (step 2): extensions, skills, plugins, commands and
- * custom themes. One folder/file is one item in the sharedSettings store
- * (prefix `extfile.<kind>.<name>`), carrying a manifest of file hashes; the
- * bytes travel over the encrypted machine link as a validated tar archive.
- * Extension on/off state is a separate `ext.enabled.<id>` item.
- *
- * Never copied: node_modules, .git, build output, extension config/state,
- * .env*, key files, symlinks and files over 20 MB (listed as "not sent").
- * Replacements are staged beside the target and renamed only after the whole
- * archive validates; the previous unit is kept in the last 5 backups.
+ * Shared file items (step 2): one folder/file = one `extfile.<kind>.<name>`
+ * item; bytes travel over the encrypted link as a validated tar; extension
+ * on/off is a separate `ext.enabled.<id>` item.
+ * - A deletion is never deduced from absence: a folder that disappeared is
+ *   only listed as "gone here" until the user says what to do.
+ * - Every write into the config folder goes through `writeConfig`; in Git
+ *   compare mode nothing is written.
+ * - Only whole, quiet folders are published (two equal looks); nothing runs
+ *   without a paired encrypted machine.
+ * - Never copied: node_modules, .git, build output, extension config/state,
+ *   .env*, key files, symlinks, files over 20 MB. A replaced folder keeps its
+ *   own copies of those.
  */
 
-import { createHash, randomBytes } from "node:crypto";
 import {
-  accessSync,
   chmodSync,
-  constants as fsConstants,
   cpSync,
-  lstatSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
+  watch,
   writeFileSync,
+  type FSWatcher,
   type Stats,
 } from "node:fs";
-import { lstat, open, readdir } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { lstat, readdir } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
-  MAX_FILE_ITEM_FILES,
-  MAX_FILE_ITEM_FILE_BYTES,
   MAX_FILE_ITEM_TOTAL_BYTES,
   extEnabledItemId,
   extFileItemId,
-  fileItemIgnoredDirReason,
-  fileItemSkippedFileReason,
-  isFileItemPathExcluded,
-  isSafeFileItemRelPath,
-  normalizeRequirementsField,
   parseExtEnabledItemId,
   parseExtFileItemId,
   validateFileItemValue,
   type ExtFileKind,
   type FileItemEntry,
-  type FileItemRequirements,
   type FileItemSkipped,
   type FileItemValue,
   type SharedFileItemStatus,
   type SharedFilesStatus,
 } from "./contract";
+import {
+  FOLDER_KINDS,
+  declaresDependencies,
+  readJson,
+  requirementsOf,
+  singleFileName,
+  valueHash,
+  walkUnit,
+  type Walk,
+} from "./fileUnit";
 import { SharedItemValidationError } from "./merge";
+import { downloadArchive, streamUnitArchive, unmetRequirements } from "./fileTransfer";
 import type { SharedDirectPeer, SharedPeerLinkInfo } from "./sync";
 import type { SharedItem } from "./store";
-import {
-  copyFileStreaming,
-  extractTarSafely,
-  hashFile,
-  pathExists,
-  resolveInside,
-  writeTarFile,
-  type ArchiveEntry,
-} from "../machines/moveFiles";
-import { writeBytesAtomicSync } from "../machines/moveAtomic";
-import {
-  gitCheckIgnored,
-  gitIsTracked,
-  gitRemoteIdentity,
-  gitRepoRoot,
-  gitRun,
-} from "../machines/moveGit";
+import { extractTarSafely, pathExists } from "../machines/moveFiles";
+import { copyFileAtomicSync, writeBytesAtomicSync } from "../machines/moveAtomic";
+import { gitCheckIgnored, gitRemoteIdentity, gitRepoRoot, gitRun } from "../machines/moveGit";
+import { hasManagedMarker, readExtensionManifest } from "../userExtensions";
 
-const FOLDER_KINDS = new Set<ExtFileKind>(["extension", "skill", "plugin"]);
 const MAX_BACKUPS = 5;
-const TMP_PREFIX = ".webui-shared-files-";
 const SAFE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
+/** The one temp name a folder passes through inside a root; swept at start. */
+const SWAP_NAME = ".webui-shared-swap";
+const QUIET_MS = 5_000;
+const SLOW_LOOK_MS = 5 * 60_000;
+const RETRY_DELAYS = [120, 400, 1200, 3000, 5000, 5000];
+const COMPARE_NOTE = "tracked by Git (compare mode) — nothing written";
 
 export interface FileItemsConfig {
   configDir: string;
   extensionDir?: string;
-  scanIntervalMs?: number;
+  /** How long a folder must be unchanged before it is published. */
+  quietMs?: number;
+  /** False: never watch or scan by itself (checks drive the scans). */
   autoStart?: boolean;
   platform?: string;
   applyExtensionEnabled?: (extId: string, enabled: boolean) => void | Promise<void>;
 }
 
 export interface FileItemsManager {
+  /** A paired encrypted machine exists. Without one nothing is scanned. */
+  active: () => boolean;
+  /** Start or stop watching after pairing changed. */
+  refresh: () => void;
   onItemsChanged: (keys: string[], senderId?: string) => void;
-  onPeerLink: (peerId: string) => void;
+  /** A link or a first choice arrived: try what is still waiting. */
+  retryPending: () => void;
+  /** Publish what is on disk now, waiting for unsettled folders once. */
+  settle: () => Promise<void>;
+  present: (itemId: string) => boolean;
+  /** Any extension, plugin, skill, command or theme folder on this machine. */
+  hasLocalUnits: () => boolean;
   getStatusPayload: () => SharedFilesStatus;
   scanNow: () => Promise<SharedFilesStatus>;
   setReplaceGit: (replaceGit: boolean) => Promise<SharedFilesStatus>;
+  /** The user's answer for the folders that are gone here. */
+  resolveGone: (removeEverywhere: boolean) => Promise<SharedFilesStatus>;
   installDependencies: (itemId: string) => Promise<{ ok: boolean; output?: string; error?: string }>;
   applyNow: (itemId: string) => Promise<void>;
   handlePeerFile: (senderId: string, url: URL) => Promise<Response>;
-  start: () => void;
-  waitApplyIdle: () => Promise<void>;
 }
 
 export interface FileItemsDeps extends FileItemsConfig {
@@ -107,44 +114,42 @@ export interface FileItemsDeps extends FileItemsConfig {
   listDirectPeers: () => SharedDirectPeer[];
   getPeerLinkInfo: (peerId: string) => SharedPeerLinkInfo;
   peerRequest: (peerId: string, method: string, path: string, body?: string) => Promise<Response>;
+  /** True while a paired machine is (or was last) linked encrypted. */
+  hasEncryptedPeer: () => boolean;
+  /** The first-pairing choice with this machine has been made here. */
+  isReviewed: (peerId: string) => boolean;
   getItems: () => Record<string, SharedItem>;
   putItem: (id: string, value: unknown, opts?: { localOnly?: boolean }) => SharedItem;
   deleteItem: (id: string) => SharedItem;
+  setLocalOnly: (id: string, localOnly: boolean) => SharedItem;
   notifyRefresh: () => void;
-}
-
-interface LocalState {
-  present: boolean;
-  hash: string | null;
 }
 
 interface BackupEntry {
   hash: string;
-  kind: ExtFileKind;
-  name: string;
   at: number;
-  folder: boolean;
-}
-
-interface PendingSwap {
-  target: string;
-  oldPath: string;
-  newPath: string;
 }
 
 interface FileMeta {
   v: 1;
   replaceGit: boolean;
-  local: Record<string, LocalState>;
+  local: Record<string, { present: boolean; hash: string | null }>;
   gitTracked: Record<string, boolean>;
-  gitIgnored: Record<string, boolean>;
-  git: { repo: string | null; hasRemote: boolean };
+  git: { repo: string | null; hasRemote: boolean; tracked: boolean };
   backups: Record<string, BackupEntry[]>;
+  /** The local content last published or written: anything else is a local edit. */
   appliedHash: Record<string, string>;
+  /** Disappeared here, waiting for the user's answer. */
+  gone: Record<string, number>;
   error: Record<string, string>;
   restartNeeded: Record<string, boolean>;
-  pendingSwap?: PendingSwap | null;
+  pendingSwap?: { target: string; newPath: string } | null;
+  pendingTemp?: string | null;
 }
+
+type Unit =
+  | { state: "absent" | "other" | "unreadable" }
+  | { state: "ok"; value: FileItemValue; walk: Walk };
 
 function emptyMeta(): FileMeta {
   return {
@@ -152,150 +157,32 @@ function emptyMeta(): FileMeta {
     replaceGit: false,
     local: {},
     gitTracked: {},
-    gitIgnored: {},
-    git: { repo: null, hasRemote: false },
+    git: { repo: null, hasRemote: false, tracked: false },
     backups: {},
     appliedHash: {},
+    gone: {},
     error: {},
     restartNeeded: {},
-    pendingSwap: null,
   };
 }
 
-function sha256Bytes(data: Uint8Array | string): string {
-  return createHash("sha256").update(data).digest("hex");
-}
+const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
-function normalizePlatformName(raw: string): string {
-  const p = raw.trim().toLowerCase();
-  if (p === "macos" || p === "osx" || p === "mac") return "darwin";
-  if (p === "windows" || p === "win") return "win32";
-  return p;
-}
-
-function programAvailable(program: string): boolean {
-  if (program.includes("/") || program.includes("\\")) {
-    try {
-      accessSync(program, fsConstants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  const pathEnv = process.env.PATH ?? "";
-  const exts = process.platform === "win32" ? ["", ".exe", ".cmd", ".bat"] : [""];
-  for (const dir of pathEnv.split(process.platform === "win32" ? ";" : ":")) {
-    if (!dir) continue;
-    for (const ext of exts) {
-      try {
-        accessSync(join(dir, program + ext), fsConstants.X_OK);
-        return true;
-      } catch {
-        /* try next */
-      }
-    }
-  }
-  return false;
-}
-
-function canonicalManifestBytes(raw: Record<string, unknown>): string {
-  const copy: Record<string, unknown> = { ...raw };
-  delete copy.disabled;
-  return `${JSON.stringify(copy, null, 2)}\n`;
-}
-
-function manifestHash(kind: ExtFileKind, name: string, files: FileItemEntry[]): string {
-  const canonical = JSON.stringify({
-    format: 1,
-    kind,
-    name,
-    files: files.map((f) => ({ path: f.path, sha256: f.sha256, size: f.size, mode: f.mode })),
-  });
-  return sha256Bytes(canonical);
-}
-
-function unitFileRel(kind: ExtFileKind, name: string): string {
-  return kind === "command" ? `${name}.md` : `${name}.json`;
-}
-
-function parsePackageDeps(dir: string): boolean {
-  try {
-    const raw = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as Record<string, unknown>;
-    for (const key of ["dependencies", "optionalDependencies", "peerDependencies"]) {
-      const deps = raw[key];
-      if (deps && typeof deps === "object" && !Array.isArray(deps) && Object.keys(deps).length > 0) return true;
-    }
-  } catch {
-    /* no package.json */
-  }
-  return false;
-}
-
-function extractRequirements(kind: ExtFileKind, unitAbs: string): FileItemRequirements | undefined {
-  if (kind === "extension") {
-    try {
-      const raw = JSON.parse(readFileSync(join(unitAbs, "manifest.json"), "utf8")) as Record<string, unknown>;
-      const req = normalizeRequirementsField(raw.requires) ?? {};
-      const merged: FileItemRequirements = { ...req };
-      const topPlatform = raw.platforms ?? raw.platform;
-      if (typeof topPlatform === "string") merged.platforms = [topPlatform];
-      else if (Array.isArray(topPlatform) && topPlatform.every((x) => typeof x === "string")) {
-        merged.platforms = topPlatform as string[];
-      }
-      return Object.keys(merged).length > 0 ? merged : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-  if (kind === "plugin") {
-    try {
-      const raw = JSON.parse(readFileSync(join(unitAbs, "package.json"), "utf8")) as Record<string, unknown>;
-      const req: FileItemRequirements = {};
-      if (Array.isArray(raw.os) && raw.os.every((x) => typeof x === "string")) {
-        req.platforms = raw.os as string[];
-      }
-      const explicit = normalizeRequirementsField(raw.requirements);
-      if (explicit) Object.assign(req, explicit);
-      return Object.keys(req).length > 0 ? req : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-  return undefined;
-}
-
-function readExtensionDisabled(dir: string): boolean {
-  try {
-    const raw = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8")) as Record<string, unknown>;
-    return raw.disabled === true;
-  } catch {
-    return false;
-  }
-}
-
-function managedMarker(dir: string): boolean {
-  try {
-    const raw = JSON.parse(readFileSync(join(dir, ".opencode-webui.json"), "utf8")) as Record<string, unknown>;
-    return raw.managed === true;
-  } catch {
-    return false;
-  }
-}
-
-function deepEqualJson(a: unknown, b: unknown): boolean {
-  try {
-    return JSON.stringify(a) === JSON.stringify(b);
-  } catch {
-    return false;
-  }
-}
-
+/**
+ * The one way a unit is read and hashed (publishing, verifying an archive,
+ * restoring a backup): excluded paths are listed, never hashed, and an
+ * extension manifest is hashed in its canonical form (without `disabled`).
+ */
 export function createFileItems(deps: FileItemsDeps): FileItemsManager {
-  const metaPath = join(
-    dirname(deps.stateFile),
-    `${basename(deps.stateFile).replace(/\.json$/i, "")}.files.json`,
-  );
-  const backupsRoot = join(dirname(deps.stateFile), "shared-settings-file-backups");
+  const unmet = (value: FileItemValue | null): string[] =>
+    unmetRequirements(value, deps.platform ?? process.platform, (name) => !!Bun.which(name));
+
+  const stateDir = dirname(deps.stateFile);
+  const stem = basename(deps.stateFile).replace(/\.json$/i, "");
+  const metaPath = join(stateDir, `${stem}.files.json`);
+  const backupsRoot = join(stateDir, "shared-settings-file-backups");
+  /** Downloads and staging live here, never in the config folder. */
+  const tmpRoot = join(stateDir, `${stem}.files-tmp`);
   const roots: Record<ExtFileKind, string> = {
     extension: deps.extensionDir ?? join(deps.configDir, "webui-extensions"),
     skill: join(deps.configDir, "skills"),
@@ -303,454 +190,217 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
     command: join(deps.configDir, "commands"),
     theme: join(deps.configDir, "themes"),
   };
+  const quietMs = deps.quietMs ?? QUIET_MS;
 
-  let meta: FileMeta = loadMeta();
+  let savedMeta = "";
+  const meta: FileMeta = loadMeta();
+  let chain: Promise<unknown> = Promise.resolve();
   let scanPromise: Promise<SharedFilesStatus> | null = null;
-  let applyChain: Promise<void> = Promise.resolve();
-  let started = false;
-  let interval: ReturnType<typeof setInterval> | null = null;
-  const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  const retryAttempts = new Map<string, number>();
-  const lastSender = new Map<string, string | undefined>();
+  let running = false;
+  let slowLook: ReturnType<typeof setInterval> | null = null;
+  let scanTimer: ReturnType<typeof setTimeout> | null = null;
+  let scanDue = 0;
+  const watchers = new Map<string, FSWatcher>();
+  const looks = new Map<string, { hash: string; at: number }>();
+  const unsettled = new Set<string>();
+  const retries = new Map<string, { attempts: number; timer: ReturnType<typeof setTimeout> }>();
   let lastStatusJson = "";
 
   function loadMeta(): FileMeta {
-    try {
-      const raw = JSON.parse(readFileSync(metaPath, "utf8")) as Partial<FileMeta>;
-      const base = emptyMeta();
-      if (!raw || typeof raw !== "object" || raw.v !== 1) return base;
-      if (typeof raw.replaceGit === "boolean") base.replaceGit = raw.replaceGit;
-      if (raw.local && typeof raw.local === "object") base.local = raw.local;
-      if (raw.gitTracked && typeof raw.gitTracked === "object") base.gitTracked = raw.gitTracked;
-      if (raw.gitIgnored && typeof raw.gitIgnored === "object") base.gitIgnored = raw.gitIgnored;
-      if (raw.git && typeof raw.git === "object") {
-        base.git = {
-          repo: typeof raw.git.repo === "string" ? raw.git.repo : null,
-          hasRemote: raw.git.hasRemote === true,
-        };
-      }
-      if (raw.backups && typeof raw.backups === "object" && !Array.isArray(raw.backups)) {
-        for (const [id, list] of Object.entries(raw.backups)) {
-          if (!Array.isArray(list)) continue;
-          base.backups[id] = list
-            .filter(
-              (e): e is BackupEntry =>
-                !!e &&
-                typeof e === "object" &&
-                typeof (e as BackupEntry).hash === "string" &&
-                typeof (e as BackupEntry).kind === "string" &&
-                typeof (e as BackupEntry).name === "string" &&
-                typeof (e as BackupEntry).folder === "boolean",
-            )
-            .map((e) => ({
-              hash: e.hash,
-              kind: e.kind,
-              name: e.name,
-              at: typeof e.at === "number" ? e.at : 0,
-              folder: e.folder,
-            }));
-        }
-      }
-      if (raw.appliedHash && typeof raw.appliedHash === "object") base.appliedHash = raw.appliedHash;
-      if (raw.error && typeof raw.error === "object") base.error = raw.error;
-      if (raw.restartNeeded && typeof raw.restartNeeded === "object") base.restartNeeded = raw.restartNeeded;
-      if (raw.pendingSwap && typeof raw.pendingSwap === "object") {
-        const p = raw.pendingSwap as Partial<PendingSwap>;
-        if (typeof p.target === "string" && typeof p.oldPath === "string" && typeof p.newPath === "string") {
-          base.pendingSwap = { target: p.target, oldPath: p.oldPath, newPath: p.newPath };
-        }
-      }
-      return base;
-    } catch {
-      return emptyMeta();
+    const base = emptyMeta();
+    const raw = readJson(metaPath) as Partial<FileMeta> | null;
+    if (!raw || raw.v !== 1) return base;
+    for (const key of ["local", "gitTracked", "appliedHash", "gone", "error", "restartNeeded", "backups"] as const) {
+      const value = raw[key];
+      if (value && typeof value === "object" && !Array.isArray(value)) Object.assign(base[key], value);
     }
+    base.replaceGit = raw.replaceGit === true;
+    if (raw.git && typeof raw.git === "object") Object.assign(base.git, raw.git);
+    if (typeof raw.pendingSwap?.target === "string" && typeof raw.pendingSwap.newPath === "string") {
+      base.pendingSwap = raw.pendingSwap;
+    }
+    if (typeof raw.pendingTemp === "string") base.pendingTemp = raw.pendingTemp;
+    savedMeta = `${JSON.stringify(base, null, 2)}\n`;
+    return base;
   }
 
   function saveMeta(): void {
+    const text = `${JSON.stringify(meta, null, 2)}\n`;
+    if (text === savedMeta) return;
     try {
-      mkdirSync(dirname(metaPath), { recursive: true, mode: 0o700 });
-      const text = `${JSON.stringify(meta, null, 2)}\n`;
-      writeBytesAtomicSync(metaPath, "shared-files", text, 0o600, {
-        beforeTemp: () => undefined,
-      });
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      writeBytesAtomicSync(metaPath, "shared-files", text, 0o600, { beforeTemp: () => undefined });
+      savedMeta = text;
     } catch (err) {
-      console.error("[webui] could not save shared file state:", err instanceof Error ? err.message : err);
+      console.error("[webui] could not save shared file state:", errText(err));
     }
-  }
-
-  function unitParentDir(kind: ExtFileKind): string {
-    return roots[kind];
   }
 
   function unitPath(kind: ExtFileKind, name: string): string {
-    return FOLDER_KINDS.has(kind)
-      ? join(roots[kind], name)
-      : join(roots[kind], unitFileRel(kind, name));
+    return join(roots[kind], FOLDER_KINDS.has(kind) ? name : singleFileName(kind, name));
   }
 
-  function backupDirFor(itemId: string, hash: string): string {
-    return join(backupsRoot, itemId, hash);
+  function present(itemId: string): boolean {
+    const parsed = parseExtFileItemId(itemId);
+    return !!parsed && pathExists(unitPath(parsed.kind, parsed.name));
+  }
+  function hasLocalUnits(): boolean {
+    return (Object.keys(roots) as ExtFileKind[]).some((kind) => names(kind).length > 0);
   }
 
-  function backupUnitFor(itemId: string, hash: string): string | null {
-    const entries = meta.backups[itemId] ?? [];
-    if (!entries.some((e) => e.hash === hash)) return null;
-    const dir = join(backupDirFor(itemId, hash), "unit");
-    return pathExists(dir) ? dir : null;
-  }
-
-  function trimBackups(itemId: string): void {
-    const list = meta.backups[itemId] ?? [];
-    while (list.length > MAX_BACKUPS) {
-      const drop = list.pop();
-      if (drop) rmSync(backupDirFor(itemId, drop.hash), { recursive: true, force: true });
-    }
-    meta.backups[itemId] = list;
-  }
-
-  function recordBackup(
-    itemId: string,
-    kind: ExtFileKind,
-    name: string,
-    unitAbs: string,
-    currentHash: string,
-  ): void {
-    if (!pathExists(unitAbs)) return;
-    const existing = meta.backups[itemId]?.find((e) => e.hash === currentHash);
-    if (existing && pathExists(existingDir(itemId, currentHash))) return;
-    const dir = backupDirFor(itemId, currentHash);
-    const unitDir = join(dir, "unit");
-    try {
-      rmSync(dir, { recursive: true, force: true });
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      if (FOLDER_KINDS.has(kind)) {
-        cpSync(unitAbs, unitDir, { recursive: true, preserveTimestamps: true });
-      } else {
-        mkdirSync(unitDir, { recursive: true, mode: 0o700 });
-        cpSync(unitAbs, join(unitDir, unitFileRel(kind, name)), { preserveTimestamps: true });
-      }
-      const list = meta.backups[itemId] ?? [];
-      const filtered = list.filter((e) => e.hash !== currentHash);
-      filtered.unshift({ hash: currentHash, kind, name, at: Date.now(), folder: FOLDER_KINDS.has(kind) });
-      meta.backups[itemId] = filtered;
-      trimBackups(itemId);
-    } catch (err) {
-      rmSync(dir, { recursive: true, force: true });
-      console.warn("[webui] shared file backup failed:", err instanceof Error ? err.message : err);
-    }
-  }
-
-  function existingDir(itemId: string, hash: string): string {
-    return backupDirFor(itemId, hash);
-  }
-
-  interface WalkedUnit {
-    value: FileItemValue;
-    abs: string;
-  }
-
-  async function buildUnit(kind: ExtFileKind, name: string): Promise<WalkedUnit | null> {
-    if (!SAFE_NAME_RE.test(name)) return null;
+  async function readUnit(kind: ExtFileKind, name: string): Promise<Unit> {
     const abs = unitPath(kind, name);
-    let rootStat;
+    let st: Stats;
     try {
-      rootStat = lstatSync(abs);
-    } catch {
-      return null;
+      st = await lstat(abs);
+    } catch (err) {
+      return { state: (err as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "other" };
     }
-    if (rootStat.isSymbolicLink()) return null;
-    if (FOLDER_KINDS.has(kind)) {
-      if (!rootStat.isDirectory()) return null;
-    } else if (!rootStat.isFile()) {
-      return null;
-    }
-    const files: FileItemEntry[] = [];
-    const skipped: FileItemSkipped[] = [];
-    let rawManifest: Record<string, unknown> | null = null;
-
-    const addFile = async (fileAbs: string, rel: string, st: Stats): Promise<void> => {
-      const skipReason = fileItemSkippedFileReason(kind, rel);
-      if (skipReason) {
-        skipped.push({ path: rel, reason: skipReason });
-        return;
-      }
-      if (files.length >= MAX_FILE_ITEM_FILES) {
-        skipped.push({ path: rel, reason: "too many files" });
-        return;
-      }
-      if (st.size > MAX_FILE_ITEM_FILE_BYTES) {
-        skipped.push({ path: rel, reason: "over 20 MB" });
-        return;
-      }
-      const mode = st.mode & 0o777;
-      let digest: string;
-      let size = st.size;
-      if (kind === "extension" && rel === "manifest.json") {
-        try {
-          const parsed: unknown = JSON.parse(readFileSync(fileAbs, "utf8"));
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            skipped.push({ path: rel, reason: "unreadable manifest" });
-            return;
-          }
-          rawManifest = parsed as Record<string, unknown>;
-          const canonical = canonicalManifestBytes(rawManifest);
-          const bytes = new TextEncoder().encode(canonical);
-          digest = sha256Bytes(bytes);
-          size = bytes.byteLength;
-        } catch {
-          skipped.push({ path: rel, reason: "unreadable manifest" });
-          return;
-        }
-      } else {
-        try {
-          digest = await hashFile(fileAbs);
-        } catch {
-          skipped.push({ path: rel, reason: "unreadable file" });
-          return;
-        }
-      }
-      files.push({ path: rel, sha256: digest, size, mode });
-    };
-
-    if (!FOLDER_KINDS.has(kind)) {
-      const rel = unitFileRel(kind, name);
-      await addFile(abs, rel, rootStat);
-    } else {
-      const walk = async (dir: string, relPrefix: string, depth: number): Promise<void> => {
-        if (depth > 20) return;
-        let entries;
-        try {
-          entries = await readdir(dir, { withFileTypes: true });
-        } catch {
-          skipped.push({ path: relPrefix || ".", reason: "unreadable directory" });
-          return;
-        }
-        entries.sort((a, b) => a.name.localeCompare(b.name));
-        for (const entry of entries) {
-          const rel = relPrefix === "" ? entry.name : `${relPrefix}/${entry.name}`;
-          const childAbs = join(dir, entry.name);
-          let st;
-          try {
-            st = await lstat(childAbs);
-          } catch {
-            skipped.push({ path: rel, reason: "unreadable entry" });
-            continue;
-          }
-          if (st.isSymbolicLink()) {
-            skipped.push({ path: rel, reason: "symlink" });
-            continue;
-          }
-          if (st.isDirectory()) {
-            const ignoredReason = fileItemIgnoredDirReason(entry.name);
-            if (ignoredReason) {
-              skipped.push({ path: `${rel}/`, reason: ignoredReason });
-              continue;
-            }
-            await walk(childAbs, rel, depth + 1);
-            continue;
-          }
-          if (!st.isFile()) {
-            skipped.push({ path: rel, reason: "not a regular file" });
-            continue;
-          }
-          await addFile(childAbs, rel, st);
-        }
-      };
-      await walk(abs, "", 0);
-    }
-
-    files.sort((a, b) => a.path.localeCompare(b.path));
-    skipped.sort((a, b) => a.path.localeCompare(b.path));
-    const size = files.reduce((sum, f) => sum + f.size, 0);
-    if (size > MAX_FILE_ITEM_TOTAL_BYTES) {
-      skipped.push({ path: ".", reason: "over total size limit" });
-      files.length = 0;
-    }
-    if (!FOLDER_KINDS.has(kind) && files.length === 0) return null;
+    if (FOLDER_KINDS.has(kind) ? !st.isDirectory() : !st.isFile()) return { state: "other" };
+    const walk = await walkUnit(kind, name, abs);
+    if (walk.manifestUnreadable) return { state: "unreadable" };
+    if (!FOLDER_KINDS.has(kind) && walk.files.length === 0) return { state: "other" };
     const value: FileItemValue = {
       format: 1,
       kind,
       name,
-      hash: manifestHash(kind, name, files),
-      size,
-      files,
-      skipped,
-      ...(parsePackageDeps(abs) ? { packageDeps: true } : {}),
+      hash: valueHash(kind, name, walk.files),
+      size: walk.files.reduce((sum, f) => sum + f.size, 0),
+      files: walk.files,
+      skipped: walk.skipped.slice(0, 500),
+      ...(declaresDependencies(abs) ? { packageDeps: true } : {}),
     };
-    const req = extractRequirements(kind, abs);
-    if (req) value.requirements = req;
-    if (rawManifest && !value.requirements) {
-      const r = normalizeRequirementsField((rawManifest as Record<string, unknown>).requires);
-      if (r) value.requirements = r;
-    }
-    return { value, abs };
+    const requirements = requirementsOf(kind, abs, walk);
+    if (requirements) value.requirements = requirements;
+    return { state: "ok", value, walk };
   }
 
-  function isGeneratedPlugin(name: string, dir: string): boolean {
-    if (name.startsWith("opencode-webui")) return true;
-    if (managedMarker(dir)) return true;
-    try {
-      const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as Record<string, unknown>;
-      const pkgName = typeof pkg.name === "string" ? pkg.name : name;
-      const rootPkg = JSON.parse(readFileSync(join(roots.plugin, "package.json"), "utf8")) as Record<string, unknown>;
-      for (const key of ["dependencies", "optionalDependencies", "devDependencies"]) {
-        const deps = rootPkg[key];
-        if (deps && typeof deps === "object" && !Array.isArray(deps) && Object.prototype.hasOwnProperty.call(deps, pkgName)) {
-          return true;
+  function itemValue(id: string, item: SharedItem | undefined): FileItemValue | null {
+    const parsed = parseExtFileItemId(id);
+    if (!parsed || !item || item.deleted) return null;
+    if (!validateFileItemValue(parsed.kind, parsed.name, item.value)) return null;
+    const value = item.value as FileItemValue;
+    return valueHash(parsed.kind, parsed.name, value.files) === value.hash ? value : null;
+  }
+
+  // ---- Git (cached until the repository's index or ignore rules change) -----
+
+  let gitCache: { key: string; ignored: Map<string, boolean>; tracked: string[] } | null = null;
+
+  function gitKey(): string | null {
+    for (let dir = resolve(deps.configDir); ; dir = dirname(dir)) {
+      const dot = join(dir, ".git");
+      if (existsSync(dot)) {
+        let gitDir = dot;
+        try {
+          if (statSync(dot).isFile()) gitDir = resolve(dir, readFileSync(dot, "utf8").replace(/^gitdir:\s*/, "").trim());
+        } catch {
+          /* keep .git */
         }
+        const parts = [
+          join(gitDir, "index"),
+          join(gitDir, "config"),
+          join(gitDir, "info", "exclude"),
+          join(dir, ".gitignore"),
+          join(deps.configDir, ".gitignore"),
+        ].map((path) => {
+          try {
+            const st = statSync(path);
+            return `${st.mtimeMs}:${st.size}`;
+          } catch {
+            return "-";
+          }
+        });
+        return `${dir}|${parts.join("|")}`;
       }
-      if (pathExists(join(roots.plugin, "node_modules", pkgName))) return true;
-    } catch {
-      /* no package.json — hand-written plugin */
+      if (dirname(dir) === dir) return null;
     }
-    return false;
   }
 
-  function isGeneratedExtension(name: string, dir: string): boolean {
-    if (name.startsWith("opencode-webui")) return true;
-    return managedMarker(dir);
+  function repoRel(repo: string, abs: string): string | null {
+    const rel = relative(repo, resolve(abs));
+    return !rel || rel.startsWith("..") || isAbsolute(rel) ? null : rel.split(sep).join("/");
   }
 
-  interface DiscoveredUnit extends WalkedUnit {
-    id: string;
-    kind: ExtFileKind;
-    name: string;
-    tracked: boolean;
-    ignored: boolean;
-  }
-
-  async function detectGit(): Promise<{ repo: string | null; hasRemote: boolean }> {
-    const repo = await gitRepoRoot(deps.configDir);
-    if (!repo) return { repo: null, hasRemote: false };
+  async function refreshGit(): Promise<void> {
+    const key = gitKey();
+    if (key && gitCache?.key === key) return;
+    const repo = key ? await gitRepoRoot(deps.configDir) : null;
+    if (!repo) {
+      gitCache = null;
+      meta.git = { repo: null, hasRemote: false, tracked: false };
+      return;
+    }
     const remote = await gitRemoteIdentity(repo);
-    return { repo, hasRemote: !!(remote.configured || remote.expanded) };
+    const paths = Object.values(roots).flatMap((root) => repoRel(repo, root) ?? []);
+    const listed = paths.length
+      ? await gitRun(["ls-files", "-z", "--", ...paths], { cwd: repo, allowFail: true })
+      : null;
+    const tracked = listed?.code === 0 ? new TextDecoder().decode(listed.stdout).split("\0").filter(Boolean) : [];
+    gitCache = { key: key!, ignored: new Map(), tracked };
+    meta.git = { repo, hasRemote: !!(remote.configured || remote.expanded), tracked: tracked.length > 0 };
   }
 
-  async function pathGitState(
-    gitCtx: { repo: string | null; hasRemote: boolean },
-    abs: string,
-    folder: boolean,
-  ): Promise<{ tracked: boolean; ignored: boolean }> {
-    if (!gitCtx.repo) return { tracked: false, ignored: false };
-    const rel = relative(resolve(gitCtx.repo), resolve(abs));
-    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return { tracked: false, ignored: false };
-    const posixRel = rel.split(sep).join("/");
-    let tracked = false;
-    if (folder) {
-      const r = await gitRun(["ls-files", "-z", "--", posixRel], { cwd: gitCtx.repo, allowFail: true });
-      tracked = r.code === 0 && r.stdout.byteLength > 0;
-    } else {
-      tracked = await gitIsTracked(gitCtx.repo, posixRel);
-    }
-    let ignored = false;
-    if (!tracked) {
-      ignored = await gitCheckIgnored(gitCtx.repo, folder ? `${posixRel}/` : posixRel);
-      if (!ignored && folder) ignored = await gitCheckIgnored(gitCtx.repo, posixRel);
+  async function gitStateOf(kind: ExtFileKind, name: string): Promise<{ tracked: boolean; ignored: boolean }> {
+    const repo = meta.git.repo;
+    const rel = repo ? repoRel(repo, unitPath(kind, name)) : null;
+    if (!repo || !rel || !gitCache) return { tracked: false, ignored: false };
+    const folder = FOLDER_KINDS.has(kind);
+    const tracked = gitCache.tracked.some((p) => (folder ? p.startsWith(`${rel}/`) : p === rel));
+    if (tracked) return { tracked, ignored: false };
+    let ignored = gitCache.ignored.get(rel);
+    if (ignored === undefined) {
+      ignored = (folder && (await gitCheckIgnored(repo, `${rel}/`))) || (await gitCheckIgnored(repo, rel));
+      gitCache.ignored.set(rel, ignored);
     }
     return { tracked, ignored };
   }
 
-  async function discoverUnits(
-    gitCtx: { repo: string | null; hasRemote: boolean },
-  ): Promise<{ units: DiscoveredUnit[]; errors: Record<string, string> }> {
-    const units: DiscoveredUnit[] = [];
-    const errors: Record<string, string> = {};
-    const consider = async (kind: ExtFileKind, name: string): Promise<void> => {
-      if (!SAFE_NAME_RE.test(name)) return;
-      const built = await buildUnit(kind, name);
-      if (!built) return;
-      const folder = FOLDER_KINDS.has(kind);
-      const gitState = await pathGitState(gitCtx, built.abs, folder);
-      units.push({
-        ...built,
-        id: extFileItemId(kind, name),
-        kind,
-        name,
-        tracked: gitState.tracked,
-        ignored: gitState.ignored,
-      });
-    };
-
-    const listDirs = (root: string): string[] => {
-      try {
-        return readdirSync(root, { withFileTypes: true })
-          .filter((d) => d.isDirectory())
-          .map((d) => d.name)
-          .sort();
-      } catch {
-        return [];
-      }
-    };
-    const listFiles = (root: string, suffix: string): string[] => {
-      try {
-        return readdirSync(root, { withFileTypes: true })
-          .filter((d) => d.isFile() && !d.name.startsWith(".") && d.name.toLowerCase().endsWith(suffix))
-          .map((d) => d.name.slice(0, -suffix.length))
-          .sort();
-      } catch {
-        return [];
-      }
-    };
-
-    for (const name of listDirs(roots.extension)) {
-      if (isGeneratedExtension(name, join(roots.extension, name))) continue;
-      await consider("extension", name);
+  function compareMode(): boolean {
+    return meta.git.repo !== null && !meta.replaceGit && (meta.git.hasRemote || meta.git.tracked);
+  }
+  /** THE guard: every write into the config folder goes through here. */
+  async function writeConfig(errorKey: string, write: () => void | Promise<void>): Promise<boolean> {
+    await refreshGit();
+    if (compareMode()) {
+      meta.error[errorKey] = COMPARE_NOTE;
+      return false;
     }
-    for (const name of listDirs(roots.skill)) await consider("skill", name);
-    for (const name of listDirs(roots.plugin)) {
-      if (name === "node_modules") continue;
-      if (isGeneratedPlugin(name, join(roots.plugin, name))) continue;
-      await consider("plugin", name);
-    }
-    for (const name of listFiles(roots.command, ".md")) await consider("command", name);
-    for (const name of listFiles(roots.theme, ".json")) await consider("theme", name);
-    return { units, errors };
+    await write();
+    return true;
   }
 
-  function recoverPendingSwap(): void {
-    const swap = meta.pendingSwap;
-    if (!swap) return;
-    try {
-      if (!pathExists(swap.target) && pathExists(swap.oldPath)) {
-        renameSync(swap.oldPath, swap.target);
-      }
-      if (pathExists(swap.oldPath)) rmSync(swap.oldPath, { recursive: true, force: true });
-      if (pathExists(swap.newPath)) rmSync(swap.newPath, { recursive: true, force: true });
-    } catch {
-      /* best effort */
-    }
-    meta.pendingSwap = null;
-    saveMeta();
+  // ---- status ---------------------------------------------------------------
+
+  function originName(id: string): string {
+    if (id === deps.selfId()) return deps.selfName?.() || "this machine";
+    return deps.listDirectPeers().find((p) => p.id === id)?.name ?? id;
   }
 
   function statusForItem(id: string, item: SharedItem | undefined): SharedFileItemStatus | null {
     const parsed = parseExtFileItemId(id);
     if (!parsed) return null;
     const { kind, name } = parsed;
-    const value =
-      item && !item.deleted && validateFileItemValue(kind, name, item.value)
-        ? (item.value as FileItemValue)
-        : undefined;
-    const local = meta.local[id];
-    const localPresent = local?.present === true;
-    const localHash = localPresent ? (local.hash ?? null) : null;
+    const value = itemValue(id, item);
+    const localPresent = meta.local[id]?.present === true;
+    const localHash = localPresent ? meta.local[id]!.hash : null;
     const itemHash = value?.hash ?? null;
-    const tracked = meta.gitTracked[id] === true;
-    const compareBlocked = tracked && !meta.replaceGit;
+    const compare = compareMode();
+    const differs = item?.deleted ? localPresent : !item || !localPresent || localHash !== itemHash;
     let state: SharedFileItemStatus["state"];
     if (item?.localOnly) state = "only-this-machine";
-    else if (compareBlocked && ((itemHash && itemHash !== localHash) || !itemHash)) state = "compare-blocked";
+    else if (meta.gone[id]) state = "deleted-here";
+    else if (compare && differs) state = "compare-blocked";
     else if (!item) state = localPresent ? "deleted-remote" : "missing-here";
     else if (item.deleted) state = localPresent ? "deleted-remote" : "synced";
     else if (!itemHash) state = "differs";
     else if (!localPresent) state = "missing-here";
-    else if (localHash === itemHash) state = "synced";
-    else state = "differs";
-    const missingRequirements = value ? missingRequirementsFor(value) : [];
+    else state = differs ? "differs" : "synced";
     const target = unitPath(kind, name);
-    const depsDeclared = value?.packageDeps === true || parsePackageDeps(target);
-    const needsBunInstall = FOLDER_KINDS.has(kind) && depsDeclared && !pathExists(join(target, "node_modules"));
-    const origin = item?.origin ?? null;
+    const needsBunInstall =
+      FOLDER_KINDS.has(kind) &&
+      (value?.packageDeps === true || declaresDependencies(target)) &&
+      !pathExists(join(target, "node_modules"));
     return {
       id,
       kind,
@@ -760,846 +410,689 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
       localHash,
       itemHash,
       localOnly: item?.localOnly === true,
-      origin,
-      originName: origin ? originName(origin) : null,
-      tracked,
-      compareBlocked,
+      origin: item?.origin ?? null,
+      originName: item?.origin ? originName(item.origin) : null,
+      tracked: meta.gitTracked[id] === true,
+      compareBlocked: compare,
       skipped: value?.skipped ?? [],
-      missingRequirements,
+      missingRequirements: unmet(value),
       needsBunInstall,
       restartNeeded: meta.restartNeeded[id] === true,
       ...(meta.error[id] ? { error: meta.error[id] } : {}),
     };
   }
 
-  function originName(id: string): string {
-    if (id === deps.selfId()) return deps.selfName?.() || "this machine";
-    const peers = deps.listDirectPeers();
-    return peers.find((p) => p.id === id)?.name ?? id;
-  }
-
-  function missingRequirementsFor(value: FileItemValue): string[] {
-    const req = normalizeRequirementsField(value.requirements);
-    if (!req) return [];
-    const out: string[] = [];
-    const platform = normalizePlatformName(deps.platform ?? process.platform);
-    if (req.platforms && req.platforms.length > 0) {
-      const allowed = req.platforms.map(normalizePlatformName);
-      if (!allowed.includes(platform)) out.push(`platform ${req.platforms.join("/")}`);
-    }
-    for (const program of req.programs ?? []) {
-      if (!programAvailable(program)) out.push(`program ${program}`);
-    }
-    return out;
-  }
-
   function getStatusPayload(): SharedFilesStatus {
     const items = deps.getItems();
-    const ids = new Set<string>();
-    for (const id of Object.keys(items)) if (parseExtFileItemId(id)) ids.add(id);
-    for (const id of Object.keys(meta.local)) if (parseExtFileItemId(id)) ids.add(id);
+    const ids = new Set([
+      ...Object.keys(items),
+      ...Object.keys(meta.local),
+      ...Object.keys(meta.error),
+      ...Object.keys(meta.gone),
+    ]);
     const entries: Record<string, SharedFileItemStatus> = {};
     for (const id of [...ids].sort()) {
-      const s = statusForItem(id, items[id]);
-      if (s) entries[id] = s;
+      const status = statusForItem(id, items[id]);
+      if (status) entries[id] = status;
     }
-    const compareMode =
-      meta.git.repo !== null &&
-      !meta.replaceGit &&
-      (meta.git.hasRemote || Object.values(meta.gitTracked).some((v) => v === true));
     return {
       replaceGit: meta.replaceGit,
       gitRepo: meta.git.repo,
       gitRemote: meta.git.hasRemote,
-      compareMode,
+      compareMode: compareMode(),
+      gone: Object.keys(meta.gone).sort(),
       entries,
     };
   }
 
   function notifyRefresh(): void {
-    const payload = getStatusPayload();
-    const json = JSON.stringify(payload);
+    saveMeta();
+    const json = JSON.stringify(getStatusPayload());
     if (json === lastStatusJson) return;
     lastStatusJson = json;
     deps.notifyRefresh();
   }
 
-  async function doScan(): Promise<SharedFilesStatus> {
-    recoverPendingSwap();
-    const gitCtx = await detectGit();
-    meta.git = gitCtx;
-    const { units } = await discoverUnits(gitCtx);
-    const seen = new Set<string>();
-    const self = deps.selfId();
+  // ---- scanning -------------------------------------------------------------
 
-    for (const unit of units) {
-      seen.add(unit.id);
-      meta.local[unit.id] = { present: true, hash: unit.value.hash };
-      meta.gitTracked[unit.id] = unit.tracked;
-      meta.gitIgnored[unit.id] = unit.ignored;
-      const items = deps.getItems();
-      const existing = items[unit.id];
-      const shouldSeedLocalOnly = unit.ignored && gitCtx.repo !== null;
-      if (!existing) {
-        try {
-          deps.putItem(unit.id, unit.value, { localOnly: shouldSeedLocalOnly });
-          meta.appliedHash[unit.id] = unit.value.hash;
-          delete meta.error[unit.id];
-        } catch (err) {
-          meta.error[unit.id] = err instanceof Error ? err.message : String(err);
-        }
-      } else if (!deepEqualJson(existing.value, unit.value) || existing.deleted) {
-        const compareBlocked = unit.tracked && !meta.replaceGit;
-        const pendingRemote = existing.origin !== self && meta.appliedHash[unit.id] === unit.value.hash;
-        if ((compareBlocked && existing.origin !== self) || pendingRemote) {
-          /* Keep the peer item for the difference view; the next apply writes it. */
-        } else {
-          try {
-            deps.putItem(unit.id, unit.value);
-            meta.appliedHash[unit.id] = unit.value.hash;
-            delete meta.error[unit.id];
-          } catch (err) {
-            meta.error[unit.id] = err instanceof Error ? err.message : String(err);
-          }
-        }
-      }
-      if (unit.kind === "extension") {
-        const enabledId = extEnabledItemId(unit.name);
-        if (!deps.getItems()[enabledId]) {
-          const disabled = readExtensionDisabled(unit.abs);
-          try {
-            deps.putItem(enabledId, !disabled, {
-              localOnly: shouldSeedLocalOnly || existing?.localOnly === true,
-            });
-          } catch (err) {
-            meta.error[enabledId] = err instanceof Error ? err.message : String(err);
-          }
-        }
-      }
+  /** Two equal looks at least quietMs apart, and no change within quietMs. */
+  function settled(id: string, hash: string, newest: number): boolean {
+    if (quietMs <= 0) return true;
+    const now = Date.now();
+    const first = looks.get(id);
+    if (!first || first.hash !== hash) looks.set(id, { hash, at: now });
+    else if (now - first.at >= quietMs && now - newest >= quietMs) return true;
+    unsettled.add(id);
+    scheduleScan(quietMs + 50);
+    return false;
+  }
+
+  function scheduleScan(delay: number): void {
+    if (!running) return;
+    const due = Date.now() + delay;
+    if (scanTimer && scanDue <= due) return;
+    if (scanTimer) clearTimeout(scanTimer);
+    scanDue = due;
+    scanTimer = setTimeout(() => {
+      scanTimer = null;
+      void scanNow().catch(() => undefined);
+    }, delay);
+    scanTimer.unref?.();
+  }
+
+  function names(kind: ExtFileKind): string[] {
+    const suffix = FOLDER_KINDS.has(kind) ? "" : singleFileName(kind, "");
+    try {
+      return readdirSync(roots[kind], { withFileTypes: true })
+        .filter((d) => (suffix ? d.isFile() && d.name.endsWith(suffix) : d.isDirectory()))
+        .map((d) => d.name.slice(0, d.name.length - suffix.length))
+        .filter((name) => SAFE_NAME_RE.test(name) && !isGenerated(kind, name))
+        .sort();
+    } catch {
+      return [];
     }
+  }
 
-    for (const [id, item] of Object.entries(deps.getItems())) {
-      if (!parseExtFileItemId(id)) continue;
-      if (seen.has(id)) continue;
-      const local = meta.local[id];
-      if (!local?.present) continue;
-      meta.local[id] = { present: false, hash: null };
-      if (item.deleted) continue;
-      const tracked = meta.gitTracked[id] === true;
-      const compareBlocked = tracked && !meta.replaceGit;
-      if (compareBlocked && item.origin !== self) continue;
+  /** Our own generated folders and npm-installed plugins are never shared. */
+  function isGenerated(kind: ExtFileKind, name: string): boolean {
+    if (kind !== "extension" && kind !== "plugin") return false;
+    const dir = join(roots[kind], name);
+    if (name === "node_modules" || name.startsWith("opencode-webui") || hasManagedMarker(dir)) return true;
+    if (kind !== "plugin") return false;
+    const own = readJson(join(dir, "package.json"));
+    if (!own) return false;
+    const pkg = typeof own.name === "string" ? own.name : name;
+    const root = readJson(join(roots.plugin, "package.json"));
+    const listed = ["dependencies", "optionalDependencies", "devDependencies"].some((key) =>
+      Object.prototype.hasOwnProperty.call(root?.[key] ?? {}, pkg),
+    );
+    return listed || pathExists(join(roots.plugin, "node_modules", pkg));
+  }
+
+  function watchDirs(dirs: Set<string>): void {
+    for (const [dir, watcher] of watchers) {
+      if (dirs.has(dir)) continue;
+      watcher.close();
+      watchers.delete(dir);
+    }
+    if (!running) return;
+    for (const dir of dirs) {
+      if (watchers.has(dir)) continue;
       try {
-        deps.deleteItem(id);
-      } catch (err) {
-        meta.error[id] = err instanceof Error ? err.message : String(err);
+        const watcher = watch(dir, { persistent: false }, () => scheduleScan(300));
+        watcher.on("error", () => {
+          watcher.close();
+          watchers.delete(dir);
+        });
+        watchers.set(dir, watcher);
+      } catch {
+        /* gone meanwhile; the next look attaches again */
       }
     }
-    saveMeta();
+  }
+
+  /** Publish one unit found on disk, unless it is only waiting to be written. */
+  async function publish(kind: ExtFileKind, name: string, unit: Unit & { state: "ok" }): Promise<void> {
+    const id = extFileItemId(kind, name);
+    const { value, walk } = unit;
+    const git = await gitStateOf(kind, name);
+    meta.gitTracked[id] = git.tracked;
+    meta.local[id] = { present: true, hash: value.hash };
+    delete meta.gone[id];
+    const existing = deps.getItems()[id];
+    const accounted = meta.appliedHash[id];
+    const localOnly = git.ignored;
+    const put = (): void => {
+      deps.putItem(id, value, existing ? {} : { localOnly });
+      meta.appliedHash[id] = value.hash;
+      delete meta.error[id];
+    };
+    if (existing && !existing.deleted && (existing.value as FileItemValue | undefined)?.hash === value.hash) {
+      meta.appliedHash[id] = value.hash;
+    } else if (existing && accounted === value.hash) {
+      // Unchanged here since we last looked: the item is newer, apply writes it.
+    } else if (existing && !existing.deleted && accounted === undefined && existing.origin !== deps.selfId()) {
+      meta.appliedHash[id] = value.hash;
+    } else if (value.size > MAX_FILE_ITEM_TOTAL_BYTES) {
+      meta.error[id] = "too big to share";
+    } else if (settled(id, value.hash, walk.newest)) {
+      put();
+    }
+    if (kind !== "extension") return;
+    const manifestId = typeof walk.manifest?.id === "string" ? walk.manifest.id : name;
+    const enabledId = extEnabledItemId(manifestId);
+    if (!deps.getItems()[id] || deps.getItems()[enabledId]) return;
+    deps.putItem(enabledId, walk.manifest?.disabled !== true, {
+      localOnly: localOnly || deps.getItems()[id]!.localOnly,
+    });
+  }
+
+  async function doScan(): Promise<SharedFilesStatus> {
+    if (!active()) return getStatusPayload();
+    await refreshGit();
+    unsettled.clear();
+    const dirs = new Set(Object.values(roots).filter((root) => existsSync(root)));
+    const seen = new Set<string>();
+    for (const kind of Object.keys(roots) as ExtFileKind[]) {
+      for (const name of names(kind)) {
+        const id = extFileItemId(kind, name);
+        try {
+          const unit = await readUnit(kind, name);
+          if (unit.state === "unreadable") {
+            seen.add(id);
+            unsettled.add(id);
+            looks.delete(id);
+            meta.error[id] = "manifest unreadable — left alone";
+            if (FOLDER_KINDS.has(kind)) dirs.add(unitPath(kind, name));
+          }
+          if (unit.state !== "ok") continue;
+          seen.add(id);
+          for (const dir of unit.walk.dirs) dirs.add(dir);
+          if (meta.error[id]?.startsWith("manifest unreadable")) delete meta.error[id];
+          await publish(kind, name, unit);
+        } catch (err) {
+          meta.error[id] = errText(err);
+        }
+      }
+    }
+
+    // Folders we knew that are not there any more: ask, never delete.
+    for (const [id, local] of Object.entries(meta.local)) {
+      if (seen.has(id) || !local.present || present(id)) continue;
+      const item = deps.getItems()[id];
+      if (item && !item.deleted && !item.localOnly) {
+        if (!settled(id, "absent", 0)) continue;
+        meta.gone[id] = Date.now();
+      }
+      meta.local[id] = { present: false, hash: null };
+      delete meta.appliedHash[id];
+      delete meta.error[id];
+    }
+    watchDirs(dirs);
     notifyRefresh();
-    // Pick up any remote metadata that is not materialized on this machine yet.
-    for (const [id, item] of Object.entries(deps.getItems())) {
-      const parsed = parseExtFileItemId(id);
-      if (!parsed || item.localOnly) continue;
-      const status = statusForItem(id, item);
-      if (!status) continue;
-      if (
-        status.state === "missing-here" ||
-        status.state === "differs" ||
-        status.state === "deleted-remote"
-      ) {
-        enqueueApply(id, undefined, false);
-      }
-    }
+    enqueuePending();
     return getStatusPayload();
   }
 
+  /** Run after whatever is being written, so a scan never sees half a swap. */
+  function queue<T>(work: () => Promise<T>): Promise<T> {
+    const next = chain.then(work);
+    chain = next.catch(() => undefined);
+    return next;
+  }
+
   function scanNow(): Promise<SharedFilesStatus> {
-    if (scanPromise) return scanPromise;
-    scanPromise = doScan().finally(() => {
+    scanPromise ??= queue(doScan).finally(() => {
       scanPromise = null;
     });
     return scanPromise;
   }
 
-  // ---- apply/materialize ---------------------------------------------------
-
-  function clearRetry(id: string): void {
-    const timer = retryTimers.get(id);
-    if (timer) clearTimeout(timer);
-    retryTimers.delete(id);
+  async function settle(): Promise<void> {
+    if (!active()) return;
+    await scanNow();
+    if (unsettled.size === 0 || quietMs <= 0) return;
+    await new Promise((done) => setTimeout(done, quietMs + 50));
+    await scanNow();
   }
 
-  function scheduleRetry(id: string, senderId?: string): void {
-    const attempts = retryAttempts.get(id) ?? 0;
-    if (attempts >= 6) return;
-    retryAttempts.set(id, attempts + 1);
-    clearRetry(id);
-    const delay = [120, 400, 1200, 3000, 5000, 5000][attempts] ?? 5000;
-    const timer = setTimeout(() => {
-      retryTimers.delete(id);
-      enqueueApply(id, senderId, true);
-    }, delay);
-    timer.unref?.();
-    retryTimers.set(id, timer);
-  }
+  // ---- writing --------------------------------------------------------------
 
-  function enqueueApply(id: string, senderId: string | undefined, retry = false): void {
-    if (!retry) {
-      clearRetry(id);
-      retryAttempts.delete(id);
-    }
-    lastSender.set(id, senderId);
-    applyChain = applyChain
-      .catch(() => undefined)
-      .then(async () => {
-        try {
-          await applyOne(id, lastSender.get(id));
-        } catch (err) {
-          meta.error[id] = err instanceof Error ? err.message : String(err);
-          saveMeta();
-          notifyRefresh();
-          scheduleRetry(id, lastSender.get(id));
-        }
+  /** Copy the current unit into the state folder. False = could not, do not touch it. */
+  function backup(id: string, kind: ExtFileKind, name: string, hash: string): boolean {
+    const dir = join(backupsRoot, id, hash);
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      mkdirSync(join(dir, "unit"), { recursive: true, mode: 0o700 });
+      cpSync(unitPath(kind, name), FOLDER_KINDS.has(kind) ? join(dir, "unit") : join(dir, "unit", singleFileName(kind, name)), {
+        recursive: true,
+        preserveTimestamps: true,
+        verbatimSymlinks: true,
+        filter: (source) => basename(source) !== "node_modules",
       });
-  }
-
-  function peerCandidates(senderId: string | undefined): string[] {
-    const out: string[] = [];
-    const push = (id: string | undefined): void => {
-      if (!id || out.includes(id)) return;
-      const info = deps.getPeerLinkInfo(id);
-      if (!info.known || !info.online || !info.encrypted) return;
-      out.push(id);
-    };
-    push(senderId);
-    for (const peer of deps.listDirectPeers()) push(peer.id);
-    return out;
-  }
-
-  function validValueForItem(id: string, item: SharedItem | undefined): FileItemValue | null {
-    const parsed = parseExtFileItemId(id);
-    if (!parsed || !item || item.deleted) return null;
-    if (!validateFileItemValue(parsed.kind, parsed.name, item.value)) return null;
-    const value = item.value as FileItemValue;
-    if (manifestHash(parsed.kind, parsed.name, value.files) !== value.hash) return null;
-    return value;
-  }
-
-  function expectedRelForSingle(kind: ExtFileKind, name: string): string {
-    return unitFileRel(kind, name);
-  }
-
-  async function validateExtractedTree(
-    extracted: string,
-    kind: ExtFileKind,
-    name: string,
-    value: FileItemValue,
-  ): Promise<void> {
-    if (value.files.length === 0) {
-      if (FOLDER_KINDS.has(kind)) return;
-      throw new Error("empty file item");
+    } catch (err) {
+      console.warn("[webui] shared file backup failed:", errText(err));
+      return false;
     }
+    const list = [{ hash, at: Date.now() }, ...(meta.backups[id] ?? []).filter((e) => e.hash !== hash)];
+    for (const drop of list.splice(MAX_BACKUPS)) rmSync(join(backupsRoot, id, drop.hash), { recursive: true, force: true });
+    meta.backups[id] = list;
+    return true;
+  }
+
+  /**
+   * Put a verified staged unit in place. Folders pass through SWAP_NAME beside
+   * the target; `keep` are this machine's own never-shared paths, carried over.
+   */
+  function swapIn(kind: ExtFileKind, name: string, staged: string, keep: FileItemSkipped[]): void {
+    const target = unitPath(kind, name);
+    mkdirSync(dirname(target), { recursive: true });
     if (!FOLDER_KINDS.has(kind)) {
-      if (value.files.length !== 1 || value.files[0]!.path !== expectedRelForSingle(kind, name)) {
-        throw new Error("invalid file item manifest path");
-      }
-    }
-    const expected = new Map(value.files.map((f) => [f.path, f]));
-    const seen = new Set<string>();
-    const visit = async (dir: string, relPrefix: string): Promise<void> => {
-      const entries = await readdir(dir, { withFileTypes: true });
-      for (const ent of entries) {
-        const rel = relPrefix === "" ? ent.name : `${relPrefix}/${ent.name}`;
-        const abs = join(dir, ent.name);
-        const st = await lstat(abs);
-        if (st.isSymbolicLink()) throw new Error(`refused symlink in file item: ${rel}`);
-        if (st.isDirectory()) {
-          await visit(abs, rel);
-          continue;
-        }
-        if (!st.isFile()) throw new Error(`unsupported entry in file item: ${rel}`);
-        const want = expected.get(rel);
-        if (!want) throw new Error(`unexpected file in archive: ${rel}`);
-        if (seen.has(rel)) throw new Error(`duplicate archive path: ${rel}`);
-        if (!isSafeFileItemRelPath(rel) || isFileItemPathExcluded(kind, rel)) {
-          throw new Error(`refused path in file item: ${rel}`);
-        }
-        if (st.size !== want.size) throw new Error(`size mismatch for ${rel}`);
-        if (st.size > MAX_FILE_ITEM_FILE_BYTES) throw new Error(`file over 20 MB: ${rel}`);
-        const digest = await hashFile(abs);
-        if (digest !== want.sha256) throw new Error(`hash mismatch for ${rel}`);
-        try {
-          chmodSync(abs, want.mode);
-        } catch {
-          /* keep extracted mode */
-        }
-        seen.add(rel);
-      }
-    };
-    await visit(extracted, "");
-    for (const rel of expected.keys()) {
-      if (!seen.has(rel)) throw new Error(`missing file in archive: ${rel}`);
-    }
-  }
-
-  async function stageExtracted(
-    extracted: string,
-    kind: ExtFileKind,
-    name: string,
-    value: FileItemValue,
-  ): Promise<string> {
-    const parent = unitParentDir(kind);
-    mkdirSync(parent, { recursive: true, mode: 0o755 });
-    const tempNew = join(parent, `${TMP_PREFIX}new-${randomBytes(8).toString("hex")}`);
-    if (FOLDER_KINDS.has(kind)) {
-      renameSync(extracted, tempNew);
-    } else {
-      const rel = expectedRelForSingle(kind, name);
-      const src = resolveInside(extracted, rel);
-      if (!src) throw new Error("invalid extracted file path");
-      const entry = value.files[0]!;
-      await copyFileStreaming(src, tempNew, { mode: entry.mode });
-      try {
-        chmodSync(tempNew, entry.mode);
-      } catch {
-        /* best effort */
-      }
-    }
-    return tempNew;
-  }
-
-  async function stageFromBackup(
-    kind: ExtFileKind,
-    name: string,
-    value: FileItemValue,
-    backupUnit: string,
-    tempRoot: string,
-  ): Promise<string> {
-    const extracted = join(tempRoot, "unit");
-    if (FOLDER_KINDS.has(kind)) {
-      cpSync(backupUnit, extracted, { recursive: true, preserveTimestamps: true });
-    } else {
-      mkdirSync(extracted, { recursive: true, mode: 0o700 });
-      const rel = expectedRelForSingle(kind, name);
-      const src = join(backupUnit, rel);
-      if (!pathExists(src)) throw new Error("backup file missing");
-      const dest = join(extracted, rel);
-      mkdirSync(dirname(dest), { recursive: true });
-      cpSync(src, dest, { preserveTimestamps: true });
-    }
-    await validateExtractedTree(extracted, kind, name, value);
-    return await stageExtracted(extracted, kind, name, value);
-  }
-
-  async function downloadArchive(
-    peerId: string,
-    itemId: string,
-    value: FileItemValue,
-    tarPath: string,
-  ): Promise<void> {
-    const path = `/api/webui/shared-settings/peer/file?id=${encodeURIComponent(itemId)}&hash=${encodeURIComponent(value.hash)}`;
-    const res = await deps.peerRequest(peerId, "GET", path);
-    if (!res.ok || !res.body) {
-      let msg = `HTTP ${res.status}`;
-      try {
-        const body = (await res.json()) as { error?: unknown };
-        if (typeof body.error === "string") msg = body.error;
-      } catch {
-        /* ignore */
-      }
-      throw new Error(msg);
-    }
-    const maxBytes = value.size + value.files.length * 4096 + 64 * 1024;
-    const fh = await open(tarPath, "w", 0o600);
-    let total = 0;
-    const reader = res.body.getReader();
-    try {
-      for (;;) {
-        const { done, value: chunk } = await reader.read();
-        if (done) break;
-        if (!chunk || chunk.byteLength === 0) continue;
-        total += chunk.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => undefined);
-          throw new Error("archive too large");
-        }
-        await fh.write(chunk);
-      }
-    } finally {
-      await fh.close().catch(() => undefined);
-    }
-  }
-
-  async function downloadAndApplyFromPeer(
-    peerId: string,
-    itemId: string,
-    kind: ExtFileKind,
-    name: string,
-    value: FileItemValue,
-  ): Promise<void> {
-    const parent = unitParentDir(kind);
-    mkdirSync(parent, { recursive: true, mode: 0o755 });
-    const tempRoot = mkdtempSync(join(parent, `${TMP_PREFIX}tmp-`));
-    try {
-      const tarPath = join(tempRoot, "incoming.tar");
-      await downloadArchive(peerId, itemId, value, tarPath);
-      const extracted = join(tempRoot, "unit");
-      mkdirSync(extracted, { recursive: true, mode: 0o700 });
-      await extractTarSafely(tarPath, extracted);
-      await validateExtractedTree(extracted, kind, name, value);
-      const tempNew = await stageExtracted(extracted, kind, name, value);
-      await commitPrepared(itemId, kind, name, value, tempNew);
-    } finally {
-      rmSync(tempRoot, { recursive: true, force: true });
-    }
-  }
-
-  async function commitPrepared(
-    itemId: string,
-    kind: ExtFileKind,
-    name: string,
-    value: FileItemValue,
-    tempNew: string,
-  ): Promise<void> {
-    const target = unitPath(kind, name);
-    const current = await buildUnit(kind, name);
-    if (current) recordBackup(itemId, kind, name, target, current.value.hash);
-    swapIntoPlace(tempNew, target);
-    meta.local[itemId] = { present: true, hash: value.hash };
-    delete meta.error[itemId];
-    meta.appliedHash[itemId] = value.hash;
-    if (kind === "plugin") meta.restartNeeded[itemId] = true;
-    saveMeta();
-    if (kind === "extension") await applyEnabledForExtension(name);
-    notifyRefresh();
-  }
-
-  function swapIntoPlace(tempNew: string, target: string): void {
-    const parent = dirname(target);
-    const oldPath = join(parent, `${TMP_PREFIX}old-${randomBytes(8).toString("hex")}`);
-    meta.pendingSwap = { target, oldPath, newPath: tempNew };
-    saveMeta();
-    let movedOld = false;
-    try {
-      if (pathExists(target)) {
-        renameSync(target, oldPath);
-        movedOld = true;
-      }
-      renameSync(tempNew, target);
-      meta.pendingSwap = null;
-      saveMeta();
-      if (movedOld) rmSync(oldPath, { recursive: true, force: true });
-    } catch (err) {
-      if (movedOld && !pathExists(target) && pathExists(oldPath)) {
-        try {
-          renameSync(oldPath, target);
-        } catch {
-          /* recovery on next scan handles the leftover old path */
-        }
-      }
-      if (pathExists(tempNew)) rmSync(tempNew, { recursive: true, force: true });
-      throw err;
-    }
-  }
-
-  async function applyEnabledForExtension(extId: string): Promise<void> {
-    if (!deps.applyExtensionEnabled) return;
-    const enabledItem = deps.getItems()[extEnabledItemId(extId)];
-    if (!enabledItem || enabledItem.deleted || typeof enabledItem.value !== "boolean") return;
-    const fileItem = deps.getItems()[extFileItemId("extension", extId)];
-    const value = validValueForItem(extFileItemId("extension", extId), fileItem);
-    const missing = value ? missingRequirementsFor(value) : [];
-    let effective = enabledItem.value === true;
-    if (effective && missing.length > 0) {
-      effective = false;
-      meta.error[extFileItemId("extension", extId)] = `missing here: ${missing.join(", ")} — switched off`;
-    } else if (missing.length === 0) {
-      const key = extFileItemId("extension", extId);
-      if (meta.error[key]?.startsWith("missing here:")) delete meta.error[key];
-    }
-    saveMeta();
-    try {
-      await deps.applyExtensionEnabled(extId, effective);
-    } catch (err) {
-      meta.error[extFileItemId("extension", extId)] = err instanceof Error ? err.message : String(err);
-      saveMeta();
-    }
-  }
-
-  async function resolveTracked(id: string, kind: ExtFileKind, name: string): Promise<boolean> {
-    if (Object.prototype.hasOwnProperty.call(meta.gitTracked, id)) return meta.gitTracked[id] === true;
-    const gitCtx = await detectGit();
-    meta.git = gitCtx;
-    const fresh = await pathGitState(gitCtx, unitPath(kind, name), FOLDER_KINDS.has(kind));
-    meta.gitTracked[id] = fresh.tracked;
-    meta.gitIgnored[id] = fresh.ignored;
-    return fresh.tracked;
-  }
-
-  async function applyDeletion(
-    itemId: string,
-    kind: ExtFileKind,
-    name: string,
-  ): Promise<void> {
-    const tracked = await resolveTracked(itemId, kind, name);
-    if (tracked && !meta.replaceGit) {
-      meta.error[itemId] = "tracked by Git (compare mode) — nothing deleted";
-      saveMeta();
-      notifyRefresh();
+      const file = join(staged, singleFileName(kind, name));
+      copyFileAtomicSync(file, target, "shared-files", statSync(file).mode & 0o777, {
+        beforeTemp: (temp) => {
+          meta.pendingTemp = temp;
+          saveMeta();
+        },
+        afterTemp: () => void (meta.pendingTemp = null),
+      });
       return;
     }
-    const current = await buildUnit(kind, name);
-    if (!current) {
-      meta.local[itemId] = { present: false, hash: null };
-      delete meta.error[itemId];
-      saveMeta();
-      notifyRefresh();
-      return;
+    const beside = join(dirname(target), SWAP_NAME);
+    rmSync(beside, { recursive: true, force: true });
+    try {
+      renameSync(staged, beside);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err;
+      cpSync(staged, beside, { recursive: true, preserveTimestamps: true });
     }
-    const target = unitPath(kind, name);
-    recordBackup(itemId, kind, name, target, current.value.hash);
+    for (const { path } of keep) {
+      const from = join(target, path);
+      const to = join(beside, path);
+      if (path === "." || !pathExists(from) || pathExists(to)) continue;
+      mkdirSync(dirname(to), { recursive: true });
+      cpSync(from, to, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+    }
+    meta.pendingSwap = { target, newPath: beside };
+    saveMeta();
     rmSync(target, { recursive: true, force: true });
-    meta.local[itemId] = { present: false, hash: null };
-    delete meta.error[itemId];
-    if (kind === "plugin") meta.restartNeeded[itemId] = true;
+    renameSync(beside, target);
+    meta.pendingSwap = null;
     saveMeta();
-    if (kind === "extension") await applyEnabledForExtension(name);
-    notifyRefresh();
   }
 
-  async function applyOne(itemId: string, senderId: string | undefined): Promise<void> {
-    const parsed = parseExtFileItemId(itemId);
-    if (!parsed) return;
-    const { kind, name } = parsed;
-    const item = deps.getItems()[itemId];
-    if (!item) return;
-    if (item.localOnly) {
-      // Local-only content never comes from a peer.
-      const current = await buildUnit(kind, name);
-      meta.local[itemId] = { present: !!current, hash: current?.value.hash ?? null };
-      saveMeta();
-      return;
-    }
-    if (item.deleted) {
-      await applyDeletion(itemId, kind, name);
-      return;
-    }
-    const value = validValueForItem(itemId, item);
-    if (!value) {
-      meta.error[itemId] = "invalid file item manifest";
-      saveMeta();
-      notifyRefresh();
-      return;
-    }
-    const current = await buildUnit(kind, name);
-    const localHash = current?.value.hash ?? null;
-    meta.local[itemId] = { present: !!current, hash: localHash };
-    if (localHash === value.hash) {
-      delete meta.error[itemId];
-      meta.appliedHash[itemId] = value.hash;
-      saveMeta();
-      if (kind === "extension") await applyEnabledForExtension(name);
-      notifyRefresh();
-      return;
-    }
-    const tracked = await resolveTracked(itemId, kind, name);
-    if (tracked && !meta.replaceGit) {
-      meta.error[itemId] = "tracked by Git (compare mode) — nothing written";
-      saveMeta();
-      notifyRefresh();
-      return;
-    }
-    const backupUnit = backupUnitFor(itemId, value.hash);
-    if (backupUnit) {
-      const parent = unitParentDir(kind);
-      mkdirSync(parent, { recursive: true, mode: 0o755 });
-      const tempRoot = mkdtempSync(join(parent, `${TMP_PREFIX}tmp-`));
-      try {
-        const tempNew = await stageFromBackup(kind, name, value, backupUnit, tempRoot);
-        await commitPrepared(itemId, kind, name, value, tempNew);
-        retryAttempts.delete(itemId);
-        clearRetry(itemId);
-        return;
-      } catch (err) {
-        meta.error[itemId] = err instanceof Error ? err.message : String(err);
-      } finally {
-        rmSync(tempRoot, { recursive: true, force: true });
+  /** Finish or throw away what a killed process left behind. */
+  function sweep(): void {
+    try {
+      const swap = meta.pendingSwap;
+      if (swap && pathExists(swap.newPath)) {
+        rmSync(swap.target, { recursive: true, force: true });
+        renameSync(swap.newPath, swap.target);
       }
+      if (meta.pendingTemp) rmSync(meta.pendingTemp, { force: true });
+      for (const root of Object.values(roots)) {
+        const left = join(root, SWAP_NAME);
+        if (pathExists(left)) rmSync(left, { recursive: true, force: true });
+      }
+      rmSync(tmpRoot, { recursive: true, force: true });
+      if (swap || meta.pendingTemp) {
+        meta.pendingSwap = null;
+        meta.pendingTemp = null;
+        saveMeta();
+      }
+    } catch (err) {
+      console.warn("[webui] could not clean up shared file leftovers:", errText(err));
+    }
+  }
+
+  async function withTemp<T>(run: (dir: string) => Promise<T>): Promise<T> {
+    mkdirSync(tmpRoot, { recursive: true, mode: 0o700 });
+    const dir = mkdtempSync(join(tmpRoot, "t-"));
+    try {
+      return await run(dir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  /** A staged unit must hold exactly the manifest's files and, from a peer, nothing else. */
+  async function verify(dir: string, value: FileItemValue, fromPeer: boolean): Promise<void> {
+    const { kind, name } = value;
+    const folder = FOLDER_KINDS.has(kind);
+    if (!folder && value.files[0]?.path !== singleFileName(kind, name)) throw new Error("invalid file item manifest path");
+    if (fromPeer && !folder && (await readdir(dir)).length !== 1) throw new Error("unexpected file in archive");
+    const walk = await walkUnit(kind, name, folder ? dir : join(dir, singleFileName(kind, name)));
+    if (walk.manifestUnreadable) throw new Error("unreadable extension manifest");
+    if (fromPeer && walk.skipped.length > 0) throw new Error(`refused path in file item: ${walk.skipped[0]!.path}`);
+    const key = (files: FileItemEntry[]): string => files.map((f) => `${f.path}\0${f.size}\0${f.sha256}`).join("\n");
+    if (key(walk.files) !== key(value.files)) throw new Error("archive does not match the file item");
+    for (const file of value.files) {
+      chmodSync(join(dir, file.path), file.mode);
+    }
+  }
+
+  /** Back up, write the staged unit and set its on/off state. */
+  async function commit(id: string, value: FileItemValue, staged: string): Promise<void> {
+    const { kind, name } = value;
+    const current = await readUnit(kind, name);
+    if (current.state === "unreadable" || current.state === "other") throw new Error("local folder left alone");
+    if (current.state === "ok" && !backup(id, kind, name, current.value.hash)) {
+      throw new Error("backup failed — not replaced");
+    }
+    // Arrive with the right on/off state, so nothing is briefly switched on.
+    const manifest = kind === "extension" ? readExtensionManifest(staged) : null;
+    if (manifest?.status === "ok") {
+      const manifestId = typeof manifest.manifest.id === "string" ? manifest.manifest.id : name;
+      const shared = deps.getItems()[extEnabledItemId(manifestId)]?.value;
+      const local = current.state === "ok" ? current.walk.manifest?.disabled !== true : true;
+      const enabled = (typeof shared === "boolean" ? shared : local) && unmet(value).length === 0;
+      const next = { ...manifest.manifest, ...(enabled ? {} : { disabled: true }) };
+      if (enabled) delete next.disabled;
+      writeFileSync(join(staged, "manifest.json"), `${JSON.stringify(next, null, 2)}\n`);
+    }
+    const written = await writeConfig(id, () =>
+      swapIn(kind, name, staged, current.state === "ok" ? current.walk.skipped : []),
+    );
+    if (!written) return;
+    meta.local[id] = { present: true, hash: value.hash };
+    meta.appliedHash[id] = value.hash;
+    delete meta.error[id];
+    if (kind === "plugin") meta.restartNeeded[id] = true;
+    saveMeta();
+    if (kind === "extension") await applyEnabled(name);
+  }
+
+  function folderOfExtension(extId: string): string {
+    if (pathExists(join(roots.extension, extId))) return extId;
+    return names("extension").find((name) => {
+      const read = readExtensionManifest(join(roots.extension, name));
+      return read.status === "ok" && read.manifest.id === extId;
+    }) ?? extId;
+  }
+
+  async function applyEnabled(folderOrId: string): Promise<void> {
+    const folder = folderOfExtension(folderOrId);
+    const read = readExtensionManifest(join(roots.extension, folder));
+    if (read.status === "unreadable") return;
+    const manifest = read.status === "ok" ? read.manifest : null;
+    const extId = typeof manifest?.id === "string" ? manifest.id : folder;
+    const wanted = deps.getItems()[extEnabledItemId(extId)];
+    if (!wanted || wanted.deleted || typeof wanted.value !== "boolean") return;
+    const key = extFileItemId("extension", folder);
+    const missing = unmet(itemValue(key, deps.getItems()[key]));
+    if (wanted.value && missing.length > 0) meta.error[key] = `missing here: ${missing.join(", ")} — switched off`;
+    else if (meta.error[key]?.startsWith("missing here:")) delete meta.error[key];
+    const enabled = wanted.value && missing.length === 0;
+    // Nothing to write when the folder already says so.
+    if ((manifest?.disabled === true) === !enabled) return;
+    try {
+      await writeConfig(key, () => deps.applyExtensionEnabled?.(extId, enabled));
+    } catch (err) {
+      meta.error[key] = errText(err);
+    }
+  }
+
+  async function applyDeletion(id: string, kind: ExtFileKind, name: string): Promise<void> {
+    delete meta.gone[id];
+    const current = await readUnit(kind, name);
+    if (current.state === "absent") {
+      meta.local[id] = { present: false, hash: null };
+      delete meta.appliedHash[id];
+      delete meta.error[id];
+      return;
+    }
+    // Only content we know about is removed; a local edit is published instead.
+    if (current.state !== "ok" || meta.appliedHash[id] !== current.value.hash) return scheduleScan(300);
+    if (!backup(id, kind, name, current.value.hash)) throw new Error("backup failed — nothing deleted");
+    const written = await writeConfig(id, () => rmSync(unitPath(kind, name), { recursive: true, force: true }));
+    if (!written) return;
+    meta.local[id] = { present: false, hash: null };
+    delete meta.appliedHash[id];
+    delete meta.error[id];
+    if (kind === "plugin") meta.restartNeeded[id] = true;
+  }
+
+  function linked(peerId: string): boolean {
+    const info = deps.getPeerLinkInfo(peerId);
+    return info.known && info.online && info.encrypted && deps.isReviewed(peerId);
+  }
+  async function applyOne(id: string, senderId: string | undefined): Promise<void> {
+    const parsed = parseExtFileItemId(id);
+    const item = deps.getItems()[id];
+    if (!parsed || !item || item.localOnly || !active()) return;
+    const { kind, name } = parsed;
+    if (item.deleted) return applyDeletion(id, kind, name);
+    if (meta.gone[id]) return;
+    const value = itemValue(id, item);
+    if (!value) {
+      meta.error[id] = "invalid file item manifest";
+      return;
+    }
+    const current = await readUnit(kind, name);
+    if (current.state === "unreadable" || current.state === "other") return scheduleScan(quietMs + 50);
+    // We knew it and it is gone: that is a question, not a reason to write it back.
+    if (current.state === "absent" && meta.local[id]?.present) return scheduleScan(300);
+    const localHash = current.state === "ok" ? current.value.hash : null;
+    if (localHash === value.hash) {
+      meta.local[id] = { present: true, hash: localHash };
+      meta.appliedHash[id] = value.hash;
+      delete meta.error[id];
+      if (kind === "extension") await applyEnabled(name);
+      return;
+    }
+    if (current.state === "ok") {
+      const accounted = meta.appliedHash[id];
+      // A local edit not yet published, or a folder being written right now.
+      if (accounted !== undefined && accounted !== localHash) return scheduleScan(300);
+      if (accounted === undefined && Date.now() - current.walk.newest < quietMs) return scheduleScan(quietMs + 50);
+    }
+    meta.local[id] = { present: current.state === "ok", hash: localHash };
+    await refreshGit();
+    if (compareMode()) {
+      meta.error[id] = COMPARE_NOTE;
+      return;
+    }
+    const missing = kind === "plugin" ? unmet(value) : [];
+    if (missing.length > 0) {
+      // The files wait on the other machine; plugins/ gets nothing it cannot run.
+      meta.error[id] = `needs ${missing.join(", ")}`;
+      return;
     }
     let lastError = "";
-    for (const peerId of peerCandidates(senderId)) {
+    const saved = join(backupsRoot, id, value.hash, "unit");
+    const sources = [
+      ...(meta.backups[id]?.some((e) => e.hash === value.hash) && pathExists(saved) ? [null] : []),
+      ...new Set([senderId, ...deps.listDirectPeers().map((p) => p.id)].filter((p): p is string => !!p && linked(p))),
+    ];
+    for (const peerId of sources) {
       try {
-        await downloadAndApplyFromPeer(peerId, itemId, kind, name, value);
-        retryAttempts.delete(itemId);
-        clearRetry(itemId);
+        await withTemp(async (tmp) => {
+          const staged = join(tmp, "unit");
+          mkdirSync(staged, { mode: 0o700 });
+          if (peerId === null) {
+            cpSync(saved, staged, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+          } else {
+            await downloadArchive(deps.peerRequest, peerId, id, value, join(tmp, "incoming.tar"));
+            await extractTarSafely(join(tmp, "incoming.tar"), staged);
+          }
+          await verify(staged, value, peerId !== null);
+          await commit(id, value, staged);
+        });
+        clearRetry(id);
         return;
       } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
+        // A broken backup is the real story; a peer's "not here" must not hide it.
+        lastError = lastError.startsWith("backup: ") ? lastError : `${peerId === null ? "backup: " : ""}${errText(err)}`;
       }
     }
-    meta.error[itemId] = lastError || "no online encrypted machine has this file item yet";
-    saveMeta();
-    notifyRefresh();
-    scheduleRetry(itemId, senderId);
+    meta.error[id] = lastError || "no online encrypted machine has this file item yet";
+    scheduleRetry(id, senderId);
+  }
+
+  function clearRetry(id: string): void {
+    const retry = retries.get(id);
+    if (retry) clearTimeout(retry.timer);
+    retries.delete(id);
+  }
+  function scheduleRetry(id: string, senderId: string | undefined): void {
+    const attempts = retries.get(id)?.attempts ?? 0;
+    const delay = RETRY_DELAYS[attempts];
+    if (delay === undefined) return;
+    clearRetry(id);
+    const timer = setTimeout(() => enqueueApply(id, senderId), delay);
+    timer.unref?.();
+    retries.set(id, { attempts: attempts + 1, timer });
+  }
+
+  function enqueueApply(id: string, senderId?: string): void {
+    void queue(async () => {
+      try {
+        await applyOne(id, senderId);
+      } catch (err) {
+        meta.error[id] = errText(err);
+        scheduleRetry(id, senderId);
+      }
+      if (active()) notifyRefresh();
+    });
+  }
+
+  /** Items that are not what this machine has on disk. */
+  function enqueuePending(): void {
+    for (const [id, item] of Object.entries(deps.getItems())) {
+      if (!parseExtFileItemId(id) || item.localOnly || unsettled.has(id)) continue;
+      const state = statusForItem(id, item)!.state;
+      if (state === "missing-here" || state === "differs" || state === "deleted-remote") enqueueApply(id);
+    }
+  }
+
+  function retryPending(): void {
+    refresh();
+    if (!active()) return;
+    for (const id of [...retries.keys()]) clearRetry(id);
+    enqueuePending();
   }
 
   function onItemsChanged(keys: string[], senderId?: string): void {
+    if (keys.length === 0 || !active()) return;
     for (const id of keys) {
       if (parseExtFileItemId(id)) {
-        enqueueApply(id, senderId, false);
+        clearRetry(id);
+        enqueueApply(id, senderId);
       } else {
         const enabled = parseExtEnabledItemId(id);
-        if (enabled) {
-          applyChain = applyChain
-            .catch(() => undefined)
-            .then(() => applyEnabledForExtension(enabled.extId))
-            .then(() => saveMeta())
-            .then(() => notifyRefresh());
-        }
-      }
-    }
-  }
-
-  function onPeerLink(peerId: string): void {
-    void peerId;
-    for (const id of Object.keys(meta.error)) {
-      if (!parseExtFileItemId(id)) continue;
-      if ((retryAttempts.get(id) ?? 0) > 0) {
-        enqueueApply(id, undefined, true);
+        if (enabled) void queue(() => applyEnabled(enabled.extId).then(notifyRefresh));
       }
     }
   }
 
   // ---- peer archive --------------------------------------------------------
 
-  async function buildArchiveForItem(
-    itemId: string,
-    kind: ExtFileKind,
-    name: string,
-    value: FileItemValue,
-  ): Promise<{ tarPath: string; cleanup: () => void }> {
-    const unitAbs = unitPath(kind, name);
-    const tmp = mkdtempSync(join(tmpdir(), "webui-shared-files-send-"));
-    const cleanup = (): void => {
-      rmSync(tmp, { recursive: true, force: true });
-    };
-    try {
-      const entries: ArchiveEntry[] = [];
-      for (const file of value.files) {
-        let abs: string | null;
-        if (FOLDER_KINDS.has(kind)) abs = resolveInside(unitAbs, file.path);
-        else abs = unitAbs;
-        if (!abs || !pathExists(abs)) throw new Error(`source file missing: ${file.path}`);
-        const st = lstatSync(abs);
-        if (st.isSymbolicLink() || !st.isFile()) throw new Error(`source file changed type: ${file.path}`);
-        if (kind === "extension" && file.path === "manifest.json") {
-          const raw = JSON.parse(readFileSync(abs, "utf8")) as Record<string, unknown>;
-          const canonical = canonicalManifestBytes(raw);
-          if (sha256Bytes(canonical) !== file.sha256) throw new Error("source manifest changed");
-          const staged = join(tmp, "manifest.json");
-          writeFileSync(staged, canonical, { mode: file.mode });
-          chmodSync(staged, file.mode);
-          entries.push({ abs: staged, name: file.path });
-        } else {
-          if (st.size !== file.size) throw new Error(`source file size changed: ${file.path}`);
-          const digest = await hashFile(abs);
-          if (digest !== file.sha256) throw new Error(`source file changed: ${file.path}`);
-          entries.push({ abs, name: file.path });
-        }
-      }
-      const tarPath = join(tmp, "files.tar");
-      await writeTarFile(tarPath, entries);
-      void itemId;
-      return { tarPath, cleanup };
-    } catch (err) {
-      cleanup();
-      throw err;
-    }
-  }
-
-  function streamTarResponse(tarPath: string, cleanup: () => void, value: FileItemValue): Response {
-    const file = Bun.file(tarPath);
-    const reader = file.stream().getReader();
-    let cleaned = false;
-    const done = (): void => {
-      if (cleaned) return;
-      cleaned = true;
-      cleanup();
-    };
-    const stream = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        try {
-          const { done: finished, value: chunk } = await reader.read();
-          if (finished) {
-            done();
-            controller.close();
-            return;
-          }
-          if (chunk) controller.enqueue(chunk);
-        } catch (err) {
-          done();
-          controller.error(err);
-        }
-      },
-      async cancel() {
-        await reader.cancel().catch(() => undefined);
-        done();
-      },
-    });
-    return new Response(stream, {
-      headers: {
-        "content-type": "application/x-tar",
-        "x-file-item-hash": value.hash,
-        "x-file-item-kind": value.kind,
-      },
-    });
-  }
-
   async function handlePeerFile(senderId: string, url: URL): Promise<Response> {
+    const refuse = (error: string, status: number): Response => Response.json({ error }, { status });
     try {
-      const info = deps.getPeerLinkInfo(senderId);
-      if (!info.known || !info.online || !info.encrypted) {
-        return Response.json({ error: "encrypted link required" }, { status: 403 });
-      }
+      if (!linked(senderId)) return refuse("encrypted link and a first choice required", 403);
       const id = url.searchParams.get("id") ?? "";
       const parsed = parseExtFileItemId(id);
-      if (!parsed) return Response.json({ error: "invalid file item id" }, { status: 400 });
+      if (!parsed) return refuse("invalid file item id", 400);
       const item = deps.getItems()[id];
-      if (!item || item.localOnly) return Response.json({ error: "not shared here" }, { status: 404 });
-      if (item.deleted) return Response.json({ error: "file item deleted" }, { status: 404 });
-      const value = validValueForItem(id, item);
-      if (!value) return Response.json({ error: "invalid file item manifest" }, { status: 409 });
-      const wantHash = url.searchParams.get("hash");
-      if (wantHash && wantHash !== value.hash) {
-        return Response.json({ error: "file item changed" }, { status: 409 });
+      if (!item || item.localOnly) return refuse("not shared here", 404);
+      if (item.deleted) return refuse("file item deleted", 404);
+      const value = itemValue(id, item);
+      if (!value) return refuse("invalid file item manifest", 409);
+      const wanted = url.searchParams.get("hash");
+      if (wanted && wanted !== value.hash) return refuse("file item changed", 409);
+      const current = await readUnit(parsed.kind, parsed.name);
+      if (current.state !== "ok" || current.value.hash !== value.hash) {
+        return refuse("file item not available here yet", 409);
       }
-      const current = await buildUnit(parsed.kind, parsed.name);
-      if (!current || current.value.hash !== value.hash) {
-        return Response.json({ error: "file item not available here yet" }, { status: 409 });
-      }
-      const archive = await buildArchiveForItem(id, parsed.kind, parsed.name, value);
-      return streamTarResponse(archive.tarPath, archive.cleanup, value);
+      return await streamUnitArchive(unitPath(parsed.kind, parsed.name), tmpRoot, value);
     } catch (err) {
-      return Response.json({ error: err instanceof Error ? err.message : "file item unavailable" }, { status: 409 });
+      return refuse(errText(err), 409);
     }
   }
 
-  // ---- config / install / public methods -----------------------------------
+  // ---- user actions and lifecycle ------------------------------------------
 
   async function setReplaceGit(replaceGit: boolean): Promise<SharedFilesStatus> {
     meta.replaceGit = replaceGit;
     saveMeta();
-    if (replaceGit) {
-      // Apply pending peer values first: a tracked file that was only compared
-      // must not be mistaken for a newer local edit before it is materialized.
-      for (const [id, item] of Object.entries(deps.getItems())) {
-        if (!parseExtFileItemId(id) || item.localOnly) continue;
-        try {
-          await applyOne(id, undefined);
-        } catch (err) {
-          meta.error[id] = err instanceof Error ? err.message : String(err);
-        }
-      }
-      saveMeta();
-    }
+    // Write what was only compared before the scan takes it for a local edit.
+    if (replaceGit) for (const id of Object.keys(deps.getItems())) enqueueApply(id);
     await scanNow();
-    for (const [id, item] of Object.entries(deps.getItems())) {
-      if (!parseExtFileItemId(id) || item.localOnly) continue;
-      const status = statusForItem(id, item);
-      if (
-        status &&
-        (status.state === "missing-here" ||
-          status.state === "differs" ||
-          status.state === "deleted-remote")
-      ) {
-        enqueueApply(id, undefined, false);
-      }
+    return getStatusPayload();
+  }
+
+  async function resolveGone(removeEverywhere: boolean): Promise<SharedFilesStatus> {
+    for (const id of Object.keys(meta.gone)) {
+      delete meta.gone[id];
+      if (present(id)) continue;
+      if (removeEverywhere) deps.deleteItem(id);
+      else deps.setLocalOnly(id, true);
     }
     notifyRefresh();
     return getStatusPayload();
   }
 
-  async function installDependencies(
-    itemId: string,
-  ): Promise<{ ok: boolean; output?: string; error?: string }> {
+  async function installDependencies(itemId: string): Promise<{ ok: boolean; output?: string; error?: string }> {
     const parsed = parseExtFileItemId(itemId);
-    if (!parsed || !FOLDER_KINDS.has(parsed.kind)) {
-      return { ok: false, error: "not a folder file item" };
-    }
+    if (!parsed || !FOLDER_KINDS.has(parsed.kind)) return { ok: false, error: "not a folder file item" };
     const target = unitPath(parsed.kind, parsed.name);
-    if (!pathExists(join(target, "package.json"))) {
-      return { ok: false, error: "no package.json on this machine yet" };
-    }
+    if (!pathExists(join(target, "package.json"))) return { ok: false, error: "no package.json on this machine yet" };
+    let output = "";
+    let failure = "";
     try {
-      const proc = Bun.spawn(["bun", "install"], {
-        cwd: target,
-        stdout: "pipe",
-        stderr: "pipe",
-        env: { ...process.env, CI: "1" },
+      const written = await writeConfig(itemId, async () => {
+        const proc = Bun.spawn(["bun", "install"], {
+          cwd: target,
+          stdout: "pipe",
+          stderr: "pipe",
+          env: { ...process.env, CI: "1" },
+        });
+        const [stdout, stderr, code] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        output = (stdout || stderr).trim().slice(0, 2000);
+        if (code !== 0) failure = (stderr || stdout || `bun install exited ${code}`).trim().slice(0, 2000);
       });
-      const [stdout, stderr] = await Promise.all([
-        new Response(proc.stdout).text().catch(() => ""),
-        new Response(proc.stderr).text().catch(() => ""),
-      ]);
-      const code = await proc.exited;
-      if (code !== 0) {
-        const msg = (stderr || stdout || `bun install exited ${code}`).trim().slice(0, 2000);
-        meta.error[itemId] = msg;
-        saveMeta();
-        notifyRefresh();
-        return { ok: false, error: msg };
-      }
+      if (!written) failure = COMPARE_NOTE;
+    } catch (err) {
+      failure = errText(err);
+    }
+    if (failure) meta.error[itemId] = failure;
+    else {
       delete meta.error[itemId];
       if (parsed.kind === "plugin") meta.restartNeeded[itemId] = true;
-      saveMeta();
-      notifyRefresh();
-      return { ok: true, output: (stdout || stderr).trim().slice(0, 2000) };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      meta.error[itemId] = msg;
-      saveMeta();
-      notifyRefresh();
-      return { ok: false, error: msg };
     }
+    notifyRefresh();
+    return failure ? { ok: false, error: failure } : { ok: true, output };
   }
 
   async function applyNow(itemId: string): Promise<void> {
     if (!parseExtFileItemId(itemId)) throw new SharedItemValidationError("not a file item", 400);
-    retryAttempts.delete(itemId);
     clearRetry(itemId);
-    await applyOne(itemId, undefined);
+    await queue(() => applyOne(itemId, undefined));
+    notifyRefresh();
   }
 
-  function start(): void {
-    if (started) return;
-    started = true;
-    recoverPendingSwap();
-    void scanNow().catch((err) => {
-      console.error("[webui] shared files scan failed:", err instanceof Error ? err.message : err);
-    });
-    const intervalMs = deps.scanIntervalMs ?? 10_000;
-    if (intervalMs > 0) {
-      interval = setInterval(() => {
-        void scanNow().catch(() => undefined);
-      }, intervalMs);
-      interval.unref?.();
+  function active(): boolean {
+    return deps.hasEncryptedPeer();
+  }
+  function refresh(): void {
+    const wanted = deps.autoStart !== false && active();
+    if (wanted === running) return;
+    running = wanted;
+    if (!wanted) {
+      if (slowLook) clearInterval(slowLook);
+      if (scanTimer) clearTimeout(scanTimer);
+      slowLook = scanTimer = null;
+      for (const id of [...retries.keys()]) clearRetry(id);
+      watchDirs(new Set());
+      return;
     }
+    slowLook = setInterval(() => void scanNow().catch(() => undefined), SLOW_LOOK_MS);
+    slowLook.unref?.();
+    void scanNow().catch((err) => console.error("[webui] shared files scan failed:", errText(err)));
   }
 
-  if (deps.autoStart !== false) start();
+  sweep();
+  refresh();
 
   return {
+    active,
+    refresh,
     onItemsChanged,
-    onPeerLink,
+    retryPending,
+    settle,
+    present,
+    hasLocalUnits,
     getStatusPayload,
     scanNow,
     setReplaceGit,
+    resolveGone,
     installDependencies,
     applyNow,
     handlePeerFile,
-    start,
-    waitApplyIdle: async () => {
-      await applyChain.catch(() => undefined);
-    },
   };
 }

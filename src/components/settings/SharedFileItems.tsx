@@ -6,6 +6,7 @@ import { SectionHeader } from "./shared";
 import {
   installSharedFileDependencies,
   parseExtFileItemId,
+  resolveSharedGoneFiles,
   scanSharedFiles,
   setSharedFilesReplaceGit,
   setSharedLocalOnly,
@@ -116,6 +117,8 @@ export function SharedFileItemLine({
               ? "deleted on the other machine"
               : state === "compare-blocked"
                 ? "differs — tracked by Git (compare mode)"
+                : state === "deleted-here"
+                ? "gone here — waiting for your choice"
                 : state === "only-this-machine"
                   ? "Only this machine"
                   : "";
@@ -173,7 +176,9 @@ export function SharedFileItemLine({
       )}
       {missing.length > 0 && (
         <span data-oc-shared-file-missing className="text-[var(--surface-warning-strong)]">
-          missing here: {missing.join(", ")} — switched off
+          {kind === "plugin"
+            ? `needs ${missing.join(", ")} — not placed in plugins/ yet`
+            : `missing here: ${missing.join(", ")} — switched off`}
         </span>
       )}
       {status?.restartNeeded && kind === "plugin" && (
@@ -213,6 +218,7 @@ export function SharedFilesSettings() {
   const files = useSharedFiles();
   const [scanBusy, setScanBusy] = useState(false);
   const [configBusy, setConfigBusy] = useState(false);
+  const [goneBusy, setGoneBusy] = useState(false);
   if (!files) return null;
   const entries = Object.values(files.entries).sort((a, b) => {
     if (a.kind !== b.kind) return a.kind.localeCompare(b.kind);
@@ -225,6 +231,15 @@ export function SharedFilesSettings() {
       await scanSharedFiles();
     } finally {
       setScanBusy(false);
+    }
+  }
+
+  async function answerGone(removeEverywhere: boolean): Promise<void> {
+    setGoneBusy(true);
+    try {
+      await resolveSharedGoneFiles(removeEverywhere);
+    } finally {
+      setGoneBusy(false);
     }
   }
 
@@ -268,6 +283,36 @@ export function SharedFilesSettings() {
           {scanBusy ? "Checking…" : "Check files"}
         </Button>
       </div>
+      {files.gone.length > 0 && (
+        <p
+          data-oc-shared-files-gone
+          className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-[var(--surface-warning-base)] bg-[var(--surface-warning-weak)] px-2.5 py-1.5 text-[11px] text-[var(--surface-warning-strong)]"
+        >
+          <span>
+            {files.gone.length} {files.gone.length === 1 ? "item is" : "items are"} gone here:{" "}
+            {files.gone.map((id) => parseExtFileItemId(id)?.name ?? id).join(", ")}. Remove everywhere,
+            or only here (stays on your other machines)?
+          </span>
+          <Button
+            data-oc-shared-files-gone-here
+            size="xs"
+            variant="secondary"
+            disabled={goneBusy}
+            onClick={() => void answerGone(false)}
+          >
+            Only here
+          </Button>
+          <Button
+            data-oc-shared-files-gone-all
+            size="xs"
+            variant="ghost"
+            disabled={goneBusy}
+            onClick={() => void answerGone(true)}
+          >
+            Remove everywhere
+          </Button>
+        </p>
+      )}
       {files.compareMode && !files.replaceGit && (
         <p
           data-oc-shared-files-compare

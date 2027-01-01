@@ -1152,6 +1152,150 @@ async function main(): Promise<void> {
       loOn.status === 200 && loOff.status === 200 && !("pref.diffWrap" in loSnap.items),
     );
   }
+
+  // ---- 10. deletion is never deduced from absence (settings + merge) --------
+  {
+    const net = makeNet();
+    const oldRev = now - 20_000;
+    const stateWith = (): SharedState => {
+      const st = emptySharedState();
+      st.items["theme.id"] = {
+        v: 1,
+        rev: { n: oldRev, by: "mch_DEL_A" },
+        origin: "mch_DEL_A",
+        updatedAt: oldRev,
+        value: "peer-theme",
+        deleted: false,
+        localOnly: false,
+        backups: [],
+        known: {},
+      };
+      st.clock = oldRev;
+      return st;
+    };
+    const a = net.add("mch_DEL_A", { state: stateWith(), peers: [{ id: "mch_DEL_B", name: "B" }] });
+    const b = net.add("mch_DEL_B", { peers: [{ id: "mch_DEL_A", name: "A" }] });
+    net.link("mch_DEL_A", "mch_DEL_B");
+    b.manager.onPeerLink("mch_DEL_A");
+    await sleep(250);
+    const pending = (await snapshot(b)).peers.find((p: any) => p.id === "mch_DEL_A")?.status;
+    const res = await localJson(b, "POST", "/api/webui/shared-settings/review", {
+      peerId: "mch_DEL_A",
+      decisions: [],
+      defaultChoice: "local",
+    });
+    const bAfter = await snapshot(b);
+    const marker = bAfter.items["theme.id"];
+    await sleep(250);
+    const aAfter = await snapshot(a);
+    check(
+      "merge: first-pairing 'this machine's' for an absent setting is only there — marker rev 0, no tombstone pushed",
+      pending === "needs review" && res.status === 200 && marker?.localOnly === true &&
+        marker?.deleted === true && marker?.rev?.n === 0 &&
+        aAfter.items["theme.id"]?.deleted === false && aAfter.items["theme.id"]?.value === "peer-theme",
+      `status=${pending} marker=${JSON.stringify(marker)} a=${JSON.stringify(aAfter.items["theme.id"])}`,
+    );
+    // Sharing it again later drops the marker and takes the peer's value.
+    const shareAgain = await localJson(b, "PUT", "/api/webui/shared-settings/item/theme.id/local-only", {
+      localOnly: false,
+    });
+    await sleep(300);
+    const bShared = await snapshot(b);
+    check(
+      "merge: turning 'only this machine' off on a marker takes the peer's value instead of sending a tombstone",
+      shareAgain.status === 200 && bShared.items["theme.id"]?.value === "peer-theme" &&
+        bShared.items["theme.id"]?.deleted === false,
+      `item=${JSON.stringify(bShared.items["theme.id"])}`,
+    );
+    // A real local deletion made before pairing is not re-stamped as a newer
+    // tombstone by "this machine's": it becomes only-there.
+    const cState = emptySharedState();
+    cState.items["theme.id"] = {
+      v: 1,
+      rev: { n: oldRev + 5, by: "mch_DEL_C" },
+      origin: "mch_DEL_C",
+      updatedAt: oldRev + 5,
+      deleted: true,
+      localOnly: false,
+      backups: [],
+      known: {},
+    };
+    cState.clock = oldRev + 5;
+    const c = net.add("mch_DEL_C", { state: cState, peers: [{ id: "mch_DEL_D", name: "D" }] });
+    net.add("mch_DEL_D", { state: stateWith(), peers: [{ id: "mch_DEL_C", name: "C" }] });
+    net.link("mch_DEL_C", "mch_DEL_D");
+    c.manager.onPeerLink("mch_DEL_D");
+    await sleep(250);
+    const cRes = await localJson(c, "POST", "/api/webui/shared-settings/review", {
+      peerId: "mch_DEL_D",
+      decisions: [],
+      defaultChoice: "local",
+    });
+    await sleep(250);
+    const cItem = (await snapshot(c)).items["theme.id"];
+    const dItem = (await snapshot(net.nodes.get("mch_DEL_D")!)).items["theme.id"];
+    check(
+      "merge: 'this machine's' on a local tombstone is only there, not a newer deletion on the peer",
+      cRes.status === 200 && cItem?.localOnly === true && cItem?.rev?.n === 0 &&
+        dItem?.deleted === false && dItem?.value === "peer-theme",
+      `c=${JSON.stringify(cItem)} d=${JSON.stringify(dItem)}`,
+    );
+    // A deliberate deletion (tombstone) still propagates to peers that hold a value.
+    const del = await localJson(a, "DELETE", "/api/webui/shared-settings/item/theme.id");
+    await sleep(300);
+    const bDeleted = (await snapshot(b)).items["theme.id"];
+    check(
+      "merge: a real deletion on one machine still travels as a tombstone",
+      del.status === 200 && bDeleted?.deleted === true,
+      `b=${JSON.stringify(bDeleted)}`,
+    );
+  }
+
+  // ---- 11. auto-review requires equal sets --------------------------------
+  {
+    const net = makeNet();
+    const oldRev = now - 30_000;
+    const mk = (extra: boolean): SharedState => {
+      const st = emptySharedState();
+      st.items["theme.id"] = {
+        v: 1,
+        rev: { n: oldRev, by: "mch_EQ_A" },
+        origin: "mch_EQ_A",
+        updatedAt: oldRev,
+        value: "same",
+        deleted: false,
+        localOnly: false,
+        backups: [],
+        known: {},
+      };
+      if (extra) {
+        st.items["pref.diffWrap"] = {
+          v: 1,
+          rev: { n: oldRev + 1, by: "mch_EQ_B" },
+          origin: "mch_EQ_B",
+          updatedAt: oldRev + 1,
+          value: true,
+          deleted: false,
+          localOnly: false,
+          backups: [],
+          known: {},
+        };
+      }
+      st.clock = oldRev + 1;
+      return st;
+    };
+    net.add("mch_EQ_A", { state: mk(false), peers: [{ id: "mch_EQ_B", name: "B" }] });
+    const b = net.add("mch_EQ_B", { state: mk(true), peers: [{ id: "mch_EQ_A", name: "A" }] });
+    net.link("mch_EQ_A", "mch_EQ_B");
+    b.manager.onPeerLink("mch_EQ_A");
+    await sleep(250);
+    const peer = (await snapshot(b)).peers.find((p: any) => p.id === "mch_EQ_A");
+    check(
+      "auto-review: an extra local item keeps the first choice open (sets must be equal both ways)",
+      peer?.reviewed === false && peer?.status === "needs review",
+      `reviewed=${peer?.reviewed} status=${peer?.status}`,
+    );
+  }
 }
 
 try {

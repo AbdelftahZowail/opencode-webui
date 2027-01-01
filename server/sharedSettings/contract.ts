@@ -233,6 +233,8 @@ export interface SharedFilesStatus {
   gitRepo: string | null;
   gitRemote: boolean;
   compareMode: boolean;
+  /** Items whose folder disappeared here, waiting for the user's answer. */
+  gone: string[];
   entries: Record<string, SharedFileItemStatus>;
 }
 
@@ -249,7 +251,8 @@ export interface FileItemValue {
 }
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
-const FILE_IGNORED_DIRS = new Set([
+/** One ignored-directory list for extension discovery, file items and source mtime. */
+export const IGNORED_WORK_DIRS = new Set([
   "node_modules",
   ".git",
   "dist",
@@ -259,6 +262,44 @@ const FILE_IGNORED_DIRS = new Set([
   "coverage",
   "out",
 ]);
+
+export function isIgnoredWorkDirName(name: string): boolean {
+  return IGNORED_WORK_DIRS.has(name);
+}
+
+const SENSITIVE_ENV_TEMPLATES = new Set([
+  ".env.example",
+  ".env.sample",
+  ".env.template",
+  ".env.dist",
+  ".env.defaults",
+]);
+
+/** Any path component starting with `.env` is sensitive, except the templates. Shared with moveFiles. */
+export function isSensitivePath(path: string): boolean {
+  for (const part of path.replace(/\\/g, "/").split("/")) {
+    if (!part || part === "." || part === "..") continue;
+    if (part.startsWith(".env") && !SENSITIVE_ENV_TEMPLATES.has(part)) return true;
+  }
+  return false;
+}
+
+/** Key-like files that never travel unencrypted. Shared with moveFiles. */
+export function isKeyLikePath(path: string): boolean {
+  const base = path.replace(/\\/g, "/").split("/").pop() ?? "";
+  if (!base) return false;
+  const lower = base.toLowerCase();
+  if (lower.endsWith(".pub")) return false;
+  if (/^id_(rsa|dsa|ecdsa|ed25519)/.test(lower)) return true;
+  if (/\.(pem|key|p12|pfx|keystore|jks)$/.test(lower)) return true;
+  return (
+    lower === "credentials.json" ||
+    lower === ".netrc" ||
+    lower === ".npmrc" ||
+    lower === ".pypirc" ||
+    lower === ".git-credentials"
+  );
+}
 
 /** Safe relative POSIX path inside a unit (no absolute, dot-dot, NUL or backslash escapes). */
 export function isSafeFileItemRelPath(path: unknown): path is string {
@@ -275,7 +316,7 @@ export function isSafeFileItemRelPath(path: unknown): path is string {
 export function fileItemIgnoredDirReason(name: string): string | null {
   if (name === "node_modules") return "node_modules";
   if (name === ".git") return ".git";
-  if (FILE_IGNORED_DIRS.has(name)) return "build output";
+  if (IGNORED_WORK_DIRS.has(name)) return "build output";
   return null;
 }
 
@@ -283,19 +324,8 @@ export function fileItemIgnoredDirReason(name: string): string | null {
 export function fileItemSkippedFileReason(kind: ExtFileKind, path: string): string | null {
   const base = path.split("/").pop() ?? "";
   const lower = base.toLowerCase();
-  if (lower.startsWith(".env")) return "env file";
-  if (
-    lower.endsWith(".pub") === false &&
-    (/^id_(rsa|dsa|ecdsa|ed25519)/.test(lower) ||
-      /\.(pem|key|p12|pfx|keystore|jks)$/.test(lower) ||
-      lower === "credentials.json" ||
-      lower === ".netrc" ||
-      lower === ".npmrc" ||
-      lower === ".pypirc" ||
-      lower === ".git-credentials")
-  ) {
-    return "key file";
-  }
+  if (isSensitivePath(path)) return "env file";
+  if (isKeyLikePath(path)) return "key file";
   if (kind === "extension" || kind === "plugin") {
     if (lower === "config.json" || lower === "state.json" || /^\.state(?:[.-]|$)/.test(lower) || /\.state\.json$/.test(lower)) {
       return "extension config/state";
@@ -304,6 +334,11 @@ export function fileItemSkippedFileReason(kind: ExtFileKind, path: string): stri
   }
   if (lower === ".ds_store" || lower === "thumbs.db") return "system file";
   return null;
+}
+
+/** A "never here" marker: the user chose "this machine's" for an item absent here. Not a deletion. */
+export function isNeverHereMarker(item: { deleted: boolean; localOnly: boolean; rev: { n: number } } | null | undefined): boolean {
+  return !!item && item.deleted && item.localOnly && item.rev.n === 0;
 }
 
 export function isFileItemPathExcluded(kind: ExtFileKind, path: string): boolean {

@@ -110,6 +110,7 @@ interface Node {
   extDir: string;
   manager: ReturnType<typeof createSharedSettings>;
   peers: PeerLink[];
+  enabledCalls: Array<{ extId: string; enabled: boolean }>;
   peerFetch?: (peerId: string, method: string, path: string, body?: string) => Promise<Response | null>;
 }
 
@@ -147,6 +148,7 @@ function makeNet() {
       configDir,
       extDir,
       manager: null as unknown as Node["manager"],
+      enabledCalls: [],
       peers: (opts.peers ?? []).map((p) => ({
         id: p.id,
         name: p.name ?? p.id,
@@ -190,9 +192,10 @@ function makeNet() {
       fileConfig: {
         configDir,
         extensionDir: extDir,
-        scanIntervalMs: 0,
+        quietMs: 0,
         autoStart: false,
         applyExtensionEnabled: (extId, enabled) => {
+          node.enabledCalls.push({ extId, enabled });
           const manifestPath = join(extDir, extId, "manifest.json");
           if (!existsSync(manifestPath)) return;
           let raw: Record<string, unknown> = {};
@@ -334,7 +337,6 @@ function wireItem(id: string, value: unknown, n: number, by: string): Record<str
 }
 
 async function main(): Promise<void> {
-  const now = Date.now();
 
   // ---- 1. new, changed, deleted with exclusions and backup restore --------
   {
@@ -425,9 +427,21 @@ async function main(): Promise<void> {
       `backups=${bAfterChange.items[id]?.backups?.length} dirs=${backedHashes.join(",")}`,
     );
 
-    // deleted (tombstone travels; local removed; backup kept)
+    // gone here: nothing is deleted until the user answers "remove everywhere"
     rmSync(aSkill, { recursive: true, force: true });
     await scan(a);
+    const goneSnap = await snapshot(a);
+    const goneUnanswered = goneSnap.items[id]?.deleted !== true &&
+      (goneSnap.files?.gone ?? []).includes(id) &&
+      statusOf(goneSnap, id)?.state === "deleted-here";
+    const goneRes = await localJson(a, "POST", "/api/webui/shared-settings/files/gone", {
+      removeEverywhere: true,
+    });
+    check(
+      "gone here: a disappeared folder is listed for a choice, nothing tombstoned before it",
+      goneUnanswered && goneRes.status === 200 && goneRes.body?.files?.gone?.length === 0,
+      `goneUnanswered=${goneUnanswered} gone=${JSON.stringify(goneSnap.files?.gone)}`,
+    );
     await syncFrom(a, "mch_B");
     const deletedApplied = await pollUntil(async () => {
       const s = await snapshot(b);
@@ -620,6 +634,7 @@ async function main(): Promise<void> {
         statusOf(bInit, hostId)?.tracked === false,
       `trackedLocalOnly=${bInit.items[trackedId]?.localOnly} hostLocalOnly=${bInit.items[hostId]?.localOnly} compare=${bInit.files?.compareMode}`,
     );
+    await sleep(20);
     writeUnitFile(join(a.configDir, "skills", "tracked-skill"), "SKILL.md", "new from A\n");
     await scan(a);
     await syncFrom(a, "mch_GIT_B");
@@ -697,8 +712,8 @@ async function main(): Promise<void> {
       return null;
     };
     const items = [
-      wireItem(skillId("guard-trav"), manifestForSkill("guard-trav", "new\n"), now + 5000, "mch_EVIL"),
-      wireItem(skillId("guard-link"), manifestForSkill("guard-link", "new\n"), now + 5001, "mch_EVIL"),
+      wireItem(skillId("guard-trav"), manifestForSkill("guard-trav", "new\n"), Date.now() + 5000, "mch_EVIL"),
+      wireItem(skillId("guard-link"), manifestForSkill("guard-link", "new\n"), Date.now() + 5001, "mch_EVIL"),
     ];
     const res = await peerPost(b, "mch_EVIL", "/api/webui/shared-settings/peer/items", { v: 1, items });
     await sleep(500);
@@ -759,7 +774,7 @@ async function main(): Promise<void> {
     };
     await peerPost(b, "mch_EVIL2", "/api/webui/shared-settings/peer/items", {
       v: 1,
-      items: [wireItem(skillId("cut"), manifest, now + 6000, "mch_EVIL2")],
+      items: [wireItem(skillId("cut"), manifest, Date.now() + 6000, "mch_EVIL2")],
     });
     await sleep(500);
     const snap = await snapshot(b);
@@ -869,6 +884,342 @@ async function main(): Promise<void> {
       "toggling enabled does not change the folder manifest hash",
       offHashAfter === offHashBefore,
       `before=${offHashBefore?.slice(0, 8)} after=${offHashAfter?.slice(0, 8)}`,
+    );
+  }
+
+  // ---- 9. first-pairing "this machine's" for an absent item = only there ---
+  {
+    const net = makeNet();
+    const a = net.add("mch_P1A", { name: "A", peers: scopedAct([{ id: "mch_P1B", name: "B" }]) });
+    const b = net.add("mch_P1B", { name: "B", peers: scopedAct([{ id: "mch_P1A", name: "A" }]) });
+    const aSkill = join(a.configDir, "skills", "demo");
+    writeUnitFile(aSkill, "SKILL.md", "from A\n");
+    await scan(a);
+    await syncFrom(a, "mch_P1B");
+    const reviewed = await pollUntil(async () => !!(await snapshot(b)).peers?.[0]?.pendingReview);
+    const reviewRes = await localJson(b, "POST", "/api/webui/shared-settings/review", {
+      peerId: "mch_P1A",
+      defaultChoice: "local",
+      decisions: [],
+    });
+    const bSnap = await snapshot(b);
+    const item = bSnap.items[skillId("demo")];
+    const markerOnlyThere = reviewRes.status === 200 && item?.localOnly === true &&
+      item?.deleted === true && item?.rev?.n === 0;
+    await syncFrom(b, "mch_P1A");
+    await syncFrom(a, "mch_P1B");
+    await sleep(150);
+    const aSnap = await snapshot(a);
+    check(
+      "first pairing local on an absent item means only there: no tombstone, peer keeps the skill",
+      reviewed && markerOnlyThere && aSnap.items[skillId("demo")]?.deleted === false &&
+        existsSync(join(aSkill, "SKILL.md")) && !existsSync(join(b.configDir, "skills", "demo")),
+      `res=${reviewRes.status} reviewed=${reviewed} item=${JSON.stringify(item)} aDeleted=${aSnap.items?.[skillId("demo")]?.deleted}`,
+    );
+  }
+
+  // ---- 10. unreadable manifest: the folder is left alone, not shared -------
+  {
+    const net = makeNet();
+    const a = net.add("mch_U1A", { peers: scopedAct([{ id: "mch_U1B" }]), reviewedPeers: [{ id: "mch_U1B" }] });
+    const ext = join(a.extDir, "half");
+    writeUnitFile(ext, "index.tsx", "export function activate() {}\n");
+    writeUnitFile(ext, "manifest.json", "{ not json");
+    await scan(a);
+    const s1 = await snapshot(a);
+    const id = "extfile.extension.half";
+    const refused = !s1.items[id] && statusOf(s1, id)?.error?.includes("manifest unreadable");
+    writeUnitFile(ext, "manifest.json", JSON.stringify({ id: "half", name: "Half" }));
+    await scan(a);
+    const s2 = await snapshot(a);
+    check(
+      "unreadable manifest: left alone this time, shared once it is readable",
+      refused && !!s2.items[id] && statusOf(s2, id)?.state === "synced",
+      `s1err=${statusOf(s1, id)?.error} s2state=${statusOf(s2, id)?.state}`,
+    );
+  }
+
+  // ---- 11. compare mode: no enabled write, no manifest rewrite -------------
+  {
+    const net = makeNet();
+    const bConfig = join(SCRATCH, "mch_GIT_EXT-config");
+    mkdirSync(bConfig, { recursive: true });
+    runGit(bConfig, ["init", "-q", "-b", "main"]);
+    runGit(bConfig, ["config", "user.name", "File Items Check"]);
+    runGit(bConfig, ["config", "user.email", "check@example.test"]);
+    const rawManifest = '{\n    "name": "Tracked",\n    "description": "kept bytes"\n}\n';
+    const ext = join(bConfig, "webui-extensions", "tracked");
+    mkdirSync(ext, { recursive: true });
+    writeFileSync(join(ext, "manifest.json"), rawManifest);
+    writeUnitFile(ext, "index.tsx", "export function activate() {}\n");
+    runGit(bConfig, ["add", "-A"]);
+    runGit(bConfig, ["commit", "-q", "-m", "base"]);
+    const b = net.add("mch_GIT_EXT", {
+      configDir: bConfig,
+      peers: scopedAct([{ id: "mch_A" }]),
+      reviewedPeers: [{ id: "mch_A" }],
+    });
+    await scan(b);
+    b.manager.recordExtensionEnabled("tracked", false);
+    await sleep(250);
+    check(
+      "compare mode: toggling an extension writes neither the callback nor the tracked manifest",
+      b.enabledCalls.length === 0 &&
+        readText(join(ext, "manifest.json")) === rawManifest &&
+        (await snapshot(b)).files?.compareMode === true,
+      `calls=${JSON.stringify(b.enabledCalls)} bytes=${JSON.stringify(readText(join(ext, "manifest.json")))}`,
+    );
+  }
+
+  // ---- 12. empty-file manifest still refuses extra files -------------------
+  {
+    const net = makeNet();
+    const b = net.add("mch_EMPTY", {
+      peers: scopedAct([{ id: "mch_EVIL3" }]),
+      reviewedPeers: [{ id: "mch_EVIL3" }],
+    });
+    const tarDir = join(SCRATCH, "empty-tar");
+    mkdirSync(tarDir, { recursive: true });
+    const payload = join(tarDir, "payload.txt");
+    writeFileSync(payload, "unlisted\n");
+    const tarPath = join(tarDir, "empty.tar");
+    await writeTarFile(tarPath, [{ abs: payload, name: "payload.txt" }]);
+    const bytes = readFileSync(tarPath);
+    b.peerFetch = async (_p, method, path) => {
+      if (method !== "GET" || !path.includes("/peer/file")) return null;
+      return new Response(bytes, { status: 200, headers: { "content-type": "application/x-tar" } });
+    };
+    const value = {
+      format: 1,
+      kind: "skill",
+      name: "empty",
+      hash: sha256(JSON.stringify({ format: 1, kind: "skill", name: "empty", files: [] })),
+      size: 0,
+      files: [],
+      skipped: [],
+    };
+    await peerPost(b, "mch_EVIL3", "/api/webui/shared-settings/peer/items", {
+      v: 1,
+      items: [wireItem(skillId("empty"), value, Date.now() + 7000, "mch_EVIL3")],
+    });
+    await sleep(400);
+    const snap = await snapshot(b);
+    check(
+      "empty-file manifest: an archive with unlisted files is refused, nothing reaches the folder",
+      !existsSync(join(b.configDir, "skills", "empty")) && !!statusOf(snap, skillId("empty"))?.error,
+      `err=${statusOf(snap, skillId("empty"))?.error}`,
+    );
+    b.peerFetch = undefined;
+  }
+
+  // ---- 13. no pairing: nothing scanned, no state file written --------------
+  {
+    const net = makeNet();
+    const a = net.add("mch_ALONE");
+    writeUnitFile(join(a.configDir, "skills", "local"), "SKILL.md", "alone\n");
+    const res = await scan(a);
+    const snap = await snapshot(a);
+    const stateDir = SCRATCH;
+    const meta = existsSync(join(stateDir, "mch_ALONE.files.json"));
+    check(
+      "no paired encrypted machine: no scan result, no timer, no files state written",
+      res?.entries && Object.keys(res.entries).length === 0 &&
+        !Object.keys(snap.items).some((k) => k.startsWith("extfile.")) && !meta,
+      `entries=${Object.keys(res?.entries ?? {}).length} meta=${meta}`,
+    );
+  }
+
+  // ---- 14. file content only after the first choice on both sides ----------
+  {
+    const net = makeNet();
+    const a = net.add("mch_F1A", { peers: scopedAct([{ id: "mch_F1B" }]) });
+    const b = net.add("mch_F1B", { peers: scopedAct([{ id: "mch_F1A" }]) });
+    writeUnitFile(join(a.configDir, "skills", "demo"), "SKILL.md", "file bytes\n");
+    await scan(a);
+    await syncFrom(a, "mch_F1B");
+    await pollUntil(async () => !!(await snapshot(b)).peers?.[0]?.pendingReview);
+    const item = (await snapshot(a)).items[skillId("demo")];
+    const fetchAs = async (node: Node, enc = true) => {
+      const p = `/api/webui/shared-settings/peer/file?id=${encodeURIComponent(skillId("demo"))}&hash=${encodeURIComponent(item.value.hash)}`;
+      const res = await node.manager.handleRequest(
+        new Request("http://localhost" + p),
+        new URL("http://localhost" + p),
+        { trusted: true, peer: { id: "mch_F1B", encrypted: enc } },
+      );
+      return res?.status ?? 0;
+    };
+    const beforeReview = await fetchAs(a);
+    await localJson(b, "POST", "/api/webui/shared-settings/review", {
+      peerId: "mch_F1A",
+      defaultChoice: "remote",
+      decisions: [],
+    });
+    const oneSide = await fetchAs(a);
+    await localJson(a, "POST", "/api/webui/shared-settings/review", {
+      peerId: "mch_F1B",
+      defaultChoice: "remote",
+      decisions: [],
+    });
+    await syncFrom(a, "mch_F1B");
+    const bothSides = await pollUntil(async () => (await fetchAs(a)) === 200, 2000);
+    check(
+      "file bytes are served only after the first choice on both sides",
+      beforeReview === 403 && oneSide === 403 && bothSides,
+      `before=${beforeReview} oneSide=${oneSide} both=${bothSides}`,
+    );
+  }
+
+  // ---- 15. a plugin with missing requirements waits, not placed in plugins/ -
+  {
+    const net = makeNet();
+    const a = net.add("mch_P1A", { peers: scopedAct([{ id: "mch_P1B" }]), reviewedPeers: [{ id: "mch_P1B" }] });
+    const b = net.add("mch_P1B", { peers: scopedAct([{ id: "mch_P1A" }]), reviewedPeers: [{ id: "mch_P1A" }] });
+    const plug = join(a.configDir, "plugins", "needs-prog");
+    writeUnitFile(plug, "index.js", "// plugin\n");
+    writeUnitFile(plug, "package.json", JSON.stringify({
+      name: "needs-prog",
+      requirements: { programs: ["definitely-missing-program-xyz"] },
+    }));
+    await scan(a);
+    await syncFrom(a, "mch_P1B");
+    const errored = await pollUntil(async () => !!statusOf(await snapshot(b), "extfile.plugin.needs-prog")?.error);
+    const bSnap = await snapshot(b);
+    const st = statusOf(bSnap, "extfile.plugin.needs-prog");
+    check(
+      "plugin with a missing program is not placed in plugins/ and says what it needs",
+      errored && !existsSync(join(b.configDir, "plugins", "needs-prog")) &&
+        st?.error?.startsWith("needs program definitely-missing-program-xyz") &&
+        st?.missingRequirements?.length === 1,
+      `err=${st?.error} placed=${existsSync(join(b.configDir, "plugins", "needs-prog"))}`,
+    );
+  }
+
+  // ---- 16. restore of a backup whose manifest has "disabled" ----------------
+  {
+    const net = makeNet();
+    const b = net.add("mch_EXT_R", {
+      peers: scopedAct([{ id: "mch_EXT_P" }]),
+      reviewedPeers: [{ id: "mch_EXT_P" }],
+    });
+    const ext = join(b.extDir, "ext");
+    writeUnitFile(ext, "index.tsx", "// v1\n");
+    writeUnitFile(ext, "manifest.json", '{\n  "id": "ext",\n  "name": "Ext",\n  "disabled": true\n}\n');
+    await scan(b);
+    const id = "extfile.extension.ext";
+    const v1 = (await snapshot(b)).items[id];
+    const v2Index = "// v2\n";
+    const v2Files = [
+      { path: "index.tsx", sha256: sha256(v2Index), size: Buffer.byteLength(v2Index), mode: 0o644 },
+      {
+        path: "manifest.json",
+        sha256: sha256('{\n  "id": "ext",\n  "name": "Ext"\n}\n'),
+        size: Buffer.byteLength('{\n  "id": "ext",\n  "name": "Ext"\n}\n'),
+        mode: 0o644,
+      },
+    ];
+    const v2Manifest = '{\n  "id": "ext",\n  "name": "Ext"\n}\n';
+    v2Files[1]!.sha256 = sha256(v2Manifest);
+    v2Files[1]!.size = Buffer.byteLength(v2Manifest);
+    const v2 = {
+      format: 1,
+      kind: "extension",
+      name: "ext",
+      hash: sha256(JSON.stringify({ format: 1, kind: "extension", name: "ext", files: v2Files })),
+      size: v2Files.reduce((n, f) => n + f.size, 0),
+      files: v2Files,
+      skipped: [],
+    };
+    const v2TarDir = join(SCRATCH, "ext-restore-tar");
+    mkdirSync(v2TarDir, { recursive: true });
+    writeFileSync(join(v2TarDir, "index.tsx"), v2Index);
+    writeFileSync(join(v2TarDir, "manifest.json"), v2Manifest);
+    const v2Tar = join(v2TarDir, "v2.tar");
+    await writeTarFile(v2Tar, [
+      { abs: join(v2TarDir, "index.tsx"), name: "index.tsx" },
+      { abs: join(v2TarDir, "manifest.json"), name: "manifest.json" },
+    ]);
+    const v2Bytes = readFileSync(v2Tar);
+    b.peerFetch = async (_p, method, path) => {
+      if (method !== "GET" || !path.includes("/peer/file")) return null;
+      return new Response(v2Bytes, { status: 200, headers: { "content-type": "application/x-tar" } });
+    };
+    await peerPost(b, "mch_EXT_P", "/api/webui/shared-settings/peer/items", {
+      v: 1,
+      items: [wireItem(id, v2, Date.now() + 50, "mch_EXT_P")],
+    });
+    const appliedV2 = await pollUntil(async () => readText(join(ext, "index.tsx")) === v2Index);
+    const snapV2 = await snapshot(b);
+    const index = snapV2.items[id]?.backups?.findIndex((bk: any) => bk.value?.hash === v1.value.hash);
+    const restoreRes = index >= 0
+      ? await localJson(b, "POST", `/api/webui/shared-settings/item/${encodeURIComponent(id)}/restore`, { backupIndex: index })
+      : { status: 0 };
+    const restored = await pollUntil(async () => readText(join(ext, "index.tsx")) === "// v1\n");
+    const after = await snapshot(b);
+    check(
+      "restore of a backup whose manifest has disabled and non-canonical bytes works",
+      appliedV2 && restoreRes.status === 200 && restored && !statusOf(after, id)?.error,
+      `applied=${appliedV2} restore=${restoreRes.status} restored=${restored} err=${statusOf(after, id)?.error}`,
+    );
+  }
+
+  // ---- 17. an update keeps the receiver's own config.json/.env/node_modules -
+  {
+    const net = makeNet();
+    const a = net.add("mch_A", { peers: scopedAct([{ id: "mch_B" }]), reviewedPeers: [{ id: "mch_B" }] });
+    const b = net.add("mch_B", { peers: scopedAct([{ id: "mch_A" }]), reviewedPeers: [{ id: "mch_A" }] });
+    const aExt = join(a.extDir, "keep");
+    writeUnitFile(aExt, "manifest.json", JSON.stringify({ id: "keep", name: "Keep" }));
+    writeUnitFile(aExt, "index.tsx", "// v1\n");
+    const bExt = join(b.extDir, "keep");
+    writeUnitFile(bExt, "manifest.json", JSON.stringify({ id: "keep", name: "Keep" }));
+    writeUnitFile(bExt, "index.tsx", "// v1\n");
+    writeUnitFile(bExt, "config.json", '{"apiKey":"mine"}\n');
+    writeUnitFile(bExt, ".env", "SECRET=1\n");
+    writeUnitFile(bExt, "node_modules/pkg/index.js", "module.exports = 1;\n");
+    await scan(a);
+    await scan(b);
+    await syncFrom(a, "mch_B");
+    await sleep(250);
+    writeUnitFile(aExt, "index.tsx", "// v2\n");
+    await scan(a);
+    await syncFrom(a, "mch_B");
+    const updated = await pollUntil(async () => existsSync(join(bExt, "index.tsx")) && readText(join(bExt, "index.tsx")) === "// v2\n");
+    check(
+      "an update keeps the receiver's own config.json, .env and node_modules, and leaves no temp beside it",
+      updated && readText(join(bExt, "config.json")) === '{"apiKey":"mine"}\n' &&
+        readText(join(bExt, ".env")) === "SECRET=1\n" &&
+        readText(join(bExt, "node_modules/pkg/index.js")) === "module.exports = 1;\n" &&
+        !existsSync(join(b.extDir, ".webui-shared-swap")) &&
+        !readdirSync(b.extDir).some((n) => n.startsWith(".webui-shared")),
+      `updated=${updated} files=${readdirSync(bExt).sort().join(",")}`,
+    );
+  }
+
+  // ---- 18. bun install (node_modules appearing) never starts a republish loop
+  {
+    const net = makeNet();
+    const a = net.add("mch_A", { peers: scopedAct([{ id: "mch_B" }]), reviewedPeers: [{ id: "mch_B" }] });
+    const b = net.add("mch_B", { peers: scopedAct([{ id: "mch_A" }]), reviewedPeers: [{ id: "mch_A" }] });
+    const id = skillId("deps");
+    const aSkill = join(a.configDir, "skills", "deps");
+    writeUnitFile(aSkill, "SKILL.md", "deps\n");
+    writeUnitFile(aSkill, "package.json", JSON.stringify({ name: "deps", dependencies: { x: "1.0.0" } }));
+    await scan(a);
+    await syncFrom(a, "mch_B");
+    await pollUntil(async () => statusOf(await snapshot(b), id)?.state === "synced");
+    const bSkill = join(b.configDir, "skills", "deps");
+    const revBefore = (await snapshot(a)).items[id]?.rev;
+    writeUnitFile(bSkill, "node_modules/x/index.js", "installed\n");
+    await scan(b);
+    await syncFrom(b, "mch_A");
+    await sleep(200);
+    await scan(a);
+    const aRev = (await snapshot(a)).items[id]?.rev;
+    const bRev = (await snapshot(b)).items[id]?.rev;
+    check(
+      "node_modules appearing after bun install is not published and does not republish the folder",
+      aRev?.n === revBefore?.n && bRev?.n === revBefore?.n && statusOf(await snapshot(b), id)?.state === "synced",
+      `before=${JSON.stringify(revBefore)} a=${JSON.stringify(aRev)} b=${JSON.stringify(bRev)}`,
     );
   }
 }
