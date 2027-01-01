@@ -412,7 +412,9 @@ runs before its final rename. Existing-checkout writes (git blobs, copied
 ignored files, atomic ignored-tar extraction) record the batch of temp paths
 and inodes durably first, fsync the temp files in parallel batches before any
 rename, then rename the batch; a crash leaves only complete old/new files and
-boot recovery removes the recorded temps. Boot sweeps only paths written in
+boot recovery removes the recorded temps. After the renames each touched
+folder is fsynced once (and the parent of a new folder after its final rename)
+before the move reports done; only "not supported" fsync errors are ignored. Boot sweeps only paths written in
 our own move record with device+inode: source temp folders are recorded with
 their path+device+inode when created and removed only when that directory
 still matches and holds only known move temp entries (otherwise left); a
@@ -495,6 +497,10 @@ When the session directory is inside a git repository:
   to file modes in the modes file; ignored directories in their tar) are
   restored on create, worktree, fast-forward and in-place reuse too, and
   existing directory modes changed by in-place reuse are restored on rollback.
+  Folder modes are applied last, deepest first; every folder is owner-writable
+  during work, and rollback makes folders writable first and restores their
+  modes at the end (extraction, reuse, worktree and rollback alike). Sticky
+  and setgid bits on directories are not carried over.
 - When moving back, the source machine records a departure fingerprint of the
   checkout the session sent: HEAD, branch, staged tree, working-tree tree,
   every tracked/untracked file mode, and the exact list of files actually sent

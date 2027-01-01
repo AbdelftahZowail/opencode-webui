@@ -36,6 +36,8 @@ import {
   copyFileStreaming,
   estimateTreeBytes,
   extractTarSafely,
+  fsyncDirectoriesSync,
+  fsyncDirectorySync,
   fsyncPathsInParallel,
   hashFile,
   isInside,
@@ -3927,17 +3929,43 @@ export function createMoves(deps: MoveDeps): MovesManager {
       (a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b),
     );
     const dirModeChanges: Record<string, { original: number; applied: number }> = {};
+    const planDirModes = new Map<string, number>();
+    for (const dir of plan.dirs) planDirModes.set(dir.path, (dir.mode & 0o777) || 0o755);
     for (const dir of plan.dirs) {
       const abs = resolve(repoRoot, dir.path);
       try {
         const st = lstatSync(abs);
         if (st.isDirectory() && !st.isSymbolicLink()) {
-          const applied = (dir.mode & 0o777) || 0o755;
+          const applied = planDirModes.get(dir.path)!;
           const original = st.mode & 0o7777;
-          if (original !== applied) dirModeChanges[dir.path] = { original, applied };
+          dirModeChanges[dir.path] = { original, applied };
         }
       } catch {
         /* newly created */
+      }
+    }
+    // Existing ancestor folders that must be owner-writable while work runs
+    // (their final mode is their original mode).
+    const ancestorDirs = new Set<string>();
+    const addAncestors = (rel: string): void => {
+      const parts = rel.split("/");
+      for (let i = 1; i < parts.length; i++) ancestorDirs.add(parts.slice(0, i).join("/"));
+    };
+    for (const rel of plan.returning) addAncestors(rel);
+    for (const item of plan.ignored) addAncestors(item.path);
+    for (const del of plan.deletions) addAncestors(del.path);
+    for (const dir of plan.dirs) addAncestors(dir.path);
+    for (const rel of ancestorDirs) {
+      if (dirModeChanges[rel]) continue;
+      const abs = resolve(repoRoot, rel);
+      try {
+        const st = lstatSync(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        if ((st.mode & 0o700) !== 0o700) {
+          dirModeChanges[rel] = { original: st.mode & 0o7777, applied: st.mode & 0o7777 };
+        }
+      } catch {
+        /* missing (will be created) */
       }
     }
 
@@ -4298,6 +4326,33 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
   function restoreReuseManifest(backupDir: string, manifest: ReuseBackupManifest, hooks: SyncTempHooks): void {
     const root = resolve(manifest.repoRoot);
+    // Make every folder involved in the rollback owner-writable first.
+    const preDirModes = new Map<string, number>();
+    const makeDirWritable = (abs: string): void => {
+      if (!isInside(root, abs) || abs === root) return;
+      try {
+        const st = lstatSync(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) return;
+        if (!preDirModes.has(abs)) preDirModes.set(abs, st.mode & 0o7777);
+        if ((st.mode & 0o700) !== 0o700) chmodSync(abs, (st.mode & 0o7777) | 0o700);
+      } catch {
+        /* absent */
+      }
+    };
+    const makePathFoldersWritable = (abs: string): void => {
+      let cur = resolve(abs);
+      while (cur !== root && isInside(root, cur)) {
+        makeDirWritable(cur);
+        const parent = dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+    };
+    for (const rel of Object.keys(manifest.dirModes ?? {})) makePathFoldersWritable(resolve(root, rel));
+    for (const rel of manifest.createdDirs) makePathFoldersWritable(resolve(root, rel));
+    for (const entry of manifest.createdEntries ?? []) makePathFoldersWritable(resolve(root, entry.path));
+    for (const entry of manifest.entries) makePathFoldersWritable(resolve(root, entry.path));
+    makeDirWritable(dirname(manifest.indexPath));
     // Remove only paths this apply created whose content still equals what it
     // wrote; never remove a file the user changed or created meanwhile.
     for (const entry of manifest.createdEntries ?? []) {
@@ -4387,18 +4442,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
         /* absent or non-empty */
       }
     }
-    // Restore original modes of existing directories this apply changed.
-    for (const [rel, dm] of Object.entries(manifest.dirModes ?? {})) {
-      const abs = resolve(root, rel);
-      if (!isInside(root, abs) || abs === root) continue;
-      try {
-        const st = lstatSync(abs);
-        if (!st.isDirectory() || st.isSymbolicLink()) continue;
-        if ((st.mode & 0o7777) === dm.applied && dm.original !== dm.applied) chmodSync(abs, dm.original);
-      } catch {
-        /* absent */
-      }
-    }
     // Restore the original index.
     try {
       if (manifest.indexExisted && manifest.indexBackup) {
@@ -4432,6 +4475,28 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     } catch (err) {
       console.error("[webui] reuse rollback could not restore refs:", err instanceof Error ? err.message : String(err));
+    }
+    // Restore directory modes at the very end, deepest first.
+    const preSorted = [...preDirModes.entries()].sort(
+      (a, b) => b[0].split("/").length - a[0].split("/").length || b[0].localeCompare(a[0]),
+    );
+    for (const [abs, preMode] of preSorted) {
+      let finalMode = preMode;
+      const rel = abs.slice(root.length + 1);
+      const dm = manifest.dirModes?.[rel];
+      if (dm) {
+        const orig = dm.original & 0o7777;
+        const applied = dm.applied & 0o7777;
+        const accepted = new Set([orig, applied, orig | 0o700, applied | 0o700]);
+        if (accepted.has(preMode)) finalMode = dm.original;
+      }
+      try {
+        const st = lstatSync(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        if ((st.mode & 0o7777) !== finalMode) chmodSync(abs, finalMode);
+      } catch {
+        /* absent */
+      }
     }
   }
 
@@ -5197,17 +5262,52 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
-  function ensureCheckoutParents(rootAbs: string, rel: string): void {
+  function makeTreeDirsWritable(root: string, changed?: Map<string, number>): void {
+    let st;
+    try {
+      st = lstatSync(root);
+    } catch {
+      return;
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) return;
+    try {
+      if ((st.mode & 0o700) !== 0o700) {
+        changed?.set(root, st.mode & 0o7777);
+        chmodSync(root, (st.mode & 0o7777) | 0o700);
+      }
+    } catch {
+      /* best effort */
+    }
+    let names: string[];
+    try {
+      names = readdirSync(root);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      makeTreeDirsWritable(join(root, name), changed);
+    }
+  }
+
+  function ensureCheckoutParents(
+    rootAbs: string,
+    rel: string,
+    touchedDirs?: Set<string>,
+    restoreDirFinalModes?: Map<string, number>,
+  ): void {
     const parts = rel.split("/");
     let cur = rootAbs;
     for (let i = 0; i < parts.length - 1; i++) {
       cur = join(cur, parts[i]!);
       let st;
+      let created = false;
       try {
         st = lstatSync(cur);
       } catch {
+        touchedDirs?.add(dirname(cur));
         try {
           mkdirSync(cur, { mode: 0o755 });
+          created = true;
         } catch (err) {
           const code = (err as NodeJS.ErrnoException).code;
           if (code !== "EEXIST") throw err;
@@ -5220,6 +5320,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       if (st.isSymbolicLink() || !st.isDirectory()) {
         throw new Error(`parent of checkout path ${rel} is not a directory`);
+      }
+      if (!created && (st.mode & 0o700) !== 0o700) {
+        if (restoreDirFinalModes && !restoreDirFinalModes.has(cur)) {
+          restoreDirFinalModes.set(cur, st.mode & 0o7777);
+        }
+        chmodSync(cur, (st.mode & 0o7777) | 0o700);
+        touchedDirs?.add(cur);
       }
     }
   }
@@ -5237,6 +5344,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       private readonly incoming: IncomingRecord,
       private readonly signal?: AbortSignal,
       private readonly chunkSize = 128,
+      private readonly touchedDirs?: Set<string>,
     ) {}
 
     async addGit(repo: string, sha: string, abs: string, mode: number): Promise<void> {
@@ -5332,6 +5440,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             throw new Error(`checkout target is a directory: ${e.item.abs}`);
           }
           renameSync(e.item.temp, e.item.abs);
+          this.touchedDirs?.add(dirname(e.item.abs));
           e.created = false;
         }
         forgetJournalTemps(j, [...allTemps]);
@@ -5359,9 +5468,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
     commit: string,
     modes: Record<string, number>,
     signal?: AbortSignal,
+    touchedDirs?: Set<string>,
+    restoreDirFinalModes?: Map<string, number>,
   ): Promise<void> {
     const entries = await gitListTreeEntries(sourceRepo, commit);
-    const batch = new IncomingFileBatch(incoming, signal);
+    const batch = new IncomingFileBatch(incoming, signal, 128, touchedDirs);
     let count = 0;
     for (const ent of entries) {
       if (ent.type !== "blob") continue;
@@ -5371,7 +5482,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       const abs = resolve(targetRoot, norm);
       if (!isInside(targetRoot, abs) || abs === resolve(targetRoot)) throw new Error(`checkout path escapes target: ${norm}`);
-      ensureCheckoutParents(targetRoot, norm);
+      ensureCheckoutParents(targetRoot, norm, touchedDirs, restoreDirFinalModes);
       let existing: ReturnType<typeof lstatSync> | null = null;
       try {
         existing = lstatSync(abs);
@@ -5384,6 +5495,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       if (ent.mode === "120000") {
         const link = new TextDecoder().decode(await gitReadBlob(sourceRepo, ent.sha));
         writeSymlinkAtomic(incoming, abs, link);
+        touchedDirs?.add(dirname(abs));
       } else if (ent.mode === "100644" || ent.mode === "100755") {
         const mode =
           typeof modes[norm] === "number" ? modes[norm]! : ent.mode === "100755" ? 0o755 : 0o644;
@@ -5403,6 +5515,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
     workCommit: string,
     modes: Record<string, number>,
     signal?: AbortSignal,
+    touchedDirs?: Set<string>,
+    restoreDirFinalModes?: Map<string, number>,
   ): Promise<void> {
     const diffRes = await gitRun(
       ["diff-tree", "-r", "--no-commit-id", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", originalHead, workCommit],
@@ -5415,7 +5529,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const workRes = await gitRun(["ls-tree", "-r", "-z", workCommit], { cwd: repoRoot, allowFail: true });
     const origTree = origRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(origRes.stdout)) : new Map();
     const workTree = workRes.code === 0 ? parseTreeEntries(new TextDecoder().decode(workRes.stdout)) : new Map();
-    const batch = new IncomingFileBatch(incoming, signal);
+    const batch = new IncomingFileBatch(incoming, signal, 128, touchedDirs);
     let count = 0;
     for (const rel of paths) {
       const norm = safeRelativePath(rel);
@@ -5426,7 +5540,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const original = origTree.get(norm);
       if (expected) {
         if (expected.mode === "160000") continue;
-        ensureCheckoutParents(repoRoot, norm);
+        ensureCheckoutParents(repoRoot, norm, touchedDirs, restoreDirFinalModes);
         let existing: ReturnType<typeof lstatSync> | null = null;
         try {
           existing = lstatSync(abs);
@@ -5439,6 +5553,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         if (expected.mode === "120000") {
           const link = new TextDecoder().decode(await gitReadBlob(repoRoot, expected.oid));
           writeSymlinkAtomic(incoming, abs, link);
+          touchedDirs?.add(dirname(abs));
         } else {
           const mode =
             typeof modes[norm] === "number" ? modes[norm]! : expected.mode === "100755" ? 0o755 : 0o644;
@@ -5467,6 +5582,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           }
         }
         unlinkSync(abs);
+        touchedDirs?.add(dirname(abs));
       }
       if (++count % 20 === 0) await yieldEventLoop();
     }
@@ -5493,6 +5609,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
     const j = incoming.journal;
     const { modes, dirModes } = await loadModesFromStage(stageDir);
+    const touchedDirs = new Set<string>();
+    const restoreDirFinalModes = new Map<string, number>();
+    const extraDirFinalModes = new Map<string, number>();
     let mode = plan.gitMode;
     let repoRoot = plan.repoRoot ?? "";
     let targetWorkingDir = "";
@@ -5611,7 +5730,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         appliedDirModes,
       };
       saveMoves();
-      await materializeDiffAtomic(incoming, repoRoot, originalHead, workCommit, modes, gitSignal);
+      await materializeDiffAtomic(incoming, repoRoot, originalHead, workCommit, modes, gitSignal, touchedDirs, restoreDirFinalModes);
       if (inspection.branch) {
         await gitRun(["update-ref", `refs/heads/${inspection.branch}`, sourceHead], { cwd: repoRoot });
         await gitRun(["symbolic-ref", "HEAD", `refs/heads/${inspection.branch}`], { cwd: repoRoot });
@@ -5686,8 +5805,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
       attempt.workCommit = workCommit;
       attempt.sourceHead = sourceHead;
       saveMoves();
+      touchedDirs.add(dirname(worktreePath));
       if (!pathExists(worktreePath)) mkdirSync(worktreePath, { recursive: true, mode: 0o755 });
-      await materializeCommitTreeAtomic(incoming, repoRoot, worktreePath, workCommit, modes, gitSignal);
+      await materializeCommitTreeAtomic(incoming, repoRoot, worktreePath, workCommit, modes, gitSignal, touchedDirs, restoreDirFinalModes);
       targetWorkingDir = worktreePath;
     } else if (mode === "reuse") {
       const depRaw = departures[incoming.sessionID];
@@ -5768,6 +5888,19 @@ export function createMoves(deps: MoveDeps): MovesManager {
         saveMoves();
         await reuseHook("after-backup");
         await verifyReusePlanAfterBackup(repoRoot, dep, reusePlan, backupDir, manifest);
+        // Every folder is owner-writable while work runs; final modes are applied last.
+        for (const rel of Object.keys(manifest.dirModes ?? {})) {
+          const abs = resolve(repoRoot, rel);
+          if (!isInside(repoRoot, abs) || abs === repoRoot) continue;
+          try {
+            const st = lstatSync(abs);
+            if (!st.isDirectory() || st.isSymbolicLink()) continue;
+            if ((st.mode & 0o700) !== 0o700) chmodSync(abs, (st.mode & 0o7777) | 0o700);
+            touchedDirs.add(abs);
+          } catch {
+            /* absent */
+          }
+        }
 
         const entriesByPath = new Map(manifest.entries.map((e) => [e.path, e]));
         const assertBackupFor = async (rel: string): Promise<void> => {
@@ -5789,14 +5922,13 @@ export function createMoves(deps: MoveDeps): MovesManager {
         };
         const ensureParent = (rel: string): void => {
           checkReuseParentChain(repoRoot, rel);
-          const abs = resolve(repoRoot, rel);
-          mkdirSync(dirname(abs), { recursive: true, mode: 0o755 });
+          ensureCheckoutParents(repoRoot, rel, touchedDirs, restoreDirFinalModes);
         };
         const totalOps = reusePlan.work.length + reusePlan.ignored.length + reusePlan.deletions.length;
         const halfAt = Math.max(1, Math.ceil(totalOps / 2));
         let opsDone = 0;
         let halfDone = false;
-        const fileBatch = new IncomingFileBatch(incoming, gitSignal);
+        const fileBatch = new IncomingFileBatch(incoming, gitSignal, 128, touchedDirs);
         const afterOp = async (): Promise<void> => {
           opsDone++;
           if (!halfDone && opsDone >= halfAt) {
@@ -5837,6 +5969,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
               await assertBackupFor(item.path);
             }
             writeSymlinkAtomic(incoming, abs, link);
+            touchedDirs.add(dirname(abs));
           }
           await afterOp();
         }
@@ -5858,6 +5991,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             await fileBatch.addCopy(item.srcAbs, abs, item.mode & 0o777);
           } else {
             writeSymlinkAtomic(incoming, abs, item.link ?? "");
+            touchedDirs.add(dirname(abs));
           }
           await afterOp();
         }
@@ -5877,11 +6011,16 @@ export function createMoves(deps: MoveDeps): MovesManager {
             if (!existingDir.isDirectory() || existingDir.isSymbolicLink()) {
               throw new Error(`reuse directory target is not a directory: ${dir.path}`);
             }
-            if ((existingDir.mode & 0o7777) !== targetMode) chmodSync(abs, targetMode);
+            if ((existingDir.mode & 0o700) !== 0o700) chmodSync(abs, (existingDir.mode & 0o7777) | 0o700);
+            touchedDirs.add(abs);
           } else {
-            mkdirSync(abs, { recursive: true, mode: targetMode });
-            chmodSync(abs, targetMode);
+            const createMode = targetMode | 0o700;
+            touchedDirs.add(dirname(abs));
+            mkdirSync(abs, { recursive: true, mode: createMode });
+            chmodSync(abs, createMode);
+            touchedDirs.add(abs);
           }
+          extraDirFinalModes.set(abs, targetMode);
         }
         for (const del of reusePlan.deletions) {
           const abs = resolve(repoRoot, del.path);
@@ -5895,6 +6034,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           if (st.isDirectory()) throw new Error(`refusing to delete directory for sent file ${del.path}`);
           await assertBackupFor(del.path);
           unlinkSync(abs);
+          touchedDirs.add(dirname(abs));
           await afterOp();
         }
         await reuseHook("before-commit");
@@ -5910,6 +6050,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         j.tempRef = undefined;
         if (reusePlan.extractDir) {
           try {
+            makeTreeDirsWritable(reusePlan.extractDir);
             rmSync(reusePlan.extractDir, { recursive: true, force: true });
           } catch {
             /* best effort */
@@ -5922,6 +6063,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         // the same durable backup. handleDestFinish discards the incoming record.
         saveMoves();
         if (!pathExists(plan.targetSessionDir)) {
+          touchedDirs.add(dirname(plan.targetSessionDir));
           mkdirSync(plan.targetSessionDir, { recursive: true });
           j.createdPaths.push(plan.targetSessionDir);
           try {
@@ -5932,11 +6074,41 @@ export function createMoves(deps: MoveDeps): MovesManager {
           }
           saveMoves();
         }
+        // Final directory modes last, deepest first.
+        const finalDirModes = new Map<string, number>();
+        for (const [rel, dm] of Object.entries(manifest.dirModes ?? {})) {
+          const abs = resolve(repoRoot, rel);
+          if (isInside(repoRoot, abs) && abs !== repoRoot) finalDirModes.set(abs, dm.applied);
+        }
+        for (const [abs, mode] of extraDirFinalModes) {
+          if (isInside(repoRoot, abs) && abs !== repoRoot) finalDirModes.set(abs, mode);
+        }
+        const finalSorted = [...finalDirModes.entries()].sort(
+          (a, b) => b[0].split("/").length - a[0].split("/").length || b[0].localeCompare(a[0]),
+        );
+        for (const [abs, mode] of finalSorted) {
+          try {
+            const st = lstatSync(abs);
+            if (!st.isDirectory() || st.isSymbolicLink()) continue;
+            if ((st.mode & 0o7777) !== mode) chmodSync(abs, mode);
+            touchedDirs.add(abs);
+          } catch {
+            /* absent */
+          }
+        }
+        fsyncDirectoriesSync([...touchedDirs].filter((d) => {
+          try {
+            return lstatSync(d).isDirectory();
+          } catch {
+            return false;
+          }
+        }));
         return;
       } catch (err) {
         if (err instanceof ReuseConflictError && !mutated) {
           if (tempExtractDir) {
             try {
+              makeTreeDirsWritable(tempExtractDir);
               rmSync(tempExtractDir, { recursive: true, force: true });
             } catch {
               /* best effort */
@@ -5975,6 +6147,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const incomingRemotes = parseIncomingRemotes(git.remotes);
       j.createdRepo = { path: target, preexistedEmpty, sourceHead, workCommit, stagedTree };
       saveMoves();
+      if (!existed) touchedDirs.add(dirname(target));
       await initRepoFromBundle(target, bundlePath, sourceHead, plan.sourceBranch ?? null);
       await applyMoveRemotes(target, incomingRemotes);
       if (!preexistedEmpty) {
@@ -5986,7 +6159,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           /* best effort */
         }
       }
-      await materializeCommitTreeAtomic(incoming, target, target, workCommit, modes, gitSignal);
+      await materializeCommitTreeAtomic(incoming, target, target, workCommit, modes, gitSignal, touchedDirs, restoreDirFinalModes);
       targetWorkingDir = target;
     } else {
       throw new Error("missing git file mode");
@@ -6013,7 +6186,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
           moveID: incoming.moveID,
           ...incomingTempHooks(incoming),
         },
+        deferDirModes: true,
       });
+      for (const [abs, finalMode] of Object.entries(result.dirFinalModes)) extraDirFinalModes.set(abs, finalMode);
+      for (const d of result.touchedDirs) touchedDirs.add(d);
       if (result.created.length > 0) {
         const manifestPath = join(stageDir, `created-${mode}.ndjson`);
         await recordCreatedPaths(targetDir, result.created, manifestPath);
@@ -6021,24 +6197,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
         saveMoves();
       }
     }
-    // Directory modes travel too (tracked/untracked working-tree directories).
-    let dirModeCount = 0;
-    for (const [rel, mode] of Object.entries(dirModes)) {
-      if (gitSignal?.aborted) throw new Error("aborted");
-      const norm = safeRelativePath(rel);
-      if (!norm || norm !== rel || rel === ".git" || rel.startsWith(".git/") || rel.split("/").includes(".git")) continue;
-      const abs = resolve(targetWorkingDir, rel);
-      if (!isInside(targetWorkingDir, abs) || abs === targetWorkingDir) continue;
-      try {
-        const st = lstatSync(abs);
-        if (st.isDirectory() && !st.isSymbolicLink() && (st.mode & 0o7777) !== mode) chmodSync(abs, mode);
-      } catch {
-        /* absent */
-      }
-      if (++dirModeCount % 100 === 0) await yieldEventLoop();
-    }
-    // Ensure target session directory exists (empty subdirectory edge case).
+    // Ensure target session directory exists before final folder modes.
     if (!pathExists(plan.targetSessionDir)) {
+      touchedDirs.add(dirname(plan.targetSessionDir));
       mkdirSync(plan.targetSessionDir, { recursive: true });
       j.createdPaths.push(plan.targetSessionDir);
       try {
@@ -6049,6 +6210,44 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
       saveMoves();
     }
+    // Directory final modes last, deepest first (special bits are not carried).
+    const finalDirModes = new Map<string, number>();
+    for (const [rel, mode] of Object.entries(dirModes)) {
+      if (gitSignal?.aborted) throw new Error("aborted");
+      const norm = safeRelativePath(rel);
+      if (!norm || norm !== rel || rel === ".git" || rel.startsWith(".git/") || rel.split("/").includes(".git")) continue;
+      const abs = resolve(targetWorkingDir, rel);
+      if (!isInside(targetWorkingDir, abs) || abs === targetWorkingDir) continue;
+      finalDirModes.set(abs, mode & 0o777);
+    }
+    for (const [abs, mode] of extraDirFinalModes) {
+      if (isInside(targetWorkingDir, abs) && abs !== targetWorkingDir) finalDirModes.set(abs, mode);
+    }
+    for (const [abs, mode] of restoreDirFinalModes) {
+      if (!finalDirModes.has(abs) && isInside(targetWorkingDir, abs) && abs !== targetWorkingDir) finalDirModes.set(abs, mode);
+    }
+    const finalSorted = [...finalDirModes.entries()].sort(
+      (a, b) => b[0].split("/").length - a[0].split("/").length || b[0].localeCompare(a[0]),
+    );
+    let dirModeCount = 0;
+    for (const [abs, mode] of finalSorted) {
+      if (gitSignal?.aborted) throw new Error("aborted");
+      try {
+        const st = lstatSync(abs);
+        if (st.isDirectory() && !st.isSymbolicLink() && (st.mode & 0o7777) !== mode) chmodSync(abs, mode);
+        if (st.isDirectory() && !st.isSymbolicLink()) touchedDirs.add(abs);
+      } catch {
+        /* absent */
+      }
+      if (++dirModeCount % 100 === 0) await yieldEventLoop();
+    }
+    fsyncDirectoriesSync([...touchedDirs].filter((d) => {
+      try {
+        return lstatSync(d).isDirectory();
+      } catch {
+        return false;
+      }
+    }));
   }
 
   function stageHasIgnored(stageDir: string): boolean {
@@ -6149,6 +6348,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         await syncTreeDurable(tempDir, req.signal);
         if (pathExists(target)) throw new Error("destination directory already exists");
         renameSync(tempDir, target);
+        fsyncDirectorySync(parent);
         j.createdRootTemp = undefined;
         j.createdRootInode = { dev: tempStat.dev, ino: tempStat.ino };
         j.applied = true;
@@ -7020,6 +7220,34 @@ export function createMoves(deps: MoveDeps): MovesManager {
     const relSet = new Set<string>(changed);
     for (const rel of Object.keys(ff.originalModes ?? {})) relSet.add(rel);
     for (const rel of Object.keys(ff.appliedModes ?? {})) relSet.add(rel);
+    const dirModePaths = new Set([
+      ...Object.keys(ff.originalDirModes ?? {}),
+      ...Object.keys(ff.appliedDirModes ?? {}),
+    ]);
+    // Make every folder involved owner-writable before restoring files.
+    const preDirModes = new Map<string, number>();
+    const makeDirWritable = (abs: string): void => {
+      if (!isInside(repoRoot, abs) || abs === repoRoot) return;
+      try {
+        const st = lstatSync(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) return;
+        if (!preDirModes.has(abs)) preDirModes.set(abs, st.mode & 0o7777);
+        if ((st.mode & 0o700) !== 0o700) chmodSync(abs, (st.mode & 0o7777) | 0o700);
+      } catch {
+        /* absent */
+      }
+    };
+    const addPathFolders = (abs: string): void => {
+      let cur = resolve(abs);
+      while (cur !== repoRoot && isInside(repoRoot, cur)) {
+        makeDirWritable(cur);
+        const parent = dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+    };
+    for (const rel of dirModePaths) addPathFolders(resolve(repoRoot, rel));
+    for (const rel of relSet) addPathFolders(resolve(repoRoot, rel));
 
     for (const rel of [...relSet].sort()) {
       const norm = safeRelativePath(rel);
@@ -7101,27 +7329,6 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
       }
     }
-    const dirModePaths = new Set([
-      ...Object.keys(ff.originalDirModes ?? {}),
-      ...Object.keys(ff.appliedDirModes ?? {}),
-    ]);
-    for (const rel of dirModePaths) {
-      const norm = safeRelativePath(rel);
-      if (!norm || norm !== rel) continue;
-      const abs = resolve(repoRoot, norm);
-      if (!isInside(repoRoot, abs) || abs === repoRoot) continue;
-      const applied = ff.appliedDirModes?.[norm];
-      const orig = ff.originalDirModes?.[norm];
-      if (applied === undefined || orig === undefined) continue;
-      try {
-        const st = lstatSync(abs);
-        if (!st.isDirectory() || st.isSymbolicLink()) continue;
-        const cur = st.mode & 0o7777;
-        if (cur === (applied & 0o7777) && cur !== orig) chmodSync(abs, orig);
-      } catch {
-        /* absent */
-      }
-    }
     if (ff.originalBranch) {
       await gitRun(["update-ref", `refs/heads/${ff.originalBranch}`, ff.originalHead], { cwd: repoRoot, allowFail: true });
       await gitRun(["symbolic-ref", "HEAD", `refs/heads/${ff.originalBranch}`], { cwd: repoRoot, allowFail: true });
@@ -7129,6 +7336,29 @@ export function createMoves(deps: MoveDeps): MovesManager {
       await gitRun(["update-ref", "--no-deref", "HEAD", ff.originalHead], { cwd: repoRoot, allowFail: true });
     }
     await gitRun(["read-tree", ff.originalHead], { cwd: repoRoot, allowFail: true });
+    // Restore directory modes at the very end, deepest first.
+    const preSorted = [...preDirModes.entries()].sort(
+      (a, b) => b[0].split("/").length - a[0].split("/").length || b[0].localeCompare(a[0]),
+    );
+    for (const [abs, preMode] of preSorted) {
+      let finalMode = preMode;
+      const rel = abs.slice(repoRoot.length + 1);
+      const applied = ff.appliedDirModes?.[rel];
+      const orig = ff.originalDirModes?.[rel];
+      if (applied !== undefined && orig !== undefined) {
+        const app = applied & 0o7777;
+        const o = orig & 0o7777;
+        const accepted = new Set([app, o, app | 0o700, o | 0o700]);
+        if (accepted.has(preMode)) finalMode = orig;
+      }
+      try {
+        const st = lstatSync(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        if ((st.mode & 0o7777) !== finalMode) chmodSync(abs, finalMode);
+      } catch {
+        /* absent */
+      }
+    }
   }
   /** True when a new checkout contains files this move did not create. */
   async function hasUnexpectedCheckoutFiles(
@@ -7247,6 +7477,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
       j.createdRootTemp = undefined;
     }
     if (incoming.plan.fileKind === "non-git" && j.createdRoot) {
+      if (existsSync(j.createdRoot)) makeTreeDirsWritable(j.createdRoot);
       if (j.createdManifestPath && existsSync(j.createdManifestPath)) {
         await removeRecordedCreated(j.createdManifestPath).catch(() => undefined);
       }
@@ -7277,6 +7508,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
             ).catch(() => true)
           : false;
         if (wtPath && !leaveWorktree) {
+          if (existsSync(wtPath)) makeTreeDirsWritable(wtPath);
           if (repoRoot) {
             await gitRun(["worktree", "remove", "--force", wtPath], { cwd: repoRoot, allowFail: true }).catch(() => undefined);
           }
@@ -7321,6 +7553,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           incoming.plan.targetSessionDir,
         ).catch(() => true);
         if (!leaveRepo) {
+          makeTreeDirsWritable(root);
           if (j.createdRepo.preexistedEmpty) {
             try {
               for (const name of readdirSync(root)) rmSync(join(root, name), { recursive: true, force: true });

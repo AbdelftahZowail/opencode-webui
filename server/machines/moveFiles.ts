@@ -6,7 +6,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, chmodSync, symlinkSync } from "node:fs";
+import { closeSync, fsyncSync, lstatSync, openSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, chmodSync, symlinkSync } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { isMoveTempName, moveTempPathFor, removeOwnedTempSync } from "./moveAtomic";
@@ -16,6 +16,33 @@ function isExistsError(err: unknown): boolean {
 }
 
 const MAX_TEMP_ATTEMPTS = 32;
+
+function isUnsupportedFsyncError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "ENOSYS";
+}
+
+/** Fsync a directory entry table; only "not supported" errors are ignored. */
+export function fsyncDirectorySync(path: string): void {
+  let fd = -1;
+  try {
+    fd = openSync(path, "r");
+    fsyncSync(fd);
+  } catch (err) {
+    if (!isUnsupportedFsyncError(err)) throw err;
+  } finally {
+    if (fd >= 0) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+/** Fsync each touched folder once (caller passes a Set or list). */
+export function fsyncDirectoriesSync(dirs: Iterable<string>): void {
+  for (const dir of new Set(dirs)) {
+    fsyncDirectorySync(dir);
+  }
+}
 
 export interface SkippedItem {
   path: string;
@@ -451,18 +478,10 @@ async function collectTreeEntriesForSync(root: string, signal?: AbortSignal): Pr
 export async function fsyncTreeInParallel(root: string, signal?: AbortSignal): Promise<void> {
   const { files, dirs } = await collectTreeEntriesForSync(root, signal);
   await fsyncPathsInParallel(files, { concurrency: 64, signal });
-  // Directory fsyncs are best effort (some platforms refuse opening dirs).
+  // Directory fsyncs propagate real failures; only unsupported platforms are ignored.
   for (const dir of dirs) {
-    try {
-      const fh = await open(dir, "r");
-      try {
-        await fh.sync();
-      } finally {
-        await fh.close().catch(() => undefined);
-      }
-    } catch {
-      /* best effort */
-    }
+    if (signal?.aborted) throw new Error("aborted");
+    fsyncDirectorySync(dir);
   }
 }
 
@@ -1123,6 +1142,10 @@ export interface ExtractResult {
   created: string[];
   /** Absolute paths of directories explicitly present as tar entries. */
   explicitDirs: string[];
+  /** Absolute path -> final directory mode (special bits dropped). */
+  dirFinalModes: Record<string, number>;
+  /** Folders whose entries changed during extraction. */
+  touchedDirs: string[];
   entries: number;
   bytes: number;
 }
@@ -1155,6 +1178,8 @@ export interface ExtractOptions {
   sync?: "per-file" | "batch" | "none";
   /** Files held per atomic fsync+rename batch (default 128). */
   batchSize?: number;
+  /** Leave directory final modes and folder fsyncs to the caller. */
+  deferDirModes?: boolean;
 }
 
 /**
@@ -1171,6 +1196,9 @@ export async function extractTarSafely(
   const root = resolve(destRoot);
   const created: string[] = [];
   const explicitDirs: string[] = [];
+  const dirFinalModes = new Map<string, number>();
+  const touchedDirs = new Set<string>();
+  const deferDirModes = opts.deferDirModes === true;
   let handle;
   try {
     handle = await open(tarPath, "r");
@@ -1217,17 +1245,25 @@ export async function extractTarSafely(
     const parts = rel.split("/");
     let cur = root;
     for (let i = 0; i < parts.length - 1; i++) {
+      const parent = cur;
       cur = join(cur, parts[i]!);
       let st;
       try {
         st = await lstat(cur);
       } catch {
+        touchedDirs.add(parent);
         await mkdir(cur, { mode: 0o755 });
         created.push(cur);
         continue;
       }
       if (st.isSymbolicLink()) throw new Error("tar entry traverses a symlink");
       if (!st.isDirectory()) throw new Error("tar entry parent is not a directory");
+      if ((st.mode & 0o700) !== 0o700) {
+        if (!dirFinalModes.has(cur)) dirFinalModes.set(cur, st.mode & 0o7777);
+        chmodSync(cur, (st.mode & 0o7777) | 0o700);
+        touchedDirs.add(parent);
+        touchedDirs.add(cur);
+      }
     }
   };
 
@@ -1371,6 +1407,7 @@ export async function extractTarSafely(
       for (const e of opened) {
         if (pathExists(e.item.dest)) throw new Error(`refusing to overwrite existing path: ${e.item.rel}`);
         renameSync(e.temp, e.item.dest);
+        touchedDirs.add(dirname(e.item.dest));
         e.created = false;
         renamed.push(e.temp);
         created.push(e.item.dest);
@@ -1518,10 +1555,15 @@ export async function extractTarSafely(
           throw new Error(`refusing to overwrite existing path: ${rel}`);
         }
         await ensureParents(rel);
-        await mkdir(dest, { mode: (mode & 0o777) || 0o755 });
-        chmodSync(dest, (mode & 0o7777) || 0o755);
+        const finalDirMode = (mode & 0o777) || 0o755;
+        const createDirMode = finalDirMode | 0o700;
+        await mkdir(dest, { mode: createDirMode });
+        chmodSync(dest, createDirMode);
+        touchedDirs.add(dirname(dest));
+        touchedDirs.add(dest);
         created.push(dest);
         explicitDirs.push(dest);
+        dirFinalModes.set(dest, finalDirMode);
         entries++;
         if (entries % 64 === 0) await yieldEventLoop();
         continue;
@@ -1557,6 +1599,7 @@ export async function extractTarSafely(
             opts.atomic.createdTemp?.(temp, tempDev, tempIno);
             if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
             renameSync(temp, dest);
+            touchedDirs.add(dirname(dest));
             tempCreated = false;
             opts.atomic.afterTemp?.(temp);
           } catch (err) {
@@ -1567,6 +1610,7 @@ export async function extractTarSafely(
           }
         } else {
           symlinkSync(rawLink, dest);
+          touchedDirs.add(dirname(dest));
         }
         created.push(dest);
         entries++;
@@ -1685,9 +1729,11 @@ export async function extractTarSafely(
         if (opts.atomic) {
           if (pathExists(dest)) throw new Error(`refusing to overwrite existing path: ${rel}`);
           renameSync(tempPath, dest);
+          touchedDirs.add(dirname(dest));
           tempCreated = false;
-        } else if (syncMode === "batch") {
-          nonAtomicBatchFiles.push(dest);
+        } else {
+          touchedDirs.add(dirname(dest));
+          if (syncMode === "batch") nonAtomicBatchFiles.push(dest);
         }
         created.push(dest);
       } catch (err) {
@@ -1711,7 +1757,28 @@ export async function extractTarSafely(
     throw err;
   }
   await handle.close().catch(() => undefined);
-  return { created, explicitDirs, entries, bytes: totalBytes };
+  if (!deferDirModes) {
+    const finalEntries = [...dirFinalModes.entries()].sort(
+      (a, b) => b[0].split("/").length - a[0].split("/").length || b[0].localeCompare(a[0]),
+    );
+    for (const [dir, mode] of finalEntries) {
+      try {
+        const st = lstatSync(dir);
+        if (st.isDirectory() && !st.isSymbolicLink() && (st.mode & 0o7777) !== mode) chmodSync(dir, mode);
+      } catch {
+        /* absent */
+      }
+    }
+    fsyncDirectoriesSync(touchedDirs);
+  }
+  return {
+    created,
+    explicitDirs,
+    dirFinalModes: Object.fromEntries(dirFinalModes),
+    touchedDirs: [...touchedDirs],
+    entries,
+    bytes: totalBytes,
+  };
 }
 
 /** Remove created files/symlinks first, then directories only if still empty. */
