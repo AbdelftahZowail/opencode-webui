@@ -52,6 +52,7 @@ export function EngineItemLine({ itemId, showToggle = true }: { itemId: string; 
   const localOnly = item?.localOnly ?? status?.localOnly ?? false;
   const kept = status?.kept === true;
   const offeredPending = status?.offerPending === true;
+  const canAdd = offeredPending && status?.cannotAdd !== true;
   const ignored = status?.offered === true && localOnly && !kept;
   const origin = item?.origin ?? null;
   const from = status?.fromName ?? (origin ? (origin === snap.selfId ? "this machine" : snap.peers.find((p) => p.id === origin)?.name ?? origin) : null);
@@ -60,8 +61,8 @@ export function EngineItemLine({ itemId, showToggle = true }: { itemId: string; 
   const peerDiffs = !localOnly && item
     ? snap.peers.filter((p) => p.id !== snap.selfId && item.known[p.id] && differsFromKnown(item, item.known[p.id]!)) : [];
   const state = kept ? "kept" : offeredPending ? "offered" : localOnly ? "only-this-machine" : status?.differs ? "differs" : "shared";
-  const hasSwitch = showToggle && !!item && !kept;
-  const hasControls = offeredPending || hasSwitch;
+  const hasSwitch = showToggle && !!item && !kept && status?.cannotAdd !== true;
+  const hasControls = canAdd || hasSwitch;
   const switchLabel = offeredPending || ignored ? "Ignore" : "Only this machine";
   const hasMeta = kept || (localOnly && !kept) || (!offeredPending && !!from && !kept) ||
     (!offeredPending && !kept && !!status?.differs) || status?.replacesLocal === true || peerDiffs.length > 0 ||
@@ -87,7 +88,9 @@ export function EngineItemLine({ itemId, showToggle = true }: { itemId: string; 
             )}
             {!offeredPending && !kept && status?.differs && <span data-oc-shared-engine-differs>differs here</span>}
             {status?.replacesLocal && (
-              <span data-oc-shared-engine-replaces className="text-[var(--surface-warning-strong)]">replaces yours</span>
+              <span data-oc-shared-engine-replaces className="text-[var(--surface-warning-strong)]">
+                replaces yours{status.replacesNote ? ` — ${status.replacesNote}` : ""}
+              </span>
             )}
             {peerDiffs.map((p) => <span key={p.id} data-oc-shared-engine-diff={p.id}>differs on {p.name}</span>)}
             {status?.notAvailableModel && (
@@ -109,7 +112,7 @@ export function EngineItemLine({ itemId, showToggle = true }: { itemId: string; 
       </div>
       {hasControls && (
         <div className="flex items-center justify-between gap-3 sm:contents">
-          {offeredPending && (
+          {canAdd && (
             <div className="flex sm:col-start-2 sm:justify-start">
               <Button data-oc-shared-engine-takeover={itemId} size="xs" variant="secondary" disabled={busy}
                 className="min-w-[5.5rem]"

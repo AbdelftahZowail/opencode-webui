@@ -124,9 +124,15 @@ function backupConfig(file: string, text: string): void {
 /** Backup, temp, compare mtime+content directly before rename, then rename (symlink target and mode kept). */
 export function writeAtomicChecked(file: string, prevText: string | null, beforeMtime: number | null, next: string): void {
   let target = file;
-  try {
-    if (lstatSync(file).isSymbolicLink()) target = realpathSync(file);
-  } catch { /* missing file: write at the configured path */ }
+  let link = false;
+  try { link = lstatSync(file).isSymbolicLink(); } catch { /* missing file */ }
+  if (link) {
+    try {
+      target = realpathSync(file);
+    } catch {
+      throw new Error("your config file is a link to a file that is missing, nothing was changed");
+    }
+  }
   let mode: number | null = null;
   try { mode = statSync(target).mode & 0o777; } catch { /* new file */ }
   mkdirSync(dirname(target), { recursive: true });
@@ -136,15 +142,19 @@ export function writeAtomicChecked(file: string, prevText: string | null, before
     try { chmodSync(tmp, mode); } catch { /* best effort */ }
   }
   const unchanged = (): void => {
+    let isLink = false;
+    try { isLink = lstatSync(file).isSymbolicLink(); } catch { /* missing */ }
+    if (target !== file) {
+      if (!isLink || realpathSync(file) !== target) throw new Error("changed on disk");
+    } else if (isLink) {
+      throw new Error("changed on disk");
+    }
     const exists = existsSync(file);
     if ((prevText === null) !== !exists) throw new Error("changed on disk");
     if (exists) {
       const st = statSync(file);
       if (beforeMtime === null || st.mtimeMs !== beforeMtime) throw new Error("changed on disk");
       if (readFileSync(file, "utf8") !== prevText) throw new Error("changed on disk");
-      if (target !== file) {
-        if (!lstatSync(file).isSymbolicLink() || realpathSync(file) !== target) throw new Error("changed on disk");
-      }
     }
   };
   try {

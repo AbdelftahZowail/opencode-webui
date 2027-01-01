@@ -598,6 +598,8 @@ function normalizeEngineStatus(raw: unknown): EngineSettingsStatus | undefined {
         summary: typeof x.summary === "string" ? x.summary : "",
         differs: x.differs === true, offerPending: x.offerPending === true,
         ...(x.replacesLocal === true ? { replacesLocal: true } : {}),
+        ...(typeof x.replacesNote === "string" ? { replacesNote: x.replacesNote } : {}),
+        ...(x.cannotAdd === true ? { cannotAdd: true } : {}),
         ...(typeof x.notAvailableModel === "string" ? { notAvailableModel: x.notAvailableModel } : {}),
         restartNeeded: x.restartNeeded === true,
         localReasons: Array.isArray(x.localReasons) ? x.localReasons.filter((v): v is string => typeof v === "string") : [],

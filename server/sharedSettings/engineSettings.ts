@@ -22,7 +22,7 @@ export interface EngineSettingsConfig {
   hasPairedPeer?: () => boolean;
   guardConfigWrite?: () => Promise<{ ok: true } | { ok: false; error: string }>;
   peerName?: (peerId: string) => string;
-  isModelAvailable?: (ref: { providerID: string; modelID: string }) => boolean | Promise<boolean>;
+  isModelAvailable?: (ref: { providerID: string; modelID: string }) => boolean | "unknown" | null | undefined | Promise<boolean | "unknown" | null | undefined>;
 }
 export interface EngineSettingsDeps extends EngineSettingsConfig {
   stateFile: string;
@@ -58,8 +58,42 @@ interface Meta {
   unavailable: Record<string, string>;
   restart: Record<string, boolean>;
   errors: Record<string, string>;
-  localSame: Record<string, { replaceable: boolean }>;
+  localSame: Record<string, { replaceable: boolean; fields?: Record<string, string> }>;
   error?: string;
+}
+
+function formatFieldNames(names: string[]): string {
+  const uniq = [...new Set(names)];
+  if (uniq.length <= 1) return uniq[0] ?? "";
+  if (uniq.length === 2) return `${uniq[0]} and ${uniq[1]}`;
+  return `${uniq.slice(0, -1).join(", ")} and ${uniq[uniq.length - 1]}`;
+}
+function replaceNote(p: EngineParts, config: unknown, fields?: Record<string, string>): string {
+  const removed: string[] = [];
+  const changed: string[] = [];
+  const localFields = fields ?? {};
+  if (p.kind === "agent") {
+    const incoming = isObj(config) ? config : {};
+    for (const [field, hash] of Object.entries(localFields)) {
+      if (!Object.prototype.hasOwnProperty.call(incoming, field)) removed.push(field);
+      else if (hashValue(incoming[field]) !== hash) changed.push(field);
+    }
+  } else if (p.kind === "plugin") {
+    const incoming = isObj(config) ? config : {};
+    if (localFields.options !== undefined) {
+      if (!Object.prototype.hasOwnProperty.call(incoming, "options")) removed.push("options");
+      else if (hashValue(incoming.options) !== localFields.options) changed.push("options");
+    }
+  } else if (p.kind === "permission" || p.kind === "agent-permission") {
+    if (localFields.permissions !== undefined && hashValue(config) !== localFields.permissions) changed.push("permissions");
+  }
+  const be = (names: string[]): string =>
+    names.length > 1 || names[0] === "options" || names[0] === "permissions" ? "are" : "is";
+  const parts: string[] = [];
+  if (removed.length > 0) parts.push(`your ${formatFieldNames(removed)} ${be(removed)} removed`);
+  if (changed.length > 0) parts.push(`your ${formatFieldNames(changed)} ${be(changed)} replaced`);
+  const lead = parts.length > 0 ? parts.join(" and ") : "your entry is replaced";
+  return `${lead}; a backup is kept`;
 }
 
 export function createEngineSettings(deps: EngineSettingsDeps): EngineSettingsManager {
@@ -123,15 +157,19 @@ export function createEngineSettings(deps: EngineSettingsDeps): EngineSettingsMa
       const differs = !item.deleted && hash !== null && hash !== lh;
       const localSame = m.localSame[id];
       const sameDiff = offered && !item.deleted && !localOnly && !builtin && v.ok && hash !== null && differs && !!localSame;
-      const replacesLocal = sameDiff && localSame!.replaceable && !m.errors[id];
-      const conflictError = sameDiff && !localSame!.replaceable && !m.errors[id] ? sameNameError(p) : undefined;
+      const replacesLocal = sameDiff && localSame!.replaceable;
+      const blockedSame = sameDiff && !localSame!.replaceable;
+      const replacesNote = replacesLocal && v.canonical
+        ? replaceNote(p, v.canonical.config, localSame!.fields) : undefined;
+      const conflictError = blockedSame ? sameNameError(p) : undefined;
       const error = m.errors[id] ?? (v.ok ? (builtin ? "built-in agent — not changed" : undefined) : `not supported: ${v.reasons.join(", ")}`) ?? conflictError;
       entries[id] = {
         id, kind: p.kind, name: p.name ?? null, offered, localOnly, kept: false, fromName: fromName(id, item),
         summary: v.ok ? engineItemSummary(p.kind, v.config) : engineItemSummary(p.kind, raw),
         differs,
         offerPending: offered && !item.deleted && !localOnly && !builtin && v.ok && hash !== null && hash !== lh && m.accepted[id] !== hash,
-        ...(replacesLocal ? { replacesLocal: true } : {}),
+        ...(replacesLocal ? { replacesLocal: true, ...(replacesNote ? { replacesNote } : {}) } : {}),
+        ...(blockedSame ? { cannotAdd: true } : {}),
         ...(m.unavailable[id] ? { notAvailableModel: m.unavailable[id] } : {}),
         localReasons: [], restartNeeded: m.restart[id] === true, ...(error ? { error } : {}),
       };
@@ -150,15 +188,18 @@ export function createEngineSettings(deps: EngineSettingsDeps): EngineSettingsMa
         const permDiffers = permHash !== null && permHash !== plh;
         const permLocalSame = m.localSame[permId];
         const permSameDiff = !localOnly && !builtin && permRules !== null && permHash !== null && permDiffers && !!permLocalSame;
-        const permReplaces = permSameDiff && permLocalSame!.replaceable && !m.errors[permId];
-        const permConflict = permSameDiff && !permLocalSame!.replaceable && !m.errors[permId] ? sameNameError(permP) : undefined;
+        const permReplaces = permSameDiff && permLocalSame!.replaceable;
+        const permBlocked = permSameDiff && !permLocalSame!.replaceable;
+        const permReplacesNote = permReplaces && permRules ? replaceNote(permP, permRules, permLocalSame!.fields) : undefined;
+        const permConflict = permBlocked ? sameNameError(permP) : undefined;
         const permErr = m.errors[permId] ?? (permError ?? (builtin ? "built-in agent — not changed" : undefined) ?? permConflict);
         entries[permId] = {
           id: permId, kind: "agent-permission", name: p.name ?? null, offered: true, localOnly, kept: false, fromName: fromName(id, item),
           summary: permRules ? engineItemSummary("agent-permission", permRules) : "permission rules (not supported)",
           differs: permDiffers,
           offerPending: !localOnly && !builtin && permRules !== null && permHash !== null && permDiffers && m.accepted[permId] !== permHash,
-          ...(permReplaces ? { replacesLocal: true } : {}),
+          ...(permReplaces ? { replacesLocal: true, ...(permReplacesNote ? { replacesNote: permReplacesNote } : {}) } : {}),
+          ...(permBlocked ? { cannotAdd: true } : {}),
           localReasons: [], restartNeeded: m.restart[permId] === true, ...(permErr ? { error: permErr } : {}),
         };
       }
@@ -212,12 +253,12 @@ export function createEngineSettings(deps: EngineSettingsDeps): EngineSettingsMa
     m.error = undefined;
     const found = discover(parsed.value), self = deps.selfId();
     const cleanIds = new Set(found.items.map((x) => x.id));
-    const localSame: Record<string, { replaceable: boolean }> = {};
+    const localSame: Meta["localSame"] = {};
     for (const id of [...cleanIds, ...Object.keys(found.kept)]) {
       const p = parseEngineItemId(id);
       if (!p) continue;
       const info = localSameNameInfo(p, parsed.value);
-      if (info.exists) localSame[id] = { replaceable: info.replaceable };
+      if (info.exists) localSame[id] = { replaceable: info.replaceable, ...(info.fields ? { fields: info.fields } : {}) };
     }
     const ops: EngineScanOp[] = [];
     const items = deps.getItems();
@@ -235,7 +276,10 @@ export function createEngineSettings(deps: EngineSettingsDeps): EngineSettingsMa
           if (isEngineOfferedKind(p.kind) || m.unavailable[d.id] || m.applied[d.id] !== rh) continue;
         }
         if (!existing) { ops.push({ id: d.id, action: "put", value: d.value, localOnly: false }); m.applied[d.id] = hash; }
-        else if (existing.deleted || hashValue(existing.value) !== hash) { ops.push({ id: d.id, action: "put", value: d.value }); m.applied[d.id] = hash; }
+        else if (existing.deleted || hashValue(existing.value) !== hash) {
+          ops.push({ id: d.id, action: "put", value: d.value }); m.applied[d.id] = hash;
+          delete m.from[d.id];
+        }
       }
       for (const id of Object.keys(m.kept)) if (!found.kept[id] && parseEngineItemId(id)) delete m.kept[id];
       for (const [id, reasons] of Object.entries(found.kept)) {
@@ -290,12 +334,18 @@ export function createEngineSettings(deps: EngineSettingsDeps): EngineSettingsMa
     if (model !== undefined && deps.isModelAvailable) {
       const ref = parseModelRef(model);
       if (ref) {
-        let ok = true;
-        try { ok = await deps.isModelAvailable(ref); } catch { ok = true; }
-        if (!ok) {
+        let answer: unknown = "unknown";
+        try { answer = await deps.isModelAvailable(ref); } catch { answer = "unknown"; }
+        if (answer === false) {
           const label = typeof model === "string" ? model : `${ref.providerID}/${ref.modelID}`;
           m.unavailable[id] = label; delete m.errors[id]; notify();
           return { ok: false, error: `not available here: ${label}` };
+        }
+        if (answer !== true) {
+          delete m.unavailable[id];
+          const error = "model availability unknown — will try again at the next sync";
+          m.errors[id] = error; notify();
+          return { ok: false, error };
         }
       }
     }
@@ -320,7 +370,9 @@ export function createEngineSettings(deps: EngineSettingsDeps): EngineSettingsMa
     try {
       writeAtomicChecked(file, existed ? text : null, existed ? beforeMtime : null, modified.next);
     } catch (err) {
-      const changed = /changed on disk/.test(errText(err));
+      const msg = errText(err);
+      if (/link to a file that is missing/.test(msg)) return failWrite(msg);
+      const changed = /changed on disk/.test(msg);
       return failWrite(changed ? "opencode config changed on disk meanwhile — will read again" : "could not write opencode config — doing nothing");
     }
     delete m.errors[id]; delete m.unavailable[id]; delete m.kept[id];

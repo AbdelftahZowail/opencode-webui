@@ -2040,17 +2040,26 @@ machines = createMachines({
 const opencodeConfigDir = process.env.WEBUI_OPENCODE_CONFIG_DIR ||
   (SANDBOX() ? join(stateBaseDir(), "opencode-webui", "sandbox-config") : join(xdgConfigHome(), "opencode"));
 let engineModelsCache: { at: number; keys: Set<string> } | null = null;
-async function engineModelAvailable(ref: { providerID: string; modelID: string }): Promise<boolean> {
+async function engineModelAvailable(ref: { providerID: string; modelID: string }): Promise<boolean | "unknown"> {
   if (!engineModelsCache || Date.now() - engineModelsCache.at > 30_000) {
     try {
       const ep = await serviceEndpoint();
       const res = await fetch(`${ep.url}/api/model`, { headers: Service.headers(ep) });
-      if (!res.ok) return true;
-      const json = (await res.json()) as { data?: Array<{ providerID?: string; modelID?: string }> };
+      if (!res.ok) return "unknown";
+      const json = (await res.json()) as { data?: unknown };
+      if (!json || typeof json !== "object" || !Array.isArray(json.data)) return "unknown";
       const keys = new Set<string>();
-      for (const m of json.data ?? []) if (typeof m.providerID === "string" && typeof m.modelID === "string") keys.add(`${m.providerID}/${m.modelID}`);
+      let validCount = 0;
+      for (const raw of json.data) {
+        const m = raw && typeof raw === "object" ? raw as { providerID?: unknown; modelID?: unknown } : null;
+        if (m && typeof m.providerID === "string" && typeof m.modelID === "string") {
+          keys.add(`${m.providerID}/${m.modelID}`);
+          validCount++;
+        }
+      }
+      if (json.data.length > 0 && validCount === 0) return "unknown";
       engineModelsCache = { at: Date.now(), keys };
-    } catch { return true; }
+    } catch { return "unknown"; }
   }
   return engineModelsCache.keys.has(`${ref.providerID}/${ref.modelID}`);
 }

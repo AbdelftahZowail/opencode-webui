@@ -973,6 +973,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     clearRetry(peerId);
     emitChanged([], peerId);
     if (state.peers[peerId]?.reviewed) fileItems?.retryPending();
+    engineItems?.refresh();
     return true;
   }
 
@@ -1005,6 +1006,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       const result = receiveSnapshot(senderId, senderName, b.items, Date.now(), b.reviewed === true);
       const rec = state.peers[senderId];
       if (!rec) return Response.json({ error: "unknown peer" }, { status: 404 });
+      engineItems?.refresh();
       const snapshot = sendSnapshot(rec);
       return Response.json({
         ...snapshot,
@@ -1070,6 +1072,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
       });
       if (result.changed.length > 0) schedulePush(result.changed, senderId);
       if (result.changed.length > 0 || result.clockWrong) emitChanged(result.changed, senderId);
+      engineItems?.refresh();
       return Response.json({
         ok: true,
         unknown: result.unknown,

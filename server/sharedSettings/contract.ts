@@ -281,6 +281,8 @@ export interface EngineItemStatus {
   id: string; kind: EngineItemKind; name: string | null; offered: boolean; localOnly: boolean; kept: boolean;
   fromName: string | null; summary: string; differs: boolean; offerPending: boolean;
   replacesLocal?: boolean;
+  replacesNote?: string;
+  cannotAdd?: boolean;
   notAvailableModel?: string; localReasons: string[]; restartNeeded: boolean; error?: string;
 }
 export interface EngineSettingsStatus { file: string | null; error?: string; machineName?: string; entries: Record<string, EngineItemStatus> }

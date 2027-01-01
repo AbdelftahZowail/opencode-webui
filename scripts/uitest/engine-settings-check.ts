@@ -45,7 +45,7 @@ function makeNet() {
     peers: Array<string | PeerOpt>;
     configDir: string;
     preload?: Array<{ id: string; value: unknown; origin?: string; rev?: number }>;
-    available?: (ref: { providerID: string; modelID: string }) => boolean | Promise<boolean>;
+    available?: (ref: { providerID: string; modelID: string }) => unknown | Promise<unknown>;
     configFile?: string;
   }) {
     const file = join(SCRATCH, `${id}.state.json`);
@@ -90,7 +90,7 @@ function makeNet() {
         configDir: opts.configDir, scanIntervalMs: 0, autoStart: false,
         isModelAvailable: async (ref: { providerID: string; modelID: string }) => {
           node.availableCalls.push(ref);
-          if (opts.available) return opts.available(ref);
+          if (opts.available) return (await opts.available(ref)) as any;
           return !ref.modelID.includes("missing");
         },
       },
@@ -558,6 +558,8 @@ async function main(): Promise<void> {
       "R2-1 MCP offered click: existing different remote/local server is never touched or merged; equal is already here",
       mcpOffer && mText1.includes("local-secret-value") &&
         entry(beforeM, "engine.mcp.foo")?.error === "You already have a server called foo here" &&
+        entry(beforeM, "engine.mcp.foo")?.cannotAdd === true &&
+        entry(beforeM, "engine.mcp.local-one")?.cannotAdd === true &&
         entry(beforeM, "engine.mcp.local-one")?.error === "You already have a server called local-one here" &&
         clickFoo.body?.ok === false && clickFoo.body?.error === "You already have a server called foo here" &&
         clickLocalMcp.body?.ok === false && clickLocalMcp.body?.error === "You already have a server called local-one here" &&
@@ -642,13 +644,22 @@ async function main(): Promise<void> {
         sameOut.agents?.blocked?.description === "mine" && sameOut.agents.blocked.temperature === 0.5 &&
         sameOut.plugins?.some((p: any) => p && p.package === "pkg-blocked" && p.extra === true && p.options?.a === 1) &&
         entry(snapSame0, "engine.agent.blocked")?.error?.includes("not addable") &&
-        entry(snapSame0, "engine.plugin.pkg-blocked")?.error?.includes("not addable"),
+        entry(snapSame0, "engine.plugin.pkg-blocked")?.error?.includes("not addable") &&
+        entry(snapSame0, "engine.agent.blocked")?.cannotAdd === true &&
+        entry(snapSame0, "engine.plugin.pkg-blocked")?.cannotAdd === true,
     );
   }
   {
     const dirAddr = mkDir("MCP-addresses");
     const badMcp: Record<string, string> = {
       "bad-localdomain": "https://localhost.localdomain/mcp",
+      "bad-localhost-direct": "https://localhost.direct/mcp",
+      "bad-sub-localhost-direct": "https://foo.localhost.direct/mcp",
+      "bad-local-gd": "https://local.gd/mcp",
+      "bad-sub-local-gd": "https://foo.local.gd/mcp",
+      "bad-home-apex": "https://home.arpa/mcp",
+      "bad-inaddr-apex": "https://in-addr.arpa/mcp",
+      "bad-ip6-apex": "https://ip6.arpa/mcp",
       "bad-dot": "https://localhost./mcp",
       "bad-sub-localhost": "https://foo.localhost/mcp",
       "bad-internal": "https://foo.internal/mcp",
@@ -848,6 +859,143 @@ async function main(): Promise<void> {
         entry(textSnap, "engine.agent.leaky")?.localReasons?.some((r: string) => r.includes("key material")) &&
         textSnap.items["engine.agent.safe"]?.value?.config?.description === "normal helper" &&
         !read(textNode.file).includes("/home/alice") && !read(textNode.file).includes("sk-secret"),
+    );
+  }
+
+  // ---- 7c. R3 round 4 review cases ---------------------------------------
+  {
+    const dirDangle = mkDir("Dangling-link");
+    symlinkSync("missing-target.jsonc", join(dirDangle, "opencode.jsonc"));
+    const dangleNode = net.add("mch_Dangle", { name: "Dangle", peers: ["mch_A"], configDir: dirDangle });
+    await putItem(dangleNode, "engine.model", { kind: "model", config: "acme/auto-model" });
+    const dangleApply = await apply(dangleNode, "engine.model");
+    const dangleLink = lstatSync(join(dirDangle, "opencode.jsonc")).isSymbolicLink();
+    const dangleTarget = existsSync(join(dirDangle, "missing-target.jsonc"));
+    const dirLoopLink = mkDir("Loop-link");
+    symlinkSync("b.jsonc", join(dirLoopLink, "opencode.jsonc"));
+    symlinkSync("opencode.jsonc", join(dirLoopLink, "b.jsonc"));
+    const loopNode = net.add("mch_Loop", { name: "Loop", peers: ["mch_A"], configDir: dirLoopLink });
+    await putItem(loopNode, "engine.model", { kind: "model", config: "acme/loop-model" });
+    const loopApply = await apply(loopNode, "engine.model");
+    check(
+      "R3-1 dangling or looping config symlink refuses clicked write with the exact message; link and backups untouched",
+      dangleApply.body?.ok === false &&
+        dangleApply.body?.error === "your config file is a link to a file that is missing, nothing was changed" &&
+        dangleLink && !dangleTarget && backups(dirDangle).length === 0 &&
+        loopApply.body?.ok === false &&
+        loopApply.body?.error === "your config file is a link to a file that is missing, nothing was changed" &&
+        lstatSync(join(dirLoopLink, "opencode.jsonc")).isSymbolicLink() &&
+        lstatSync(join(dirLoopLink, "b.jsonc")).isSymbolicLink() && backups(dirLoopLink).length === 0,
+    );
+    const dirAutoLink = mkDir("Auto-dangle");
+    symlinkSync("missing-auto-target.jsonc", join(dirAutoLink, "opencode.jsonc"));
+    const autoA = net.add("mch_AutoLinkA", { name: "AutoSender", peers: ["mch_AutoLinkB"], configDir: mkDir("Auto-dangle-A") });
+    const autoB = net.add("mch_AutoLinkB", { name: "AutoTarget", peers: ["mch_AutoLinkA"], configDir: dirAutoLink });
+    await putItem(autoA, "engine.model", { kind: "model", config: "acme/auto-dangle-model" });
+    await syncFrom(autoA, "mch_AutoLinkB");
+    const autoErr = await pollUntil(async () =>
+      entry(await snapshot(autoB), "engine.model")?.error ===
+      "your config file is a link to a file that is missing, nothing was changed");
+    check(
+      "R3-1 automatic model sync on a dangling config symlink refuses with the exact message and keeps the link",
+      autoErr && lstatSync(join(dirAutoLink, "opencode.jsonc")).isSymbolicLink() &&
+        !existsSync(join(dirAutoLink, "missing-auto-target.jsonc")) && backups(dirAutoLink).length === 0,
+    );
+  }
+  {
+    const dirAvail = mkDir("Availability");
+    writeFileSync(join(dirAvail, "opencode.jsonc"), '{\n  "model": "acme/local"\n}\n');
+    const dirAvailA = mkDir("Availability-A");
+    writeFileSync(join(dirAvailA, "opencode.jsonc"), "{}\n");
+    let answer: unknown = "throw";
+    const avA = net.add("mch_AvailA", { name: "AvailSender", peers: ["mch_AvailB"], configDir: dirAvailA });
+    const avB = net.add("mch_AvailB", {
+      name: "AvailTarget", peers: ["mch_AvailA"], configDir: dirAvail,
+      available: () => {
+        if (answer === "throw") throw new Error("engine unavailable");
+        return answer;
+      },
+    });
+    await scan(avB);
+    await sleep(20);
+    await putItem(avA, "engine.model", { kind: "model", config: "acme/agent-model" });
+    await syncFrom(avA, "mch_AvailB");
+    await sleep(250);
+    const afterThrow = read(join(dirAvail, "opencode.jsonc"));
+    const snapThrow = await snapshot(avB);
+    answer = "maybe";
+    await syncFrom(avA, "mch_AvailB");
+    await sleep(250);
+    const afterOdd = read(join(dirAvail, "opencode.jsonc"));
+    const snapOdd = await snapshot(avB);
+    answer = true;
+    await syncFrom(avA, "mch_AvailB");
+    const retried = await pollUntil(async () => read(join(dirAvail, "opencode.jsonc")).includes("acme/agent-model"));
+    const snapOk = await snapshot(avB);
+    check(
+      "R3-3 unknown model availability (throw or odd answer) never writes, stays pending, retries at next sync",
+      afterThrow === '{\n  "model": "acme/local"\n}\n' &&
+        afterOdd === '{\n  "model": "acme/local"\n}\n' &&
+        entry(snapThrow, "engine.model")?.error?.includes("availability unknown") &&
+        entry(snapOdd, "engine.model")?.error?.includes("availability unknown") &&
+        retried && entry(snapOk, "engine.model")?.error === undefined,
+    );
+    const originFrom = entry(await snapshot(avB), "engine.model")?.fromName;
+    writeFileSync(join(dirAvail, "opencode.jsonc"), '{\n  "model": "acme/local-edit"\n}\n');
+    await scan(avB);
+    const localSnap = await snapshot(avB);
+    check(
+      "R3-3 after a local edit the row no longer says it came from the other machine",
+      originFrom === "AvailSender" && entry(localSnap, "engine.model")?.fromName === "AvailTarget" &&
+        entry(localSnap, "engine.model")?.fromName !== "AvailSender",
+    );
+  }
+  {
+    const dirLossA = mkDir("Loss-A"), dirLossB = mkDir("Loss-B");
+    writeFileSync(join(dirLossA, "opencode.jsonc"), "{}\n");
+    const lossCfg = `{
+  "agents": {
+    "lossy": { "model": "acme/local-model", "steps": 3, "color": "#ff0000", "description": "same" }
+  },
+  "plugins": [
+    { "package": "loss-pkg", "options": { "a": 1 } }
+  ],
+  "permissions": [{ "action": "bash", "resource": "*", "effect": "allow" }]
+}
+`;
+    writeFileSync(join(dirLossB, "opencode.jsonc"), lossCfg);
+    const lossA = net.add("mch_LossA", { name: "LossSender", peers: ["mch_LossB"], configDir: dirLossA });
+    const lossB = net.add("mch_LossB", { name: "LossTarget", peers: ["mch_LossA"], configDir: dirLossB });
+    await scan(lossB);
+    await sleep(20);
+    await putItem(lossA, "engine.agent.lossy", { kind: "agent", name: "lossy", config: { description: "same" } });
+    await putItem(lossA, "engine.plugin.loss-pkg", { kind: "plugin", package: "loss-pkg", config: { package: "loss-pkg", options: { b: 2 } } });
+    await putItem(lossA, "engine.permission", { kind: "permission", config: [{ action: "bash", resource: "*", effect: "deny" }] });
+    await syncFrom(lossA, "mch_LossB");
+    const lossOffer = await pollUntil(async () => {
+      const sn = await snapshot(lossB);
+      return entry(sn, "engine.agent.lossy")?.offerPending === true &&
+        entry(sn, "engine.plugin.loss-pkg")?.offerPending === true &&
+        entry(sn, "engine.permission")?.offerPending === true;
+    });
+    const snapLoss = await snapshot(lossB);
+    check(
+      "R3-4 top-level permissions and agents/plugins show replaces yours with lost field names and backup note",
+      lossOffer &&
+        entry(snapLoss, "engine.permission")?.replacesLocal === true &&
+        entry(snapLoss, "engine.permission")?.replacesNote === "your permissions are replaced; a backup is kept" &&
+        entry(snapLoss, "engine.agent.lossy")?.replacesLocal === true &&
+        entry(snapLoss, "engine.agent.lossy")?.replacesNote === "your model, steps and color are removed; a backup is kept" &&
+        entry(snapLoss, "engine.plugin.loss-pkg")?.replacesLocal === true &&
+        entry(snapLoss, "engine.plugin.loss-pkg")?.replacesNote === "your options are replaced; a backup is kept",
+    );
+    await apply(lossB, "engine.agent.lossy");
+    await apply(lossB, "engine.plugin.loss-pkg");
+    await apply(lossB, "engine.permission");
+    check(
+      "R3-4 replacement writes a backup of the previous config",
+      backups(dirLossB).length >= 1 &&
+        backups(dirLossB).some((f) => read(join(dirLossB, f)).includes("lossy")),
     );
   }
 

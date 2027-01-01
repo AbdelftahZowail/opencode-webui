@@ -142,16 +142,24 @@ function isGlobalIPv6(bytes: number[]): boolean {
   if (b0 === 0x3f && b1 === 0xff && (b2 & 0xf0) === 0x00) return false; // 3fff::/20 documentation
   return true;
 }
-const WILDCARD_HOSTS = ["nip.io", "sslip.io", "xip.io", "lvh.me", "localtest.me"];
+const WILDCARD_HOSTS = [
+  "nip.io", "sslip.io", "xip.io", "lvh.me", "localtest.me",
+  "localhost.direct", "local.gd",
+];
+const RESERVED_BARE_NAMES = new Set([
+  "localhost", "localhost.localdomain", "local", "internal", "localdomain",
+  "home.arpa", "in-addr.arpa", "ip6.arpa", "arpa",
+]);
 function hostReasons(hostname: string): string[] {
   const raw = hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (!raw) return ["local/private address"];
   const decoded = decodePunycodeHost(raw).toLowerCase();
   const bad = (name: string): boolean => {
     if (!name || name.endsWith(".")) return true;
-    if (name === "localhost" || name.endsWith(".localhost")) return true;
-    if (name === "localhost.localdomain" || name.endsWith(".localhost.localdomain")) return true;
-    if (name.endsWith(".local") || name.endsWith(".internal") || name.endsWith(".home.arpa") || name.endsWith(".localdomain")) return true;
+    if (RESERVED_BARE_NAMES.has(name)) return true;
+    if (name.endsWith(".localhost") || name.endsWith(".localhost.localdomain")) return true;
+    if (name.endsWith(".local") || name.endsWith(".internal") || name.endsWith(".localdomain")) return true;
+    if (name.endsWith(".home.arpa") || name.endsWith(".in-addr.arpa") || name.endsWith(".ip6.arpa")) return true;
     for (const d of WILDCARD_HOSTS) if (name === d || name.endsWith(`.${d}`)) return true;
     if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(name)) {
       const v4 = parseIPv4(name);
@@ -473,10 +481,18 @@ export function discover(cfg: Record<string, unknown>): Discovered {
   return out;
 }
 
-export interface LocalSameName { exists: boolean; replaceable: boolean }
+export interface LocalSameName { exists: boolean; replaceable: boolean; fields?: Record<string, string> }
 /** Does the local config already have this name, and can a click safely replace it? */
 export function localSameNameInfo(p: EngineParts, cfg: Record<string, unknown>): LocalSameName {
   const name = p.name ?? "";
+  if (p.kind === "permission") {
+    if (has(cfg, "permissions") && Array.isArray(cfg.permissions)) {
+      const replaceable = !has(cfg, "permission") && !has(cfg, "tools");
+      return { exists: true, replaceable, fields: replaceable ? { permissions: hashValue(cfg.permissions) } : undefined };
+    }
+    if (has(cfg, "permission") || has(cfg, "tools")) return { exists: true, replaceable: false };
+    return { exists: false, replaceable: false };
+  }
   if (p.kind === "mcp") {
     const mcp = isObj(cfg.mcp) ? cfg.mcp : null;
     const servers = mcp && isObj(mcp.servers) ? mcp.servers : null;
@@ -493,13 +509,19 @@ export function localSameNameInfo(p: EngineParts, cfg: Record<string, unknown>):
     if (p.kind === "agent") {
       const knownOnly = Object.keys(raw).every((k) =>
         AGENT_FIELDS.has(k) || (k === "permissions" && Array.isArray(raw.permissions)));
-      return { exists: true, replaceable: knownOnly };
+      const fields: Record<string, string> = {};
+      if (knownOnly) for (const [k, v] of Object.entries(raw)) if (k !== "permissions") fields[k] = hashValue(v);
+      return { exists: true, replaceable: knownOnly, ...(knownOnly ? { fields } : {}) };
     }
     if (has(raw, "permission") || has(raw, "tools") || (has(raw, "permissions") && !Array.isArray(raw.permissions))) {
       return { exists: true, replaceable: false };
     }
     const allowed = new Set([...AGENT_FIELDS, "permissions"]);
-    return { exists: true, replaceable: Object.keys(raw).every((k) => allowed.has(k)) };
+    const replaceable = Object.keys(raw).every((k) => allowed.has(k));
+    return {
+      exists: true, replaceable,
+      ...(replaceable && Array.isArray(raw.permissions) ? { fields: { permissions: hashValue(raw.permissions) } } : {}),
+    };
   }
   if (p.kind === "plugin") {
     const plugins = Array.isArray(cfg.plugins) ? cfg.plugins : null;
@@ -513,7 +535,9 @@ export function localSameNameInfo(p: EngineParts, cfg: Record<string, unknown>):
     const existing = plugins![idx];
     const known = typeof existing === "string" ||
       (isObj(existing) && Object.keys(existing).every((k) => k === "package" || k === "options"));
-    return { exists: true, replaceable: known };
+    const fields: Record<string, string> = {};
+    if (known && isObj(existing) && has(existing, "options")) fields.options = hashValue(existing.options);
+    return { exists: true, replaceable: known, ...(known ? { fields } : {}) };
   }
   return { exists: false, replaceable: false };
 }
@@ -553,6 +577,7 @@ export function planWrites(p: EngineParts, cfg: Record<string, unknown>, config:
   }
   if (p.kind === "permission") {
     if (has(cfg, "permission") || has(cfg, "tools") || (has(cfg, "permissions") && !Array.isArray(cfg.permissions))) return oldForm("permissions");
+    if (has(cfg, "permissions") && deepEqual(cfg.permissions, config)) return { ok: true, changes: [] };
     return { ok: true, changes: [{ path: ["permissions"], value: config }] };
   }
   if ((p.kind === "agent" || p.kind === "agent-permission") && (ENGINE_BUILTIN_AGENTS as readonly string[]).includes(name)) {
