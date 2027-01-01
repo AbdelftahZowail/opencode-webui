@@ -538,7 +538,11 @@ When the session directory is inside a git repository:
   the move failed interrupted. A repository created by the move is deleted
   only when HEAD, the index tree, and every file (including untracked and
   ignored files/symlinks with hashes and modes) exactly equal what the move
-  wrote; otherwise it is left and the move card names its path. Upload-phase
+  wrote; otherwise it is left and the move card names its path. A move killed
+  after a fast-forward or worktree apply but before session import is rolled
+  back on start only when the branch and files still exactly equal what the
+  move wrote, using expected-old-value ref updates; otherwise it is left and
+  the card names the path. Upload-phase
   incoming moves stay resumable for a source retry; an empty staging folder is
   removed and recreated on demand. A move that later finishes `done` clears
   its old `error` and `reason`. Move

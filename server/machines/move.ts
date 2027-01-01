@@ -181,7 +181,9 @@ interface Journal {
     repoRoot: string;
     originalHead: string;
     originalBranch: string | null;
+    sourceHead?: string;
     workCommit: string;
+    stagedTree?: string;
     addedPaths: string[];
     originalModes?: Record<string, number>;
     appliedModes?: Record<string, number>;
@@ -203,6 +205,7 @@ interface Journal {
     branchOldHead: string | null;
     sourceHead?: string;
     workCommit?: string;
+    stagedTree?: string;
   };
   worktree?: { repoRoot: string; path: string };
   branchUpdated?: { repoRoot: string; branch: string; oldHead: string };
@@ -4774,6 +4777,142 @@ export function createMoves(deps: MoveDeps): MovesManager {
     }
   }
 
+  function gitSyncRefValue(repo: string, ref: string): string | null {
+    const r = gitSync(["rev-parse", "--verify", ref], repo);
+    if (r.code !== 0) return null;
+    const v = new TextDecoder().decode(r.stdout).trim();
+    return /^[0-9a-f]{40,64}$/i.test(v) ? v : null;
+  }
+
+  function gitSyncWriteTree(repo: string): string | null {
+    const r = gitSync(["write-tree"], repo);
+    if (r.code !== 0) return null;
+    const v = new TextDecoder().decode(r.stdout).trim();
+    return /^[0-9a-f]{40,64}$/i.test(v) ? v : null;
+  }
+
+  function restoreRecordedDirModesDeepSync(
+    root: string,
+    original: Record<string, number> | undefined,
+    applied: Record<string, number> | undefined,
+    changedDirs: Map<string, number>,
+  ): void {
+    const finalModes = new Map<string, number>();
+    for (const [abs, pre] of changedDirs) finalModes.set(abs, pre);
+    for (const [rel, mode] of Object.entries(original ?? {})) {
+      const abs = resolve(root, rel);
+      if (isInside(root, abs) && abs !== root) finalModes.set(abs, mode);
+    }
+    const sorted = [...finalModes.entries()].sort(
+      (a, b) => b[0].split("/").length - a[0].split("/").length || b[0].localeCompare(a[0]),
+    );
+    for (const [abs, mode] of sorted) {
+      try {
+        const st = lstatSync(abs);
+        if (!st.isDirectory() || st.isSymbolicLink()) continue;
+        if ((st.mode & 0o7777) !== mode) chmodSync(abs, mode);
+      } catch {
+        /* absent */
+      }
+    }
+    void applied;
+  }
+
+  function bootRollbackFfSync(
+    j: Journal,
+  ): { left?: string; note: string } {
+    const ff = j.ff!;
+    const root = ff.repoRoot;
+    const leave = (reason: string): { left: string; note: string } => ({
+      left: root,
+      note: `fast-forwarded checkout left at ${root} (${reason})`,
+    });
+    if (!ff.sourceHead) return leave("missing recorded branch head");
+    const head = gitSyncRefValue(root, "HEAD");
+    if (head !== ff.sourceHead) return leave("branch changed after the move");
+    if (ff.originalBranch) {
+      const refVal = gitSyncRefValue(root, `refs/heads/${ff.originalBranch}`);
+      if (refVal !== ff.sourceHead) return leave("branch changed after the move");
+      const sym = gitSync(["symbolic-ref", "--quiet", "--short", "HEAD"], root);
+      if (sym.code !== 0 || new TextDecoder().decode(sym.stdout).trim() !== ff.originalBranch) {
+        return leave("branch changed after the move");
+      }
+    } else {
+      const sym = gitSync(["symbolic-ref", "--quiet", "HEAD"], root);
+      if (sym.code === 0) return leave("branch changed after the move");
+    }
+    if (ff.stagedTree && gitSyncWriteTree(root) !== ff.stagedTree) return leave("index changed after the move");
+    const exact = verifyWorktreeExactSync(root, ff.workCommit, j.createdManifestPath, j.stageDir);
+    if (!exact.ok) return leave(exact.reason ?? "files changed after the move");
+    const changedDirs = new Map<string, number>();
+    makeTreeDirsWritable(root, changedDirs);
+    const ref = ff.originalBranch ? `refs/heads/${ff.originalBranch}` : "HEAD";
+    const upd = ff.originalBranch
+      ? gitSync(["update-ref", ref, ff.originalHead, ff.sourceHead], root)
+      : gitSync(["update-ref", "--no-deref", "HEAD", ff.originalHead, ff.sourceHead], root);
+    if (upd.code !== 0) return leave("branch changed during rollback");
+    const reset = gitSync(["reset", "--hard", ff.originalHead], root);
+    if (reset.code !== 0) {
+      return { left: root, note: `fast-forwarded checkout at ${root} could not be reset: ${reset.stderr.trim().slice(0, 160)}` };
+    }
+    restoreRecordedDirModesDeepSync(root, ff.originalDirModes, ff.appliedDirModes, changedDirs);
+    return { note: "fast-forwarded checkout rolled back" };
+  }
+
+  function bootRollbackWorktreeSync(
+    j: Journal,
+    incoming: IncomingRecord,
+  ): { left?: string; note: string } {
+    const attempt = j.worktreeAttempt ?? null;
+    const wtPath = attempt?.path ?? j.worktree?.path ?? "";
+    const repoRoot = attempt?.repoRoot ?? j.worktree?.repoRoot ?? incoming.plan.repoRoot ?? "";
+    if (!wtPath) return { note: "worktree rollback skipped (no path recorded)" };
+    const leave = (reason: string): { left: string; note: string } => ({
+      left: wtPath,
+      note: `worktree left at ${wtPath} (${reason})`,
+    });
+    if (!attempt || !attempt.sourceHead || !attempt.workCommit) return leave("missing recorded worktree state");
+    if (!existsSync(wtPath)) return leave("worktree folder is missing");
+    const head = gitSyncRefValue(wtPath, "HEAD");
+    if (head !== attempt.sourceHead) return leave("branch changed after the move");
+    if (attempt.branch) {
+      const refVal = gitSyncRefValue(repoRoot, `refs/heads/${attempt.branch}`);
+      if (refVal !== attempt.sourceHead) return leave("branch changed after the move");
+    }
+    if (attempt.stagedTree && gitSyncWriteTree(wtPath) !== attempt.stagedTree) return leave("index changed after the move");
+    const exact = verifyWorktreeExactSync(wtPath, attempt.workCommit, j.createdManifestPath, j.stageDir);
+    if (!exact.ok) return leave(exact.reason ?? "files changed after the move");
+    makeTreeDirsWritable(wtPath);
+    const rm = gitSync(["worktree", "remove", "--force", wtPath], repoRoot);
+    if (rm.code !== 0 && existsSync(wtPath)) {
+      try {
+        rmSync(wtPath, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    gitSync(["worktree", "prune"], repoRoot);
+    if (existsSync(wtPath)) return leave("worktree could not be removed");
+    if (attempt.branch) {
+      if (attempt.branchCreated) {
+        const del = gitSync(["update-ref", "-d", `refs/heads/${attempt.branch}`, attempt.sourceHead], repoRoot);
+        if (del.code !== 0) return { note: `worktree removed; branch ${attempt.branch} left as is` };
+      } else if (attempt.branchOldHead) {
+        const upd = gitSync(
+          ["update-ref", `refs/heads/${attempt.branch}`, attempt.branchOldHead, attempt.sourceHead],
+          repoRoot,
+        );
+        if (upd.code !== 0) return { note: `worktree removed; branch ${attempt.branch} left as is` };
+      } else {
+        return { note: `worktree removed; branch ${attempt.branch} left as is (old head unknown)` };
+      }
+    }
+    j.worktree = undefined;
+    j.worktreeAttempt = undefined;
+    j.branchUpdated = undefined;
+    return { note: "worktree rolled back" };
+  }
+
   function recoverInterruptedReuseAtBoot(): void {
     let touched = false;
     for (const [moveID, raw] of Object.entries(incomingMap)) {
@@ -4849,6 +4988,29 @@ export function createMoves(deps: MoveDeps): MovesManager {
         gitSync(["update-ref", "-d", j.tempRef.ref], j.tempRef.repoRoot);
         j.tempRef = undefined;
       }
+      const leftoverNotes: string[] = [];
+      let leaveCheckout = false;
+      if (incoming.plan.fileKind === "git") {
+        if (j.ff) {
+          const res = bootRollbackFfSync(j);
+          if (res.left) {
+            leaveCheckout = true;
+            leftoverNotes.push(res.note);
+          } else {
+            leftoverNotes.push(res.note);
+          }
+          j.ff = undefined;
+        }
+        if (j.worktreeAttempt || j.worktree) {
+          const res = bootRollbackWorktreeSync(j, incoming);
+          if (res.left) {
+            leaveCheckout = true;
+            leftoverNotes.push(res.note);
+          } else {
+            leftoverNotes.push(res.note);
+          }
+        }
+      }
       if (incoming.plan.fileKind === "non-git") {
         if (j.createdRoot) {
           if (j.createdManifestPath && existsSync(j.createdManifestPath)) {
@@ -4875,9 +5037,8 @@ export function createMoves(deps: MoveDeps): MovesManager {
           }
         }
       }
-      const leftoverNotes: string[] = [];
       if (incoming.plan.fileKind === "git") {
-        if (j.createdManifestPath && existsSync(j.createdManifestPath) && !j.createdRepo) {
+        if (j.createdManifestPath && existsSync(j.createdManifestPath) && !j.createdRepo && !leaveCheckout) {
           try {
             removeManifestCreatedSync(j.createdManifestPath);
           } catch {
@@ -4894,8 +5055,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
             leftoverNotes.push(`repository left at ${j.createdRepo.path}`);
           }
         }
-        for (const p of j.createdPaths ?? []) {
-          removeEmptyCreatedDirSync(p, j.createdDirInodes?.[p]);
+        if (!leaveCheckout) {
+          for (const p of j.createdPaths ?? []) {
+            removeEmptyCreatedDirSync(p, j.createdDirInodes?.[p]);
+          }
         }
       }
       const recBeforeStage = movesFile.moves.find((m) => m.moveID === moveID);
@@ -5438,7 +5601,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
         repoRoot,
         originalHead,
         originalBranch: inspection.branch,
+        sourceHead,
         workCommit,
+        stagedTree,
         addedPaths,
         originalModes,
         appliedModes,
@@ -5479,6 +5644,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         branchOldHead: null,
         sourceHead,
         workCommit,
+        stagedTree,
       };
       j.worktreeAttempt = attempt;
       saveMoves();
@@ -5487,6 +5653,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         const ref = await inspectBranchRef(repoRoot, branch);
         if (!ref.exists || ref.checkedOut || !ref.head) throw new Error("destination branch is no longer available");
         attempt.branchOldHead = ref.head;
+        saveMoves();
         await gitRun(["update-ref", `refs/heads/${branch}`, sourceHead, ref.head], { cwd: repoRoot });
         j.branchUpdated = { repoRoot, branch, oldHead: ref.head };
         saveMoves();
