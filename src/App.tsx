@@ -454,7 +454,6 @@ export default function App() {
         </Suspense>
       </div>
       <ForeignPendingChip />
-      <Target id="move.notices" />
       {splitPickerOpen && (
         <Suspense fallback={null}>
           <SplitPicker />

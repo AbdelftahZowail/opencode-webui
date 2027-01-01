@@ -411,6 +411,14 @@ export function Conversation({
       <div className={kbOpen ? "hidden sm:block" : ""}>
         <QueueStrip sessionID={sessionID} />
       </div>
+      {/* Move progress/results live in normal flow above the composer (never
+          over it). Focused pane only; hidden while the mobile keyboard is up
+          like the other strips above the input. */}
+      {focused && (
+        <div className={kbOpen ? "hidden sm:block" : ""}>
+          <Target id="move.notices" />
+        </div>
+      )}
       {/* Extension contributions above the composer. Deliberately OUTSIDE the
           composer swap below: the Composer is REPLACED by the pending-request
           panel, RunsPanel and the StashPanel, so a contribution rendered
