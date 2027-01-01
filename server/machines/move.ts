@@ -2499,6 +2499,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         throw new ReuseConflictError(`unsafe returning path ${ent.path.slice(0, 80)}`);
       }
       if (returning.has(norm)) throw new ReuseConflictError(`duplicate returning path ${norm}`);
+      if (notSent.complete && notSent.paths.some((p) => norm === p || norm.startsWith(p + "/"))) continue;
       returning.add(norm);
       work.push({
         path: norm,
@@ -2548,6 +2549,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
           throw new ReuseConflictError(`unsafe returning ignored path ${item.path.slice(0, 80)}`);
         }
         if (returning.has(norm)) throw new ReuseConflictError(`returning snapshot repeats path ${norm}`);
+        if (notSent.complete && notSent.paths.some((p) => norm === p || norm.startsWith(p + "/"))) continue;
         returning.add(norm);
         ignored.push({
           path: norm,
@@ -2572,8 +2574,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
       }
     }
 
+    const filteredDirs = notSent.complete
+      ? dirs.filter((d) => !notSent.paths.some((p) => d.path === p || d.path.startsWith(p + "/")))
+      : dirs;
     const workModes = await loadModesFromStage(stageDir);
-    return { work, ignored, dirs, deletions, returning, extractDir, workModes };
+    return { work, ignored, dirs: filteredDirs, deletions, returning, extractDir, workModes };
   }
 
   function checkReuseParentChain(repoRoot: string, rel: string): void {
@@ -3147,6 +3152,56 @@ export function createMoves(deps: MoveDeps): MovesManager {
     saveMoves();
   }
 
+  function pathMatchesList(path: string, paths: string[]): boolean {
+    return paths.some((p) => path === p || path.startsWith(p + "/"));
+  }
+
+  async function captureIndexEntriesForPaths(repoRoot: string, paths: string[]): Promise<string[]> {
+    if (paths.length === 0) return [];
+    const r = await gitRun(["ls-files", "-s", "-z"], { cwd: repoRoot, allowFail: true });
+    if (r.code !== 0) return [];
+    const out: string[] = [];
+    for (const raw of new TextDecoder().decode(r.stdout).split("\0")) {
+      if (!raw) continue;
+      const tab = raw.indexOf("\t");
+      if (tab < 0) continue;
+      const path = raw.slice(tab + 1);
+      if (pathMatchesList(path, paths)) out.push(raw);
+    }
+    return out;
+  }
+
+  async function restoreIndexEntriesForPaths(
+    repoRoot: string,
+    paths: string[],
+    saved: string[],
+  ): Promise<void> {
+    if (paths.length === 0) return;
+    const r = await gitRun(["ls-files", "-z"], { cwd: repoRoot, allowFail: true });
+    if (r.code === 0) {
+      const remove: string[] = [];
+      for (const path of new TextDecoder().decode(r.stdout).split("\0")) {
+        if (path && pathMatchesList(path, paths)) remove.push(path);
+      }
+      if (remove.length > 0) {
+        const input = new TextEncoder().encode(remove.join("\0") + "\0");
+        await gitRun(["update-index", "--force-remove", "-z", "--stdin"], {
+          cwd: repoRoot,
+          input,
+          allowFail: true,
+        });
+      }
+    }
+    if (saved.length > 0) {
+      const input = new TextEncoder().encode(saved.join("\0") + "\0");
+      await gitRun(["update-index", "-z", "--index-info"], {
+        cwd: repoRoot,
+        input,
+        allowFail: true,
+      });
+    }
+  }
+
   async function applyGitFiles(incoming: IncomingRecord, git: Record<string, unknown>, gitSignal?: AbortSignal): Promise<void> {
     const plan = incoming.plan;
     const stageDir = incoming.journal.stageDir;
@@ -3168,8 +3223,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
     if (mode === "reuse") {
       const depRaw = departures[incoming.sessionID];
       const dep = depRaw ? await loadDepartureRecord(depRaw, { signal: gitSignal }) : undefined;
+      const earlyNotSent = await loadNotSentFromStage(stageDir, git);
       let reusable =
         !!dep &&
+        earlyNotSent.complete &&
         !(await hasUnsupportedReuseCheckout(repoRoot)) &&
         (await checkoutMatchesDeparture(repoRoot, dep, { signal: gitSignal }));
       if (reusable && plan.sourceBranch && dep && plan.sourceBranch !== dep.branch) {
@@ -3301,6 +3358,9 @@ export function createMoves(deps: MoveDeps): MovesManager {
           branchChange = { branch: sourceBranch, existed: ref.exists, oldHead: ref.head };
         }
         const notSent = await loadNotSentFromStage(stageDir, git);
+        if (!notSent.complete) throw new ReuseConflictError("returning not-sent list is missing");
+        const protectedIndexPaths = notSent.paths;
+        const savedProtectedIndex = await captureIndexEntriesForPaths(repoRoot, protectedIndexPaths);
         const tempRef = await fetchBundleToTempRef(repoRoot, bundlePath, incoming.moveID);
         j.tempRef = { repoRoot, ref: tempRef };
         saveMoves();
@@ -3467,6 +3527,7 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
         await reuseHook("before-commit");
         await gitRun(["read-tree", stagedTree], { cwd: repoRoot });
+        await restoreIndexEntriesForPaths(repoRoot, protectedIndexPaths, savedProtectedIndex);
         if (sourceBranch) {
           await gitRun(["update-ref", `refs/heads/${sourceBranch}`, sourceHead], { cwd: repoRoot });
           await gitRun(["symbolic-ref", "HEAD", `refs/heads/${sourceBranch}`], { cwd: repoRoot });

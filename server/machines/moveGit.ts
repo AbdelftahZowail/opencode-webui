@@ -393,7 +393,6 @@ export async function buildGitSnapshot(
   const srcIndex = await gitIndexPath(repoRoot);
   if (existsSync(srcIndex)) copyFileSync(srcIndex, stagedIndex);
   else await gitRun(["read-tree", "HEAD"], { cwd: repoRoot, env: { ...baseEnv, GIT_INDEX_FILE: stagedIndex } });
-  const stagedTree = trimText(await gitRun(["write-tree"], { cwd: repoRoot, env: { ...baseEnv, GIT_INDEX_FILE: stagedIndex } }));
 
   // Working-tree tree from a fresh temp index initialized from HEAD.
   const workIndex = join(tempDir, "work.index");
@@ -418,12 +417,13 @@ export async function buildGitSnapshot(
         .filter((p) => p !== "" && basename(p).startsWith(".env"));
       for (const rel of sensitive) {
         if (headPaths.has(rel)) {
-          // Keep only the already-committed HEAD version (never a modified secret).
+          // Keep only the already-committed HEAD version (never a modified secret)
+          // and list the path as not sent so the destination never resets it.
           await gitRun(["reset", "-q", "HEAD", "--", rel], { cwd: repoRoot, env: envCfg, allowFail: true });
         } else {
           await gitRun(["update-index", "--force-remove", "--", rel], { cwd: repoRoot, env: envCfg, allowFail: true });
-          if (!excludedEnvPaths.includes(rel)) excludedEnvPaths.push(rel);
         }
+        if (!excludedEnvPaths.includes(rel)) excludedEnvPaths.push(rel);
       }
     }
     excludedEnvPaths.sort();
@@ -452,6 +452,9 @@ export async function buildGitSnapshot(
   }
 
   const workTree = trimText(await gitRun(["write-tree"], { cwd: repoRoot, env: gitBaseEnv }));
+  // Computed after .env exclusions/submodule pinning so excluded blobs are not
+  // referenced by the staged snapshot (and never enter the bundle).
+  const stagedTree = trimText(await gitRun(["write-tree"], { cwd: repoRoot, env: { ...baseEnv, GIT_INDEX_FILE: stagedIndex } }));
 
   const identityEnv = {
     ...baseEnv,
