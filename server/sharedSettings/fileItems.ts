@@ -105,6 +105,8 @@ export interface FileItemsManager {
   installDependencies: (itemId: string) => Promise<{ ok: boolean; output?: string; error?: string }>;
   applyNow: (itemId: string) => Promise<void>;
   handlePeerFile: (senderId: string, url: URL) => Promise<Response>;
+  /** THE config-folder write guard (Git compare mode also holds for engine config writes). */
+  guardConfigWrite: () => Promise<{ ok: true } | { ok: false; error: string }>;
 }
 
 export interface FileItemsDeps extends FileItemsConfig {
@@ -360,10 +362,14 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
     return meta.git.repo !== null && !meta.replaceGit && (meta.git.hasRemote || meta.git.tracked);
   }
   /** THE guard: every write into the config folder goes through here. */
-  async function writeConfig(errorKey: string, write: () => void | Promise<void>): Promise<boolean> {
+  async function guardConfigWrite(): Promise<{ ok: true } | { ok: false; error: string }> {
     await refreshGit();
-    if (compareMode()) {
-      meta.error[errorKey] = COMPARE_NOTE;
+    return compareMode() ? { ok: false, error: COMPARE_NOTE } : { ok: true };
+  }
+  async function writeConfig(errorKey: string, write: () => void | Promise<void>): Promise<boolean> {
+    const guard = await guardConfigWrite();
+    if (!guard.ok) {
+      meta.error[errorKey] = guard.error;
       return false;
     }
     await write();
@@ -1094,5 +1100,6 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
     installDependencies,
     applyNow,
     handlePeerFile,
+    guardConfigWrite,
   };
 }

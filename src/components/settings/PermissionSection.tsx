@@ -59,7 +59,7 @@ export function PermissionSection() {
       {enginePermIds.length > 0 && (
         <div data-oc-engine-permissions className="space-y-1 rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-2">
           <div className="text-[12px] font-medium text-[var(--text-strong)]">OpenCode permission rules</div>
-          <p className="text-[10px] text-[var(--text-weaker)]">Never applied automatically on another machine — review and take over only by click.</p>
+          <p className="text-[10px] text-[var(--text-weaker)]">Offered only — nothing is written on this machine until you click Add here.</p>
           {enginePermIds.map((id) => <EngineItemLine key={id} itemId={id} />)}
         </div>
       )}

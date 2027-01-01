@@ -150,7 +150,10 @@ export function parseEngineItemId(id: string): EngineItemParts | null {
 }
 export const isEngineItemId = (id: string): boolean => parseEngineItemId(id) !== null;
 export function encodeEnginePluginName(pkg: string): string {
-  return /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(pkg) ? pkg : encodeURIComponent(pkg).replace(/%/g, ":");
+  if (/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(pkg)) return pkg;
+  return encodeURIComponent(pkg)
+    .replace(/[!'()*~]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)
+    .replace(/%/g, ":");
 }
 function decodeEnginePluginName(encoded: string): string {
   if (!encoded.includes(":")) return encoded;
@@ -162,10 +165,63 @@ export function engineItemId(kind: EngineItemKind, nameOrPackage?: string): stri
   return kind === "agent" || kind === "mcp" ? `engine.${kind}.${nameOrPackage}` : `engine.${kind}`;
 }
 export interface EngineItemValue { kind: EngineItemKind; config: unknown; needsKey?: boolean; name?: string; package?: string }
+export interface EnginePermissionRule { action: string; resource: string; effect: "allow" | "deny" | "ask" }
+/** Kinds that can run code or loosen a rule: always offered, only written by a click here. */
+export function isEngineOfferedKind(kind: EngineItemKind): boolean {
+  return kind === "agent" || kind === "agent-permission" || kind === "plugin" || kind === "permission";
+}
+export const ENGINE_BUILTIN_AGENTS = ["build", "general", "explore", "compaction", "title", "summary", "plan"] as const;
+export function engineItemSummary(kind: EngineItemKind, config: unknown): string {
+  const obj = config && typeof config === "object" && !Array.isArray(config) ? (config as Record<string, unknown>) : null;
+  const modelText = (v: unknown): string => {
+    if (typeof v === "string") return v;
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const m = v as Record<string, unknown>;
+      if (typeof m.providerID === "string" && typeof m.model === "string") {
+        return `${m.providerID}/${m.model}${typeof m.variant === "string" ? `#${m.variant}` : ""}`;
+      }
+    }
+    return "(unsupported)";
+  };
+  if (kind === "model") return `default model ${modelText(config)}`;
+  if (kind === "small_model") return `small model ${modelText(config)}`;
+  if (kind === "mcp") return obj && typeof obj.url === "string" ? `remote MCP server ${obj.url}` : "remote MCP server";
+  if (kind === "plugin") {
+    const pkg = obj && typeof obj.package === "string" ? obj.package : "";
+    return `runs code from npm${pkg ? ` (${pkg})` : ""}`;
+  }
+  if (kind === "permission" || kind === "agent-permission") {
+    if (!Array.isArray(config)) return "permission rules (not supported)";
+    const groups: Record<string, string[]> = { allow: [], ask: [], deny: [] };
+    for (const raw of config) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const r = raw as Record<string, unknown>;
+      if (typeof r.action !== "string" || typeof r.effect !== "string" || !(r.effect in groups)) continue;
+      const action = r.action;
+      if (!groups[r.effect]!.includes(action)) groups[r.effect]!.push(action);
+    }
+    const parts: string[] = [];
+    if (groups.allow!.length) parts.push(`allows: ${groups.allow!.join(", ")}`);
+    if (groups.ask!.length) parts.push(`asks: ${groups.ask!.join(", ")}`);
+    if (groups.deny!.length) parts.push(`denies: ${groups.deny!.join(", ")}`);
+    return parts.length ? parts.join("; ") : "no permission rules";
+  }
+  const bits: string[] = [];
+  if (obj) {
+    if (typeof obj.system === "string" && obj.system.trim()) bits.push("sets a system prompt");
+    if (typeof obj.description === "string" && obj.description.trim()) bits.push("sets a description");
+    if (obj.model !== undefined) bits.push(`model ${modelText(obj.model)}`);
+    if (typeof obj.mode === "string") bits.push(`mode ${obj.mode}`);
+    if (typeof obj.steps === "number") bits.push(`steps ${obj.steps}`);
+    if (obj.hidden === true) bits.push("hidden");
+    if (obj.disabled === true) bits.push("disabled");
+  }
+  return bits.length ? bits.join(", ") : "empty agent";
+}
 export interface EngineItemStatus {
-  id: string; kind: EngineItemKind; name: string | null; localOnly: boolean; originName: string | null;
-  differs: boolean; notAvailableModel?: string; needsKey: boolean; localReasons: string[];
-  restartNeeded: boolean; manualApply: boolean; error?: string;
+  id: string; kind: EngineItemKind; name: string | null; offered: boolean; localOnly: boolean; kept: boolean;
+  fromName: string | null; summary: string; differs: boolean; offerPending: boolean;
+  notAvailableModel?: string; localReasons: string[]; restartNeeded: boolean; error?: string;
 }
 export interface EngineSettingsStatus { file: string | null; error?: string; machineName?: string; entries: Record<string, EngineItemStatus> }
 export function validateEngineItemValue(id: string, value: unknown): value is EngineItemValue {

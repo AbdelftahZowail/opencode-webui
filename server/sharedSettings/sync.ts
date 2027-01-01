@@ -191,7 +191,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
 
   function emitChanged(keys: string[], peerId?: string, review?: boolean): void {
     if (keys.length > 0 && fileItems) fileItems.onItemsChanged(keys, peerId);
-    if (keys.length > 0 && engineItems) engineItems.onItemsChanged(keys);
+    if (keys.length > 0 && engineItems) engineItems.onItemsChanged(keys, peerId);
     const data: Record<string, unknown> = { keys };
     if (peerId) data.peerId = peerId;
     if (review !== undefined) data.review = review;
@@ -668,6 +668,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     emitChanged(result.changed, peerId, true);
     if (result.changed.length > 0) schedulePush(result.changed);
     fileItems?.retryPending();
+    engineItems?.refresh();
     void syncPeerFull(peerId);
     return { ok: true, unknown: result.unknown };
   }
@@ -1205,7 +1206,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   function onPeerLink(peerId: string): void {
     fileItems?.refresh();
     fileItems?.retryPending();
-    void engineItems?.scanNow().catch(() => undefined);
+    engineItems?.refresh();
     clearRetry(peerId);
     retryAttempts.delete(peerId);
     const info = deps.getPeerLinkInfo(peerId);
@@ -1222,6 +1223,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     clearRetry(peerId);
     emitChanged([], peerId);
     fileItems?.refresh();
+    engineItems?.refresh();
   }
 
   function onPeerRemoved(peerId: string): void {
@@ -1245,6 +1247,7 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
     void removed;
     emitChanged([], peerId);
     fileItems?.refresh();
+    engineItems?.refresh();
   }
 
   async function syncNow(peerId?: string): Promise<{ ok: true }> {
@@ -1280,9 +1283,11 @@ export function createSharedSettings(deps: SharedSettingsDeps): SharedSettingsMa
   if (deps.engineConfig) {
     engineItems = createEngineSettings({
       ...deps.engineConfig, stateFile: deps.stateFile, selfId: deps.selfId, selfName: deps.selfName,
+      guardConfigWrite: fileItems?.guardConfigWrite,
+      peerName: (id) => peerName(id),
       hasPairedPeer: () => deps.listDirectPeers().some((p) => p.encrypted === true) ||
         Object.values(state.peers).some((r) => r.reviewed && r.encrypted === true),
-      getItems: () => state.items, putItem, deleteItem, notifyRefresh: () => emitChanged([]),
+      getItems: () => state.items, putItem, deleteItem, setLocalOnly, notifyRefresh: () => emitChanged([]),
     });
   }
 

@@ -1,24 +1,37 @@
-/** OpenCode engine config items (step 4): model, small model, agents, MCP, npm plugins and permissions, one
- * shared item each. Patches only the user-level opencode.jsonc/json byte-preservingly; backup + temp + rename,
- * re-read on disk change, unreadable never written, local/secret start only-this-machine, permissions by click. */
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join } from "node:path";
+/**
+ * OpenCode engine settings (step 4 round 2): clean default/small model and
+ * public remote MCP servers apply automatically; agents, npm plugins and
+ * permissions are only OFFERED and written after a local click (content hash
+ * in local meta). Scanning never writes; an applied item changes only its one
+ * value through jsonc-parser and share2's config-write guard.
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import {
-  engineItemId, parseEngineItemId, validateEngineItemValue,
-  type EngineItemKind, type EngineItemStatus, type EngineItemValue, type EngineSettingsStatus,
+  ENGINE_BUILTIN_AGENTS, engineItemId, engineItemSummary, isEngineOfferedKind, parseEngineItemId,
+  type EngineItemStatus, type EngineItemValue, type EnginePermissionRule, type EngineSettingsStatus,
 } from "./contract";
+import { canonicalValue, discover, errText, hashValue, isObj, parseModelRef, planWrites, validRules, validateStored, type EngineParts } from "./engineItems";
+import { configFile, modifyConfig, parseConfig, writeAtomicChecked } from "./engineJsonc";
 import type { SharedItem } from "./store";
 
 export interface EngineSettingsConfig {
-  configDir: string; scanIntervalMs?: number; autoStart?: boolean; hasPairedPeer?: () => boolean;
+  configDir: string;
+  scanIntervalMs?: number;
+  autoStart?: boolean;
+  hasPairedPeer?: () => boolean;
+  guardConfigWrite?: () => Promise<{ ok: true } | { ok: false; error: string }>;
+  peerName?: (peerId: string) => string;
   isModelAvailable?: (ref: { providerID: string; modelID: string }) => boolean | Promise<boolean>;
 }
 export interface EngineSettingsDeps extends EngineSettingsConfig {
-  stateFile: string; selfId: () => string; selfName?: () => string;
+  stateFile: string;
+  selfId: () => string;
+  selfName?: () => string;
   getItems: () => Record<string, SharedItem>;
   putItem: (id: string, value: unknown, opts?: { localOnly?: boolean }) => SharedItem;
   deleteItem: (id: string) => SharedItem;
+  setLocalOnly?: (id: string, localOnly: boolean) => SharedItem;
   notifyRefresh: () => void;
 }
 export interface EngineSettingsManager {
@@ -26,479 +39,188 @@ export interface EngineSettingsManager {
   getStatusPayload: () => EngineSettingsStatus;
   scanNow: () => Promise<EngineSettingsStatus>;
   applyNow: (id: string) => Promise<{ ok: boolean; error?: string }>;
-  start: () => void;
+  refresh: () => void;
 }
 interface Meta {
-  v: 1; local: Record<string, { present: boolean; hash: string | null }>; applied: Record<string, string>;
-  reasons: Record<string, string[]>; unavailable: Record<string, string>; restart: Record<string, boolean>;
-  errors: Record<string, string>; error?: string;
-}
-interface JNode { s: number; e: number; t: "object" | "array" | "string" | "number" | "boolean" | "null"; raw?: string; props?: Array<{ k: string; ks: number; v: JNode }>; items?: JNode[] }
-interface Discovered { id: string; value: EngineItemValue; localOnly: boolean; reasons: string[] }
-
-const SECRET_RE = /(?:secret|token|password|passwd|credential|apikey|api_key|privatekey|private_key|authorization|cookie)/i;
-const LOCAL_KEYS: Record<string, string> = { command: "local command", cwd: "local path", directory: "local path", path: "local path", paths: "local path", file: "local path", files: "local path", workspace: "local path", environment: "environment", env: "environment", headers: "headers" };
-const MODEL_KEYS = new Set(["model", "small_model", "modelid", "providerid", "variant"]);
-const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-const hashValue = (v: unknown): string => createHash("sha256").update(stable(v)).digest("hex");
-const deepEqual = (a: unknown, b: unknown): boolean => stable(a) === stable(b);
-function stable(v: unknown): string {
-  if (Array.isArray(v)) return `[${v.map(stable).join(",")}]`;
-  if (isObj(v)) return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stable(v[k])}`).join(",")}}`;
-  return JSON.stringify(v);
-}
-function looksLikeKey(v: string): boolean {
-  const s = v.trim();
-  if (/\s/.test(s)) return s.startsWith("Bearer ") || s.startsWith("Basic ");
-  if (s.length < 8) return false;
-  if (/^(sk[-_]|pk[-_]|oc_sk_|ghp_|github_pat_|xox[baprs]-|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}|-----BEGIN)/.test(s)) return true;
-  return s.length >= 28 && /^[A-Za-z0-9_\-./+=]+$/.test(s) && /[A-Za-z]/.test(s) && /[0-9]/.test(s);
-}
-function isLocalAddress(v: string): boolean {
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) return false;
-  let h = "";
-  try { h = new URL(v).hostname.toLowerCase(); } catch { return false; }
-  if (h === "localhost" || h.endsWith(".local") || h === "::1" || h === "[::1]" || /^(127\.|10\.|192\.168\.|169\.254\.)/.test(h)) return true;
-  const m = /^172\.(\d+)\./.exec(h); if (m && +m[1]! >= 16 && +m[1]! <= 31) return true;
-  const t = /^100\.(\d+)\./.exec(h); return (!!t && +t[1]! >= 64 && +t[1]! <= 127) || h.startsWith("fc") || h.startsWith("fd");
-}
-const isLocalPath = (v: string): boolean => isAbsolute(v) || v.startsWith("~/") || v.startsWith("./") || v.startsWith("../") || /^[A-Za-z]:[\\/]/.test(v);
-function sanitize(value: unknown, isMcp = false): { config: Record<string, unknown>; reasons: string[]; needsKey: boolean } {
-  const reasons = new Set<string>();
-  let needsKey = false;
-  const walk = (v: unknown, keyName = ""): unknown => {
-    if (typeof v === "string") {
-      if (!MODEL_KEYS.has(keyName.toLowerCase())) {
-        if (looksLikeKey(v)) { needsKey = true; reasons.add("key material"); return undefined; }
-        if (isLocalAddress(v)) { reasons.add("local/private address"); return undefined; }
-        if (isLocalPath(v)) { reasons.add("local path"); return undefined; }
-      }
-      return v;
-    }
-    if (Array.isArray(v)) return v.map((x) => walk(x)).filter((x) => x !== undefined);
-    if (!isObj(v)) return v;
-    const out: Record<string, unknown> = {};
-    for (const [k, raw] of Object.entries(v)) {
-      const lower = k.toLowerCase();
-      if (SECRET_RE.test(k)) { needsKey = true; reasons.add("key material"); continue; }
-      if (LOCAL_KEYS[lower]) {
-        reasons.add(LOCAL_KEYS[lower]!);
-        if (lower === "headers" || lower === "environment" || lower === "env") needsKey = true;
-        continue;
-      }
-      if (isMcp && lower === "type" && raw === "local") reasons.add("local command");
-      const next = walk(raw, k);
-      if (next !== undefined) out[k] = next;
-    }
-    return out;
-  };
-  const config = walk(value);
-  const out = [...reasons].sort();
-  if (isMcp && isObj(value) && value.type === "local" && !out.includes("local command")) out.push("local command");
-  return { config: isObj(config) ? config : {}, reasons: out, needsKey };
-}
-
-// ---- minimal JSONC scanner/patcher -----------------------------------------
-function skipTrivia(t: string, p: number): number {
-  for (;;) {
-    while (p < t.length && /\s/.test(t[p]!)) p++;
-    if (t[p] === "/" && t[p + 1] === "/") { while (p < t.length && t[p] !== "\n") p++; continue; }
-    if (t[p] === "/" && t[p + 1] === "*") { const e = t.indexOf("*/", p + 2); if (e < 0) throw new Error("unclosed comment"); p = e + 2; continue; }
-    return p;
-  }
-}
-function parseNode(t: string, p: number): { node: JNode; p: number } {
-  p = skipTrivia(t, p);
-  const c = t[p];
-  if (c === "{" || c === "[") {
-    const obj = c === "{", s = p++;
-    const props: Array<{ k: string; ks: number; v: JNode }> = [];
-    const items: JNode[] = [];
-    const mk = (e: number): { node: JNode; p: number } => ({ node: { s, e, t: obj ? "object" : "array", ...(obj ? { props } : { items }) }, p: e });
-    for (;;) {
-      p = skipTrivia(t, p);
-      if (t[p] === (obj ? "}" : "]")) return mk(p + 1);
-      if (!obj) { const v = parseNode(t, p); items.push(v.node); p = v.p; }
-      else {
-        if (t[p] !== '"') throw new Error("expected property name");
-        const ks = p, kp = parseNode(t, p), k = JSON.parse(kp.node.raw ?? '""') as string;
-        p = skipTrivia(t, kp.p);
-        if (t[p] !== ":") throw new Error("expected colon");
-        const v = parseNode(t, p + 1);
-        props.push({ k, ks, v: v.node }); p = v.p;
-      }
-      p = skipTrivia(t, p);
-      if (t[p] === ",") { p++; continue; }
-      if (t[p] === (obj ? "}" : "]")) return mk(p + 1);
-      throw new Error("expected comma or close");
-    }
-  }
-  if (c === '"') {
-    let esc = false;
-    for (let i = p + 1; i < t.length; i++) {
-      const ch = t[i]!;
-      if (esc) esc = false;
-      else if (ch === "\\") esc = true;
-      else if (ch === '"') return { node: { s: p, e: i + 1, t: "string", raw: t.slice(p, i + 1) }, p: i + 1 };
-      else if (ch === "\n") break;
-    }
-    throw new Error("unterminated string");
-  }
-  const num = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(t.slice(p));
-  if (num) return { node: { s: p, e: p + num[0]!.length, t: "number", raw: num[0]! }, p: p + num[0]!.length };
-  for (const lit of ["true", "false", "null"] as const) if (t.startsWith(lit, p)) return { node: { s: p, e: p + lit.length, t: lit === "null" ? "null" : "boolean", raw: lit }, p: p + lit.length };
-  throw new Error(`unexpected token at ${p}`);
-}
-function evalNode(n: JNode): unknown {
-  if (n.t === "object") { const o: Record<string, unknown> = {}; for (const p of n.props ?? []) o[p.k] = evalNode(p.v); return o; }
-  if (n.t === "array") return (n.items ?? []).map(evalNode);
-  if (n.t === "string") return JSON.parse(n.raw ?? '""');
-  return n.t === "number" ? Number(n.raw) : n.t === "boolean" ? n.raw === "true" : null;
-}
-function parseJsonc(t: string): { root: JNode; value: Record<string, unknown> } {
-  const { node, p } = parseNode(t, 0);
-  if (skipTrivia(t, p) < t.length) throw new Error("trailing content");
-  if (node.t !== "object") throw new Error("root must be an object");
-  return { root: node, value: evalNode(node) as Record<string, unknown> };
-}
-const indentAt = (t: string, pos: number): string => /^[ \t]*/.exec(t.slice(t.lastIndexOf("\n", pos - 1) + 1, pos))?.[0] ?? "";
-function fmt(v: unknown, ind: string): string {
-  const raw = JSON.stringify(v, null, 2);
-  if (raw === undefined) return "null";
-  return raw.includes("\n") ? raw.split("\n").map((l, i) => (i === 0 ? l : ind + l)).join("\n") : raw;
-}
-function nodeAt(root: JNode, path: string[]): JNode | null {
-  let cur: JNode | undefined = root;
-  for (const k of path) { if (!cur || cur.t !== "object") return null; cur = cur.props?.find((p) => p.k === k)?.v; }
-  return cur ?? null;
-}
-function commaPos(t: string, from: number, end: number): number {
-  const i = skipTrivia(t.slice(0, end), from);
-  return i < end && t[i] === "," ? i : -1;
-}
-function insertLine(next: string, closePos: number, text: string): string {
-  const lineStart = next.lastIndexOf("\n", closePos - 1) + 1;
-  const at = next.slice(lineStart, closePos).trim() === "" ? lineStart : closePos;
-  return next.slice(0, at) + text + next.slice(at);
-}
-function insertProp(t: string, obj: JNode, key: string, value: unknown): string {
-  const kJson = JSON.stringify(key), oInd = indentAt(t, obj.s), props = obj.props ?? [], close = obj.e - 1;
-  if (props.length === 0) {
-    const inner = `${oInd}  ${kJson}: ${fmt(value, `${oInd}  `)}`;
-    if (!t.slice(obj.s, obj.e).includes("\n")) return t.slice(0, obj.s) + `{\n${inner}\n${oInd}}` + t.slice(obj.e);
-    const at = t.lastIndexOf("\n", close - 1) + 1;
-    return t.slice(0, at) + inner + "\n" + t.slice(at);
-  }
-  const last = props[props.length - 1]!, kInd = indentAt(t, last.ks), hasComma = commaPos(t, last.v.e, close) >= 0;
-  const next = hasComma ? t : t.slice(0, last.v.e) + "," + t.slice(last.v.e);
-  return insertLine(next, close + (hasComma ? 0 : 1), `${kInd}${kJson}: ${fmt(value, kInd)}\n`);
-}
-function setPath(t: string, path: string[], value: unknown): string {
-  const { root } = parseJsonc(t), existing = nodeAt(root, path);
-  if (existing) return t.slice(0, existing.s) + fmt(value, indentAt(t, existing.s)) + t.slice(existing.e);
-  let depth = path.length - 1;
-  while (depth > 0) { const p = nodeAt(root, path.slice(0, depth)); if (p && p.t === "object") break; depth--; }
-  const parent = nodeAt(root, path.slice(0, depth));
-  if (!parent || parent.t !== "object") throw new Error("parent is not an object");
-  let nested: unknown = value;
-  for (let i = path.length - 1; i > depth; i--) nested = { [path[i]!]: nested };
-  return insertProp(t, parent, path[depth]!, nested);
-}
-function removePath(t: string, path: string[]): string {
-  const { root } = parseJsonc(t), parent = nodeAt(root, path.slice(0, -1));
-  if (!parent || parent.t !== "object") return t;
-  const prop = parent.props?.find((p) => p.k === path[path.length - 1]);
-  if (!prop) return t;
-  let s = prop.ks, e = prop.v.e;
-  while (s > 0 && /[ \t]/.test(t[s - 1]!)) s--;
-  if (s > 0 && t[s - 1] === "\n") s--;
-  const comma = commaPos(t, e, t.length);
-  if (comma >= 0 && t.slice(e, comma).trim() === "") e = comma + 1;
-  else { let b = s; while (b > 0 && /\s/.test(t[b - 1]!)) b--; if (t[b - 1] === ",") s = b - 1; }
-  const next = t.slice(0, s) + t.slice(e);
-  return /\{\s*,/.test(next) ? next.replace(/\{\s*,/, "{") : next;
-}
-function applyFragment(t: string, path: string[], desired: unknown): string {
-  const cur = nodeAt(parseJsonc(t).root, path), existing = cur ? evalNode(cur) : undefined;
-  if (isObj(desired) && isObj(existing)) {
-    let out = t;
-    for (const [k, v] of Object.entries(desired)) out = applyFragment(out, [...path, k], v);
-    return out;
-  }
-  return deepEqual(existing, desired) ? t : setPath(t, path, desired);
-}
-
-// ---- discovery --------------------------------------------------------------
-function parseModelRef(model: unknown): { providerID: string; modelID: string } | null {
-  if (typeof model === "string") {
-    const m = /^([^/#]+)\/([^#]+)(?:#(.+))?$/.exec(model);
-    return m ? { providerID: m[1]!, modelID: m[2]! } : null;
-  }
-  return isObj(model) && typeof model.providerID === "string" && typeof model.model === "string"
-    ? { providerID: model.providerID, modelID: model.model } : null;
-}
-function discover(cfg: Record<string, unknown>): Discovered[] {
-  const out: Discovered[] = [];
-  const add = (id: string, value: EngineItemValue, reasons: string[] = [], localOnly = reasons.length > 0): void => {
-    out.push({ id, value, localOnly, reasons });
-  };
-  if (Object.prototype.hasOwnProperty.call(cfg, "model")) {
-    const v = cfg.model;
-    const s = typeof v === "string" ? sanitize(v) : { reasons: [] as string[], needsKey: false };
-    add("engine.model", { kind: "model", config: v, ...(s.needsKey ? { needsKey: true } : {}) }, s.reasons);
-  }
-  const titleAgent = isObj(cfg.agents) && isObj(cfg.agents.title) ? cfg.agents.title : null;
-  const legacySmall = cfg.small_model !== undefined ? cfg.small_model : titleAgent?.model;
-  if (legacySmall !== undefined) add("engine.small_model", { kind: "small_model", config: legacySmall });
-  const agentRoot = isObj(cfg.agents) ? cfg.agents : isObj(cfg.agent) ? cfg.agent : null;
-  for (const [name, raw] of Object.entries(agentRoot ?? {})) {
-    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(name) || !isObj(raw)) continue;
-    if (name === "title" && titleAgent === raw && Object.keys(raw).every((k) => k === "model")) continue;
-    const body: Record<string, unknown> = {};
-    let perm: unknown, hasPerm = false;
-    for (const [k, v] of Object.entries(raw)) {
-      if (k === "permission" || k === "permissions") { perm = v; hasPerm = true; } else body[k] = v;
-    }
-    const san = sanitize(body);
-    if (Object.keys(body).length > 0) add(engineItemId("agent", name), { kind: "agent", name, config: san.config, ...(san.needsKey ? { needsKey: true } : {}) }, san.reasons);
-    if (hasPerm) add(engineItemId("agent-permission", name), { kind: "agent-permission", name, config: perm });
-  }
-  if (isObj(cfg.mcp)) {
-    const servers: Record<string, unknown> = {};
-    if (isObj(cfg.mcp.servers)) Object.assign(servers, cfg.mcp.servers);
-    for (const [k, v] of Object.entries(cfg.mcp)) if (k !== "servers" && k !== "timeout" && !(k in servers)) servers[k] = v;
-    for (const [name, raw] of Object.entries(servers)) {
-      if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(name) || !isObj(raw)) continue;
-      const san = sanitize(raw, true);
-      add(engineItemId("mcp", name), { kind: "mcp", name, config: san.config, ...(san.needsKey ? { needsKey: true } : {}) }, san.reasons);
-    }
-  }
-  const lists = [Array.isArray(cfg.plugins) ? cfg.plugins : null, Array.isArray(cfg.plugin) ? cfg.plugin : null];
-  const seenPkgs = new Set<string>();
-  for (const entry of lists.flatMap((l) => l ?? [])) {
-    const pkg = typeof entry === "string" ? entry : isObj(entry) && typeof entry.package === "string" ? entry.package : "";
-    if (!pkg || seenPkgs.has(pkg)) continue;
-    seenPkgs.add(pkg);
-    const s = isObj(entry) && isObj(entry.options) ? sanitize(entry.options) : null;
-    const config = { package: pkg, ...(s && Object.keys(s.config).length ? { options: s.config } : {}) };
-    add(engineItemId("plugin", pkg), { kind: "plugin", package: pkg, config, ...(s?.needsKey ? { needsKey: true } : {}) }, s?.reasons ?? []);
-  }
-  const perm = cfg.permissions !== undefined ? cfg.permissions : cfg.permission;
-  if (perm !== undefined) add("engine.permission", { kind: "permission", config: perm });
-  return out;
-}
-function resolvePath(cfg: Record<string, unknown>, id: string): string[] | null {
-  const p = parseEngineItemId(id);
-  if (!p) return null;
-  if (p.kind === "model") return ["model"];
-  if (p.kind === "small_model") return Object.prototype.hasOwnProperty.call(cfg, "small_model") ? ["small_model"] : ["agents", "title", "model"];
-  if (p.kind === "permission") {
-    return Object.prototype.hasOwnProperty.call(cfg, "permissions") ? ["permissions"]
-      : Object.prototype.hasOwnProperty.call(cfg, "permission") ? ["permission"] : ["permissions"];
-  }
-  const name = p.name ?? "";
-  if (p.kind === "agent" || p.kind === "agent-permission") {
-    const rootKey = isObj(cfg.agents) ? "agents" : isObj(cfg.agent) ? "agent" : "agents";
-    if (p.kind === "agent") return [rootKey, name];
-    const agent = isObj((cfg[rootKey] as Record<string, unknown>)?.[name]) ? (cfg[rootKey] as Record<string, Record<string, unknown>>)[name]! : null;
-    const old = agent && Object.prototype.hasOwnProperty.call(agent, "permission") && !Object.prototype.hasOwnProperty.call(agent, "permissions");
-    return [rootKey, name, old ? "permission" : "permissions"];
-  }
-  if (p.kind === "mcp") {
-    const m = isObj(cfg.mcp) ? cfg.mcp : null;
-    if (m && isObj(m.servers) && Object.prototype.hasOwnProperty.call(m.servers, name)) return ["mcp", "servers", name];
-    if (m && Object.prototype.hasOwnProperty.call(m, name) && name !== "timeout") return ["mcp", name];
-    return ["mcp", "servers", name];
-  }
-  return null;
-}
-function patchPlugins(t: string, cfg: Record<string, unknown>, pkg: string, desired: Record<string, unknown> | null): string {
-  const key = Array.isArray(cfg.plugins) ? "plugins" : Array.isArray(cfg.plugin) ? "plugin" : "plugins";
-  if (!Array.isArray(cfg[key])) return setPath(t, [key], desired ? [desired] : []);
-  const arr = nodeAt(parseJsonc(t).root, [key])!, items = arr.items ?? [];
-  let idx = -1, existing: unknown;
-  for (let i = 0; i < items.length; i++) {
-    const v = evalNode(items[i]!);
-    const p = typeof v === "string" ? v : isObj(v) && typeof v.package === "string" ? v.package : "";
-    if (p === pkg) { idx = i; existing = v; break; }
-  }
-  if (!desired) {
-    if (idx < 0) return t;
-    const node = items[idx]!;
-    let s = node.s, e = node.e;
-    if (idx === items.length - 1) { let b = s; while (b > 0 && /\s/.test(t[b - 1]!)) b--; if (t[b - 1] === ",") s = b - 1; }
-    else if (commaPos(t, e, arr.e - 1) >= 0) e = t.indexOf(",", e) + 1;
-    return t.slice(0, s) + t.slice(e);
-  }
-  const exObj = isObj(existing) ? existing : null, dOpts = isObj(desired.options) ? desired.options : undefined;
-  const merged: Record<string, unknown> = {
-    ...(exObj ?? {}), ...desired,
-    ...(exObj && isObj(exObj.options) && dOpts ? { options: { ...exObj.options, ...dOpts } } : {}),
-  };
-  if (!merged.options || (isObj(merged.options) && Object.keys(merged.options).length === 0)) delete merged.options;
-  const writeVal: unknown = exObj || merged.options ? merged : pkg;
-  if (idx >= 0) {
-    const node = items[idx]!;
-    return t.slice(0, node.s) + fmt(writeVal, indentAt(t, node.s)) + t.slice(node.e);
-  }
-  const close = arr.e - 1, last = items[items.length - 1];
-  if (!last) {
-    const ind = `${indentAt(t, arr.s)}  `, inner = `${ind}${fmt(writeVal, ind)}`;
-    if (!t.slice(arr.s, arr.e).includes("\n")) return t.slice(0, arr.s) + `[\n${inner}\n${indentAt(t, arr.s)}]` + t.slice(arr.e);
-    const at = t.lastIndexOf("\n", close - 1) + 1;
-    return t.slice(0, at) + inner + "\n" + t.slice(at);
-  }
-  const hasComma = commaPos(t, last.e, close) >= 0;
-  const next = hasComma ? t : t.slice(0, last.e) + "," + t.slice(last.e);
-  const ind = indentAt(t, last.s);
-  return insertLine(next, close + (hasComma ? 0 : 1), `${ind}${fmt(writeVal, ind)}\n`);
-}
-function configFile(dir: string): string {
-  const jsonc = join(dir, "opencode.jsonc"), json = join(dir, "opencode.json");
-  return existsSync(jsonc) ? jsonc : existsSync(json) ? json : jsonc;
-}
-function backupConfig(file: string, text: string): void {
-  try {
-    const base = basename(file);
-    writeFileSync(`${file}.bak.shared-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`, text, { mode: 0o600 });
-    const ours = readdirSync(dirname(file)).filter((n) => n.startsWith(`${base}.bak.shared-`)).sort();
-    while (ours.length > 5) { const drop = ours.shift(); if (drop) unlinkSync(join(dirname(file), drop)); }
-  } catch { /* best effort */ }
-}
-function writeAtomic(file: string, prev: string, next: string): void {
-  backupConfig(file, prev);
-  const tmp = `${file}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
-  writeFileSync(tmp, next, { mode: 0o600 }); renameSync(tmp, file);
+  v: 2;
+  local: Record<string, { present: boolean; hash: string | null }>;
+  accepted: Record<string, string>;
+  applied: Record<string, string>;
+  from: Record<string, string>;
+  kept: Record<string, string[]>;
+  unavailable: Record<string, string>;
+  restart: Record<string, boolean>;
+  errors: Record<string, string>;
+  error?: string;
 }
 
 export function createEngineSettings(deps: EngineSettingsDeps): EngineSettingsManager {
   const metaPath = join(dirname(deps.stateFile), `${basename(deps.stateFile).replace(/\.json$/i, "")}.engine.json`);
-  const meta = ((): Meta => {
-    const base: Meta = { v: 1, local: {}, applied: {}, reasons: {}, unavailable: {}, restart: {}, errors: {} };
+  let meta: Meta | null = null;
+  const getMeta = (): Meta => {
+    if (meta) return meta;
+    const base: Meta = { v: 2, local: {}, accepted: {}, applied: {}, from: {}, kept: {}, unavailable: {}, restart: {}, errors: {} };
     try {
       const raw = JSON.parse(readFileSync(metaPath, "utf8")) as Partial<Meta>;
-      if (!raw || raw.v !== 1) return base;
-      for (const k of ["local", "applied", "reasons", "unavailable", "restart", "errors"] as const) if (raw[k] && typeof raw[k] === "object") (base as unknown as Record<string, unknown>)[k] = raw[k];
-      if (typeof raw.error === "string") base.error = raw.error;
+      if (raw && raw.v === 2) {
+        for (const k of ["local", "accepted", "applied", "from", "kept", "unavailable", "restart", "errors"] as const) {
+          if (raw[k] && typeof raw[k] === "object" && !Array.isArray(raw[k])) (base as unknown as Record<string, unknown>)[k] = raw[k];
+        }
+        if (typeof raw.error === "string") base.error = raw.error;
+      }
     } catch { /* fresh */ }
+    meta = base;
     return base;
-  })();
-  const selfName = (): string => deps.selfName?.() || "this machine";
-  const isManual = (kind: EngineItemKind): boolean => kind === "permission" || kind === "agent-permission";
-  const paired = (): boolean => (deps.hasPairedPeer ? deps.hasPairedPeer() : true);
-  let scanPromise: Promise<EngineSettingsStatus> | null = null;
-  let chain: Promise<void> = Promise.resolve();
-  let started = false;
-  let timer: ReturnType<typeof setInterval> | null = null;
+  };
   const saveMeta = (): void => {
+    const m = meta;
+    if (!m) return;
     try {
       mkdirSync(dirname(metaPath), { recursive: true, mode: 0o700 });
       const tmp = `${metaPath}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
-      writeFileSync(tmp, `${JSON.stringify(meta, null, 2)}\n`, { mode: 0o600 });
+      writeFileSync(tmp, `${JSON.stringify(m, null, 2)}\n`, { mode: 0o600 });
       renameSync(tmp, metaPath);
     } catch { /* best effort */ }
   };
+  const selfName = (): string => deps.selfName?.() || "this machine";
+  const paired = (): boolean => (deps.hasPairedPeer ? deps.hasPairedPeer() : true);
+  let scanning = false, scanPromise: Promise<EngineSettingsStatus> | null = null;
+  let chain: Promise<void> = Promise.resolve();
+  let timer: ReturnType<typeof setInterval> | null = null;
   const notify = (): void => { saveMeta(); deps.notifyRefresh(); };
+  const rawConfig = (value: unknown): unknown => (value && isObj(value) ? value.config : undefined);
+  const fromName = (id: string, item?: SharedItem): string | null => {
+    const m = getMeta();
+    if (m.from[id]) return m.from[id]!;
+    if (!item) return null;
+    if (item.origin === deps.selfId()) return selfName();
+    return deps.peerName?.(item.origin) ?? item.origin;
+  };
 
   function status(): EngineSettingsStatus {
-    const items = deps.getItems();
-    const ids = new Set<string>();
-    for (const id of [...Object.keys(items), ...Object.keys(meta.local)]) if (parseEngineItemId(id)) ids.add(id);
+    if (!paired()) return { file: null, entries: {}, machineName: selfName() };
+    const m = getMeta(), items = deps.getItems();
     const entries: Record<string, EngineItemStatus> = {};
-    for (const id of [...ids].sort()) {
-      const p = parseEngineItemId(id)!;
-      const item = items[id];
-      const local = meta.local[id];
-      const lp = local?.present === true;
-      const lh = lp ? local?.hash ?? null : null;
-      const ih = item && !item.deleted ? hashValue(item.value) : null;
-      const value = item && !item.deleted && validateEngineItemValue(id, item.value) ? item.value : undefined;
+    for (const id of Object.keys(items)) {
+      const p = parseEngineItemId(id);
+      if (!p) continue;
+      const item = items[id]!;
+      const raw = rawConfig(item.value);
+      const v = validateStored(p, raw);
+      const builtin = (p.kind === "agent" || p.kind === "agent-permission") && !!p.name && (ENGINE_BUILTIN_AGENTS as readonly string[]).includes(p.name);
+      const hash = v.canonical ? hashValue(v.canonical) : null;
+      const lh = m.local[id]?.present ? m.local[id]!.hash : null;
+      const offered = isEngineOfferedKind(p.kind), localOnly = item.localOnly === true;
+      const error = m.errors[id] ?? (v.ok ? (builtin ? "built-in agent — not changed" : undefined) : `not supported: ${v.reasons.join(", ")}`);
       entries[id] = {
-        id, kind: p.kind, name: p.name ?? null, localOnly: item?.localOnly === true,
-        originName: item ? (item.origin === deps.selfId() ? selfName() : item.origin) : null,
-        differs: item ? (item.deleted ? lp : !lp || lh !== ih) : lp,
-        ...(meta.unavailable[id] ? { notAvailableModel: meta.unavailable[id] } : {}),
-        needsKey: value?.needsKey === true, localReasons: meta.reasons[id] ?? [],
-        restartNeeded: meta.restart[id] === true, manualApply: isManual(p.kind), ...(meta.errors[id] ? { error: meta.errors[id] } : {}),
+        id, kind: p.kind, name: p.name ?? null, offered, localOnly, kept: false, fromName: fromName(id, item),
+        summary: v.ok ? engineItemSummary(p.kind, v.config) : engineItemSummary(p.kind, raw),
+        differs: !item.deleted && hash !== null && hash !== lh,
+        offerPending: offered && !item.deleted && !localOnly && !builtin && v.ok && hash !== null && hash !== lh && m.accepted[id] !== hash,
+        ...(m.unavailable[id] ? { notAvailableModel: m.unavailable[id] } : {}),
+        localReasons: [], restartNeeded: m.restart[id] === true, ...(error ? { error } : {}),
+      };
+      const permId = p.kind === "agent" ? engineItemId("agent-permission", p.name!) : "";
+      if (p.kind === "agent" && v.permission && !items[permId] && !entries[permId]) {
+        const permP = parseEngineItemId(permId)!;
+        let permRules: EnginePermissionRule[] | null = null;
+        let permError = v.permission.error ? `not supported: ${v.permission.error}` : undefined;
+        if (!permError) {
+          const pv = validRules(v.permission.rules);
+          if (pv.ok) permRules = pv.value; else permError = `not supported: ${pv.reasons.join(", ")}`;
+        }
+        const permCanonical = permRules ? canonicalValue(permP, permRules) : null;
+        const permHash = permCanonical ? hashValue(permCanonical) : null;
+        const plh = m.local[permId]?.present ? m.local[permId]!.hash : null;
+        const permErr = m.errors[permId] ?? (permError ?? (builtin ? "built-in agent — not changed" : undefined));
+        entries[permId] = {
+          id: permId, kind: "agent-permission", name: p.name ?? null, offered: true, localOnly, kept: false, fromName: fromName(id, item),
+          summary: permRules ? engineItemSummary("agent-permission", permRules) : "permission rules (not supported)",
+          differs: permHash !== null && permHash !== plh,
+          offerPending: !localOnly && !builtin && permRules !== null && permHash !== null && permHash !== plh && m.accepted[permId] !== permHash,
+          localReasons: [], restartNeeded: m.restart[permId] === true, ...(permErr ? { error: permErr } : {}),
+        };
+      }
+    }
+    for (const [id, reasons] of Object.entries(m.kept)) {
+      if (entries[id]) continue;
+      const p = parseEngineItemId(id);
+      if (p) entries[id] = {
+        id, kind: p.kind, name: p.name ?? null, offered: isEngineOfferedKind(p.kind), localOnly: true, kept: true,
+        fromName: null, summary: "kept on this machine", differs: false, offerPending: false, localReasons: reasons, restartNeeded: false,
       };
     }
-    return { file: configFile(deps.configDir), ...(meta.error ? { error: meta.error } : {}), entries, machineName: selfName() };
+    return {
+      file: configFile(deps.configDir), ...(m.error ? { error: m.error } : {}), machineName: selfName(),
+      entries: Object.fromEntries(Object.entries(entries).sort(([a], [b]) => a.localeCompare(b))),
+    };
   }
-  function discoverDisk(): { ok: true; items: Discovered[]; text: string } | { ok: false; error: string } {
-    const file = configFile(deps.configDir);
-    if (!existsSync(file)) return { ok: true, items: [], text: "" };
-    let text = "";
-    try { text = readFileSync(file, "utf8"); } catch { return { ok: false, error: "opencode config is unreadable — doing nothing" }; }
-    try { return { ok: true, items: discover(parseJsonc(text).value), text }; }
-    catch { return { ok: false, error: "opencode config is unreadable or invalid JSONC — doing nothing" }; }
-  }
+
   async function doScan(): Promise<EngineSettingsStatus> {
     if (!paired()) return status();
-    const disk = discoverDisk();
-    if (!disk.ok) { meta.error = disk.error; notify(); return status(); }
-    meta.error = undefined;
-    const self = deps.selfId();
-    const seen = new Set<string>();
-    for (const d of disk.items) {
-      seen.add(d.id);
-      const hash = hashValue(d.value);
-      const prev = meta.local[d.id];
-      meta.local[d.id] = { present: true, hash };
-      meta.reasons[d.id] = d.reasons;
-      const existing = deps.getItems()[d.id];
-      const remote = existing && existing.origin !== self && !existing.deleted ? existing : null;
-      if (remote) {
-        const rh = hashValue(remote.value);
-        if (rh === hash) { meta.applied[d.id] = hash; delete meta.unavailable[d.id]; continue; }
-        if (isManual(parseEngineItemId(d.id)!.kind) || meta.unavailable[d.id] || meta.applied[d.id] !== rh) continue;
+    const m = getMeta(), file = configFile(deps.configDir);
+    if (!existsSync(file)) {
+      scanning = true;
+      try {
+        for (const id of Object.keys(m.kept)) delete m.kept[id];
+        for (const id of Object.keys(m.local)) if (parseEngineItemId(id)) m.local[id] = { present: false, hash: null };
+        m.error = undefined;
+        for (const k of Object.keys(m.applied)) if (parseEngineItemId(k)) delete m.applied[k];
+      } finally { scanning = false; }
+      saveMeta(); deps.notifyRefresh();
+      return status();
+    }
+    let text = "";
+    try { text = readFileSync(file, "utf8"); } catch { m.error = "opencode config is unreadable — doing nothing"; notify(); return status(); }
+    const parsed = parseConfig(text);
+    if (!parsed.ok) { m.error = parsed.error; notify(); return status(); }
+    m.error = undefined;
+    const found = discover(parsed.value), self = deps.selfId();
+    const cleanIds = new Set(found.items.map((x) => x.id));
+    scanning = true;
+    try {
+      for (const d of found.items) {
+        const hash = hashValue(d.value);
+        m.local[d.id] = { present: true, hash };
+        delete m.kept[d.id];
+        const existing = deps.getItems()[d.id];
+        if (existing && existing.origin !== self && !existing.deleted) {
+          const rh = hashValue(existing.value);
+          if (rh === hash) { m.applied[d.id] = rh; continue; }
+          const p = parseEngineItemId(d.id)!;
+          if (isEngineOfferedKind(p.kind) || m.unavailable[d.id] || m.applied[d.id] !== rh) continue;
+        }
+        if (!existing) { deps.putItem(d.id, d.value, { localOnly: false }); m.applied[d.id] = hash; }
+        else if (existing.deleted || hashValue(existing.value) !== hash) { deps.putItem(d.id, d.value); m.applied[d.id] = hash; }
       }
-      if (!existing) { deps.putItem(d.id, d.value, { localOnly: d.localOnly }); meta.applied[d.id] = hash; }
-      else if (!deepEqual(existing.value, d.value) || existing.deleted) { deps.putItem(d.id, d.value); meta.applied[d.id] = hash; }
-      else if (existing.origin !== self) meta.applied[d.id] = hash;
-      if (prev && !prev.present && meta.unavailable[d.id]) delete meta.unavailable[d.id];
-    }
-    for (const id of Object.keys(deps.getItems())) if (parseEngineItemId(id) && !seen.has(id) && meta.local[id]?.present) meta.local[id] = { present: false, hash: null }; // never deduce deletion from absence
-    saveMeta();
-    for (const [id, item] of Object.entries(deps.getItems())) {
-      if (!parseEngineItemId(id) || (item.localOnly && !item.deleted)) continue;
-      const lh = meta.local[id]?.present ? meta.local[id]?.hash ?? null : null;
-      const ih = item.deleted ? null : hashValue(item.value);
-      if (item.deleted) { enqueue(id, false); continue; }
-      if (lh === null && (item.origin === self || meta.applied[id] === ih)) continue;
-      if (lh !== ih) enqueue(id, false);
-    }
-    await chain.catch(() => undefined);
-    notify();
+      for (const id of Object.keys(m.kept)) if (!found.kept[id] && parseEngineItemId(id)) delete m.kept[id];
+      for (const [id, reasons] of Object.entries(found.kept)) {
+        m.kept[id] = reasons;
+        delete m.local[id];
+        const existing = deps.getItems()[id];
+        if (existing && existing.origin === self && !existing.localOnly) deps.setLocalOnly?.(id, true);
+      }
+      for (const id of Object.keys(m.local)) if (parseEngineItemId(id) && !cleanIds.has(id)) m.local[id] = { present: false, hash: null };
+      for (const id of Object.keys(m.unavailable)) if (!cleanIds.has(id) && parseEngineItemId(id)) delete m.unavailable[id];
+    } finally { scanning = false; }
+    saveMeta(); deps.notifyRefresh();
     return status();
   }
   function scanNow(): Promise<EngineSettingsStatus> {
+    if (!paired()) return Promise.resolve(status());
     if (scanPromise) return scanPromise;
     scanPromise = doScan().finally(() => { scanPromise = null; });
     return scanPromise;
   }
-  async function applyOne(id: string, force: boolean): Promise<void> {
-    if (!paired()) return;
-    const p = parseEngineItemId(id);
-    const item = p ? deps.getItems()[id] : undefined;
-    if (!p || !item) return;
-    const manual = isManual(p.kind);
-    if (!item.deleted && item.localOnly) return;
-    if (manual && !force && item.origin !== deps.selfId()) return;
-    if (!item.deleted && !validateEngineItemValue(id, item.value)) { meta.errors[id] = "invalid engine item"; notify(); return; }
-    const file = configFile(deps.configDir);
-    if (item.deleted) {
-      if (!existsSync(file)) { meta.local[id] = { present: false, hash: null }; return; }
-      try {
-        const text = readFileSync(file, "utf8");
-        const cfg = parseJsonc(text).value;
-        const path = p.kind === "plugin" ? null : resolvePath(cfg, id);
-        const next = p.kind === "plugin" ? patchPlugins(text, cfg, p.name ?? "", null) : path ? removePath(text, path) : text;
-        if (next !== text) { writeAtomic(file, text, next); meta.restart[id] = true; }
-        meta.local[id] = { present: false, hash: null }; meta.applied[id] = ""; delete meta.errors[id]; notify();
-      } catch { meta.errors[id] = "opencode config is unreadable — doing nothing"; notify(); }
-      return;
+
+  async function applyCanonical(id: string, p: EngineParts, value: EngineItemValue): Promise<{ ok: boolean; error?: string }> {
+    if (!paired()) return { ok: false, error: "no paired encrypted machine" };
+    const m = getMeta();
+    const failWrite = (error: string): { ok: false; error: string } => { m.errors[id] = error; notify(); return { ok: false, error }; };
+    if (deps.guardConfigWrite) {
+      const guard = await deps.guardConfigWrite();
+      if (!guard.ok) return failWrite(guard.error);
     }
-    const value = item.value as EngineItemValue;
     const model = p.kind === "model" || p.kind === "small_model" ? value.config
       : p.kind === "agent" && isObj(value.config) ? value.config.model : undefined;
     if (model !== undefined && deps.isModelAvailable) {
@@ -507,69 +229,130 @@ export function createEngineSettings(deps: EngineSettingsDeps): EngineSettingsMa
         let ok = true;
         try { ok = await deps.isModelAvailable(ref); } catch { ok = true; }
         if (!ok) {
-          meta.unavailable[id] = typeof model === "string" ? model : `${ref.providerID}/${ref.modelID}`;
-          delete meta.errors[id]; notify(); return;
+          const label = typeof model === "string" ? model : `${ref.providerID}/${ref.modelID}`;
+          m.unavailable[id] = label; delete m.errors[id]; notify();
+          return { ok: false, error: `not available here: ${label}` };
         }
       }
     }
-    const patch = (base: string): string | null => {
-      try {
-        const cfg = parseJsonc(base).value;
-        if (p.kind === "plugin") {
-          const desired = isObj(value.config) ? value.config : { package: p.name ?? "" };
-          return patchPlugins(base, cfg, p.name ?? `${desired.package ?? ""}`, desired);
-        }
-        const path = resolvePath(cfg, id);
-        return path ? (manual ? setPath(base, path, value.config) : applyFragment(base, path, value.config)) : null;
-      } catch { return null; }
-    };
-    for (let attempt = 0; attempt < 3; attempt++) {
-      let text: string;
-      try {
-        const exists = existsSync(file);
-        text = exists ? readFileSync(file, "utf8") : "{\n}\n";
-        if (!exists) mkdirSync(dirname(file), { recursive: true });
-      } catch { meta.errors[id] = "opencode config is unreadable — doing nothing"; notify(); return; }
-      const next = patch(text);
-      if (next === null) { meta.errors[id] = "opencode config is unreadable or invalid JSONC — doing nothing"; notify(); return; }
-      const hash = hashValue(value);
-      if (next === text) {
-        delete meta.errors[id]; delete meta.unavailable[id];
-        meta.local[id] = { present: true, hash }; meta.applied[id] = hash; notify(); return;
-      }
-      let current = "";
-      try { current = existsSync(file) ? readFileSync(file, "utf8") : ""; } catch { current = ""; }
-      if (existsSync(file) && current !== text) continue;
-      try { writeAtomic(file, existsSync(file) ? text : "", next); }
-      catch { meta.errors[id] = "could not write opencode config — doing nothing"; notify(); return; }
-      delete meta.errors[id]; delete meta.unavailable[id];
-      meta.local[id] = { present: true, hash }; meta.applied[id] = hash; meta.restart[id] = true; notify(); return;
+    const file = configFile(deps.configDir);
+    let existed = false, text = "{\n}\n", beforeMtime: number | null = null;
+    try {
+      existed = existsSync(file);
+      if (existed) { beforeMtime = statSync(file).mtimeMs; text = readFileSync(file, "utf8"); }
+    } catch { return failWrite("opencode config is unreadable — doing nothing"); }
+    const parsed = parseConfig(text);
+    if (!parsed.ok) return failWrite(parsed.error);
+    const plan = planWrites(p, parsed.value, value.config);
+    if (!plan.ok) return failWrite(plan.error);
+    const modified = modifyConfig(text, parsed.value, plan.changes);
+    if (!modified.ok) return failWrite(modified.error);
+    const hash = hashValue(value);
+    if (modified.next === text) {
+      delete m.errors[id]; delete m.unavailable[id];
+      m.local[id] = { present: true, hash }; m.applied[id] = hash;
+      notify(); return { ok: true };
     }
-    meta.errors[id] = "opencode config changed on disk meanwhile — will read again"; notify();
+    try {
+      writeAtomicChecked(file, existed ? text : null, existed ? beforeMtime : null, modified.next);
+    } catch (err) {
+      const changed = /changed on disk/.test(errText(err));
+      return failWrite(changed ? "opencode config changed on disk meanwhile — will read again" : "could not write opencode config — doing nothing");
+    }
+    delete m.errors[id]; delete m.unavailable[id]; delete m.kept[id];
+    m.local[id] = { present: true, hash }; m.applied[id] = hash; m.restart[id] = true;
+    notify();
+    return { ok: true };
   }
-  function enqueue(id: string, force: boolean): void {
+  function enqueue(id: string): void {
     chain = chain.catch(() => undefined).then(async () => {
-      try { await applyOne(id, force); }
-      catch (e) { meta.errors[id] = e instanceof Error ? e.message : String(e); notify(); }
+      if (!paired()) return;
+      const p = parseEngineItemId(id);
+      if (!p) return;
+      const item = deps.getItems()[id];
+      if (!item || item.deleted || item.localOnly) return;
+      const v = validateStored(p, rawConfig(item.value));
+      if (!v.ok || !v.canonical) {
+        getMeta().errors[id] = `not supported: ${v.reasons.join(", ")}`; notify(); return;
+      }
+      await applyCanonical(id, p, v.canonical);
     });
   }
-  function onItemsChanged(keys: string[]): void {
-    if (paired()) for (const id of keys) if (parseEngineItemId(id)) enqueue(id, false);
+  function onItemsChanged(keys: string[], senderId?: string): void {
+    if (!paired()) return;
+    const m = getMeta();
+    let dirty = false;
+    for (const id of keys) {
+      const p = parseEngineItemId(id);
+      if (!p) continue;
+      if (senderId) {
+        const name = deps.peerName?.(senderId) ?? senderId;
+        if (m.from[id] !== name) { m.from[id] = name; dirty = true; }
+      }
+      if (!scanning && !isEngineOfferedKind(p.kind)) {
+        const item = deps.getItems()[id];
+        if (item && !item.deleted && !item.localOnly) enqueue(id);
+      }
+    }
+    if (dirty) saveMeta();
   }
   async function applyNow(id: string): Promise<{ ok: boolean; error?: string }> {
     const p = parseEngineItemId(id);
     if (!p) return { ok: false, error: "unknown engine item" };
     if (!paired()) return { ok: false, error: "no paired encrypted machine" };
-    await applyOne(id, isManual(p.kind));
-    return meta.errors[id] ? { ok: false, error: meta.errors[id] } : { ok: true };
+    const m = getMeta();
+    let value: EngineItemValue;
+    if (p.kind === "agent-permission" && !deps.getItems()[id]) {
+      const source = deps.getItems()[engineItemId("agent", p.name!)];
+      if (!source || source.deleted) return { ok: false, error: "no such shared item" };
+      const ex = validateStored(parseEngineItemId(engineItemId("agent", p.name!))!, rawConfig(source.value));
+      if (!ex.permission || ex.permission.error) return { ok: false, error: `not supported: ${ex.permission?.error ?? "no permissions"}` };
+      const rv = validRules(ex.permission.rules);
+      if (!rv.ok) return { ok: false, error: `not supported: ${rv.reasons.join(", ")}` };
+      value = canonicalValue(p, rv.value);
+    } else {
+      const item = deps.getItems()[id];
+      if (!item || item.deleted) return { ok: false, error: "not set" };
+      if (item.localOnly) return { ok: false, error: "only this machine" };
+      const v = validateStored(p, rawConfig(item.value));
+      if (!v.ok || !v.canonical) {
+        const error = `not supported: ${v.reasons.join(", ")}`;
+        m.errors[id] = error; notify(); return { ok: false, error };
+      }
+      value = v.canonical;
+    }
+    const res = await applyCanonical(id, p, value);
+    if (res.ok && isEngineOfferedKind(p.kind)) {
+      const hash = hashValue(value);
+      m.accepted[id] = hash; m.local[id] = { present: true, hash };
+      saveMeta(); deps.notifyRefresh();
+    }
+    return res;
   }
-  function start(): void {
-    if (started) return;
-    started = true;
-    void scanNow().catch(() => undefined);
+  function refresh(): void {
+    if (!paired()) {
+      if (timer) { clearInterval(timer); timer = null; }
+      return;
+    }
     const ms = deps.scanIntervalMs ?? 10_000;
-    if (ms > 0) { timer = setInterval(() => void scanNow().catch(() => undefined), ms); timer.unref?.(); }
+    if (!timer && ms > 0) {
+      timer = setInterval(() => { if (!paired()) { clearInterval(timer!); timer = null; return; } void scanNow().catch(() => undefined); }, ms);
+      timer.unref?.();
+    }
+    void scanNow().then(() => {
+      if (!paired()) return;
+      const m = getMeta();
+      for (const [id, item] of Object.entries(deps.getItems())) {
+        const p = parseEngineItemId(id);
+        if (!p || isEngineOfferedKind(p.kind) || !item || item.deleted || item.localOnly) continue;
+        const v = validateStored(p, rawConfig(item.value));
+        if (!v.ok || !v.canonical) continue;
+        const hash = hashValue(v.canonical);
+        if (m.local[id]?.present && m.local[id]?.hash === hash) continue;
+        enqueue(id);
+      }
+    }).catch(() => undefined);
   }
-  if (deps.autoStart !== false) start();
-  return { onItemsChanged, getStatusPayload: status, scanNow, applyNow, start };
+  if (deps.autoStart !== false) refresh();
+  return { onItemsChanged, getStatusPayload: status, scanNow, applyNow, refresh };
 }

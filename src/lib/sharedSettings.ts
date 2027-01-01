@@ -20,6 +20,7 @@ import { subscribeEvents } from "./eventBus";
 import {
   SHARED_ITEM_V,
   defaultLocalOnlyForItem,
+  engineItemSummary,
   isNeverHereMarker,
   parseExtFileItemId,
   parseEngineItemId,
@@ -132,6 +133,14 @@ export {
 } from "../../server/sharedSettings/contract";
 export type { EngineItemStatus, EngineItemValue, EngineSettingsStatus };
 
+function engineItemLabel(p: { kind: string; name?: string }): string {
+  if (p.kind === "model") return "Model";
+  if (p.kind === "small_model") return "Small model";
+  if (p.kind === "permission") return "Permission rules";
+  if (p.kind === "agent-permission") return `Agent permissions ${p.name ?? ""}`;
+  return `${p.kind === "mcp" ? "MCP server" : p.kind === "plugin" ? "Plugin" : "Agent"} ${p.name ?? ""}`;
+}
+
 export function sharedItemStartsLocalOnly(id: string): boolean {
   return defaultLocalOnlyForItem(id);
 }
@@ -147,15 +156,7 @@ export function formatSharedValue(id: string, value: unknown, deleted = false): 
   const engine = parseEngineItemId(id);
   if (engine && value && typeof value === "object" && !Array.isArray(value)) {
     const v = value as EngineItemValue;
-    const detail = typeof v.config === "string" ? v.config : JSON.stringify(v.config ?? null);
-    const short = detail.length > 72 ? `${detail.slice(0, 69)}…` : detail;
-    const label: Record<string, string> = {
-      model: "Model", small_model: "Small model", agent: `Agent ${v.name ?? engine.name}`,
-      mcp: `MCP ${v.name ?? engine.name}`, "agent-permission": `Agent permissions ${v.name ?? engine.name}`,
-      permission: "Permissions",
-    };
-    if (engine.kind === "plugin") return `Plugin ${v.package ?? engine.name}${(v.config as any)?.options ? " (with options)" : ""}`;
-    return `${label[engine.kind] ?? "Engine"}: ${short}`;
+    return `${engineItemLabel(engine)}: ${engineItemSummary(engine.kind, v.config)}`;
   }
   const file = parseExtFileItemId(id);
   if (file && value && typeof value === "object" && !Array.isArray(value)) {
@@ -591,10 +592,15 @@ function normalizeEngineStatus(raw: unknown): EngineSettingsStatus | undefined {
       if (!e || typeof e !== "object" || Array.isArray(e) || typeof (e as EngineItemStatus).kind !== "string") continue;
       const x = e as EngineItemStatus & { localReasons?: unknown };
       entries[id] = {
-        ...x, id, name: typeof x.name === "string" ? x.name : null, localOnly: x.localOnly === true,
-        originName: typeof x.originName === "string" ? x.originName : null, differs: x.differs === true,
-        needsKey: x.needsKey === true, restartNeeded: x.restartNeeded === true, manualApply: x.manualApply === true,
+        ...x, id, kind: x.kind, name: typeof x.name === "string" ? x.name : null,
+        offered: x.offered === true, localOnly: x.localOnly === true, kept: x.kept === true,
+        fromName: typeof x.fromName === "string" ? x.fromName : null,
+        summary: typeof x.summary === "string" ? x.summary : "",
+        differs: x.differs === true, offerPending: x.offerPending === true,
+        ...(typeof x.notAvailableModel === "string" ? { notAvailableModel: x.notAvailableModel } : {}),
+        restartNeeded: x.restartNeeded === true,
         localReasons: Array.isArray(x.localReasons) ? x.localReasons.filter((v): v is string => typeof v === "string") : [],
+        ...(typeof x.error === "string" ? { error: x.error } : {}),
       };
     }
   }
