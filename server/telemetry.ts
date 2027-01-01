@@ -33,7 +33,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, chmodSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { arch as osArch, cpus, homedir, platform as osPlatform, totalmem } from "node:os";
+import { arch as osArch, cpus, platform as osPlatform, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { xdgStateHome } from "./xdg";
