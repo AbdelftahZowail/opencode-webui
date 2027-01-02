@@ -237,7 +237,7 @@ trust (same model as host plugins) — no sandboxing of extension code.
   driven through a real Chromium page and a real tmux TUI (`opencode-webui
   testkit example|run|list`; runbook `docs/runbooks/agent-testing.md`)
 - `bun run check:setup` — global-wrapper + lifecycle-plugin + CLI contract, and a
-  real plugin `setup()` spawn, in an isolated HOME/XDG tree; expect 61/0
+  real plugin `setup()` spawn, in an isolated HOME/XDG tree; expect 81/0
 - `bun run check:config` — serve/security config: resolution precedence,
   validation, password hashing/redaction, exposure, and the `config` CLI
 - `bun run check:telemetry` — anonymous-telemetry contract: the payload

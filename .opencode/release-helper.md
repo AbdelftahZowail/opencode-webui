@@ -9,7 +9,7 @@ the repo beats this file.
 > skill looks for exactly this path. The dated **Entries** below refer to the
 > docs layout at the time of that release.
 
-- **Last released version:** `3.5.0` (tag `v3.5.0`); before it `3.4.2` (tag `v3.4.2`) — tag pushed, GitHub Release
+- **Last released version:** `3.6.0` (tag `v3.6.0`); before it `3.5.0` (tag `v3.5.0`) and `3.4.2` (tag `v3.4.2`) — tag pushed, GitHub Release
   Latest, and **published to npm from the owner's shell (`HOME=/home/zowail`,
   where `npm whoami` → `zowail`)** with `WEBUI_TELEMETRY_KEY` sourced from
   `~/.config/opencode/webui/telemetry.env` (see Credentials + the 3.4.2 entry).
@@ -65,7 +65,7 @@ From the repo root, on `master`, with a clean release scope:
    - the four batteries **sequentially and alone** (see gotchas):
      `bun run scripts/uitest/ext-battery-browser.ts`,
      `…-dom.ts`, `…-proxy.ts`, `…-acceptance.ts` → expect **77/0**
-   - `bun run check:setup` → expect **71/0**
+   - `bun run check:setup` → expect **81/0**
    - `bun run check:notices` → expect **47/0** and `bun run check:telemetry`
      → expect **63/0** (both offline; the `:live` variants read the real hub)
    - `npm pack --dry-run` for the packed file list
@@ -307,6 +307,19 @@ reproduced (4 consecutive 202s after, hub container never restarted) — if you 
 it again, capture the response body: the repo's `check:telemetry:live` swallows it.
 
 ## Entries
+
+### 3.6.0 — 2027-01-02
+- **Type:** minor. Targets `directory.picker` and `open.picker` removed (now `folder.picker`),
+  `sessionList.dialog` has new props; migration notes in `webui-extensions/README.md`.
+- **Shipped:** one chat finder and one folder picker instead of five dialogs, usage limits
+  (continue at reset, pause before a limit, snooze), `@chat`, commands on other machines with
+  approvals or full autonomy, network modes, direct connections between all machines, agent
+  tools of Ask user and Status (missing in 3.5.0). Machines are marked experimental.
+- **Gates:** typecheck, build, batteries 77/0, `check:setup` 81/0, `check:notices` 47/0,
+  `check:telemetry` 63/0, move 136/0, machines 54/0, one run on three real machines.
+- **Every npm publish needs the owner's click** on the confirmation link, also while logged in.
+- **Gotcha:** machines that run an hourly updater install a new version on their own within
+  the hour after `npm publish`.
 
 ### 3.5.0 — 2027-01-02
 - **Type:** minor (`EXT_API_VERSION` 4, additive only; no id, anchor or kind removed).
