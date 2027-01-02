@@ -147,7 +147,10 @@ the real socket address (the rightmost `X-Forwarded-For` only when
 `trustProxy` is on, never an untrusted header), on accepted links and on every
 machine-to-machine request over them, and on outgoing pair/join, link dial and
 revocation URLs using their resolved address(es) rather than a host header.
-Loopback always works. Changing the mode closes links (including relayed
+Outgoing checks that fail only because a name cannot be resolved right now
+(wake-up, DNS not ready) are reported as a lookup failure and go through the
+normal dial/revocation retry backoff; only a network-mode refusal or an invalid
+URL stops the loop. Loopback always works. Changing the mode closes links (including relayed
 machines reached through them) that are no longer allowed and names them;
 `PATCH /api/webui/machines/network { mode, preview?: true }` returns the
 `cut` list before applying, or `{ ok, mode, changed, dropped }` when applied.

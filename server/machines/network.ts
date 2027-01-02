@@ -12,7 +12,6 @@
 
 import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { dirname } from "node:path";
 import {
@@ -121,7 +120,9 @@ async function resolveHostAddresses(hostname: string): Promise<string[] | null> 
   const h = stripBrackets(hostname).split("%")[0] ?? hostname;
   if (isIP(h) !== 0) return [normalizeAddress(h)];
   try {
-    const rows = await lookup(h, { all: true, verbatim: true });
+    // The system resolver honors the OS hosts/NSS setup (like Node's
+    // dns.lookup); Bun's default c-ares backend bypasses it on Linux.
+    const rows = await Bun.dns.lookup(h, { backend: "system" });
     const out = rows
       .map((r) => normalizeAddress(r.address))
       .filter((a) => a.length > 0);
@@ -131,6 +132,8 @@ async function resolveHostAddresses(hostname: string): Promise<string[] | null> 
   }
 }
 
+export type OutgoingFailureReason = "invalid" | "network-mode" | "lookup";
+
 export interface OutgoingCheck {
   ok: boolean;
   url?: string;
@@ -139,6 +142,12 @@ export interface OutgoingCheck {
   tunnel?: boolean;
   addresses?: string[];
   error?: string;
+  /**
+   * Why a check failed. "lookup" is transient (DNS was not ready) and must
+   * be retried with the normal backoff; "invalid" and "network-mode" mean
+   * retrying cannot succeed until something changes.
+   */
+  reason?: OutgoingFailureReason;
 }
 
 export interface OutgoingOptions {
@@ -156,28 +165,30 @@ export async function checkOutgoingUrl(
   opts: OutgoingOptions = {},
 ): Promise<OutgoingCheck> {
   const base = checkPeerUrl(raw, { testLoopbackEncrypted: opts.testLoopbackEncrypted === true });
-  if (!base.ok || !base.url) return { ok: false, error: base.error ?? "invalid url" };
+  if (!base.ok || !base.url) return { ok: false, reason: "invalid", error: base.error ?? "invalid url" };
   let hostname = "";
   try {
     hostname = new URL(base.url).hostname;
   } catch {
-    return { ok: false, error: "invalid url" };
+    return { ok: false, reason: "invalid", error: "invalid url" };
   }
   const tunnel = isOpenTunnelHostname(hostname);
   if (tunnel && mode !== "all") {
     return {
       ok: false,
+      reason: "network-mode",
       tunnel: true,
       error: `OpenTunnel is refused with ${networkModeLabel(mode)}`,
     };
   }
   const addresses = await resolveHostAddresses(hostname);
   if (!addresses) {
-    return { ok: false, tunnel, error: `could not resolve ${hostname}` };
+    return { ok: false, reason: "lookup", tunnel, error: `could not resolve ${hostname}` };
   }
   if (mode !== "all" && addresses.some((a) => !addressAllowed(mode, a))) {
     return {
       ok: false,
+      reason: "network-mode",
       tunnel,
       addresses,
       error: `that address is not allowed by ${networkModeLabel(mode)}`,

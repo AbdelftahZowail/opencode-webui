@@ -646,12 +646,12 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       for (const peer of Object.values(state.peers)) {
         if (!peer.dialUrl) continue;
         const check = await checkOutgoingUrl(peer.dialUrl, networkMode, { testLoopbackEncrypted });
-        if (check.ok) startDial(peer.id);
+        if (check.ok || check.reason === "lookup") startDial(peer.id);
       }
       for (const rev of Object.values(state.revocations)) {
         if (!rev.dialUrl) continue;
         const check = await checkOutgoingUrl(rev.dialUrl, networkMode, { testLoopbackEncrypted });
-        if (check.ok) startRevocationLoop(rev.id);
+        if (check.ok || check.reason === "lookup") startRevocationLoop(rev.id);
       }
     }
     notifyChanged();
@@ -1286,14 +1286,17 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         }
         if (!rev.dialUrl) break;
         const check = await checkOutgoingUrl(rev.dialUrl, networkMode, { testLoopbackEncrypted });
-        if (!check.ok || !check.url) break;
-        const ok = await deliverRevocation(rev, check.url);
-        if (ok) {
-          if (state.revocations[peerId] === rev) {
-            delete state.revocations[peerId];
-            save();
+        if (!check.ok || !check.url) {
+          if (check.reason !== "lookup") break;
+        } else {
+          const ok = await deliverRevocation(rev, check.url);
+          if (ok) {
+            if (state.revocations[peerId] === rev) {
+              delete state.revocations[peerId];
+              save();
+            }
+            break;
           }
-          break;
         }
         if (disposed) break;
         const after = state.revocations[peerId];
@@ -1488,18 +1491,22 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           failures = 0;
         } else {
           const check = await checkOutgoingUrl(current.dialUrl, networkMode, { testLoopbackEncrypted });
-          if (!check.ok || !check.url) break;
-          const link = await dialOnce(peerId, current, {
-            url: check.url,
-            encrypted: check.encrypted === true,
-            tunnel: check.tunnel === true,
-            addresses: check.addresses ?? [],
-          });
-          if (link) {
-            failures = 0;
-            await link.whenClosed();
-          } else {
+          if (!check.ok || !check.url) {
+            if (check.reason !== "lookup") break;
             failures++;
+          } else {
+            const link = await dialOnce(peerId, current, {
+              url: check.url,
+              encrypted: check.encrypted === true,
+              tunnel: check.tunnel === true,
+              addresses: check.addresses ?? [],
+            });
+            if (link) {
+              failures = 0;
+              await link.whenClosed();
+            } else {
+              failures++;
+            }
           }
         }
         if (disposed) break;
