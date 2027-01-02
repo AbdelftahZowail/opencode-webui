@@ -13,11 +13,13 @@ export const rowCls =
 
 export function SectionHeader({
   title,
+  label,
   note,
   onRefresh,
   loading,
 }: {
   title: string;
+  label?: ReactNode;
   note?: string;
   onRefresh?: () => void;
   loading?: boolean;
@@ -26,6 +28,7 @@ export function SectionHeader({
     <div className="mb-2 flex items-center justify-between gap-2">
       <div className="flex min-w-0 items-baseline gap-2">
         <h3 className="shrink-0 text-[13px] font-medium text-[var(--text-strong)]">{title}</h3>
+        {label}
         {note && <span className="truncate text-[11px] text-[var(--text-base)]">{note}</span>}
       </div>
       {onRefresh && (
