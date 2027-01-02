@@ -35,6 +35,7 @@ import {
 } from "../store";
 import { machineOfSession, useMachines } from "../lib/machines";
 import { searchContent, type ContentHits, type MessageHit } from "../lib/searchIndex";
+import { isSessionUnseen, useActivityVersion } from "../lib/sessionActivity";
 import { withinDirectory } from "../lib/sessionSearch";
 import { findHome, workspaceName } from "../lib/workspaces";
 import { folderLabel } from "./sidebar/sidebarModel";
@@ -76,6 +77,7 @@ interface SessionState {
   waiting: boolean;
   settled: boolean;
   snoozed: boolean;
+  unread: boolean;
 }
 
 type ViewRow = {
@@ -135,6 +137,10 @@ function sessionKey(sessionID: string): string {
   return `session:${sessionID}`;
 }
 
+function messageSessionKey(sessionID: string): string {
+  return `msg-session:${sessionID}`;
+}
+
 /**
  * The one chat finder: replaces the old session list and search panel.
  * Default view browses pinned, running/waiting and recent chats by day;
@@ -167,6 +173,7 @@ export function ChatFinder({
   const serverResults = useStore((s) => s.sessionSearch.results);
   const pins = useSessionPinRefs();
   const flags = useSessionFlags();
+  const activityVersion = useActivityVersion();
   const prefs = useSidebarPrefs();
   const { self, machines, paired } = useMachines();
 
@@ -303,22 +310,40 @@ export function ChatFinder({
       if (running[s.id] || queued[s.id] || activeIDs.includes(s.id)) liveIDs.add(s.id);
     }
     for (const s of sessions) {
-      if (s.parentID) continue;
       const kids = childrenByParent.get(s.id) ?? [];
       const live = liveIDs.has(s.id) || kids.some((c) => liveIDs.has(c.id));
       const waiting = pendingIDs.has(s.id) || kids.some((c) => pendingIDs.has(c.id));
       const snoozed = isSessionSnoozed(flags[s.id], { now, blocked: waiting });
       const settled =
+        !s.parentID &&
         !snoozed &&
         isSessionSettled(s, flags[s.id], {
           autoSettleDays: prefs.autoSettleDays,
           now,
           blocked: live || waiting,
         });
-      out.set(s.id, { live, waiting, settled, snoozed });
+      const unread =
+        !s.parentID &&
+        !live &&
+        !waiting &&
+        s.id !== current &&
+        isSessionUnseen(s.id, s.time.updated);
+      out.set(s.id, { live, waiting, settled, snoozed, unread });
     }
     return out;
-  }, [sessions, childrenByParent, running, queued, activeIDs, pendingIDs, flags, prefs.autoSettleDays]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- activityVersion bumps unread state
+  }, [
+    sessions,
+    childrenByParent,
+    running,
+    queued,
+    activeIDs,
+    pendingIDs,
+    flags,
+    prefs.autoSettleDays,
+    current,
+    activityVersion,
+  ]);
 
   // Resolve machine label (only rendered when paired).
   const machineNameOf = (session: SessionInfo): string | null => {
@@ -529,10 +554,9 @@ export function ChatFinder({
   const titleRows = includeSubagentFallback
     ? [...nonSubTitle, ...exactSubTitle, ...otherSubTitle]
     : [...nonSubTitle, ...exactSubTitle];
-  const titleIDs = useMemo(() => new Set(titleRows.map((s) => s.id)), [titleRows]);
-  const messageRows = (includeSubagentFallback ? [...contentNonSub, ...contentSub] : contentNonSub).filter(
-    (x) => !titleIDs.has(x.session.id),
-  );
+  // Title-matched chats stay in "In messages" too when their messages match,
+  // so their hits can still be opened/jumped to from there.
+  const messageRows = includeSubagentFallback ? [...contentNonSub, ...contentSub] : contentNonSub;
 
   // ---- view sections -------------------------------------------------------
   const viewSections = useMemo<ViewSection[]>(() => {
@@ -640,7 +664,11 @@ export function ChatFinder({
     const out: NavEntry[] = [];
     for (const section of viewSections) {
       for (const row of section.rows) {
-        out.push({ key: sessionKey(row.session.id), kind: "session", session: row.session });
+        out.push({
+          key: section.kind === "messages" ? messageSessionKey(row.session.id) : sessionKey(row.session.id),
+          kind: "session",
+          session: row.session,
+        });
         if (section.kind === "messages" && row.hits) {
           const limit = hitLimits[row.session.id] ?? HITS_PER_SESSION;
           for (const hit of row.hits.slice(0, limit)) {
@@ -784,10 +812,28 @@ export function ChatFinder({
       }
       return;
     }
+    const item = flat[sel];
+    // Real shortcuts that work while the search field owns focus.
+    if (!onControl && e.altKey && !e.ctrlKey && !e.metaKey && item) {
+      if (e.code === "KeyP") {
+        e.preventDefault();
+        toggleSessionPin(item.session.id);
+        return;
+      }
+      if (e.code === "KeyR") {
+        e.preventDefault();
+        startRename(item.session);
+        return;
+      }
+      if (e.key === "Delete" || e.code === "Delete") {
+        e.preventDefault();
+        requestDelete(item.session);
+        return;
+      }
+    }
     if (typing || onControl) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-    const item = flat[sel];
     if (!item) return;
     const session = item.session;
     if (e.key >= "1" && e.key <= "9") {
@@ -814,25 +860,45 @@ export function ChatFinder({
   };
 
   // ---- row rendering -------------------------------------------------------
-  const stateNode = (session: SessionInfo): ReactNode => {
+  const stateDotNode = (session: SessionInfo): ReactNode => {
     const st = stateByID.get(session.id);
     if (!st) return null;
     if (st.waiting) {
       return (
-        <span className="shrink-0 text-[11px] text-[var(--surface-warning-strong)]" title="Waiting for you">
-          waiting
-        </span>
+        <span
+          data-oc-chat-state="waiting"
+          className="size-2 shrink-0 rounded-full bg-[var(--surface-warning-strong)]"
+          title="Waiting for you"
+          aria-label="Waiting for you"
+        />
       );
     }
     if (st.live) {
       return (
         <span
+          data-oc-chat-state="running"
           className="size-2 shrink-0 rounded-full bg-[var(--surface-success-strong)]"
           title="Running"
           aria-label="Running"
         />
       );
     }
+    if (st.unread) {
+      return (
+        <span
+          data-oc-chat-state="unread"
+          className="size-2 shrink-0 rounded-full bg-[var(--surface-brand-base)]"
+          title="Unread output"
+          aria-label="Unread output"
+        />
+      );
+    }
+    return null;
+  };
+
+  const stateWordNode = (session: SessionInfo): ReactNode => {
+    const st = stateByID.get(session.id);
+    if (!st) return null;
     if (st.snoozed) {
       return (
         <span className="shrink-0 text-[11px]" title="Snoozed">
@@ -929,11 +995,11 @@ export function ChatFinder({
     );
   };
 
-  const renderSessionRow = (row: ViewRow, sectionKind: ViewSection["kind"]) => {
+  const renderSessionRow = (row: ViewRow, navKey = sessionKey(row.session.id)) => {
     const s = row.session;
     const pinned = pinById.has(s.id);
     const isRenaming = renaming === s.id;
-    const key = sessionKey(s.id);
+    const key = navKey;
     const index = indexByKey.get(key) ?? -1;
     const highlighted = index >= 0 && index === sel;
     const confirming = pendingDelete === s.id;
@@ -945,19 +1011,7 @@ export function ChatFinder({
           selected={highlighted}
           onHover={index >= 0 ? () => setHi(index) : undefined}
           onSelect={isRenaming ? undefined : () => chooseSession(s)}
-          icon={
-            row.quickSlot !== undefined ? (
-              <span
-                data-oc-chat-quick-slot={row.quickSlot}
-                className="font-mono text-[10px] text-[var(--text-weak)]"
-                title={`Quick slot ${row.quickSlot}`}
-              >
-                {row.quickSlot}
-              </span>
-            ) : sectionKind === "messages" ? undefined : (
-              <FolderOpen className="size-3.5" />
-            )
-          }
+          icon={stateDotNode(s) ?? <span className="size-2" aria-hidden />}
           title={
             isRenaming ? (
               <input
@@ -974,7 +1028,22 @@ export function ChatFinder({
             )
           }
           subtitle={subtitleNode(s)}
-          trailing={stateNode(s)}
+          trailing={
+            row.quickSlot !== undefined || stateWordNode(s) ? (
+              <>
+                {row.quickSlot !== undefined ? (
+                  <span
+                    data-oc-chat-quick-slot={row.quickSlot}
+                    className="font-mono text-[10px] text-[var(--text-weak)]"
+                    title={`Quick slot ${row.quickSlot}`}
+                  >
+                    {row.quickSlot}
+                  </span>
+                ) : null}
+                {stateWordNode(s)}
+              </>
+            ) : undefined
+          }
           actions={
             isRenaming
               ? undefined
@@ -992,7 +1061,7 @@ export function ChatFinder({
     const shown = hits.slice(0, limit);
     return (
       <div key={`msg:${s.id}`} data-oc-search-session={s.id}>
-        {renderSessionRow(row, "messages")}
+        {renderSessionRow(row, messageSessionKey(s.id))}
         <div className="mb-1 ml-5 border-l border-[var(--border-weak-base)] pl-2">
           {shown.map((hit) => {
             const key = hitKey(s.id, hit);
@@ -1083,8 +1152,8 @@ export function ChatFinder({
       anchor="chat-finder"
       hints={
         mode === "split"
-          ? ["↑↓ move", "↵ open beside", "p pin · r rename · d delete", "esc close"]
-          : ["↑↓ move", "↵ open", "p pin · r rename · d delete", "esc close"]
+          ? ["↑↓ move", "↵ open beside", "Alt+P pin · Alt+R rename · Alt+Delete delete", "esc close"]
+          : ["↑↓ move", "↵ open", "Alt+P pin · Alt+R rename · Alt+Delete delete", "esc close"]
       }
       top={
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
@@ -1178,7 +1247,7 @@ export function ChatFinder({
             <FinderSection key={section.key} label={section.label}>
               {section.kind === "messages"
                 ? section.rows.map(renderMessageRow)
-                : section.rows.map((row) => renderSessionRow(row, "sessions"))}
+                : section.rows.map((row) => renderSessionRow(row))}
             </FinderSection>
           ))
         ) : trimmed ? (

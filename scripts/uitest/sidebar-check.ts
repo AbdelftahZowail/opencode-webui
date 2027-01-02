@@ -366,12 +366,16 @@ try {
         "unpinned row returns to Active",
       ).toBe(1);
 
-      // New-session menu lists known folders and opens DirectoryPicker for Browse.
+      // New-session split button shows the folder and opens the one folder picker.
+      expect(
+        await h!.ui.evaluate(
+          `document.querySelector('[data-oc-new-session-folder-label]')?.getAttribute('data-oc-new-session-folder-label')`,
+        ),
+        "new-session folder label shows the folder",
+      ).toBe(dir);
       await h!.ui.click("[data-oc-new-session-workspace-trigger]");
-      await h!.ui.waitForSelector(`[data-oc-new-session-folder="${dir}"]`, { timeoutMs: 10_000 });
-      await h!.ui.click("[data-oc-new-session-browse]");
-      await h!.ui.waitForSelector("[data-oc-directory-picker]", { timeoutMs: 10_000 });
-      await h!.ui.evaluate(`document.querySelector('[data-oc-directory-picker] button[title^="Close"]').click()`);
+      await h!.ui.waitForSelector("[data-oc-folder-picker]", { timeoutMs: 10_000 });
+      await h!.ui.evaluate(`document.querySelector('[data-oc-folder-picker] button[aria-label="Close"]').click()`);
 
       // Appearance settings: layout switch + auto-settle option.
       await h!.ui.evaluate(
@@ -811,9 +815,9 @@ try {
       await h!.ui.waitFor(`document.querySelector('[data-oc-sidebar]')?.innerText.includes('T8 many hits')`, {
         timeoutMs: 20_000,
       });
-      await h!.ui.click('[data-oc-sidebar] button[title^="Search sessions"]');
-      await h!.ui.waitForSelector("#session-search", { timeoutMs: 10_000 });
-      await h!.ui.fill("#session-search", "hitsneedle");
+      await h!.ui.click('[data-oc-sidebar] [data-oc-find-chat]');
+      await h!.ui.waitForSelector("[data-oc-finder-search]", { timeoutMs: 10_000 });
+      await h!.ui.fill("[data-oc-finder-search]", "hitsneedle");
       await h!.ui.waitForSelector(`[data-oc-search-session="${hitsID}"]`, { timeoutMs: 20_000 });
       expect(await h!.ui.count(`[data-oc-search-session="${otherID}"]`), "other matching session shown").toBe(1);
       await h!.ui.waitFor(
@@ -838,29 +842,29 @@ try {
       // "This session" restricts to the current session and stays on while open.
       await h!.ui.goto(`/session/${hitsID}`);
       await h!.ui.waitFor(`location.pathname === '/session/${hitsID}'`, { timeoutMs: 15_000 });
-      await h!.ui.click('[data-oc-sidebar] button[title^="Search sessions"]');
-      await h!.ui.waitForSelector("#session-search", { timeoutMs: 10_000 });
-      await h!.ui.fill("#session-search", "hitsneedle");
+      await h!.ui.click('[data-oc-sidebar] [data-oc-find-chat]');
+      await h!.ui.waitForSelector("[data-oc-finder-search]", { timeoutMs: 10_000 });
+      await h!.ui.fill("[data-oc-finder-search]", "hitsneedle");
       await h!.ui.waitForSelector(`[data-oc-search-session="${hitsID}"]`, { timeoutMs: 20_000 });
       await h!.ui.click("[data-oc-search-this-session]");
       await h!.ui.waitFor(
         `!document.querySelector('[data-oc-search-session="${otherID}"]') && !!document.querySelector('[data-oc-search-session="${hitsID}"]')`,
         { timeoutMs: 15_000 },
       );
-      await h!.ui.fill("#session-search", "hitsneedle row 4");
+      await h!.ui.fill("[data-oc-finder-search]", "hitsneedle row 4");
       await h!.ui.waitFor(`!!document.querySelector('[data-oc-search-session="${hitsID}"]')`, { timeoutMs: 15_000 });
       expect(
         await h!.ui.evaluate(`document.querySelector('[data-oc-search-this-session]').getAttribute('aria-pressed')`),
         "This session remembered while open",
       ).toBe("true");
-      await h!.ui.click('button[title="Close search"]');
+      await h!.ui.click('[data-oc-chat-finder] button[aria-label="Close"]');
 
       // Deep transcript: normal search reports truncation; This session reads all pages.
       await h!.ui.goto(`/session/${deepID}`);
       await h!.ui.waitFor(`location.pathname === '/session/${deepID}'`, { timeoutMs: 15_000 });
-      await h!.ui.click('[data-oc-sidebar] button[title^="Search sessions"]');
-      await h!.ui.waitForSelector("#session-search", { timeoutMs: 10_000 });
-      await h!.ui.fill("#session-search", "needledeep");
+      await h!.ui.click('[data-oc-sidebar] [data-oc-find-chat]');
+      await h!.ui.waitForSelector("[data-oc-finder-search]", { timeoutMs: 10_000 });
+      await h!.ui.fill("[data-oc-finder-search]", "needledeep");
       await h!.ui.waitForSelector("[data-oc-search-truncated-global]", { timeoutMs: 25_000 });
       expect(
         await h!.ui.count(`[data-oc-search-session="${deepID}"]`),
@@ -874,14 +878,14 @@ try {
         await h!.ui.count("[data-oc-search-truncated-global]"),
         "whole transcript search is not truncated",
       ).toBe(0);
-      await h!.ui.click('button[title="Close search"]');
+      await h!.ui.click('[data-oc-chat-finder] button[aria-label="Close"]');
 
       // Every session with a match is listed (more than the old 20 cap).
       await h!.ui.goto("/");
       await h!.ui.waitForSelector("[data-oc-sidebar]", { timeoutMs: 20_000 });
-      await h!.ui.click('[data-oc-sidebar] button[title^="Search sessions"]');
-      await h!.ui.waitForSelector("#session-search", { timeoutMs: 10_000 });
-      await h!.ui.fill("#session-search", "fanoutneedle");
+      await h!.ui.click('[data-oc-sidebar] [data-oc-find-chat]');
+      await h!.ui.waitForSelector("[data-oc-finder-search]", { timeoutMs: 10_000 });
+      await h!.ui.fill("[data-oc-finder-search]", "fanoutneedle");
       await h!.ui.waitFor(
         `document.querySelectorAll('[role="dialog"] [data-oc-search-session]').length >= 25`,
         { timeoutMs: 30_000 },
@@ -891,7 +895,7 @@ try {
         "no cap on matching sessions",
       ).toBeGreaterThan(24);
       await h!.ui.screenshot(join(EVIDENCE, "task8-search.png"));
-      await h!.ui.click('button[title="Close search"]');
+      await h!.ui.click('[data-oc-chat-finder] button[aria-label="Close"]');
     });
 
     await rep.check("search index invalidates a transcript when session updated changes", async () => {

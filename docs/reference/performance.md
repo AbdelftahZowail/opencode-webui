@@ -302,17 +302,17 @@ What is painted between first content and the newest message:
 - `src/main.tsx`: deferred `loadCustomThemes()` and `ensureMcpStatus()` from boot
   to idle (neither is needed for the first transcript render).
 - `src/App.tsx`: `React.lazy` + `Suspense` at the mount points for
-  CommandPalette, HelpDialog, SearchPanel, ShellPanel, SplitPicker,
-  ActivityStrip, CommandKeybinds, Toasts and ShelfPage; SearchPanel and
-  SplitPicker mount on open, ShelfPage only on `/shelf`. ImageViewer and
+  CommandPalette, HelpDialog, ShellPanel, SplitPicker,
+  ActivityStrip, CommandKeybinds, Toasts and ShelfPage; SplitPicker mounts on
+  open, ShelfPage only on `/shelf`. ImageViewer and
   ConnectDialog remain static because MessageItem/ToolCard/Composer/Markdown
   import their runtime entry points; SettingsDialog and FileExplorer remain
   static because Sidebar statically imports them (not owned by this task — see
   proposals).
 - Bundle result: entry JS 1,113.40 KB / gzip 309.6 KB → **909.78 KB / gzip
   259.2 KB** (−18.3% raw, −16.3% gzip); lazy chunks emitted (e.g. DiffViewer
-  22.6 KB, StatsPanel 12.3 KB, CommandPalette 4.3 KB, ShelfPage, SearchPanel,
-  SessionListDialog, PairDialog, etc. — 21 chunks). Request count increases
+  22.6 KB, StatsPanel 12.3 KB, CommandPalette 4.3 KB, ShelfPage,
+  SessionListDialog/ChatFinder, PairDialog, etc. — 21 chunks). Request count increases
   (66 → 101 local, 68 → 102 VPS tunnel; 16 shared modulepreload chunks in
   index.html) while critical wire drops; a `codeSplitting.minSize` experiment
   did not merge the shared chunks and was not kept. Fingerprint: the entry
@@ -480,11 +480,10 @@ Findings:
   exit 1 (`static-check-reverted.txt`), restored passes 34/0.
 - `bun run check:lazy-dom` (`scripts/uitest/lazy-load-dom-check.ts`, real
   headless Chromium through `scripts/uitest/dom-harness.ts`, isolated engine +
-  production proxy): **9 pass / 0 fail** — transcript renders, composer/sidebar,
-  settings, lazy ShelfPage/StatsPanel/CommandPalette/SearchPanel/
-  SessionListDialog chunks + DOM, no uncaught page errors; screenshots
+  production proxy): **8 pass / 0 fail** — transcript renders, composer/sidebar,
+  settings, lazy ShelfPage/StatsPanel/CommandPalette/SessionListDialog/ChatFinder chunks + DOM, no uncaught page errors; screenshots
   `dom-check-*.jpg`. Reverted lazy split (baseline App/main, rebuilt): 5 fails
-  (`lazy-dom-check-reverted.txt`), restored passes 9/0.
+  (`lazy-dom-check-reverted.txt`), restored passes 8/0.
 - `bun run check:config`: 38 pass / 0 fail.
 - `bun run check:ext webui-extensions/report`: 0 fail, 1 pre-existing WARN
   (extension imports `src/` directly; unrelated to these changes).
