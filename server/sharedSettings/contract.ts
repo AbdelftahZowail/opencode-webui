@@ -326,6 +326,14 @@ export interface FileItemEntry {
   mode: number;
 }
 
+/**
+ * Across machines only the owner's executable bit may count: permission bits
+ * differ by umask (0600 vs 0664). Every manifest/hash normalizes to 0644/0755.
+ */
+export function normalizeFileItemMode(mode: number): number {
+  return (mode & 0o100) !== 0 ? 0o755 : 0o644;
+}
+
 export interface FileItemSkipped {
   path: string;
   reason: string;
