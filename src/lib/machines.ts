@@ -21,14 +21,6 @@ import { useEffect, useSyncExternalStore } from "react";
 
 export type MachineNetworkMode = "all" | "tailscale" | "local";
 
-export interface MachineTunnelInfo {
-  state: "off" | "starting" | "on" | "error";
-  url: string | null;
-  error: string | null;
-  stage: string | null;
-  allowed: boolean;
-}
-
 export interface NetworkCutPeer {
   id: string;
   name: string;
@@ -139,7 +131,6 @@ export interface MachinesSnapshot {
   self: Machine | null;
   machines: Machine[];
   connectNotices: ConnectNotice[];
-  tunnel: MachineTunnelInfo;
   paired: boolean;
 }
 
@@ -176,10 +167,7 @@ interface WireMachines {
   self?: WireSelf;
   machines?: WireMachine[];
   connectNotices?: WireConnectNotice[];
-  tunnel?: Partial<MachineTunnelInfo> | null;
 }
-
-const OFF_TUNNEL: MachineTunnelInfo = { state: "off", url: null, error: null, stage: null, allowed: true };
 
 // ---- tiny local fetch helpers (machine routes stay local) -----------------
 
@@ -211,13 +199,7 @@ function localPost<T>(path: string, body?: unknown): Promise<T> {
 
 // ---- machine list ---------------------------------------------------------
 
-let snapshot: MachinesSnapshot = {
-  self: null,
-  machines: [],
-  connectNotices: [],
-  tunnel: OFF_TUNNEL,
-  paired: false,
-};
+let snapshot: MachinesSnapshot = { self: null, machines: [], connectNotices: [], paired: false };
 const listeners = new Set<() => void>();
 let loaded = false;
 let loading: Promise<void> | null = null;
@@ -273,11 +255,6 @@ function setMachines(next: MachinesSnapshot): void {
     snapshot.self?.id === next.self?.id &&
     snapshot.self?.name === next.self?.name &&
     snapshot.self?.networkMode === next.self?.networkMode &&
-    snapshot.tunnel.state === next.tunnel.state &&
-    snapshot.tunnel.url === next.tunnel.url &&
-    snapshot.tunnel.error === next.tunnel.error &&
-    snapshot.tunnel.stage === next.tunnel.stage &&
-    snapshot.tunnel.allowed === next.tunnel.allowed &&
     snapshot.machines.length === next.machines.length &&
     snapshot.machines.every((m, i) => {
       const n = next.machines[i];
@@ -320,18 +297,6 @@ function toMachine(m: WireMachine): Machine {
   };
 }
 
-function toTunnelInfo(raw: WireMachines["tunnel"]): MachineTunnelInfo {
-  if (!raw || typeof raw !== "object") return OFF_TUNNEL;
-  const state = raw.state === "starting" || raw.state === "on" || raw.state === "error" ? raw.state : "off";
-  return {
-    state,
-    url: typeof raw.url === "string" ? raw.url : null,
-    error: typeof raw.error === "string" ? raw.error : null,
-    stage: typeof raw.stage === "string" ? raw.stage : null,
-    allowed: raw.allowed !== false,
-  };
-}
-
 function applyWire(body: WireMachines): void {
   const selfRaw = body.self;
   const selfMode: MachineNetworkMode | undefined =
@@ -359,9 +324,8 @@ function applyWire(body: WireMachines): void {
         .map((raw) => toConnectNotice(raw))
         .filter((n): n is ConnectNotice => n !== null)
     : [];
-  const tunnel = toTunnelInfo(body.tunnel);
   const wasPaired = snapshot.paired;
-  setMachines({ self, machines, connectNotices, tunnel, paired: machines.length > 0 });
+  setMachines({ self, machines, connectNotices, paired: machines.length > 0 });
   // Once paired, warm the move/mark caches so hooks have data without waiting.
   if (machines.length > 0 && !wasPaired) {
     void refreshMoves();
@@ -839,13 +803,11 @@ export async function setNetworkMode(mode: MachineNetworkMode): Promise<{
   mode: MachineNetworkMode;
   changed: boolean;
   dropped: NetworkCutPeer[];
-  tunnel: MachineTunnelInfo | null;
 }> {
   const res = await localJson<{
     mode?: MachineNetworkMode;
     changed?: boolean;
     dropped?: NetworkCutPeer[];
-    tunnel?: Partial<MachineTunnelInfo> | null;
   }>("/api/webui/machines/network", {
     method: "PATCH",
     headers: { "content-type": "application/json" },
@@ -856,26 +818,7 @@ export async function setNetworkMode(mode: MachineNetworkMode): Promise<{
     mode: res.mode ?? mode,
     changed: res.changed === true,
     dropped: Array.isArray(res.dropped) ? res.dropped : [],
-    tunnel: res.tunnel ? toTunnelInfo(res.tunnel as WireMachines["tunnel"]) : null,
   };
-}
-
-export async function startMachineTunnel(): Promise<MachineTunnelInfo> {
-  const res = await localJson<{ tunnel?: Partial<MachineTunnelInfo> | null }>(
-    "/api/webui/machines/tunnel/start",
-    { method: "POST" },
-  );
-  await refreshMachines();
-  return toTunnelInfo(res.tunnel as WireMachines["tunnel"]);
-}
-
-export async function stopMachineTunnel(): Promise<MachineTunnelInfo> {
-  const res = await localJson<{ tunnel?: Partial<MachineTunnelInfo> | null }>(
-    "/api/webui/machines/tunnel/stop",
-    { method: "POST" },
-  );
-  await refreshMachines();
-  return toTunnelInfo(res.tunnel as WireMachines["tunnel"]);
 }
 
 export async function unpairMachine(id: string): Promise<{ notified: boolean }> {

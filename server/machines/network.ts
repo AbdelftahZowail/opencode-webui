@@ -83,37 +83,19 @@ export function addressAllowed(mode: NetworkMode, raw: string): boolean {
   return kind === "local";
 }
 
-/** Incoming connection check: tunnel-originated traffic never counts as loopback. */
-export function incomingAllowed(mode: NetworkMode, tunnel: boolean, raw: string): boolean {
-  if (tunnel) return mode === "all";
+export function incomingAllowed(mode: NetworkMode, raw: string): boolean {
   return addressAllowed(mode, raw);
 }
 
 export interface LinkOrigin {
-  /** This link came through OpenTunnel (or is going through it). */
-  tunnel: boolean;
   /** Socket/resolved peer addresses this link was checked against. */
   addresses: string[];
 }
 
 export function originAllowed(mode: NetworkMode, origin: LinkOrigin | undefined): boolean {
   if (!origin) return mode === "all";
-  if (origin.tunnel) return mode === "all";
   if (origin.addresses.length === 0) return mode === "all";
   return origin.addresses.every((a) => addressAllowed(mode, a));
-}
-
-export function isOpenTunnelHostname(hostname: string): boolean {
-  const h = stripBrackets(String(hostname ?? "").trim().toLowerCase()).replace(/\.$/, "");
-  return h.endsWith(".opentunnel.xyz");
-}
-
-export function isOpenTunnelUrl(raw: string): boolean {
-  try {
-    return isOpenTunnelHostname(new URL(raw).hostname);
-  } catch {
-    return false;
-  }
 }
 
 async function resolveHostAddresses(hostname: string): Promise<string[] | null> {
@@ -137,9 +119,8 @@ export type OutgoingFailureReason = "invalid" | "network-mode" | "lookup";
 export interface OutgoingCheck {
   ok: boolean;
   url?: string;
-  /** Transport classification for the handshake bit; tunnel links are never encrypted. */
+  /** Transport classification for the handshake bit. */
   encrypted?: boolean;
-  tunnel?: boolean;
   addresses?: string[];
   error?: string;
   /**
@@ -157,7 +138,7 @@ export interface OutgoingOptions {
 /**
  * Check an outgoing machine URL for transport safety and the current network
  * mode. The decision is made from the resolved socket address(es), not from a
- * Host header. Loopback always works; OpenTunnel is refused outside "all".
+ * Host header. Loopback always works.
  */
 export async function checkOutgoingUrl(
   raw: string,
@@ -172,24 +153,14 @@ export async function checkOutgoingUrl(
   } catch {
     return { ok: false, reason: "invalid", error: "invalid url" };
   }
-  const tunnel = isOpenTunnelHostname(hostname);
-  if (tunnel && mode !== "all") {
-    return {
-      ok: false,
-      reason: "network-mode",
-      tunnel: true,
-      error: `OpenTunnel is refused with ${networkModeLabel(mode)}`,
-    };
-  }
   const addresses = await resolveHostAddresses(hostname);
   if (!addresses) {
-    return { ok: false, reason: "lookup", tunnel, error: `could not resolve ${hostname}` };
+    return { ok: false, reason: "lookup", error: `could not resolve ${hostname}` };
   }
   if (mode !== "all" && addresses.some((a) => !addressAllowed(mode, a))) {
     return {
       ok: false,
       reason: "network-mode",
-      tunnel,
       addresses,
       error: `that address is not allowed by ${networkModeLabel(mode)}`,
     };
@@ -197,8 +168,7 @@ export async function checkOutgoingUrl(
   return {
     ok: true,
     url: base.url,
-    encrypted: tunnel ? false : base.encrypted === true,
-    tunnel,
+    encrypted: base.encrypted === true,
     addresses,
   };
 }

@@ -7,8 +7,6 @@ import {
   previewNetworkMode,
   renameSelf,
   setNetworkMode,
-  startMachineTunnel,
-  stopMachineTunnel,
   unpairMachine,
   useMachines,
   type MachineNetworkMode,
@@ -47,7 +45,7 @@ function networkModeLabel(mode: MachineNetworkMode): string {
 }
 
 export function MachinesSection() {
-  const { self, machines, paired, tunnel } = useMachines();
+  const { self, machines, paired } = useMachines();
   const sharedSnap = useSharedSettings();
   const accountsSnap = useAccounts();
   const [name, setName] = useState("");
@@ -78,8 +76,6 @@ export function MachinesSection() {
     mode: MachineNetworkMode;
     cut: NetworkCutPeer[];
   } | null>(null);
-  const [tunnelBusy, setTunnelBusy] = useState(false);
-  const [tunnelError, setTunnelError] = useState<string | null>(null);
 
   useEffect(() => {
     if (self?.name !== undefined) setName(self.name);
@@ -286,32 +282,6 @@ export function MachinesSection() {
     }
   }
 
-  async function startTunnel() {
-    if (tunnelBusy) return;
-    setTunnelBusy(true);
-    setTunnelError(null);
-    try {
-      await startMachineTunnel();
-    } catch (err) {
-      setTunnelError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTunnelBusy(false);
-    }
-  }
-
-  async function stopTunnel() {
-    if (tunnelBusy) return;
-    setTunnelBusy(true);
-    setTunnelError(null);
-    try {
-      await stopMachineTunnel();
-    } catch (err) {
-      setTunnelError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTunnelBusy(false);
-    }
-  }
-
   if (!self) {
     return (
       <div data-oc-machines-section className="space-y-4">
@@ -452,82 +422,6 @@ export function MachinesSection() {
             >
               {networkNotice.text}
             </p>
-          )}
-        </div>
-      </section>
-
-      <section data-oc-machine-tunnel className="space-y-2">
-        <h4 className="text-[12px] font-medium text-[var(--text-strong)]">OpenTunnel fallback</h4>
-        <div className="rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] p-2.5">
-          <p className="text-[11px] leading-relaxed text-[var(--text-weaker)]">
-            For a machine without Tailscale or a reachable address. Off by default and started only by clicking
-            below. Only the machine pair and link routes are reachable through it — never the WebUI login or pages.
-            The OpenTunnel relay carries the traffic, so links made through it count as not encrypted for .env files,
-            keys and accounts. Its address is added to invites only as the last fallback, used when no better address
-            works.
-          </p>
-          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            {tunnel.state === "on" && tunnel.url ? (
-              <>
-                <span className="text-[11px] text-[var(--text-weak)]">Address</span>
-                <code
-                  data-oc-tunnel-url
-                  className="min-w-0 break-all rounded-sm bg-[var(--surface-inset-base)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-strong)]"
-                >
-                  {tunnel.url}
-                </code>
-                <Button
-                  data-oc-tunnel-stop
-                  size="xs"
-                  variant="outline"
-                  disabled={tunnelBusy}
-                  onClick={() => void stopTunnel()}
-                >
-                  {tunnelBusy ? <RefreshCw className="animate-spin" /> : null}
-                  Stop
-                </Button>
-              </>
-            ) : tunnel.allowed === false || (self.networkMode ?? "all") !== "all" ? (
-              <p data-oc-tunnel-refused className="text-[11px] text-[var(--surface-warning-strong)]">
-                OpenTunnel is refused with {networkModeLabel(self.networkMode ?? "all")}. Choose All to use it.
-              </p>
-            ) : tunnel.state === "starting" ? (
-              <>
-                <span data-oc-tunnel-status="starting" className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-weak)]">
-                  <RefreshCw className="size-3 animate-spin" />
-                  Starting OpenTunnel… {tunnel.stage ?? ""}
-                </span>
-                <Button
-                  data-oc-tunnel-stop
-                  size="xs"
-                  variant="outline"
-                  disabled={tunnelBusy}
-                  onClick={() => void stopTunnel()}
-                >
-                  Stop
-                </Button>
-              </>
-            ) : (
-              <Button
-                data-oc-tunnel-start
-                size="sm"
-                disabled={tunnelBusy}
-                onClick={() => void startTunnel()}
-              >
-                {tunnelBusy ? <RefreshCw className="animate-spin" /> : null}
-                Connect through OpenTunnel
-              </Button>
-            )}
-          </div>
-          {tunnel.state === "error" && tunnel.error && (
-            <div className="mt-2" data-oc-tunnel-error>
-              <ErrorNote message={tunnel.error} />
-            </div>
-          )}
-          {tunnelError && (
-            <div className="mt-2" data-oc-tunnel-error>
-              <ErrorNote message={tunnelError} />
-            </div>
           )}
         </div>
       </section>

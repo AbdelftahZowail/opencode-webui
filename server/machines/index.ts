@@ -49,7 +49,6 @@ import { createNotesManager, remoteChangedBy, type NotesManager } from "./notes"
 import {
   checkOutgoingUrl,
   incomingAllowed,
-  isOpenTunnelUrl,
   loadNetworkMode,
   networkModeLabel,
   networkRefusal,
@@ -59,7 +58,6 @@ import {
   type LinkOrigin,
   type NetworkMode,
 } from "./network";
-import { createTunnel, type TunnelManager } from "./tunnel";
 import {
   Link,
   type IncomingHttpRequest,
@@ -170,8 +168,6 @@ interface IncomingConn {
   socket: LinkSocket;
   /** Real socket address (or forwarded one behind trustProxy) that opened the link. */
   address: string;
-  /** True when the link arrived through the OpenTunnel listener. */
-  tunnel: boolean;
   peerId: string | null;
   secret: string | null;
   nonceC: string | null;
@@ -406,8 +402,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   let encryptionNormalized = false;
   for (const peer of Object.values(state.peers)) {
     const verified = peer.dialUrl ? checkDialUrl(peer.dialUrl) : null;
-    const tunneled = peer.dialUrl ? isOpenTunnelUrl(peer.dialUrl) : false;
-    const encrypted = verified?.ok === true && verified.encrypted === true && !tunneled;
+    const encrypted = verified?.ok === true && verified.encrypted === true;
     if (peer.encrypted !== encrypted) {
       peer.encrypted = encrypted;
       encryptionNormalized = true;
@@ -436,7 +431,6 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   let lastMachinesJSON = "";
   let moves: MovesManager | null = null;
   let remoteAgents: RemoteAgentsManager | null = null;
-  let tunnel: TunnelManager | null = null;
 
   const selfInfo = () => {
     return {
@@ -596,7 +590,6 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       self: { ...selfInfo(), networkMode },
       machines,
       connectNotices: notices,
-      tunnel: tunnel?.status() ?? { state: "off", url: null, error: null, stage: null, allowed: networkMode === "all" },
     };
   }
 
@@ -639,9 +632,6 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         link.close(4003, "not allowed by network mode");
       }
     }
-    if (mode !== "all" && tunnel) {
-      await tunnel.stop(`not allowed by network mode: ${networkModeLabel(mode)}`);
-    }
     if (changed) {
       for (const peer of Object.values(state.peers)) {
         if (!peer.dialUrl) continue;
@@ -657,18 +647,6 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     notifyChanged();
     return { changed, dropped };
   }
-
-  tunnel = createTunnel({
-    stateFile: deps.stateFile,
-    getMode: () => networkMode,
-    handlePair: (req, srv, isTunnel) => handlePair(req, srv, isTunnel),
-    linkHooks: {
-      open: (ws) => onLinkOpen(ws as unknown as BunWs),
-      message: (ws, data) => onLinkMessage(ws as unknown as BunWs, data),
-      close: (ws) => onLinkClose(ws as unknown as BunWs),
-    },
-    notify: () => notifyChanged(),
-  });
 
   const notes: NotesManager = createNotesManager({
     stateFile: deps.stateFile,
@@ -1026,7 +1004,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   // ---- Handshake + dialing -------------------------------------------------
 
   function handleIncomingHandshake(conn: IncomingConn, data: unknown): void {
-    if (!incomingAllowed(networkMode, conn.tunnel, conn.address)) {
+    if (!incomingAllowed(networkMode, conn.address)) {
       conn.socket.close(4003, `not allowed by network mode: ${networkModeLabel(networkMode)}`);
       return;
     }
@@ -1088,8 +1066,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       conn.peerId = clientId;
       conn.secret = secretText;
       conn.revoking = !!revocation;
-      // Never count a tunnel link as encrypted, whatever the dialer states.
-      conn.encrypted = statedEncrypted && !conn.tunnel;
+      conn.encrypted = statedEncrypted;
       conn.nonceC = nonceC;
       const proofEnc = proofV2 ? statedEncrypted : undefined;
       conn.expectedProof = linkProof(secret, "client", nonceC, nonceS, clientId, state.self.id, proofEnc);
@@ -1140,7 +1117,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       clearTimeout(conn.timer);
       conn.timer = null;
     }
-    const origin: LinkOrigin = { tunnel: conn.tunnel, addresses: [conn.address] };
+    const origin: LinkOrigin = { addresses: [conn.address] };
     if (!originAllowed(networkMode, origin)) {
       conn.socket.close(4003, `not allowed by network mode: ${networkModeLabel(networkMode)}`);
       return;
@@ -1316,7 +1293,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   function dialOnce(
     peerId: string,
     peer: PeerRecord,
-    check: { url: string; encrypted: boolean; tunnel: boolean; addresses: string[] },
+    check: { url: string; encrypted: boolean; addresses: string[] },
   ): Promise<Link | null> {
     return new Promise<Link | null>((resolve) => {
       const dialUrl = peer.dialUrl;
@@ -1324,7 +1301,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         resolve(null);
         return;
       }
-      const origin: LinkOrigin = { tunnel: check.tunnel, addresses: check.addresses };
+      const origin: LinkOrigin = { addresses: check.addresses };
       if (!originAllowed(networkMode, origin)) {
         resolve(null);
         return;
@@ -1341,7 +1318,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       let link: Link | null = null;
       let settled = false;
       let nonceC = "";
-      const dialEncrypted = check.tunnel ? false : check.encrypted === true;
+      const dialEncrypted = check.encrypted === true;
       const serverInfo: PeerInfo = { name: null, version: null, platform: null, home: null };
 
       const timer = setTimeout(() => fail("handshake timeout"), 12_000);
@@ -1498,7 +1475,6 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
             const link = await dialOnce(peerId, current, {
               url: check.url,
               encrypted: check.encrypted === true,
-              tunnel: check.tunnel === true,
               addresses: check.addresses ?? [],
             });
             if (link) {
@@ -2028,16 +2004,15 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
   }
 
-  async function handlePair(req: Request, srv: BunServer, tunnelOrigin = false): Promise<Response> {
-    const incomingTunnel = tunnelOrigin === true;
-    const address = incomingTunnel ? "tunnel" : peerIP(req, srv, deps.trustProxy);
-    if (!incomingAllowed(networkMode, incomingTunnel, address)) {
+  async function handlePair(req: Request, srv: BunServer): Promise<Response> {
+    const address = peerIP(req, srv, deps.trustProxy);
+    if (!incomingAllowed(networkMode, address)) {
       return Response.json(
         { error: `pairing refused: ${networkRefusal(networkMode)}` },
         { status: 403 },
       );
     }
-    const ip = incomingTunnel ? "tunnel" : address;
+    const ip = address;
     const limit = rateLimitStatus(ip, "pair");
     if (limit.limited) {
       return Response.json(
@@ -2092,7 +2067,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       home: null,
     };
     const wasPaired = !!state.peers[id];
-    const noticeEncrypted = parsed.encrypted === true && !incomingTunnel;
+    const noticeEncrypted = parsed.encrypted === true;
     const noticeBy = parseConnectNoticeBy(parsed.by);
     const oldLink = linksByPeer.get(id);
     if (oldLink) {
@@ -2143,8 +2118,6 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     };
     add(deps.publicUrl);
     add(requestOrigin(req, url));
-    // OpenTunnel is the fallback address: it goes last so a better direct
-    // address is always tried first by the joining machine.
     const bind = hostnameOf(deps.bindHost);
     const wildcard = isWildcardHostname(deps.bindHost) || isWildcardHostname(bind);
     const loopbackBind = isLoopbackHostname(bind);
@@ -2166,8 +2139,6 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         }
       }
     }
-    const tunnelUrl = tunnel?.url();
-    if (tunnelUrl && networkMode === "all") add(tunnelUrl);
     return out;
   }
 
@@ -2211,14 +2182,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
 
     const errors: string[] = [];
-    const candidates: Array<{ url: string; encrypted: boolean; tunnel: boolean; addresses: string[] }> = [];
+    const candidates: Array<{ url: string; encrypted: boolean; addresses: string[] }> = [];
     for (const raw of invite.urls) {
       const check = await checkOutgoingUrl(raw, networkMode, { testLoopbackEncrypted });
       if (check.ok && check.url) {
         candidates.push({
           url: check.url,
           encrypted: check.encrypted === true,
-          tunnel: check.tunnel === true,
           addresses: check.addresses ?? [],
         });
       } else if (!check.ok && check.error) errors.push(check.error);
@@ -2264,7 +2234,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           name: data.name.trim().slice(0, 100) || invite.name,
           secret: data.secret,
           dialUrl: cand.url,
-          encrypted: cand.tunnel ? false : cand.encrypted,
+          encrypted: cand.encrypted,
           addedAt: existing?.addedAt ?? Date.now(),
           lastSeen: null,
           version: existing?.version ?? null,
@@ -3212,12 +3182,12 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     if (url.pathname === "/api/webui/machines/link") {
       if (req.method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
       const address = peerIP(req, srv, deps.trustProxy);
-      if (!incomingAllowed(networkMode, false, address)) {
+      if (!incomingAllowed(networkMode, address)) {
         return Response.json({ error: networkRefusal(networkMode) }, { status: 403 });
       }
       const upgrade = (req.headers.get("upgrade") ?? "").toLowerCase();
       if (upgrade !== "websocket") return Response.json({ error: "websocket required" }, { status: 426 });
-      const ok = srv.upgrade(req, { data: { kind: "machine-link", tunnel: false, address } });
+      const ok = srv.upgrade(req, { data: { kind: "machine-link", address } });
       if (!ok) return Response.json({ error: "websocket upgrade failed" }, { status: 400 });
       return undefined;
     }
@@ -3439,27 +3409,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         mode: networkMode,
         changed: applied.changed,
         dropped: applied.dropped,
-        tunnel: tunnel?.status() ?? null,
       });
-    }
-    if (path === "/api/webui/machines/tunnel/start") {
-      if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
-      if (networkMode !== "all") {
-        return Response.json(
-          {
-            error: `OpenTunnel is refused with ${networkModeLabel(networkMode)}`,
-            tunnel: tunnel?.status() ?? null,
-          },
-          { status: 409 },
-        );
-      }
-      const started = tunnel?.start();
-      return Response.json({ ok: true, tunnel: started ?? null });
-    }
-    if (path === "/api/webui/machines/tunnel/stop") {
-      if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
-      const stopped = tunnel ? await tunnel.stop("stopped by user") : null;
-      return Response.json({ ok: true, tunnel: stopped });
     }
     if (path === "/api/webui/machines/invite") {
       if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
@@ -3526,12 +3476,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function onLinkOpen(ws: BunWs): void {
     const socket = wrapServerWs(ws);
-    const meta = ws.data as unknown as { kind?: string; tunnel?: boolean; address?: string } | undefined;
+    const meta = ws.data as unknown as { kind?: string; address?: string } | undefined;
     const conn: IncomingConn = {
       ws,
       socket,
       address: typeof meta?.address === "string" && meta.address.length > 0 ? meta.address : "unknown",
-      tunnel: meta?.tunnel === true,
       peerId: null,
       secret: null,
       nonceC: null,
