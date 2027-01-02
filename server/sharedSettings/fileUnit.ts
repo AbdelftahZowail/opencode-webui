@@ -13,11 +13,13 @@ import {
   MAX_FILE_ITEM_FILE_BYTES,
   fileItemIgnoredDirReason,
   fileItemSkippedFileReason,
+  normalizeFileItemMode,
   normalizeRequirementsField,
   type ExtFileKind,
   type FileItemEntry,
   type FileItemRequirements,
   type FileItemSkipped,
+  type FileItemValue,
 } from "./contract";
 import { hashFile } from "../machines/moveFiles";
 import { canonicalExtensionManifest, readExtensionManifest } from "../userExtensions";
@@ -59,9 +61,40 @@ export function valueHash(kind: ExtFileKind, name: string, files: FileItemEntry[
       format: 1,
       kind,
       name,
+      files: files.map((f) => ({
+        path: f.path,
+        sha256: f.sha256,
+        size: f.size,
+        mode: normalizeFileItemMode(f.mode),
+      })),
+    }),
+  );
+}
+
+/** The 3.6.0 hash included raw permission bits; accept old received manifests. */
+function legacyValueHash(kind: ExtFileKind, name: string, files: FileItemEntry[]): string {
+  return sha256(
+    JSON.stringify({
+      format: 1,
+      kind,
+      name,
       files: files.map((f) => ({ path: f.path, sha256: f.sha256, size: f.size, mode: f.mode })),
     }),
   );
+}
+
+/** Validate an item manifest and normalize its file modes to 0644/0755. */
+export function normalizeFileItemValue(
+  kind: ExtFileKind,
+  name: string,
+  value: FileItemValue,
+): FileItemValue | null {
+  const files = value.files.map((f) => ({ ...f, mode: normalizeFileItemMode(f.mode) }));
+  const canonical = valueHash(kind, name, files);
+  if (value.hash !== canonical && value.hash !== legacyValueHash(kind, name, value.files)) return null;
+  // Keep the stored hash (an old peer can still serve the archive by it);
+  // comparisons use valueHash() over the normalized files.
+  return { ...value, files };
 }
 
 export function singleFileName(kind: ExtFileKind, name: string): string {
@@ -99,7 +132,7 @@ export async function walkUnit(kind: ExtFileKind, name: string, abs: string): Pr
       } else {
         digest = await hashFile(file);
       }
-      out.files.push({ path: rel, sha256: digest, size, mode: st.mode & 0o777 });
+      out.files.push({ path: rel, sha256: digest, size, mode: normalizeFileItemMode(st.mode) });
     } catch {
       skip(rel, "unreadable file");
     }

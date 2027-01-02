@@ -24,6 +24,7 @@ import {
   type SharedState,
 } from "../../server/sharedSettings/store";
 import * as contract from "../../server/sharedSettings/contract";
+import { normalizeFileItemValue, sha256, valueHash } from "../../server/sharedSettings/fileUnit";
 import { hasPairedSharedPeer } from "../../src/lib/sharedSettings";
 
 const SCRATCH = mkdtempSync(join(tmpdir(), "webui-shared-settings-check-"));
@@ -319,6 +320,31 @@ async function main(): Promise<void> {
         contract.validateSharedItemValue("account.acc_1", "key-label") &&
         !contract.validateSharedItemValue("account.acc_1", { bad: true }) &&
         contract.defaultLocalOnlyForItem("account.acc_1"),
+    );
+
+    const entry = (mode: number) => [{ path: "readme.txt", sha256: "a".repeat(64), size: 4, mode }];
+    const oldHash = sha256(
+      JSON.stringify({ format: 1, kind: "skill", name: "s", files: entry(0o664) }),
+    );
+    const oldValue = {
+      format: 1 as const,
+      kind: "skill" as const,
+      name: "s",
+      hash: oldHash,
+      size: 4,
+      files: entry(0o664),
+      skipped: [],
+    };
+    const normalized = normalizeFileItemValue("skill", "s", oldValue);
+    check(
+      "file items: permission bits normalise to 0644/0755 (0600 vs 0664 same hash; owner exec differs; old manifests accepted)",
+      valueHash("skill", "s", entry(0o600)) === valueHash("skill", "s", entry(0o664)) &&
+        valueHash("skill", "s", entry(0o644)) === valueHash("skill", "s", entry(0o640)) &&
+        valueHash("skill", "s", entry(0o755)) !== valueHash("skill", "s", entry(0o644)) &&
+        normalized?.files[0]?.mode === 0o644 &&
+        !!normalized &&
+        valueHash("skill", "s", normalized.files) === valueHash("skill", "s", entry(0o600)) &&
+        normalizeFileItemValue("skill", "s", { ...oldValue, hash: "b".repeat(64) }) === null,
     );
   }
 

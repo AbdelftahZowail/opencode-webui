@@ -49,6 +49,7 @@ import {
   FOLDER_KINDS,
   declaresDependencies,
   readJson,
+  normalizeFileItemValue,
   requirementsOf,
   singleFileName,
   valueHash,
@@ -283,8 +284,8 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
     const parsed = parseExtFileItemId(id);
     if (!parsed || !item || item.deleted) return null;
     if (!validateFileItemValue(parsed.kind, parsed.name, item.value)) return null;
-    const value = item.value as FileItemValue;
-    return valueHash(parsed.kind, parsed.name, value.files) === value.hash ? value : null;
+    const value = normalizeFileItemValue(parsed.kind, parsed.name, item.value as FileItemValue);
+    return value ? value : null;
   }
 
   // ---- Git (cached until the repository's index or ignore rules change) -----
@@ -392,7 +393,7 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
     const value = itemValue(id, item);
     const localPresent = meta.local[id]?.present === true;
     const localHash = localPresent ? meta.local[id]!.hash : null;
-    const itemHash = value?.hash ?? null;
+    const itemHash = value ? valueHash(value.kind, value.name, value.files) : null;
     const compare = compareMode();
     const differs = item?.deleted ? localPresent : !item || !localPresent || localHash !== itemHash;
     let state: SharedFileItemStatus["state"];
@@ -555,7 +556,11 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
       meta.appliedHash[id] = value.hash;
       delete meta.error[id];
     };
-    if (existing && !existing.deleted && (existing.value as FileItemValue | undefined)?.hash === value.hash) {
+    const existingValue = existing && !existing.deleted ? (existing.value as FileItemValue | undefined) : undefined;
+    const existingHash = existingValue
+      ? valueHash(existingValue.kind, existingValue.name, existingValue.files)
+      : null;
+    if (existing && !existing.deleted && existingHash === value.hash) {
       meta.appliedHash[id] = value.hash;
     } else if (existing && accounted === value.hash) {
       // Unchanged here since we last looked: the item is newer, apply writes it.
@@ -796,8 +801,9 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
       swapIn(kind, name, staged, current.state === "ok" ? current.walk.skipped : []),
     );
     if (!written) return;
-    meta.local[id] = { present: true, hash: value.hash };
-    meta.appliedHash[id] = value.hash;
+    const canonical = valueHash(kind, name, value.files);
+    meta.local[id] = { present: true, hash: canonical };
+    meta.appliedHash[id] = canonical;
     delete meta.error[id];
     if (kind === "plugin") meta.restartNeeded[id] = true;
     saveMeta();
@@ -876,9 +882,10 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
     // We knew it and it is gone: that is a question, not a reason to write it back.
     if (current.state === "absent" && meta.local[id]?.present) return scheduleScan(300);
     const localHash = current.state === "ok" ? current.value.hash : null;
-    if (localHash === value.hash) {
+    const itemHash = valueHash(kind, name, value.files);
+    if (localHash === itemHash) {
       meta.local[id] = { present: true, hash: localHash };
-      meta.appliedHash[id] = value.hash;
+      meta.appliedHash[id] = itemHash;
       delete meta.error[id];
       if (kind === "extension") await applyEnabled(name);
       return;
@@ -1023,9 +1030,10 @@ export function createFileItems(deps: FileItemsDeps): FileItemsManager {
       const value = itemValue(id, item);
       if (!value) return refuse("invalid file item manifest", 409);
       const wanted = url.searchParams.get("hash");
-      if (wanted && wanted !== value.hash) return refuse("file item changed", 409);
+      const canonical = valueHash(parsed.kind, parsed.name, value.files);
+      if (wanted && wanted !== value.hash && wanted !== canonical) return refuse("file item changed", 409);
       const current = await readUnit(parsed.kind, parsed.name);
-      if (current.state !== "ok" || current.value.hash !== value.hash) {
+      if (current.state !== "ok" || current.value.hash !== canonical) {
         return refuse("file item not available here yet", 409);
       }
       return await streamUnitArchive(unitPath(parsed.kind, parsed.name), tmpRoot, value);
