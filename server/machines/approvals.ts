@@ -37,6 +37,7 @@ export const APPROVAL_KINDS = [
   "machine_join",
   "machine_rename",
   "machine_unpair",
+  "machine_introduce",
   "shell",
   "fetch_files",
   "move_chat",
@@ -168,6 +169,7 @@ export interface ApprovalsDeps {
   configJoin: (invite: string) => Promise<Response>;
   configRename: (name: string) => Promise<Response>;
   configUnpair: (machine: string) => Promise<Response>;
+  configIntroduce?: (params: Record<string, string>) => Promise<Response>;
 }
 
 export interface ApprovalRequestInput {
@@ -211,6 +213,7 @@ export function approvalKindLabel(kind: ApprovalKind): string {
     case "machine_join": return "Join a machine";
     case "machine_rename": return "Rename this machine";
     case "machine_unpair": return "Unpair a machine";
+    case "machine_introduce": return "Connect two machines directly";
     case "shell": return "Run a command";
     case "fetch_files": return "Fetch files";
     case "move_chat": return "Move a chat";
@@ -724,7 +727,7 @@ export function createApprovals(deps: ApprovalsDeps): {
   }
 
   function needsLocalExecution(kind: ApprovalKind): boolean {
-    return (CONFIG_ACTIONS as readonly string[]).includes(kind) || kind === "shell";
+    return (CONFIG_ACTIONS as readonly string[]).includes(kind) || kind === "shell" || kind === "machine_introduce";
   }
 
   async function executeConfig(rec: ApprovalRecord): Promise<ApprovalOutcome> {
@@ -737,6 +740,9 @@ export function createApprovals(deps: ApprovalsDeps): {
       res = await deps.configJoin(p.invite || "");
     } else if (rec.kind === "machine_rename") {
       res = await deps.configRename(p.name || "");
+    } else if (rec.kind === "machine_introduce") {
+      if (!deps.configIntroduce) return { ok: false, error: "introduction is not available" };
+      res = await deps.configIntroduce(p);
     } else {
       res = await deps.configUnpair(p.machine || "");
     }
@@ -748,6 +754,15 @@ export function createApprovals(deps: ApprovalsDeps): {
       data = {};
     }
     if (!res.ok) return { ok: false, error: str(data.error, 1000) || "HTTP " + res.status };
+    if (rec.kind === "machine_introduce") {
+      const a = p.aName || p.aId || "machine";
+      const b = p.bName || p.bId || "machine";
+      return {
+        ok: true,
+        data,
+        output: typeof data.output === "string" ? data.output : "Connecting " + a + " and " + b + " directly.",
+      };
+    }
     if (rec.kind === "machine_invite") {
       const expires = typeof data.expiresAt === "number" ? new Date(data.expiresAt).toISOString() : "in 10 minutes";
       return {
@@ -1013,7 +1028,7 @@ export function createApprovals(deps: ApprovalsDeps): {
   async function runRecord(rec: ApprovalRecord): Promise<void> {
     let outcome: ApprovalOutcome;
     try {
-      if ((CONFIG_ACTIONS as readonly string[]).includes(rec.kind)) {
+      if ((CONFIG_ACTIONS as readonly string[]).includes(rec.kind) || rec.kind === "machine_introduce") {
         outcome = await executeConfig(rec);
       } else if (rec.kind === "shell") {
         outcome = await executeShell(rec);

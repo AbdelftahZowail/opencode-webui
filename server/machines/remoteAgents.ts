@@ -67,6 +67,12 @@ export interface RemoteAgentsManager {
   sync: () => void;
   replayPendingConfirmation: () => void;
   gateAgentAction: (path: string, body: Record<string, unknown>, signal?: AbortSignal) => Promise<Response | null>;
+  requestIntroductionApproval: (input: {
+    aId: string;
+    aName: string;
+    bId: string;
+    bName: string;
+  }) => Promise<{ ok: boolean; pending?: boolean; error?: string }>;
   onPeerRemoved: (peerId: string) => void;
   dispose: () => void;
 }
@@ -98,6 +104,7 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     configJoin: deps.configJoin,
     configRename: deps.configRename,
     configUnpair: deps.configUnpair,
+    ...(deps.configIntroduce ? { configIntroduce: deps.configIntroduce } : {}),
   });
   const peerCore: PeerCore = createRemoteAgentPeer({
     deps,
@@ -1434,6 +1441,46 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     return deps.self();
   }
 
+  async function requestIntroductionApproval(input: {
+    aId: string;
+    aName: string;
+    bId: string;
+    bName: string;
+  }): Promise<{ ok: boolean; pending?: boolean; error?: string }> {
+    const self = approvalSelf();
+    const ids = [input.aId, input.bId].sort();
+    const params: Record<string, string> = {
+      aId: input.aId,
+      aName: input.aName,
+      bId: input.bId,
+      bName: input.bName,
+    };
+    try {
+      const res = await approvals.request({
+        kind: "machine_introduce",
+        summary: "Connect " + input.aName + " and " + input.bName + " directly",
+        detail:
+          "This machine (" + self.name + ") introduces them. They get their own direct encrypted link that keeps working without this machine. " +
+          "This machine never learns their new secret.",
+        params,
+        requesterMachineId: self.id,
+        requesterMachineName: self.name,
+        sessionID: "mesh",
+        chatTitle: "Machines",
+        chatMachineId: self.id,
+        chatMachineName: self.name,
+        requestId: "intro:" + ids.join(":"),
+      });
+      if (res.pending) return { ok: true, pending: true };
+      const rec = res.record;
+      if (rec.status === "pending" || rec.executing === true) return { ok: true, pending: true };
+      if (rec.ok === false) return { ok: false, error: rec.error || "introduction failed" };
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
   function peerRecordView(rec: ApprovalRecord): Record<string, unknown> {
     return {
       ...approvals.publicOf(rec),
@@ -2626,6 +2673,7 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     handlePeerRoute,
     handleBrowserRoute,
     gateAgentAction,
+    requestIntroductionApproval,
     start,
     sync,
     replayPendingConfirmation,

@@ -22,6 +22,9 @@ function noticeMeta(notice: ConnectNotice): string {
   } else if (notice.by?.kind === "agent") {
     const title = notice.by.chatTitle?.trim();
     parts.push(title ? `by the agent's chat “${title}”` : "by the agent's chat");
+  } else if (notice.by?.kind === "introduced") {
+    const name = notice.by.machineName?.trim();
+    parts.push(name ? `introduced by ${name}` : "introduced by another machine");
   }
   return parts.join(" · ");
 }

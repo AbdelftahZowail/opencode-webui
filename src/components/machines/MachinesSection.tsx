@@ -55,7 +55,7 @@ export function MachinesSection() {
   const [confirmUnpair, setConfirmUnpair] = useState<string | null>(null);
   const [unpairBusy, setUnpairBusy] = useState<string | null>(null);
   const [unpairError, setUnpairError] = useState<string | null>(null);
-  const [unpairNotice, setUnpairNotice] = useState<{ name: string; notified: boolean } | null>(null);
+  const [unpairNotice, setUnpairNotice] = useState<{ name: string; notified: boolean; scope: "here" | "all" } | null>(null);
 
   const [invite, setInvite] = useState<{ invite: string; expiresAt: number } | null>(null);
   const [inviteBusy, setInviteBusy] = useState(false);
@@ -172,14 +172,14 @@ export function MachinesSection() {
     }
   }
 
-  async function unpair(id: string, name: string) {
+  async function unpair(id: string, name: string, scope: "here" | "all") {
     setUnpairBusy(id);
     setUnpairError(null);
     setUnpairNotice(null);
     try {
-      const result = await unpairMachine(id);
+      const result = await unpairMachine(id, scope);
       setConfirmUnpair(null);
-      setUnpairNotice({ name, notified: result.notified });
+      setUnpairNotice({ name, notified: result.notified, scope: result.scope });
     } catch (err) {
       setUnpairError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -434,13 +434,21 @@ export function MachinesSection() {
         {unpairError && <ErrorNote message={unpairError} />}
         {unpairNotice && (
           <p
-            data-oc-machine-unpair-notice={unpairNotice.notified ? "notified" : "pending"}
+            data-oc-machine-unpair-notice={
+              unpairNotice.scope === "all"
+                ? "all"
+                : unpairNotice.notified
+                  ? "notified"
+                  : "pending"
+            }
             role="status"
             className="rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-1.5 text-[11px] text-[var(--text-base)]"
           >
-            {unpairNotice.notified
-              ? `Unpaired from ${unpairNotice.name}; it has been told.`
-              : `Unpaired from ${unpairNotice.name}. It has not confirmed yet; it will be told as soon as it is reachable.`}
+            {unpairNotice.scope === "all"
+              ? `Unpaired from ${unpairNotice.name} on all your machines.`
+              : unpairNotice.notified
+                ? `Unpaired from ${unpairNotice.name} here; it has been told.`
+                : `Unpaired from ${unpairNotice.name} here. It has not confirmed yet; it will be told as soon as it is reachable.`}
           </p>
         )}
         {machines.length === 0 ? (
@@ -514,23 +522,31 @@ export function MachinesSection() {
                   )}
                   <MachineNoteBlock machineId={m.id} />
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    {m.via ? (
-                      <span className="text-xs text-[var(--text-weaker)]">
-                        Relayed machine — unpair it at the machine it is directly paired with.
-                      </span>
-                    ) : confirming ? (
+                    {confirming ? (
                       <>
                         <span className="text-[13px] text-[var(--text-weak)]">
-                          Unpair {m.name}? It loses access here and you lose access to it.
+                          Unpair {m.name}? Choose where to remove the pairing.
                         </span>
+                        {!m.via && (
+                          <Button
+                            data-oc-machine-unpair-confirm={m.id}
+                            data-oc-machine-unpair-here={m.id}
+                            variant="destructive"
+                            size="xs"
+                            disabled={unpairBusy === m.id}
+                            onClick={() => void unpair(m.id, m.name, "here")}
+                          >
+                            {unpairBusy === m.id ? "Unpairing…" : "Only here"}
+                          </Button>
+                        )}
                         <Button
-                          data-oc-machine-unpair-confirm={m.id}
+                          data-oc-machine-unpair-all={m.id}
                           variant="destructive"
                           size="xs"
                           disabled={unpairBusy === m.id}
-                          onClick={() => void unpair(m.id, m.name)}
+                          onClick={() => void unpair(m.id, m.name, "all")}
                         >
-                          {unpairBusy === m.id ? "Unpairing…" : "Unpair"}
+                          {unpairBusy === m.id ? "Unpairing…" : "From all my machines"}
                         </Button>
                         <Button
                           data-oc-machine-unpair-cancel={m.id}

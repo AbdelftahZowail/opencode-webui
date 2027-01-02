@@ -116,7 +116,10 @@ export interface OlderCopyInfo {
 
 export type MovedMark = { movedTo?: string; movedFrom?: string; at: number };
 
-export type ConnectNoticeBy = { kind: "you" } | { kind: "agent"; chatTitle: string | null };
+export type ConnectNoticeBy =
+  | { kind: "you" }
+  | { kind: "agent"; chatTitle: string | null }
+  | { kind: "introduced"; machineName: string | null };
 
 export interface ConnectNotice {
   id: string;
@@ -209,8 +212,10 @@ function emit(): void {
 }
 
 function sameNotice(a: ConnectNotice, b: ConnectNotice): boolean {
-  const aTitle = a.by?.kind === "agent" ? a.by.chatTitle : null;
-  const bTitle = b.by?.kind === "agent" ? b.by.chatTitle : null;
+  const aDetail =
+    a.by?.kind === "agent" ? a.by.chatTitle : a.by?.kind === "introduced" ? a.by.machineName : null;
+  const bDetail =
+    b.by?.kind === "agent" ? b.by.chatTitle : b.by?.kind === "introduced" ? b.by.machineName : null;
   return (
     a.id === b.id &&
     a.machineId === b.machineId &&
@@ -218,7 +223,7 @@ function sameNotice(a: ConnectNotice, b: ConnectNotice): boolean {
     a.at === b.at &&
     a.encrypted === b.encrypted &&
     a.by?.kind === b.by?.kind &&
-    aTitle === bTitle
+    aDetail === bDetail
   );
 }
 
@@ -237,6 +242,8 @@ function toConnectNotice(raw: WireConnectNotice): ConnectNotice | null {
     if (b.kind === "you") by = { kind: "you" };
     else if (b.kind === "agent") {
       by = { kind: "agent", chatTitle: typeof b.chatTitle === "string" ? b.chatTitle : null };
+    } else if (b.kind === "introduced") {
+      by = { kind: "introduced", machineName: typeof b.machineName === "string" ? b.machineName : null };
     }
   }
   return {
@@ -821,17 +828,21 @@ export async function setNetworkMode(mode: MachineNetworkMode): Promise<{
   };
 }
 
-export async function unpairMachine(id: string): Promise<{ notified: boolean }> {
+export async function unpairMachine(
+  id: string,
+  scope: "here" | "all" = "here",
+): Promise<{ notified: boolean; scope: "here" | "all" }> {
   const affected = new Set<string>();
   for (const [sid, mid] of sessionMachines) if (mid === id) affected.add(sid);
   for (const [sid, mid] of learnedSessionMachines) if (mid === id) affected.add(sid);
-  const res = await localJson<{ ok?: boolean; notified?: boolean }>(
-    `/api/webui/machines/${encodeURIComponent(id)}`,
+  const query = scope === "all" ? "?scope=all" : "";
+  const res = await localJson<{ ok?: boolean; notified?: boolean; scope?: string }>(
+    `/api/webui/machines/${encodeURIComponent(id)}${query}`,
     { method: "DELETE" },
   );
   await refreshMachines();
   await pruneMachineCachesAfterUnpair(id, affected);
-  return { notified: res?.notified === true };
+  return { notified: res?.notified === true, scope: res?.scope === "all" ? "all" : scope };
 }
 
 // Prune hook the store registers so an unpaired machine's cached rows vanish.

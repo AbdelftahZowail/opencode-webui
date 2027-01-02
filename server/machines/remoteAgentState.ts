@@ -45,6 +45,7 @@ export interface RemoteAgentsDeps {
   configJoin: (invite: string) => Promise<Response>;
   configRename: (name: string) => Promise<Response>;
   configUnpair: (machine: string) => Promise<Response>;
+  configIntroduce?: (params: Record<string, string>) => Promise<Response>;
   emitEvent?: (event: { type: string; data?: unknown }) => void;
 }
 

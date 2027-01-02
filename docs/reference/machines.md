@@ -89,7 +89,47 @@ encrypted statement in the pair body and both sides refresh the open notice
 from the authenticated link bit. Unpairing removes any open notice for that
 machine. Reconnecting after being offline or a rename never creates a notice;
 only a new pair (a peer that was not already paired) does. The list is capped
-at 20 stored; the browser stacks at most 3.
+at 20 stored; the browser stacks at most 3. An automatic direct pairing made by
+the mesh introduction also writes the same notice on both machines, with
+`by: { kind: "introduced", machineName }` naming the middle machine.
+
+### Mesh: direct links through a common machine
+
+When A is paired with B and B is paired with C (both links encrypted), B
+introduces A and C so they get their **own** direct encrypted pairing, which
+keeps working after B is off or unpaired. This also happens for machines paired
+before this version: as soon as both links are upgraded and connected they
+exchange identity keys and B introduces them. It happens by itself in **Full
+autonomy**; in **Ask me first** B asks one approval (`machine_introduce`,
+"Connect A and C directly") on the deciding machine B before the introduction
+starts.
+
+Cryptography and identity: each machine has a long-term Ed25519 identity key
+pair in its 0600 state file (`self.identityPrivateKey` / `identityPublicKey`).
+Peers exchange public keys in the authenticated handshake and pin the first key
+seen for a peer id (a later different key is rejected). For an introduction
+both sides create fresh one-time X25519 keys and sign their contribution with
+their identity key; the new shared secret is derived from X25519 plus a hash of
+the transcript (intro id, introducer id, both machine ids, both identity keys,
+both ephemeral keys and nonces). B forwards only public values and signatures:
+it never sees a private key and cannot derive the new secret, cannot read the
+new direct link, and cannot pose as either side afterward. **Trust in B that
+remains:** B chooses whether/when to introduce (it can withhold or delay), B
+delivers each side's identity key at introduction time, so a malicious B could
+have introduced a different identity key at that moment before A and C had ever
+met; after an honest introduction it has no key material for the new pair. B
+also still has its own separate links to A and C. The pair records
+`origin: "introduced"`, `introducedBy`, and both identities are bound into every
+later link proof. A machine the user unpaired is stored in `unpaired` and is
+never reintroduced; only a fresh manual invite clears that block.
+
+Unpairing asks **Only here** or **From all my machines**:
+`DELETE /api/webui/machines/<id>` defaults to `here`; `?scope=all` removes the
+pairing locally and asks every other directly paired machine to remove that
+machine too (peers propagate it over the existing links, skipping the target and
+already-visited machines, so it reaches relayed machines as well). A machine
+reached only through a relay can be unpaired with `scope=all`; `here` still
+answers 409 because there is no local pairing record.
 
 ### Transport rules
 
@@ -219,6 +259,12 @@ Control messages:
 | `note { note, facts, guidance, guidanceReceivedAt }` | owner's machine note snapshot, hourly facts and current fixed guidance-file text — sent only over encrypted links (pushed on change, on link open, and after a note edit; ignored from unencrypted links) |
 | `unpair` | tell the other side to forget this pair now |
 | `unpair.ack { id }` | confirmation that the peer forgot the pair (sent before it closes) |
+| `addresses { list: [{ url, kind }] }` | this machine's current addresses (sent only over encrypted links) |
+| `engine { ok }` | whether this machine's OpenCode engine is running |
+| `intro.offer { introId, introducer, peer }` | ask a peer to accept a mesh introduction |
+| `intro.reply { introId, from, identityKey, ephemeralKey, nonce, signature, addresses }` | one side's signed contribution, relayed by the introducer |
+| `intro.result { introId, introducer, peer, ephemeralKey, nonce, signature }` | the other side's contribution and addresses |
+| `intro.decline { introId, reason }` | already paired / unpaired / busy |
 
 ## Trust model — paired means fully trusted
 
@@ -308,8 +354,9 @@ Other browser-facing routes (cookie auth):
 - `DELETE /api/webui/machines/connect-notices/<noticeId>` → `{ ok, dismissed }`
   (dismisses that notice on all open browsers of this machine; idempotent)
 - `PATCH /api/webui/machines/self { name }` → `{ ok, self }`
-- `DELETE /api/webui/machines/<id>` → unpairs a direct peer
-  (`{ ok: true, notified: boolean }`). `notified` says whether the other side
+- `DELETE /api/webui/machines/<id>[?scope=here|all]` → unpairs a direct peer
+  (`{ ok: true, notified: boolean, scope }`). `scope=all` also removes it on
+  every other paired machine; default `here`; see Mesh above. `notified` says whether the other side
   acknowledged the unpair. Local trust and access are cut at once (the peer
   record and current-link entry are removed, new requests on that link get
   403, and a revocation entry is kept immediately). When online, the server
