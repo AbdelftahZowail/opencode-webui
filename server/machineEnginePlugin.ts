@@ -11,6 +11,7 @@
  */
 
 import { MACHINE_NOTES_ENGINE_SOURCE } from "./machineNotesEngineSource";
+import { CHAT_READ_ENGINE_SOURCE } from "./chatReadEngineSource";
 
 export const MACHINE_ENGINE_PLUGIN_ID = "opencode-webui-machines";
 
@@ -19,7 +20,7 @@ export const MACHINE_ENGINE_PLUGIN_SOURCE = `// opencode-webui machines plugin
 // Managed by opencode-webui — do not edit. (Re)written on every webui boot and
 // removed by \`opencode-webui uninstall\`.
 //
-// Tools: machines_list, session_move, machine_get_files, machine_notes; the built-in subagent and
+// Tools: machines_list, session_move, machine_get_files, machine_notes, chat_read; the built-in subagent and
 // shell tools gain machine options. They call the local proxy over loopback with the bearer
 // token from the webui state directory.
 
@@ -431,6 +432,7 @@ function addShellMachine(tools) {
 }
 
 ${MACHINE_NOTES_ENGINE_SOURCE}
+${CHAT_READ_ENGINE_SOURCE}
 
 function addTools(tools) {
     tools.add({
@@ -589,6 +591,7 @@ async function setup(api) {
     try { hasB = !!readBridge(); } catch (err) { hasB = false; }
     if (!hasB) { builtSignature = "--"; return; }
     addConfigTools(tools);
+    addChatReadTool(tools);
     var paired = hasPairedMachines();
     if (paired) {
       addTools(tools);
@@ -680,6 +683,6 @@ export const MACHINE_ENGINE_PLUGIN_PACKAGE_JSON = `{
   "name": "opencode-webui-machines",
   "private": true,
   "main": "index.js",
-  "description": "Machine tools (machines_list / session_move / machine_get_files / machine_notes) and paired-machine subagent/shell options for opencode-webui. Managed by opencode-webui."
+  "description": "Machine and chat tools (machines_list / session_move / machine_get_files / machine_notes / chat_read) and paired-machine subagent/shell options for opencode-webui. Managed by opencode-webui."
 }
 `;

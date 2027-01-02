@@ -80,6 +80,7 @@ import { getNotices } from "./notices";
 import {
   clearPidFile,
   ensureSetup,
+  reconcileShippedEnginePlugins,
   resolveLaunchCommand,
   runSetupCli,
   spawnDetached,
@@ -118,6 +119,7 @@ import { createAccounts, type AccountsManager } from "./accounts";
 import { isAccountItemId } from "./accountsContract";
 import { createReadState, parseMarkersBody, readStatePath, type ReadStateManager } from "./readState";
 import { createSessionFlags, parseFlagsBody, sessionFlagsPath, type SessionFlagsManager } from "./sessionFlags";
+import { createLimits, limitsBridgePath, limitsStatePath, type LimitsManager } from "./limits";
 import { readBodyLimited } from "./machines/transport";
 import { redactResponseForPath, sanitizeCredentialPatchRequest } from "./credentialRedaction";
 import { xdgConfigHome, xdgStateHome } from "./xdg";
@@ -382,6 +384,19 @@ let sharedSettings: SharedSettingsManager | null = null;
 let accounts: AccountsManager | null = null;
 let readState: ReadStateManager | null = null;
 let sessionFlags: SessionFlagsManager | null = null;
+let limits: LimitsManager | null = null;
+
+function applySessionFlags(
+  patches: Record<string, Record<string, number | null>>,
+): { changed: Record<string, { settledAt?: number; keptAt?: number; snoozedUntil?: number; snoozedAt?: number }>; current: Record<string, { settledAt?: number; keptAt?: number; snoozedUntil?: number; snoozedAt?: number }> } {
+  if (!sessionFlags) return { changed: {}, current: {} };
+  const result = sessionFlags.applyFlags(patches);
+  if (Object.keys(result.changed).length > 0) {
+    broadcastBrowserLine(JSON.stringify({ type: "webui.sessionFlags", data: { flags: result.changed } }));
+    limits?.onFlagsChanged(result.changed);
+  }
+  return result;
+}
 
 /** Push one engine `data:` payload to every attached browser. */
 function broadcastEngineLine(payload: string) {
@@ -588,6 +603,11 @@ function recordEvent(
   // Proxy-stratum event tap (spec §8): headless extensions observe the same
   // deduped stream the replay buffer keeps. Fire-and-forget, never blocks.
   void dispatchExtEvent(enriched).catch((err) => console.error("[webui] ext onEvent failed:", err));
+  try {
+    limits?.onEngineEvent(enriched);
+  } catch (err) {
+    console.error("[webui] limits event tap failed:", err instanceof Error ? err.message : err);
+  }
   const entry: RecordedEvent = { ...enriched, bytes: JSON.stringify(enriched).length };
   buf.events.push(entry);
   buf.bytes += entry.bytes;
@@ -632,6 +652,7 @@ async function startEventRecorder() {
         console.log("[webui] event recorder connected");
         recorderBackoffMs = RECORDER_BACKOFF_BASE_MS;
         try { accounts?.onEngineReconnect(); } catch { /* account sync must never disturb the event stream */ }
+        try { limits?.onEngineReconnect(); } catch { /* limits must never disturb the event stream */ }
         // A reconnected upstream may have missed events while it was down.
         // Release attached browsers so each reconnects immediately and pulls
         // the replay gap; id-dedupe makes any overlap harmless.
@@ -661,6 +682,11 @@ async function startEventRecorder() {
                 accounts?.onEngineEvent(parsed as { type?: unknown; data?: unknown });
               } catch {
                 /* account sync must never disturb the event stream */
+              }
+              try {
+                limits?.onEngineEvent(parsed as { type?: unknown; data?: unknown; created?: unknown });
+              } catch {
+                /* limits must never disturb the event stream */
               }
             }
             if (typeof parsed.type === "string" && parsed.type.startsWith("session.")) {
@@ -1069,6 +1095,15 @@ async function checkExtensionManifest(immediate: boolean): Promise<boolean> {
   const json = JSON.stringify(manifest);
   if (json === lastManifestJSON) return false;
   lastManifestJSON = json;
+  try {
+    const synced = reconcileShippedEnginePlugins(PKG_VERSION);
+    if (synced?.detail) dbg("extensions plugin sync:", synced.detail);
+  } catch (err) {
+    console.warn(
+      "[webui] could not update shipped extension engine plugins:",
+      err instanceof Error ? err.message : String(err),
+    );
+  }
   extManifestVersion++;
   dbg("extensions manifest v" + extManifestVersion + ":", manifest.length, "entr(ies)");
   broadcastExtensionManifest();
@@ -1486,6 +1521,11 @@ async function handleRequest(
       const publicRes = await machines.handlePublicRoute(req, url, bunServer);
       if (publicRes !== null) return publicRes;
     }
+    if (limits && path.startsWith("/api/webui/limits/agent/")) {
+      const limitsRes = await limits.handleAgentRequest(req, url, bunServer.requestIP(req)?.address ?? "");
+      if (limitsRes !== null) return limitsRes;
+      return Response.json({ error: "not found" }, { status: 404 });
+    }
 
     // Everything below — /api/* (JSON 401), pages, dist/ static, SSE, and
     // WebSocket upgrades — requires a valid session cookie. A SANDBOX
@@ -1589,11 +1629,15 @@ async function handleRequest(
       const validated = parseFlagsBody(parsed);
       if (!validated.ok) return Response.json({ error: validated.error }, { status: 400 });
       if (!sessionFlags) return Response.json({ flags: {} });
-      const { changed, current } = sessionFlags.applyFlags(validated.flags);
-      if (Object.keys(changed).length > 0) {
-        broadcastBrowserLine(JSON.stringify({ type: "webui.sessionFlags", data: { flags: changed } }));
-      }
+      const { current } = applySessionFlags(validated.flags);
       return Response.json({ flags: current });
+    }
+
+    // Usage limits: state and browser actions (agent tool goes through the
+    // loopback-only bridge route above). Timers live in server/limits.ts.
+    if (path === "/api/webui/limits/state" || path === "/api/webui/limits/action") {
+      const limitsRes = await limits?.handleRequest(req, url);
+      if (limitsRes) return limitsRes;
     }
 
     // Serve/security settings — one file, edited by this UI and the CLI.
@@ -1846,6 +1890,13 @@ async function handleRequest(
     }
 
     if (path.startsWith("/api")) {
+      if (limits && path.startsWith("/api/session/")) {
+        try {
+          limits.onProxyRequest(req.method, path);
+        } catch {
+          /* limits cancellation must never break the proxy */
+        }
+      }
       const isUpgrade = (req.headers.get("upgrade") ?? "").toLowerCase() === "websocket";
       if (isUpgrade) {
         try {
@@ -2166,6 +2217,17 @@ accounts = createAccounts({
 accounts.initialize();
 readState = createReadState({ stateFile: readStatePath(SANDBOX(), PROXY_PORT) });
 sessionFlags = createSessionFlags({ stateFile: sessionFlagsPath(SANDBOX(), PROXY_PORT) });
+limits = createLimits({
+  stateFile: limitsStatePath(SANDBOX(), PROXY_PORT),
+  bridgeFile: limitsBridgePath(SANDBOX(), PROXY_PORT),
+  proxyUrl: `http://127.0.0.1:${PROXY_PORT}`,
+  sandbox: SANDBOX(),
+  port: PROXY_PORT,
+  engineRequest: accountsEngineRequest,
+  emitEvent: (event) => broadcastEngineLine(JSON.stringify(event)),
+  sessionFlags,
+  applyFlags: applySessionFlags,
+});
 
 const server: Server<Record<string, unknown>> = Bun.serve({
   port: PROXY_PORT,
@@ -2459,6 +2521,7 @@ console.log(
 void startEventRecorder();
 startExtensionWatcher();
 void startExtModules();
+limits?.start();
 
 // Anonymous usage telemetry (server/telemetry.ts): opt-out, release-gated and
 // fail-open. `initTelemetry` pins the boot version/channel; the heartbeat fires

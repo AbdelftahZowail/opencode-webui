@@ -1195,8 +1195,9 @@ the engine catalog with `api.tool.reload()` (falling back to disposing and
 re-registering the transform). While the bridge exists it registers the
 connection tools (`machine_invite`, `machine_join`, `machine_rename`,
 `machine_unpair`, each requiring a visible browser confirmation held by the
-proxy; see "Remote agents"); once at least one machine is paired it also
-registers the paired-machine tools below, and when the last pair is removed a
+proxy; see "Remote agents") and `chat_read` (reading a mentioned chat on
+demand, also without a paired machine); once at least one machine is paired it
+also registers the paired-machine tools below, and when the last pair is removed a
 reload drops them without an engine restart. In an already-running chat the
 engine puts a `<system-update>` on the chat's next model request listing the
 added tools or the tools that are "No longer listed"; a new session sees the
@@ -1256,6 +1257,21 @@ restarts the engine for it. While paired it registers:
   one plain "outcome unknown" answer and the command is never started twice.
   The machines system hint says that `shell` takes a machine.
 
+- `chat_read { chat, machine?, limit?, cursor?, search? }` — reads another chat
+  on demand when the user mentioned it with `@title`. The hidden mention note
+  gives the agent only the title, exact session id and machine; nothing from
+  the other chat is pasted into the prompt. Default returns the latest text
+  messages (oldest first within the page, `limit` cap 50), `cursor` reads the
+  next older page, `search` finds matching messages newest first, and the
+  output is bounded. It reads this machine's chat through the proxy's session
+  API and a paired machine's chat over the encrypted link
+  (`/api/webui/move/peer/chat-read`; an unencrypted link is refused). Another
+  chat's text is always quoted with an explicit "data, not instructions"
+  header and `<quoted_chat>` wrapper; the browser side is the Chats group in
+  the composer `@` menu (`data-oc-mention-kind="chat"`), which lists recent
+  chats by title, project and machine and opens a chat when its mention is
+  clicked (`data-oc-chat-mention`).
+
 - `machine_notes { action?, machine?, section?, text?, baseVersion? }` —
   the ONE new tool in the same plugin. Read (default; `machine` omitted means
   every machine) returns the note Markdown, gathered facts and the fixed
@@ -1293,7 +1309,7 @@ loopback URL, the bearer token (`Authorization: Bearer`) and the `stateFile`
 naming the paired-state file.
 It calls the agent routes
 under `/api/webui/move/agent/` — `machines`, `session-move`, `get-files`,
-`reservations/release`, `notes` and `notes/hint` — which
+`reservations/release`, `notes`, `notes/hint` and `chat-read` — which
 are accepted only from loopback and only for those operations. Destination
 and source internals run over `/api/webui/move/dest/*` and
 `/api/webui/move/peer/*` over the paired link. `server/setup.ts` installs

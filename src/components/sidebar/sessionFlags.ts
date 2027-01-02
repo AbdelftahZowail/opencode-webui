@@ -1,8 +1,8 @@
 /**
- * Shared per-session sidebar flags ({ settledAt, keptAt }) synced through the
- * proxy (/api/webui/session-flags) and pushed over the browser event stream.
- * Settlement itself is derived here from the session timestamps; the server
- * only stores the two flags.
+ * Shared per-session sidebar flags ({ settledAt, keptAt, snoozedUntil,
+ * snoozedAt }) synced through the proxy (/api/webui/session-flags) and pushed
+ * over the browser event stream. Settlement/snooze state is derived here from
+ * the session timestamps; the server stores the flags and wakes elapsed snoozes.
  */
 
 import { useSyncExternalStore } from "react";
@@ -12,9 +12,13 @@ import { subscribeEvents } from "../../lib/eventBus";
 export interface SessionFlag {
   settledAt?: number;
   keptAt?: number;
+  snoozedUntil?: number;
+  snoozedAt?: number;
 }
 
-export type SessionFlagPatch = { settledAt?: number | null; keptAt?: number | null };
+const FLAG_KEYS = ["settledAt", "keptAt", "snoozedUntil", "snoozedAt"] as const;
+
+export type SessionFlagPatch = Partial<Record<(typeof FLAG_KEYS)[number], number | null>>;
 type FlagMap = Record<string, SessionFlag>;
 
 const ROUTE = "/api/webui/session-flags";
@@ -35,7 +39,15 @@ function sameFlags(a: FlagMap, b: FlagMap): boolean {
   for (const key of ak) {
     const fa = a[key]!;
     const fb = b[key]!;
-    if (!fb || fa.settledAt !== fb.settledAt || fa.keptAt !== fb.keptAt) return false;
+    if (
+      !fb ||
+      fa.settledAt !== fb.settledAt ||
+      fa.keptAt !== fb.keptAt ||
+      fa.snoozedUntil !== fb.snoozedUntil ||
+      fa.snoozedAt !== fb.snoozedAt
+    ) {
+      return false;
+    }
   }
   return true;
 }
@@ -55,9 +67,10 @@ function mergeChanged(changed: unknown): void {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
     const r = raw as Record<string, unknown>;
     const flag: SessionFlag = {};
-    if (typeof r.settledAt === "number" && Number.isFinite(r.settledAt)) flag.settledAt = Math.floor(r.settledAt);
-    if (typeof r.keptAt === "number" && Number.isFinite(r.keptAt)) flag.keptAt = Math.floor(r.keptAt);
-    if (flag.settledAt === undefined && flag.keptAt === undefined) {
+    for (const key of FLAG_KEYS) {
+      if (typeof r[key] === "number" && Number.isFinite(r[key])) flag[key] = Math.floor(r[key] as number);
+    }
+    if (!FLAG_KEYS.some((key) => flag[key] !== undefined)) {
       if (next[id]) {
         delete next[id];
         any = true;
@@ -95,9 +108,10 @@ async function loadFromServer(): Promise<void> {
         if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
         const r = raw as Record<string, unknown>;
         const flag: SessionFlag = {};
-        if (typeof r.settledAt === "number" && Number.isFinite(r.settledAt)) flag.settledAt = Math.floor(r.settledAt);
-        if (typeof r.keptAt === "number" && Number.isFinite(r.keptAt)) flag.keptAt = Math.floor(r.keptAt);
-        if (flag.settledAt !== undefined || flag.keptAt !== undefined) next[id] = flag;
+        for (const key of FLAG_KEYS) {
+          if (typeof r[key] === "number" && Number.isFinite(r[key])) flag[key] = Math.floor(r[key] as number);
+        }
+        if (FLAG_KEYS.some((key) => flag[key] !== undefined)) next[id] = flag;
       }
       replaceAll(next);
     }
@@ -122,14 +136,14 @@ export function setSessionFlag(sessionID: string, patch: SessionFlagPatch): void
   initSessionFlags();
   const prev = flags[sessionID];
   const next: SessionFlag = { ...(prev ?? {}) };
-  for (const key of ["settledAt", "keptAt"] as const) {
+  for (const key of FLAG_KEYS) {
     if (!(key in patch)) continue;
     const value = patch[key];
     if (value === null || value === undefined) delete next[key];
     else if (Number.isFinite(value)) next[key] = Math.floor(value);
   }
   const nextMap: FlagMap = { ...flags };
-  if (next.settledAt === undefined && next.keptAt === undefined) delete nextMap[sessionID];
+  if (!FLAG_KEYS.some((key) => next[key] !== undefined)) delete nextMap[sessionID];
   else nextMap[sessionID] = next;
   replaceAll(nextMap);
   const body = JSON.stringify({ flags: { [sessionID]: patch } });
@@ -156,7 +170,19 @@ export function restoreSessionFlag(sessionID: string, snapshot: SessionFlag): vo
   setSessionFlag(sessionID, {
     settledAt: snapshot.settledAt ?? null,
     keptAt: snapshot.keptAt ?? null,
+    snoozedUntil: snapshot.snoozedUntil ?? null,
+    snoozedAt: snapshot.snoozedAt ?? null,
   });
+}
+
+/** Derived snoozed state: hidden in the folded Snoozed group until the absolute time. */
+export function isSessionSnoozed(
+  flag: SessionFlag | undefined,
+  opts: { now?: number; blocked?: boolean } = {},
+): boolean {
+  if (opts.blocked) return false;
+  if (typeof flag?.snoozedUntil !== "number") return false;
+  return flag.snoozedUntil > (opts.now ?? Date.now());
 }
 
 export interface SettledInputs {

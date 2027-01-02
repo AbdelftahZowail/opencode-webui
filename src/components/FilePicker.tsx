@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Bot, BookMarked, Cpu, File, Folder, Laptop, Monitor, Plug, Sparkles } from "lucide-react";
+import { Bot, BookMarked, Cpu, File, Folder, Laptop, MessageSquare, Monitor, Plug, Sparkles } from "lucide-react";
 import { api } from "../api/client";
 import type { FsEntry, McpResource, ReferenceInfo } from "../api/client";
 import type { AgentInfo, ModelInfo, SkillInfo } from "../api/types";
@@ -16,6 +16,14 @@ import { loadFrecency, recordFileUsage } from "../lib/frecencyStore";
 import { useMachines, type Machine } from "../lib/machines";
 import { machineMentionToken } from "../lib/machineMentions";
 import {
+  chatDisplayTitle,
+  chatMentionToken,
+  chatTargetForSession,
+  type ChatMentionTarget,
+} from "../lib/chatMentions";
+import { findHome, workspaceName } from "../lib/workspaces";
+import { useStore } from "../store";
+import {
   Command,
   CommandGroup,
   CommandItem,
@@ -24,7 +32,7 @@ import {
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 
 /** The kinds an `@` reference can resolve to (parity R8, plus machines/models). */
-export type MentionKind = "file" | "agent" | "skill" | "mcp" | "reference" | "machine" | "model";
+export type MentionKind = "file" | "agent" | "skill" | "mcp" | "reference" | "machine" | "model" | "chat";
 
 /** What the composer receives when a mention row is picked. */
 export interface MentionPick {
@@ -38,6 +46,7 @@ export interface MentionPick {
   reference?: ReferenceInfo;
   machine?: Machine;
   model?: ModelInfo;
+  chat?: ChatMentionTarget;
 }
 
 interface FilePickerProps {
@@ -46,6 +55,8 @@ interface FilePickerProps {
   location?: string;
   /** Owning machine of the focused session/draft (null = local). */
   machine?: string | null;
+  /** Current chat, left out of the Chats group. */
+  currentSessionID?: string;
   onOpenChange: (open: boolean) => void;
   onPick: (pick: MentionPick) => void;
   children: ReactNode;
@@ -55,6 +66,7 @@ interface FilePickerProps {
 const MENTION_LIMIT = 10;
 
 const KIND_LABEL: Record<MentionKind, string> = {
+  chat: "chat",
   machine: "machine",
   model: "model",
   file: "file",
@@ -65,6 +77,7 @@ const KIND_LABEL: Record<MentionKind, string> = {
 };
 
 const GROUP_LABEL: Record<MentionKind, string> = {
+  chat: "Chats",
   machine: "Machines",
   model: "Models",
   file: "Files",
@@ -133,6 +146,7 @@ interface MentionItem {
   reference?: ReferenceInfo;
   machine?: Machine;
   model?: ModelInfo;
+  chat?: ChatMentionTarget;
 }
 
 function toPick(item: MentionItem): MentionPick {
@@ -146,22 +160,25 @@ function toPick(item: MentionItem): MentionPick {
     reference: item.reference,
     machine: item.machine,
     model: item.model,
+    chat: item.chat,
   };
 }
 
 /**
- * @-mention autocomplete (parity R8): files, paired machines, enabled models,
- * agents, skills, MCP resources and reference aliases in ONE fuzzy +
- * frecency-ranked list, capped at ten and rendered under small group labels.
+ * @-mention autocomplete (parity R8): files, paired machines, recent chats,
+ * enabled models, agents, skills, MCP resources and reference aliases in ONE
+ * fuzzy + frecency-ranked list, capped at ten and rendered under small group
+ * labels.
  * The popover hosts a <Command> instance whose selection is driven
  * IMPERATIVELY from the wrapped textarea's onKeyDown (Composer routes
  * ArrowUp/Down to commandMove and Enter/Tab to commandSelectActive) — no
  * document-level keys.
  */
-export function FilePicker({ open, query, location, machine, onOpenChange, onPick, children }: FilePickerProps) {
+export function FilePicker({ open, query, location, machine, currentSessionID, onOpenChange, onPick, children }: FilePickerProps) {
   const [files, setFiles] = useState<FsEntry[]>([]);
   const [resolvedLocation, setResolvedLocation] = useState<string | undefined>(location);
   const { self, machines, paired } = useMachines();
+  const sessions = useStore((s) => s.sessions);
   const agentsCat = useMemo(() => agentsCatalog(machine), [machine]);
   const skillsCat = useMemo(() => skillsCatalog(machine), [machine]);
   const referencesCat = useMemo(() => referencesCatalog(machine), [machine]);
@@ -241,6 +258,43 @@ export function FilePicker({ open, query, location, machine, onOpenChange, onPic
             machine: m,
           }))
       : [];
+    const chatCandidates = sessions
+      .filter((s) => s.id !== currentSessionID)
+      .filter((s) => !s.parentID && !s.time?.archived)
+      .filter((s) => {
+        if (!s.machine) return true;
+        if (self && s.machine === self.id) return true;
+        const owner = machines.find((m) => m.id === s.machine);
+        return !!owner && owner.online;
+      })
+      .slice()
+      .sort((a, b) => (b.time?.updated ?? 0) - (a.time?.updated ?? 0));
+    const chatHome = findHome(sessions.map((s) => s.location?.directory));
+    const chatRanked = chatCandidates
+      .map((s) => ({ session: s, target: chatTargetForSession(s, self, machines) }))
+      .map(({ session, target }, index) => ({
+        session,
+        target,
+        index,
+        score: fuzzyScore(q, target.title),
+      }))
+      .filter((row) => row.score > 0)
+      .sort((a, b) => b.score - a.score || a.index - b.index)
+      .slice(0, 5);
+    const chatItems: MentionItem[] = chatRanked.map(({ session, target }) => {
+      const project = workspaceName(session.location?.directory, chatHome);
+      const machineLabel = target.machineId && target.machineId !== self?.id ? target.machineName : "this machine";
+      return {
+        key: `chat:${target.id}`,
+        kind: "chat" as const,
+        label: chatDisplayTitle(session.title),
+        search: target.title,
+        mention: chatMentionToken(target),
+        hint: `${project} · ${machineLabel}`,
+        icon: <MessageSquare className="text-[color:var(--text-interaction-base)]" />,
+        chat: target,
+      };
+    });
     const modelItems: MentionItem[] =
       q.length >= 2
         ? cat.models
@@ -258,6 +312,7 @@ export function FilePicker({ open, query, location, machine, onOpenChange, onPic
         : [];
     const all: MentionItem[] = [
       ...machineItems,
+      ...chatItems,
       ...modelItems,
       ...files.map((entry) => ({
         key: entry.path,
@@ -328,7 +383,7 @@ export function FilePicker({ open, query, location, machine, onOpenChange, onPic
       .slice(0, MENTION_LIMIT)
       .map((row) => row.item);
     return ranked;
-  }, [files, cat, query, fileFrecency, globalFrecency, paired, self, machines]);
+  }, [files, cat, query, fileFrecency, globalFrecency, paired, self, machines, sessions, currentSessionID]);
 
   // Group the top rows by kind, best-ranked group first; each group keeps its
   // ranked order inside the section.
@@ -372,7 +427,10 @@ export function FilePicker({ open, query, location, machine, onOpenChange, onPic
                       <span className="min-w-0 truncate font-mono text-[color:var(--text-strong)]">
                         {item.label}
                       </span>
-                      <span className="ml-auto shrink-0 pl-2 text-[10px] text-[color:var(--text-weaker)]">
+                      <span
+                        title={item.hint}
+                        className="ml-auto min-w-0 max-w-[65%] truncate pl-2 text-[10px] text-[color:var(--text-weaker)]"
+                      >
                         {item.hint}
                       </span>
                     </CommandItem>

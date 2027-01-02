@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Archive, ClipboardPaste, ListTree, Paperclip, Pencil, Send, Square, Terminal, X } from "lucide-react";
 import { api } from "../api/client";
 import { getMachines, getSelf, machineOfSession, newSessionMachine, setNewSessionMachine, type Machine } from "../lib/machines";
-import { machineMentionToken, withMachineMentions } from "../lib/machineMentions";
+import { machineMentionToken } from "../lib/machineMentions";
+import { withMentionNotes } from "../lib/mentionNotes";
+import { chatTargetsFromSessions } from "../lib/chatMentions";
 import { quoteLines } from "../lib/composerQuote";
 import type { PromptFile, PtyInfo, ShellInfo } from "../api/client";
 import type { AgentInfo, CommandInfo, FileAttachment, ModelInfo, SkillInfo, UserMessage } from "../api/types";
@@ -1723,9 +1725,11 @@ export function Composer({
     // uses the trimmed form; the wire payload uses the raw expanded text.
     const outgoing = expandAllPastes(submittedRaw, pasteBlocks);
     const outgoingTrimmed = outgoing.trim();
-    const mentionedMachines = () => {
+    const expandMentions = (text: string) => {
       const self = getSelf();
-      return [...(self ? [self] : []), ...getMachines()] as Machine[];
+      const machines = [...(self ? [self] : []), ...getMachines()] as Machine[];
+      const chats = chatTargetsFromSessions(getState().sessions, self, getMachines());
+      return withMentionNotes(text, machines, chats);
     };
     const isShellPath = shellMode || outgoingTrimmed.startsWith("!");
     setBusy(true);
@@ -1848,7 +1852,7 @@ export function Composer({
         confirmSentDraft(stagedSend);
       } else if (matchedSkill) {
         stagedHandedOff = true;
-        await sendPromptTo(sid, withMachineMentions(slashArgs, mentionedMachines()), {
+        await sendPromptTo(sid, expandMentions(slashArgs), {
           ...opts,
           skills: [{ id: matchedSkill.id }],
           stagedSend,
@@ -1883,7 +1887,7 @@ export function Composer({
           if (files.length > 0) sendOpts = { ...sendOpts, files };
         }
         stagedHandedOff = true;
-        await sendPromptTo(sid, withMachineMentions(outgoing, mentionedMachines()), sendOpts);
+        await sendPromptTo(sid, expandMentions(outgoing), sendOpts);
         confirmSentDraft(stagedSend);
       }
       pasteUndoRef.current = [];
@@ -2126,6 +2130,7 @@ export function Composer({
                 // buffer, and the slash menu owns the keys while it is open.
                 open={mentionQuery !== undefined && !mentionDismissed && !isSlash}
                 query={mentionQuery ?? ""}
+                currentSessionID={sessionID}
                 location={sessionLocation}
                 machine={machine}
                 onOpenChange={setMentionDismissed}

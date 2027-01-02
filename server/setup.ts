@@ -10,16 +10,14 @@
  *      a bunx install lives in a temp dir the OS can wipe, so it is first
  *      mirrored to `<state>/entry/<version>/` (hardlinks — no disk, no
  *      network) and the shim + plugin launch from the mirror;
- *   2. the built-in OpenCode plugins in
- *      `<config>/opencode/plugins/opencode-webui{,-shelf,-preview,-machines}/`:
- *      the lifecycle plugin (engine auto-discovers it and activates on use: it
- *      starts the webui detached, so the webui comes up whenever you use
- *      OpenCode), the shelf tools plugin (`shelf_share` / `shelf_list` /
- *      `shelf_remove` + the shelf system hint), the preview plugin (the
- *      tilde-fence inline-preview system hint — hint-only, no tools) and the
- *      machine tools plugin (`machines_list` / `session_move` /
- *      `machine_get_files` / `machine_notes`, silent until a machine is
- *      paired);
+ *   2. the built-in OpenCode plugins and every shipped extension's `engine/`
+ *      payload in `<config>/opencode/plugins/`: the lifecycle plugin
+ *      (`opencode-webui`), shelf tools (`opencode-webui-shelf`), preview hint
+ *      (`opencode-webui-preview`), machine tools (`opencode-webui-machines`),
+ *      usage limits (`opencode-webui-limits`) and `opencode-webui-ext-<id>`
+ *      for shipped extensions with an `engine/` folder (ask-user, status).
+ *      All share one marker-gated install/remove path; a shipped extension
+ *      that is off has its plugin removed and restored when turned on;
  *   3. `launch.json` in the state dir — the stable handoff the plugin reads;
  *   4. a pidfile so `stop` / `restart` / `update` can find the running server.
  *
@@ -31,14 +29,11 @@
  * is left alone and reported.
  *
  * This is a deliberate, documented exception to the "webui never installs
- * engine plugins" rule in docs/reference/engine-payload-convention.md: the webui installs
- * *its own* plugins (lifecycle + shelf tools + preview hint + machine tools),
- * opt-out — the lifecycle one because the user asked the webui to follow
- * OpenCode's lifecycle, the shelf one because the shelf's agent tools are a
- * core webui feature, the preview one because the tilde-fence inline previews
- * are too (nothing else tells the model the `~~~` convention exists), and the
- * machines one so moving work between paired machines is available to the
- * agent (silent until a machine is paired).
+ * engine plugins" rule in docs/reference/engine-payload-convention.md: the
+ * webui installs *its own* plugins (lifecycle + shelf tools + preview hint +
+ * machine tools + usage limits) and the `engine/` payloads of its shipped
+ * extensions, opt-out. The shipped extension engines are copied as real files
+ * so installed plugins never depend on a versioned app path an update removes.
  */
 
 import {
@@ -67,6 +62,11 @@ import {
   LIFECYCLE_PLUGIN_SOURCE,
 } from "./lifecyclePlugin";
 import {
+  LIMITS_ENGINE_PLUGIN_ID,
+  LIMITS_ENGINE_PLUGIN_PACKAGE_JSON,
+  LIMITS_ENGINE_PLUGIN_SOURCE,
+} from "./limitsEnginePlugin";
+import {
   MACHINE_ENGINE_PLUGIN_ID,
   MACHINE_ENGINE_PLUGIN_PACKAGE_JSON,
   MACHINE_ENGINE_PLUGIN_SOURCE,
@@ -82,6 +82,7 @@ import {
   SHELF_ENGINE_PLUGIN_SOURCE,
 } from "./shelfEnginePlugin";
 import { runConfigCli } from "./config";
+import { discoverShippedEnginePlugins, type ShippedEnginePlugin } from "./shippedEnginePlugins";
 import { xdgConfigHome, xdgPath, xdgStateHome } from "./xdg";
 import { packageVersion } from "./version";
 
@@ -505,30 +506,42 @@ function installWrapper(launch: LaunchCommand): InstallResult {
   }
 }
 
+interface ManagedPluginFile {
+  /** Relative path inside the managed plugin dir (POSIX separators). */
+  rel: string;
+  content: Buffer;
+}
+
+interface ManagedPluginSpec {
+  dirName: string;
+  files: ManagedPluginFile[];
+  /** False: the extension is off, so our managed copy must be removed. */
+  enabled: boolean;
+}
+
+function managedPluginDir(dirName: string): string {
+  return join(configDir(), "plugins", dirName);
+}
+
 function pluginDir(): string {
-  return join(configDir(), "plugins", SERVICE_NAME);
-}
-
-function shelfPluginDir(): string {
-  return join(configDir(), "plugins", SHELF_ENGINE_PLUGIN_ID);
-}
-
-function previewPluginDir(): string {
-  return join(configDir(), "plugins", PREVIEW_ENGINE_PLUGIN_ID);
-}
-
-function machinePluginDir(): string {
-  return join(configDir(), "plugins", MACHINE_ENGINE_PLUGIN_ID);
+  return managedPluginDir(SERVICE_NAME);
 }
 
 interface ManagedMarker {
   managed?: unknown;
   managedBy?: unknown;
   version?: unknown;
+  files?: unknown;
 }
 
-function managedMarkerContent(version: string): string {
-  return JSON.stringify({ managed: true, managedBy: SERVICE_NAME, version }, null, 2) + "\n";
+function managedMarkerContent(version: string, files: string[]): string {
+  return (
+    JSON.stringify(
+      { managed: true, managedBy: SERVICE_NAME, version, files: [...files].sort() },
+      null,
+      2,
+    ) + "\n"
+  );
 }
 
 /** True when dir exists as a real directory (never a symlink to another folder). */
@@ -556,6 +569,7 @@ const LEGACY_PLUGIN_PACKAGE_NAMES: Record<string, string> = {
   [SHELF_ENGINE_PLUGIN_ID]: "opencode-webui-shelf",
   [PREVIEW_ENGINE_PLUGIN_ID]: "opencode-webui-preview",
   [MACHINE_ENGINE_PLUGIN_ID]: "opencode-webui-machines",
+  [LIMITS_ENGINE_PLUGIN_ID]: "opencode-webui-limits",
 };
 
 /** 3.4.2 markers only carried { managed: true, version }; trust that form
@@ -598,20 +612,141 @@ function readManagedMarker(dir: string): ManagedMarker | null {
   }
 }
 
+/** Marker-only dir from an older layout (no code files left to verify). */
+function markerOnlyIsOurs(dir: string): boolean {
+  try {
+    const entries = readdirSync(dir);
+    if (entries.length !== 1 || entries[0] !== PLUGIN_MARKER) return false;
+    const marker = join(dir, PLUGIN_MARKER);
+    const st = lstatSync(marker);
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    const parsed: unknown = JSON.parse(readFileSync(marker, "utf8"));
+    if (!parsed || typeof parsed !== "object") return false;
+    const rec = parsed as ManagedMarker;
+    if (rec.managed !== true) return false;
+    if (rec.managedBy === SERVICE_NAME) return true;
+    return rec.managedBy === undefined && typeof rec.version === "string" && LEGACY_PLUGIN_PACKAGE_NAMES[basename(dir)] !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A managed dir is ours when its marker names us, or when it is empty / holds
+ * only our marker (a config sync can strip the code files; setup must refill
+ * it rather than leave it foreign forever).
+ */
+function isOwnedManagedDir(dir: string): boolean {
+  if (!isRealDir(dir)) return false;
+  if (readManagedMarker(dir) !== null) return true;
+  try {
+    if (readdirSync(dir).length === 0) return true;
+  } catch {
+    return false;
+  }
+  return markerOnlyIsOurs(dir);
+}
+
 function isManagedPluginDir(dir: string): boolean {
   return readManagedMarker(dir) !== null;
+}
+
+function normalizeRelPath(rel: string): string | null {
+  if (!rel || isAbsolute(rel)) return null;
+  const parts = rel.split(/[\\/]+/);
+  if (parts.some((part) => !part || part === "." || part === "..")) return null;
+  if (parts[0] === PLUGIN_MARKER) return null;
+  return parts.join("/");
+}
+
+function joinRel(root: string, rel: string): string {
+  return join(root, ...rel.split("/"));
+}
+
+/** Marker `files` list, filtered to safe relative paths. */
+function markerFilesOf(marker: ManagedMarker | null): string[] {
+  if (!marker || !Array.isArray(marker.files)) return [];
+  const out: string[] = [];
+  for (const raw of marker.files) {
+    if (typeof raw !== "string") continue;
+    const rel = normalizeRelPath(raw);
+    if (rel) out.push(rel);
+  }
+  return out;
+}
+
+function readMarkerFiles(dir: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(join(dir, PLUGIN_MARKER), "utf8"));
+    if (!parsed || typeof parsed !== "object") return [];
+    return markerFilesOf(parsed as ManagedMarker);
+  } catch {
+    return [];
+  }
+}
+
+/** Every existing component under root must stay a real file/dir (no symlink escape). */
+function pathSafeToWrite(root: string, rel: string): boolean {
+  const parts = rel.split("/");
+  let cur = root;
+  for (let i = 0; i < parts.length; i++) {
+    cur = join(cur, parts[i]!);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return true;
+      return false;
+    }
+    if (st.isSymbolicLink()) return false;
+    if (i < parts.length - 1) {
+      if (!st.isDirectory()) return false;
+    } else if (!st.isFile()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function regularFileExists(file: string): boolean {
+  try {
+    const st = lstatSync(file);
+    return st.isFile() && !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function fileHasContent(file: string, content: Buffer): boolean {
+  try {
+    const st = lstatSync(file);
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    return readFileSync(file).equals(content);
+  } catch {
+    return false;
+  }
+}
+
+function pruneEmptyParents(root: string, startDir: string): void {
+  let cur = startDir;
+  const rootWithSep = root.endsWith(sep) ? root : root + sep;
+  while (cur !== root && (cur + sep).startsWith(rootWithSep)) {
+    try {
+      if (readdirSync(cur).length === 0) rmdirSync(cur);
+      else break;
+    } catch {
+      break;
+    }
+    cur = dirname(cur);
+  }
 }
 
 /** Install one marker-gated managed engine-plugin dir (contents compared byte-for-byte). */
 function installManagedPluginDir(
   dir: string,
-  indexSource: string,
-  pkgSource: string,
+  rawFiles: ManagedPluginFile[],
   version: string,
 ): InstallResult {
-  const index = join(dir, "index.js");
-  const pkg = join(dir, "package.json");
-  const marker = join(dir, PLUGIN_MARKER);
   try {
     let exists = false;
     try {
@@ -625,27 +760,56 @@ function installManagedPluginDir(
         return { path: dir, changed: false, detail: `could not inspect ${dir}: ${errorText(err)}` };
       }
     }
-    if (exists && !isManagedPluginDir(dir)) {
+    if (exists && !isOwnedManagedDir(dir)) {
       return { path: dir, changed: false, detail: `left ${dir} untouched (not managed by us)` };
     }
-    if (!isRegularFileOrAbsent(index) || !isRegularFileOrAbsent(pkg)) {
+    const files: ManagedPluginFile[] = [];
+    const seen = new Set<string>();
+    for (const file of rawFiles) {
+      const rel = normalizeRelPath(file.rel);
+      if (!rel) return { path: dir, changed: false, detail: `left ${dir} untouched (invalid file path)` };
+      if (seen.has(rel)) continue;
+      seen.add(rel);
+      files.push({ rel, content: file.content });
+    }
+    const marker = join(dir, PLUGIN_MARKER);
+    for (const file of files) {
+      if (!pathSafeToWrite(dir, file.rel)) {
+        return { path: dir, changed: false, detail: `left ${dir} untouched (symlinked file)` };
+      }
+    }
+    if (!isRegularFileOrAbsent(marker)) {
       return { path: dir, changed: false, detail: `left ${dir} untouched (symlinked file)` };
     }
-    const markerContent = managedMarkerContent(version);
+    const markerContent = managedMarkerContent(
+      version,
+      files.map((file) => file.rel),
+    );
+    const oldMarker = exists ? readManagedMarker(dir) : null;
+    const stale = markerFilesOf(oldMarker).filter((rel) => !seen.has(rel));
     const unchanged =
-      existsSync(index) &&
-      readFileSync(index, "utf8") === indexSource &&
-      existsSync(pkg) &&
-      readFileSync(pkg, "utf8") === pkgSource &&
-      existsSync(marker) &&
-      readFileSync(marker, "utf8") === markerContent;
+      exists &&
+      regularFileExists(marker) &&
+      readFileSync(marker, "utf8") === markerContent &&
+      files.every((file) => fileHasContent(joinRel(dir, file.rel), file.content)) &&
+      stale.every((rel) => !regularFileExists(joinRel(dir, rel)));
     if (unchanged) return { path: dir, changed: false };
     if (!exists) mkdirSync(dir, { recursive: true });
     if (!isRealDir(dir)) {
       return { path: dir, changed: false, detail: `left ${dir} untouched (not a regular directory)` };
     }
-    writeFileSync(index, indexSource);
-    writeFileSync(pkg, pkgSource);
+    for (const file of files) {
+      const target = joinRel(dir, file.rel);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, file.content);
+    }
+    for (const rel of stale) {
+      const target = joinRel(dir, rel);
+      if (regularFileExists(target) && pathSafeToWrite(dir, rel)) {
+        rmSync(target, { force: true });
+        pruneEmptyParents(dir, dirname(target));
+      }
+    }
     writeFileSync(marker, markerContent);
     return { path: dir, changed: true };
   } catch (err) {
@@ -653,45 +817,193 @@ function installManagedPluginDir(
   }
 }
 
+/** Remove our managed files from a managed dir, leaving foreign files alone. */
+function removeManagedPluginDir(
+  dir: string,
+  expectedFiles: ManagedPluginFile[],
+): InstallResult & { removed?: string[] } {
+  try {
+    let st;
+    try {
+      st = lstatSync(dir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return { path: dir, changed: false };
+      return { path: dir, changed: false, detail: `could not inspect ${dir}: ${errorText(err)}` };
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return { path: dir, changed: false, detail: `left ${dir} untouched (not a regular directory)` };
+    }
+    if (!isOwnedManagedDir(dir)) {
+      let markerExists = false;
+      try {
+        markerExists = lstatSync(join(dir, PLUGIN_MARKER)).isFile();
+      } catch {
+        /* no marker */
+      }
+      return markerExists
+        ? { path: dir, changed: false, detail: `left ${dir} untouched (not managed by us)` }
+        : { path: dir, changed: false };
+    }
+    const marker = readManagedMarker(dir);
+    const rels = new Set<string>(["index.js", "package.json"]);
+    for (const rel of markerFilesOf(marker)) rels.add(rel);
+    for (const rel of readMarkerFiles(dir)) rels.add(rel);
+    for (const file of expectedFiles) {
+      const rel = normalizeRelPath(file.rel);
+      if (rel) rels.add(rel);
+    }
+    const removed: string[] = [];
+    let leftUnrelated = false;
+    for (const rel of [...rels].sort()) {
+      const file = joinRel(dir, rel);
+      let fst;
+      try {
+        fst = lstatSync(file);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+        throw err;
+      }
+      if (fst.isSymbolicLink() || !fst.isFile()) {
+        leftUnrelated = true;
+        continue;
+      }
+      rmSync(file, { force: true });
+      removed.push(file);
+      pruneEmptyParents(dir, dirname(file));
+    }
+    const markerFile = join(dir, PLUGIN_MARKER);
+    try {
+      const mst = lstatSync(markerFile);
+      if (mst.isSymbolicLink() || !mst.isFile()) {
+        leftUnrelated = true;
+      } else {
+        rmSync(markerFile, { force: true });
+        removed.push(markerFile);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    }
+    const remaining = readdirSync(dir);
+    if (remaining.length === 0) {
+      rmdirSync(dir);
+      return { path: dir, changed: true, removed: [dir] };
+    }
+    return {
+      path: dir,
+      changed: removed.length > 0,
+      removed,
+      detail:
+        leftUnrelated || remaining.some((name) => name !== PLUGIN_MARKER)
+          ? `left ${dir} (kept files we did not write: ${remaining.join(", ")})`
+          : undefined,
+    };
+  } catch (err) {
+    return { path: dir, changed: false, detail: `could not remove ${dir}: ${errorText(err)}` };
+  }
+}
+
+function sourceFiles(indexSource: string, pkgSource: string): ManagedPluginFile[] {
+  return [
+    { rel: "index.js", content: Buffer.from(indexSource) },
+    { rel: "package.json", content: Buffer.from(pkgSource) },
+  ];
+}
+
+function builtinPluginSpecs(): ManagedPluginSpec[] {
+  return [
+    {
+      dirName: SERVICE_NAME,
+      files: sourceFiles(LIFECYCLE_PLUGIN_SOURCE, LIFECYCLE_PLUGIN_PACKAGE_JSON),
+      enabled: true,
+    },
+    {
+      dirName: SHELF_ENGINE_PLUGIN_ID,
+      files: sourceFiles(SHELF_ENGINE_PLUGIN_SOURCE, SHELF_ENGINE_PLUGIN_PACKAGE_JSON),
+      enabled: true,
+    },
+    {
+      dirName: PREVIEW_ENGINE_PLUGIN_ID,
+      files: sourceFiles(PREVIEW_ENGINE_PLUGIN_SOURCE, PREVIEW_ENGINE_PLUGIN_PACKAGE_JSON),
+      enabled: true,
+    },
+    {
+      dirName: MACHINE_ENGINE_PLUGIN_ID,
+      files: sourceFiles(MACHINE_ENGINE_PLUGIN_SOURCE, MACHINE_ENGINE_PLUGIN_PACKAGE_JSON),
+      enabled: true,
+    },
+    {
+      dirName: LIMITS_ENGINE_PLUGIN_ID,
+      files: sourceFiles(LIMITS_ENGINE_PLUGIN_SOURCE, LIMITS_ENGINE_PLUGIN_PACKAGE_JSON),
+      enabled: true,
+    },
+  ];
+}
+
+/** Shipped extension engine payloads use the same managed-plugin mechanism. */
+function shippedEnginePluginDirName(plugin: ShippedEnginePlugin): string {
+  const id = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(plugin.id) ? plugin.id : plugin.folder;
+  return `opencode-webui-ext-${id}`;
+}
+
+function shippedPluginSpecs(): ManagedPluginSpec[] {
+  return discoverShippedEnginePlugins().map((plugin) => ({
+    dirName: shippedEnginePluginDirName(plugin),
+    files: plugin.files.map((file) => ({ rel: file.rel, content: file.content })),
+    enabled: plugin.active && !plugin.listedInConfig,
+  }));
+}
+
+function managedPluginSpecs(): ManagedPluginSpec[] {
+  return [...builtinPluginSpecs(), ...shippedPluginSpecs()];
+}
+
+function applyManagedPluginSpecs(specs: ManagedPluginSpec[], version: string): InstallResult {
+  const results = specs.map((spec) => {
+    const dir = managedPluginDir(spec.dirName);
+    return spec.enabled
+      ? installManagedPluginDir(dir, spec.files, version)
+      : removeManagedPluginDir(dir, spec.files);
+  });
+  const primary = results[0];
+  return {
+    path: primary?.path ?? pluginDir(),
+    changed: results.some((result) => result.changed),
+    detail: results.map((result) => result.detail).filter(Boolean).join("; ") || undefined,
+  };
+}
+
 /**
- * Install the webui's OWN managed engine plugins: the lifecycle plugin
- * (starts the proxy), the shelf plugin (shelf_* tools + system hint), the
- * preview plugin (the ~~~ inline-preview system hint) and the machine tools
- * plugin (machines_list / session_move / machine_get_files / machine_notes,
- * silent until a machine is paired). Separate marker-gated dirs, engine-discovered at boot;
- * never touches a dir we don't own.
+ * Install/refresh (or remove, when a shipped extension is off) the webui's
+ * managed engine plugins: the lifecycle, shelf, preview, machine and limits
+ * payloads plus every shipped extension's `engine/` payload. Separate
+ * marker-gated dirs, engine-discovered at boot; never touches a dir we don't
+ * own.
  */
 function installPlugin(version: string): InstallResult {
-  const lifecycle = installManagedPluginDir(
-    pluginDir(),
-    LIFECYCLE_PLUGIN_SOURCE,
-    LIFECYCLE_PLUGIN_PACKAGE_JSON,
-    version,
-  );
-  const shelf = installManagedPluginDir(
-    shelfPluginDir(),
-    SHELF_ENGINE_PLUGIN_SOURCE,
-    SHELF_ENGINE_PLUGIN_PACKAGE_JSON,
-    version,
-  );
-  const preview = installManagedPluginDir(
-    previewPluginDir(),
-    PREVIEW_ENGINE_PLUGIN_SOURCE,
-    PREVIEW_ENGINE_PLUGIN_PACKAGE_JSON,
-    version,
-  );
-  const machine = installManagedPluginDir(
-    machinePluginDir(),
-    MACHINE_ENGINE_PLUGIN_SOURCE,
-    MACHINE_ENGINE_PLUGIN_PACKAGE_JSON,
-    version,
-  );
-  return {
-    path: lifecycle.path,
-    changed: lifecycle.changed || shelf.changed || preview.changed || machine.changed,
-    detail:
-      [lifecycle.detail, shelf.detail, preview.detail, machine.detail].filter(Boolean).join("; ") || undefined,
-  };
+  return applyManagedPluginSpecs(managedPluginSpecs(), version);
+}
+
+function setupAllowsLivePluginSync(): boolean {
+  if (
+    process.env.WEBUI_NO_SETUP === "1" ||
+    process.env.WEBUI_NO_PLUGIN === "1" ||
+    process.env.WEBUI_SANDBOX === "1"
+  ) {
+    return false;
+  }
+  if (isDevCheckout() && process.env.WEBUI_SETUP !== "1") return false;
+  const marker = readMarker();
+  return marker.installedAt !== undefined && marker.declined !== true;
+}
+
+/**
+ * Re-run only the shipped-extension engine plugin half after an extension was
+ * turned on/off or shadowed. Add/remove in plugins/ is picked up by a running
+ * engine without a restart (OpenCode 2.7.0). Respects the same gates as setup.
+ */
+export function reconcileShippedEnginePlugins(version: string = readOwnVersion()): InstallResult | null {
+  if (!setupAllowsLivePluginSync()) return null;
+  return applyManagedPluginSpecs(shippedPluginSpecs(), version);
 }
 
 function errorText(err: unknown): string {
@@ -1082,7 +1394,7 @@ function setupMessage(result: {
   const at = result.wrapper.path ? ` at ${result.wrapper.path}` : "";
   lines.push(
     result.first
-      ? `[webui] setup: installed the \`${SERVICE_NAME}\` command${at} and the OpenCode plugins (lifecycle + shelf tools + preview hint + machine tools).`
+      ? `[webui] setup: installed the \`${SERVICE_NAME}\` command${at} and the OpenCode plugins (lifecycle + shelf tools + preview hint + machine tools + usage limits + shipped extension tools).`
       : `[webui] setup: refreshed the \`${SERVICE_NAME}\` command and OpenCode plugins.`,
   );
   lines.push(`[webui]   the webui now starts with OpenCode · undo: ${SERVICE_NAME} uninstall`);
@@ -1172,59 +1484,11 @@ export function uninstallSetup(): UninstallResult {
       problems.push(errorText(err));
     }
   }
-  for (const dir of [pluginDir(), shelfPluginDir(), previewPluginDir(), machinePluginDir()]) {
-    try {
-      const st = lstatSync(dir);
-      if (st.isSymbolicLink() || !st.isDirectory()) {
-        problems.push(`left ${dir} untouched (not a regular directory)`);
-        continue;
-      }
-    } catch {
-      continue; // absent
-    }
-    const marker = readManagedMarker(dir);
-    if (!marker) {
-      let markerExists = false;
-      try {
-        markerExists = lstatSync(join(dir, PLUGIN_MARKER)).isFile();
-      } catch {
-        /* no marker */
-      }
-      if (markerExists) problems.push(`left ${dir} untouched (not managed by us)`);
-      continue;
-    }
-    const wrote = new Set(["index.js", "package.json", PLUGIN_MARKER]);
-    let leftUnrelated = false;
-    try {
-      for (const name of wrote) {
-        const file = join(dir, name);
-        try {
-          const fst = lstatSync(file);
-          if (fst.isSymbolicLink() || !fst.isFile()) {
-            leftUnrelated = true;
-            continue;
-          }
-          rmSync(file, { force: true });
-          removed.push(file);
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
-        }
-      }
-      const remaining = readdirSync(dir);
-      if (remaining.length === 0) {
-        rmdirSync(dir);
-        // Replace the individual file entries in the report with the removed dir,
-        // matching the historical "removed <plugin dir>" summary.
-        for (const file of [...removed]) {
-          if (dirname(file) === dir) removed.splice(removed.indexOf(file), 1);
-        }
-        removed.push(dir);
-      } else if (leftUnrelated || remaining.some((n) => !wrote.has(n))) {
-        problems.push(`left ${dir} (kept files we did not write: ${remaining.join(", ")})`);
-      }
-    } catch (err) {
-      problems.push(errorText(err));
-    }
+  for (const spec of managedPluginSpecs()) {
+    const dir = managedPluginDir(spec.dirName);
+    const result = removeManagedPluginDir(dir, spec.files);
+    if (result.removed && result.removed.length > 0) removed.push(...result.removed);
+    if (result.detail) problems.push(result.detail);
   }
   try {
     rmSync(launchFilePath(), { force: true });
@@ -1266,14 +1530,13 @@ export function setupStatus(): SetupStatusInfo {
   const launchFile = readLaunchConfig();
   const marker = readMarker();
   const info = readPidFile();
+  const enabledSpecs = managedPluginSpecs().filter((spec) => spec.enabled);
   return {
     wrapper,
     wrapperPresent: wrapper !== null && existsSync(wrapper),
     wrapperOnPath: wrapper !== null ? pathHasDir(dirname(wrapper)) : false,
     plugin,
-    pluginPresent: [plugin, shelfPluginDir(), previewPluginDir(), machinePluginDir()].every((dir) =>
-      isManagedPluginDir(dir),
-    ),
+    pluginPresent: enabledSpecs.every((spec) => isManagedPluginDir(managedPluginDir(spec.dirName))),
     launch: launchFile ? { cmd: launchFile.cmd, display: launchFile.display } : null,
     declined: marker.declined === true,
     pid: info && isAlive(info.pid) ? info.pid : null,

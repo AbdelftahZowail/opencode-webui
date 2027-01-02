@@ -605,7 +605,8 @@ extensions break silently on every redesign.
 | `data-oc-composer-attach` + `data-oc-composer-attach-input` + `data-oc-composer-attachments` | Composer paperclip button + hidden file input, staged attachment strip |
 | `data-oc-composer-pastes` + `data-oc-composer-paste` + `data-oc-composer-paste-preview` | Collapsed paste chips strip, one chip per paste block, its preview snippet |
 | `data-oc-composer-picked` + `data-oc-composer-picked-item` | Staged picked-file mention chips and one item each |
-| `data-oc-mention-group` (`= kind`) + `data-oc-mention-kind` (`= kind`) | Composer `@` mention menu groups (Machines / Models / Files / Agents / Skills / MCP resources / References) and one row each |
+| `data-oc-mention-group` (`= kind`) + `data-oc-mention-kind` (`= kind`) | Composer `@` mention menu groups (Machines / Chats / Models / Files / Agents / Skills / MCP resources / References) and one row each |
+| `data-oc-chat-mention` (`= chat id`) | A clickable `@chat` mention in a user message; activates that chat |
 | `data-oc-selection-menu` + `data-oc-selection-action` (`= reply \| ask-aside \| copy`) | Message text-selection bar and its action buttons |
 | `data-oc-composer-uploads` + `data-oc-composer-upload` + `data-oc-upload-name` + `data-oc-upload-retry` + `data-oc-upload-remove` + `data-oc-upload-progress` + `data-oc-upload-percent` + `data-oc-upload-error` + `data-oc-upload-path` | Staged upload chips container, one per upload (`data-status="uploading\|done\|error"`), its name, retry/remove controls, progress bar/percent, error text, landed path |
 | `data-oc-composer-skills` + `data-oc-composer-skill` + `data-oc-slash-text` | Slash skill menu, one per skill (`data-oc-composer-skill` = skill id), the `[text]` argument marker on slash rows |
