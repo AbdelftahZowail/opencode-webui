@@ -366,12 +366,16 @@ try {
         "unpinned row returns to Active",
       ).toBe(1);
 
-      // New-session menu lists known folders and opens DirectoryPicker for Browse.
+      // New-session split button shows the folder and opens the one folder picker.
+      expect(
+        await h!.ui.evaluate(
+          `document.querySelector('[data-oc-new-session-folder-label]')?.getAttribute('data-oc-new-session-folder-label')`,
+        ),
+        "new-session folder label shows the folder",
+      ).toBe(dir);
       await h!.ui.click("[data-oc-new-session-workspace-trigger]");
-      await h!.ui.waitForSelector(`[data-oc-new-session-folder="${dir}"]`, { timeoutMs: 10_000 });
-      await h!.ui.click("[data-oc-new-session-browse]");
-      await h!.ui.waitForSelector("[data-oc-directory-picker]", { timeoutMs: 10_000 });
-      await h!.ui.evaluate(`document.querySelector('[data-oc-directory-picker] button[title^="Close"]').click()`);
+      await h!.ui.waitForSelector("[data-oc-folder-picker]", { timeoutMs: 10_000 });
+      await h!.ui.evaluate(`document.querySelector('[data-oc-folder-picker] button[aria-label="Close"]').click()`);
 
       // Appearance settings: layout switch + auto-settle option.
       await h!.ui.evaluate(

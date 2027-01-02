@@ -218,6 +218,7 @@ export function FolderPicker({
           : null;
     return normalizeMachine(raw);
   });
+  const initialMachineRef = useRef<string | null>(selectedMachine);
   const [query, setQuery] = useState(initialQuery ?? "");
   const [view, setView] = useState<"folders" | "browse">("folders");
   const [browseDir, setBrowseDir] = useState<string | null>(() =>
@@ -417,15 +418,20 @@ export function FolderPicker({
     }
   }, [open, machineUsable, targetMachine, pKey, projectsVersion]);
 
+  // The request's starting folder only belongs to its own machine; another
+  // machine tab starts from that machine's home instead.
+  const startDirectory =
+    targetMachine === initialMachineRef.current && directory ? normalizePath(directory) : null;
+
   // Pasted path candidate: shown as the first row and validated quietly.
   const rawQuery = query.trim();
   const pathLike = looksLikePath(rawQuery);
   const resolvedPath = useMemo(
     () =>
       pathLike
-        ? resolveDirectory(rawQuery, { home, base: directory ?? home })
+        ? resolveDirectory(rawQuery, { home, base: startDirectory ?? home })
         : "",
-    [pathLike, rawQuery, home, directory],
+    [pathLike, rawQuery, home, startDirectory],
   );
 
   useEffect(() => {
@@ -819,7 +825,7 @@ export function FolderPicker({
       const { id, dir } = pathRow;
       navRows.push({ id, run: () => void choose(dir, targetMachine) });
     }
-    const browseStartForRow = pathRow?.dir ?? (directory ? normalizePath(directory) : home ?? undefined);
+    const browseStartForRow = pathRow?.dir ?? (startDirectory ?? home ?? undefined);
     navRows.push({
       id: "browse",
       run: () => startBrowse(browseStartForRow, targetMachine),
@@ -949,8 +955,7 @@ export function FolderPicker({
 
   const offlineReason = selectedTab.offlineText || "machine not reachable";
   const browseParts = browseDir ? breadcrumbParts(browseDir, home) : [];
-  const browseStartDir =
-    pathRow?.dir ?? (directory ? normalizePath(directory) : home ?? undefined);
+  const browseStartDir = pathRow?.dir ?? startDirectory ?? home ?? undefined;
 
   const machineTabs = paired ? (
     <div data-oc-folder-machines className="flex flex-wrap items-center gap-1">
@@ -970,7 +975,7 @@ export function FolderPicker({
             data-oc-folder-machine={tab.id ?? "self"}
             data-selected={active ? "true" : undefined}
             disabled={disabled && !active}
-            title={tab.usable ? tab.name : `${tab.name} — ${reason}`}
+            title={lockedOut ? `${tab.name} — ${reason}` : tab.usable ? tab.name : `${tab.name} — ${reason}`}
             onClick={() => changeMachine(tab.id)}
             className={`flex min-h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] transition-colors max-sm:min-h-10 ${
               active
@@ -1057,7 +1062,7 @@ export function FolderPicker({
               aria-label="Show hidden folders"
               data-oc-folder-hidden-toggle
             />
-            <span className="max-sm:hidden">Hidden</span>
+            <span>Hidden</span>
           </label>
         </div>
       </div>
