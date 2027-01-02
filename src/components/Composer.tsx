@@ -38,8 +38,8 @@ import {
   closeRunsPanel,
   openDebug,
   openDiffViewer,
+  openFolderPicker,
   openMcpServers,
-  openOpenPicker,
   openPair,
   openRunsPanel,
   openSessionList,
@@ -115,9 +115,6 @@ import { Slot } from "../extensions/slots";
 import { openConnect } from "./ConnectDialog";
 import { AgentPicker, ModelPicker, VariantPicker } from "./Pickers";
 import { FilePicker, type MentionPick } from "./FilePicker";
-// Side-effect import: registers the `directory.picker` target rendered via
-// <Target> below (autoRegister runs on module load).
-import "./DirectoryPicker";
 // Side-effect import: registers the `composer.usageBar` core default (defined
 // in its own file) rendered via <Target> below.
 import "./ComposerUsageBar";
@@ -463,7 +460,6 @@ export function Composer({
   const runsPanelOpen = useStore((s) => s.runsPanelOpen);
   const [skillsMenu, setSkillsMenu] = useState(false);
   const skillsMenuRef = useDismiss(skillsMenu, () => setSkillsMenu(false));
-  const [dirPickerOpen, setDirPickerOpen] = useState(false);
   const pendingEdit = useStore((s) => s.pendingEdit);
   const isEditingThisSession = pendingEdit?.sessionID === sessionID;
 
@@ -657,7 +653,13 @@ export function Composer({
   function runDirectory(args: string) {
     const dir = resolveDirectory(args.trim(), { home, base: sessionLocation });
     if (!dir) {
-      setDirPickerOpen(true);
+      openFolderPicker({
+        mode: "move",
+        sessionID,
+        directory: sessionLocation ?? null,
+        machine: machine ?? null,
+        query: "",
+      });
       return;
     }
     applyDirectory(dir);
@@ -880,13 +882,25 @@ export function Composer({
       {
         name: "open",
         aliases: ["projects", "project"],
-        description: "Open session or project",
-        run: () => openOpenPicker(),
+        description: "Open a folder for a new chat",
+        run: () =>
+          openFolderPicker({
+            mode: "new",
+            directory: sessionLocation ?? null,
+            machine: machine ?? null,
+            query: "",
+          }),
       },
       {
         name: "worktrees",
-        description: "Manage workspaces",
-        run: () => openOpenPicker(),
+        description: "Browse workspace folders and worktrees",
+        run: () =>
+          openFolderPicker({
+            mode: "new",
+            directory: sessionLocation ?? null,
+            machine: machine ?? null,
+            query: "",
+          }),
       },
       {
         name: "terminal",
@@ -2596,21 +2610,6 @@ export function Composer({
         </div>
         <Target id="composer.usageBar" messages={messages} model={currentModel} fallbackCost={detail?.cost} machine={machine} />
       </div>
-      {dirPickerOpen && (
-        <Target
-          id="directory.picker"
-          location={sessionLocation}
-          home={home}
-          project={sessionLocation}
-          machine={machine}
-          currentDirectory={sessionLocation}
-          onPick={(dir: string) => {
-            setDirPickerOpen(false);
-            applyDirectory(dir);
-          }}
-          onClose={() => setDirPickerOpen(false)}
-        />
-      )}
     </div>
   );
 }

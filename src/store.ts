@@ -727,9 +727,8 @@ export interface UiSignals {
   mcp: number;
   debug: number;
   pair: number;
-  /** R11a one-shot open requests for the session-list dialog / open picker. */
+  /** R11a one-shot open requests for the session-list dialog. */
   sessionList: number;
-  openPicker: number;
 }
 
 // ---- R3 session-tab persistence ------------------------------------------
@@ -783,7 +782,7 @@ const initialState: State = {
   tabs: loadTabs(),
   shellPanelTick: 0,
   shellPanelMachine: null,
-  uiSignals: { models: 0, agents: 0, themes: 0, explorer: 0, runsDialog: 0, help: 0, variants: 0, mcp: 0, debug: 0, pair: 0, sessionList: 0, openPicker: 0 },
+  uiSignals: { models: 0, agents: 0, themes: 0, explorer: 0, runsDialog: 0, help: 0, variants: 0, mcp: 0, debug: 0, pair: 0, sessionList: 0 },
   revertPrompt: null,
   revertFiles: [],
   runsPanelOpen: false,
@@ -5350,9 +5349,6 @@ export function openPair() { signalUI("pair"); }
 
 /** Ask the R11 session-list dialog to open (see State.uiSignals). */
 export function openSessionList() { signalUI("sessionList"); }
-
-/** Ask the R11 open / recents picker to open (see State.uiSignals). */
-export function openOpenPicker() { signalUI("openPicker"); }
 
 /** Wave 6 — open the one folder picker (new chat / move / split). */
 export function openFolderPicker(opts: Omit<FolderPickerRequest, "tick"> = {}) {

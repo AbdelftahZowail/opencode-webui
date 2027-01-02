@@ -1152,7 +1152,7 @@ export function ChatFinder({
                 className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-[var(--text-weak)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-sm:min-h-11"
               >
                 <SquareSplitHorizontal className="size-3.5 shrink-0 text-[var(--text-weaker)]" />
-                <span className="min-w-0 flex-1 truncate">Start a new session instead…</span>
+                <span className="min-w-0 flex-1 truncate">Start a new session beside this chat…</span>
               </button>
             ) : null}
             {error ? <p className="px-2 text-xs text-[var(--surface-critical-strong)]">{error}</p> : null}

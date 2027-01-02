@@ -81,6 +81,7 @@ export function FinderRow({
       tabIndex={-1}
       title={titleAttr}
       data-oc-finder-row={dataOc ?? ""}
+      {...(dataOc ? { [`data-oc-${dataOc}`]: "" } : {})}
       data-selected={selected ? "true" : undefined}
       aria-disabled={disabled || undefined}
       onMouseMove={disabled ? undefined : onHover}
@@ -199,7 +200,7 @@ export function FinderIconButton({
       title={title ?? label}
       disabled={disabled}
       onClick={onClick}
-      data-oc={dataOc}
+      {...(dataOc ? { [`data-oc-${dataOc}`]: "" } : {})}
       className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-weaker)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-[var(--text-strong)] disabled:pointer-events-none disabled:opacity-40 max-sm:size-10"
     >
       {children}

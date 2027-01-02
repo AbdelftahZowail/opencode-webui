@@ -73,7 +73,11 @@ autoRegister({
     "SessionListDialog",
     (p) => p.open === true,
   ),
-  "open.picker": lazyCore(() => import("./components/OpenPicker"), "OpenPicker", (p) => p.open === true),
+  "folder.picker": lazyCore(
+    () => import("./components/FolderPicker"),
+    "FolderPicker",
+    (p) => p.open === true,
+  ),
   "update.notice": lazyCore(() => import("./components/UpdateNotice"), "UpdateNotice"),
 });
 
@@ -171,7 +175,7 @@ if (!SLOW_BOOT) {
       () => import("./components/ErrorDetailsDialog"),
       () => import("./components/UpdateNotice"),
       () => import("./components/SessionListDialog"),
-      () => import("./components/OpenPicker"),
+      () => import("./components/FolderPicker"),
     ]) {
       void load().catch(() => {});
     }
