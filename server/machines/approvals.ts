@@ -381,22 +381,81 @@ function loadState(path: string): { state: ApprovalState; changed: boolean } {
   return { state: { version: 2, mode, rules, records, jobs, watches }, changed };
 }
 
-type Killable = { kill: (signal?: "SIGTERM" | "SIGKILL") => void };
+type Killable = { pid?: number; kill: (signal?: "SIGTERM" | "SIGKILL") => void };
 
+/**
+ * Stop a remote shell the way the local shell tool does: its whole process
+ * group on POSIX (the shell was spawned detached as group leader), and its
+ * process tree with taskkill on Windows. A shell that ignores SIGTERM is
+ * SIGKILLed after 1.5 s.
+ */
 function killProcess(proc: Killable): void {
-  try {
-    proc.kill("SIGTERM");
-  } catch {
-    /* gone */
-  }
-  const timer = setTimeout(() => {
+  const pid = typeof proc.pid === "number" && proc.pid > 0 ? proc.pid : 0;
+  if (process.platform === "win32") {
+    if (pid > 0) {
+      try {
+        const taskkill = Bun.spawn(["taskkill", "/pid", String(pid), "/T", "/F"], {
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+          windowsHide: true,
+        });
+        taskkill.unref();
+        return;
+      } catch {
+        /* fall through to proc.kill */
+      }
+    }
     try {
       proc.kill("SIGKILL");
     } catch {
       /* gone */
     }
+    return;
+  }
+  const signalGroup = (signal: "SIGTERM" | "SIGKILL"): boolean => {
+    if (pid > 0) {
+      try {
+        process.kill(-pid, signal);
+        return true;
+      } catch {
+        /* not a group or already gone */
+      }
+    }
+    return false;
+  };
+  if (!signalGroup("SIGTERM")) {
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      /* gone */
+    }
+  }
+  const timer = setTimeout(() => {
+    if (!signalGroup("SIGKILL")) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        /* gone */
+      }
+    }
   }, 1500);
   timer.unref?.();
+}
+
+/**
+ * The environment for a remote shell command: inherited from the WebUI
+ * process, but never WebUI's own configuration or secrets (password, engine
+ * password, telemetry key, sandbox/bridge state, ...).
+ */
+export function remoteShellEnv(base: Record<string, string | undefined> = process.env): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (typeof v !== "string") continue;
+    if (k.startsWith("WEBUI_")) continue;
+    env[k] = v;
+  }
+  return env;
 }
 
 interface RunningProcess {
@@ -482,6 +541,7 @@ export function createApprovals(deps: ApprovalsDeps): {
   setMode: (mode: ApprovalMode) => void;
   listRules: () => ApprovalRule[];
   removeRule: (id: string) => boolean;
+  removeRulesForMachine: (machineId: string) => number;
   addRule: (kind: ApprovalKind, machineId: string, machineName: string) => ApprovalRule;
   listPending: () => ApprovalPublic[];
   listRecent: (limit?: number) => ApprovalPublic[];
@@ -647,6 +707,22 @@ export function createApprovals(deps: ApprovalsDeps): {
     return true;
   }
 
+  function removeRulesForMachine(machineId: string): number {
+    if (!machineId) return 0;
+    let removed = 0;
+    for (let i = state.rules.length - 1; i >= 0; i--) {
+      if (state.rules[i]!.machineId === machineId) {
+        state.rules.splice(i, 1);
+        removed++;
+      }
+    }
+    if (removed > 0) {
+      save();
+      deps.emitEvent?.({ type: "webui.approval.changed", data: { rulesChanged: true, machineId } });
+    }
+    return removed;
+  }
+
   function needsLocalExecution(kind: ApprovalKind): boolean {
     return (CONFIG_ACTIONS as readonly string[]).includes(kind) || kind === "shell";
   }
@@ -805,8 +881,7 @@ export function createApprovals(deps: ApprovalsDeps): {
     rec.data = { ...(rec.data || {}), jobId: id };
     save();
 
-    const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries(process.env)) if (typeof v === "string") env[k] = v;
+    const env = remoteShellEnv();
     env.AGENT = "1";
     env.OPENCODE = "1";
     env.AI_AGENT = "opencode";
@@ -856,6 +931,7 @@ export function createApprovals(deps: ApprovalsDeps): {
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
+        detached: process.platform !== "win32",
       });
     } catch (err) {
       if (fd !== null) { try { closeSync(fd); } catch { /* ignore */ } }
@@ -1181,6 +1257,7 @@ export function createApprovals(deps: ApprovalsDeps): {
     },
     listRules: () => state.rules.slice().sort((a, b) => a.createdAt - b.createdAt),
     removeRule,
+    removeRulesForMachine,
     addRule,
     listPending,
     listRecent,

@@ -67,6 +67,7 @@ export interface RemoteAgentsManager {
   sync: () => void;
   replayPendingConfirmation: () => void;
   gateAgentAction: (path: string, body: Record<string, unknown>, signal?: AbortSignal) => Promise<Response | null>;
+  onPeerRemoved: (peerId: string) => void;
   dispose: () => void;
 }
 
@@ -2006,6 +2007,24 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     }
   }
 
+  function describeMoveLimits(raw: unknown): string {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "";
+    const r = raw as Record<string, unknown>;
+    const parts: string[] = [];
+    const mb = (bytes: number): string => {
+      const n = bytes / (1024 * 1024);
+      return (Math.round(n * 100) / 100).toString() + " MB";
+    };
+    if (typeof r.maxFileBytes === "number" && Number.isFinite(r.maxFileBytes) && r.maxFileBytes > 0) {
+      parts.push("at most " + mb(r.maxFileBytes) + " per file");
+    }
+    if (typeof r.maxTotalBytes === "number" && Number.isFinite(r.maxTotalBytes) && r.maxTotalBytes > 0) {
+      parts.push("at most " + mb(r.maxTotalBytes) + " total");
+    }
+    if (r.excludeImages === true) parts.push("leave out images");
+    return parts.join(", ");
+  }
+
   async function gateAgentAction(
     path: string,
     body: Record<string, unknown>,
@@ -2044,6 +2063,8 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     if (kind === "move_chat") {
       const instruction = typeof body.instruction === "string" ? body.instruction.slice(0, 4000) : "";
       if (instruction) payload.instruction = instruction;
+      const limitsText = describeMoveLimits(body.limits);
+      if (limitsText) payload.limitsText = limitsText;
       payload.to = targetId;
     } else {
       const paths = Array.isArray(body.paths) ? body.paths.filter((p): p is string => typeof p === "string").slice(0, 200) : [];
@@ -2269,12 +2290,18 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
       input.params = { from: self.id };
     } else {
       const instruction = typeof body.instruction === "string" ? body.instruction.slice(0, 4000) : "";
+      const limitsText = str(body.limitsText, 500);
       input.summary = 'Move chat "' + (chatTitle || sessionID) + '" to ' + self.name;
       if (instruction) {
         input.instruction = instruction;
         input.detail = instruction;
       }
-      input.params = { to: self.id };
+      if (limitsText) {
+        input.detail = "Limits: " + limitsText;
+        input.params = { to: self.id, limits: limitsText };
+      } else {
+        input.params = { to: self.id };
+      }
     }
     try {
       const res = await approvals.request(input);
@@ -2602,6 +2629,9 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     start,
     sync,
     replayPendingConfirmation,
+    onPeerRemoved: (peerId: string) => {
+      approvals.removeRulesForMachine(peerId);
+    },
     dispose,
   };
 }

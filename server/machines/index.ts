@@ -841,6 +841,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
+    remoteAgents?.onPeerRemoved(peerId);
     deps.onPeerRemoved?.(peerId);
   }
 
@@ -894,6 +895,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
+    remoteAgents?.onPeerRemoved(peerId);
     deps.onPeerRemoved?.(peerId);
     if (!tell) {
       if (link) link.close(4002, "unpaired");

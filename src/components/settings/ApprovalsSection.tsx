@@ -176,7 +176,9 @@ export function ApprovalsSection() {
                     </div>
                   )}
                   {req.instruction && <div className={metaCls}>Instruction: {req.instruction}</div>}
-                  {req.detail && req.command === undefined && !req.instruction && <div className={metaCls}>{req.detail}</div>}
+                  {req.detail && req.detail !== req.instruction && req.command === undefined && (
+                    <div className={metaCls}>{req.detail}</div>
+                  )}
                   <div className={metaCls}>
                     Machine: <span className="font-mono">{req.decidingMachineName}</span>
                     {remote ? " (remote)" : ""} · Chat: {req.chatTitle ? req.chatTitle + " — " : ""}
