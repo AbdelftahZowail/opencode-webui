@@ -67,6 +67,11 @@ import {
   LIFECYCLE_PLUGIN_SOURCE,
 } from "./lifecyclePlugin";
 import {
+  LIMITS_ENGINE_PLUGIN_ID,
+  LIMITS_ENGINE_PLUGIN_PACKAGE_JSON,
+  LIMITS_ENGINE_PLUGIN_SOURCE,
+} from "./limitsEnginePlugin";
+import {
   MACHINE_ENGINE_PLUGIN_ID,
   MACHINE_ENGINE_PLUGIN_PACKAGE_JSON,
   MACHINE_ENGINE_PLUGIN_SOURCE,
@@ -521,6 +526,10 @@ function machinePluginDir(): string {
   return join(configDir(), "plugins", MACHINE_ENGINE_PLUGIN_ID);
 }
 
+function limitsPluginDir(): string {
+  return join(configDir(), "plugins", LIMITS_ENGINE_PLUGIN_ID);
+}
+
 interface ManagedMarker {
   managed?: unknown;
   managedBy?: unknown;
@@ -556,6 +565,7 @@ const LEGACY_PLUGIN_PACKAGE_NAMES: Record<string, string> = {
   [SHELF_ENGINE_PLUGIN_ID]: "opencode-webui-shelf",
   [PREVIEW_ENGINE_PLUGIN_ID]: "opencode-webui-preview",
   [MACHINE_ENGINE_PLUGIN_ID]: "opencode-webui-machines",
+  [LIMITS_ENGINE_PLUGIN_ID]: "opencode-webui-limits",
 };
 
 /** 3.4.2 markers only carried { managed: true, version }; trust that form
@@ -686,11 +696,17 @@ function installPlugin(version: string): InstallResult {
     MACHINE_ENGINE_PLUGIN_PACKAGE_JSON,
     version,
   );
+  const limits = installManagedPluginDir(
+    limitsPluginDir(),
+    LIMITS_ENGINE_PLUGIN_SOURCE,
+    LIMITS_ENGINE_PLUGIN_PACKAGE_JSON,
+    version,
+  );
   return {
     path: lifecycle.path,
-    changed: lifecycle.changed || shelf.changed || preview.changed || machine.changed,
+    changed: lifecycle.changed || shelf.changed || preview.changed || machine.changed || limits.changed,
     detail:
-      [lifecycle.detail, shelf.detail, preview.detail, machine.detail].filter(Boolean).join("; ") || undefined,
+      [lifecycle.detail, shelf.detail, preview.detail, machine.detail, limits.detail].filter(Boolean).join("; ") || undefined,
   };
 }
 
@@ -1082,7 +1098,7 @@ function setupMessage(result: {
   const at = result.wrapper.path ? ` at ${result.wrapper.path}` : "";
   lines.push(
     result.first
-      ? `[webui] setup: installed the \`${SERVICE_NAME}\` command${at} and the OpenCode plugins (lifecycle + shelf tools + preview hint + machine tools).`
+      ? `[webui] setup: installed the \`${SERVICE_NAME}\` command${at} and the OpenCode plugins (lifecycle + shelf tools + preview hint + machine tools + usage limits).`
       : `[webui] setup: refreshed the \`${SERVICE_NAME}\` command and OpenCode plugins.`,
   );
   lines.push(`[webui]   the webui now starts with OpenCode · undo: ${SERVICE_NAME} uninstall`);
@@ -1172,7 +1188,7 @@ export function uninstallSetup(): UninstallResult {
       problems.push(errorText(err));
     }
   }
-  for (const dir of [pluginDir(), shelfPluginDir(), previewPluginDir(), machinePluginDir()]) {
+  for (const dir of [pluginDir(), shelfPluginDir(), previewPluginDir(), machinePluginDir(), limitsPluginDir()]) {
     try {
       const st = lstatSync(dir);
       if (st.isSymbolicLink() || !st.isDirectory()) {
@@ -1271,7 +1287,7 @@ export function setupStatus(): SetupStatusInfo {
     wrapperPresent: wrapper !== null && existsSync(wrapper),
     wrapperOnPath: wrapper !== null ? pathHasDir(dirname(wrapper)) : false,
     plugin,
-    pluginPresent: [plugin, shelfPluginDir(), previewPluginDir(), machinePluginDir()].every((dir) =>
+    pluginPresent: [plugin, shelfPluginDir(), previewPluginDir(), machinePluginDir(), limitsPluginDir()].every((dir) =>
       isManagedPluginDir(dir),
     ),
     launch: launchFile ? { cmd: launchFile.cmd, display: launchFile.display } : null,

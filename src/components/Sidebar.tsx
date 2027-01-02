@@ -35,6 +35,7 @@ import { CollapsedActiveRail } from "./sidebar/CollapsedActiveRail";
 import { NewSessionMenu } from "./sidebar/NewSessionMenu";
 import { useSidebarPrefs } from "./sidebar/sidebarPrefs";
 import { initSessionFlags } from "./sidebar/sessionFlags";
+import { initLimits } from "../lib/limits";
 import { ensureSidebarCommands } from "./sidebar/sidebarCommands";
 import { SidebarMoreMenu } from "./sidebar/SidebarMoreMenu";
 import { MachineFilterBar } from "./machines/MachineFilterBar";
@@ -67,6 +68,7 @@ export function Sidebar() {
 
   useEffect(() => {
     initSessionFlags();
+    initLimits();
     ensureSidebarCommands();
   }, []);
 
@@ -467,6 +469,8 @@ autoRegister({
       onSelect={p.onSelect as () => void}
       folder={p.folder as string | undefined}
       settled={p.settled as boolean | undefined}
+      snoozed={p.snoozed as boolean | undefined}
+      snoozedUntil={p.snoozedUntil as number | undefined}
       onToggleSettle={p.onToggleSettle as (() => void) | undefined}
       machine={p.machine as string | undefined}
       depth={p.depth as number | undefined}

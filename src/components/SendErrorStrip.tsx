@@ -1,5 +1,6 @@
 import { clearSendError, useStore } from "../store";
 import { RunNotices } from "./RunNotices";
+import { LimitsNotice } from "./LimitsNotice";
 
 /**
  * Last send failure for this session, TUI-style: errors stay visible inline,
@@ -15,6 +16,7 @@ export function SendErrorStrip({ sessionID }: { sessionID: string }) {
   const error = useStore((s) => s.sendErrors[sessionID]);
   return (
     <>
+      <LimitsNotice sessionID={sessionID} />
       <RunNotices sessionID={sessionID} />
       {error ? (
         <div className="border-t border-[color:var(--border-weak-base)] px-3 pb-2 pt-2">

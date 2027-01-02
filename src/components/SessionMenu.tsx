@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Archive, ArrowRightLeft, Download, EllipsisVertical, GitFork, Pencil, ShieldCheck } from "lucide-react";
+import { Archive, ArrowRightLeft, BellOff, Clock, Download, EllipsisVertical, GitFork, Pencil, ShieldCheck } from "lucide-react";
 import {
   compactSession,
   deleteSavedPermission,
@@ -15,6 +15,9 @@ import {
 import type { SessionExportData } from "../api/client";
 import type { PermissionRuleset, PermissionSavedInfo } from "../api/types";
 import { notify } from "../lib/notify";
+import { snoozePresets, useLimitsState } from "../lib/limits";
+import { useSessionFlags } from "./sidebar/sessionFlags";
+import { SnoozeDialog, snoozeChat, unsnoozeChat } from "./sidebar/snooze";
 import { Button } from "./ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog";
 import {
@@ -50,6 +53,17 @@ export function SessionMenu({ sessionID }: { sessionID: string }) {
   const { self, machines, paired } = useMachines();
   const [menuOpen, setMenuOpen] = useState(false);
   const [dialog, setDialog] = useState<SessionDialog>(null);
+  const [snoozeDialogOpen, setSnoozeDialogOpen] = useState(false);
+  const flags = useSessionFlags();
+  const limits = useLimitsState();
+  const snoozedUntil = flags[sessionID]?.snoozedUntil;
+  const snoozed = typeof snoozedUntil === "number" && snoozedUntil > Date.now();
+  const resetKnown =
+    (typeof limits?.continuations[sessionID]?.resetAt === "number" &&
+      (limits?.continuations[sessionID]?.resetAt ?? 0) > Date.now()) ||
+    Object.values(limits?.usage ?? {}).some((usage) =>
+      (usage?.windows ?? []).some((w) => w.resetsAt && Date.parse(w.resetsAt) > Date.now()),
+    );
   const [moveTarget, setMoveTarget] = useState<string | null>(null);
   const mark = useMovedMark(sessionID);
   const sourceMachineID = machineOfSession(sessionID) ?? self?.id;
@@ -122,6 +136,57 @@ export function SessionMenu({ sessionID }: { sessionID: string }) {
           <DropdownMenuItem onSelect={() => void downloadTranscript(sessionID)}>
             <Download /> Export
           </DropdownMenuItem>
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger data-oc-snooze-menu>
+              <Clock /> Snooze
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent className="w-56">
+              {snoozed && (
+                <DropdownMenuItem
+                  data-oc-menu-unsnooze
+                  onSelect={() => void unsnoozeChat(sessionID, session?.title ?? "Untitled session")}
+                >
+                  <BellOff /> Unsnooze
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem
+                data-oc-menu-snooze="1h"
+                onSelect={() =>
+                  void snoozeChat(sessionID, session?.title ?? "Untitled session", snoozePresets().hour)
+                }
+              >
+                <Clock /> 1 hour
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                data-oc-menu-snooze="evening"
+                onSelect={() =>
+                  void snoozeChat(sessionID, session?.title ?? "Untitled session", snoozePresets().evening)
+                }
+              >
+                <Clock /> This evening
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                data-oc-menu-snooze="morning"
+                onSelect={() =>
+                  void snoozeChat(sessionID, session?.title ?? "Untitled session", snoozePresets().morning)
+                }
+              >
+                <Clock /> Tomorrow morning
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                data-oc-menu-snooze="reset"
+                disabled={!resetKnown}
+                onSelect={() =>
+                  void snoozeChat(sessionID, session?.title ?? "Untitled session", "reset")
+                }
+              >
+                <Clock /> Until reset
+              </DropdownMenuItem>
+              <DropdownMenuItem data-oc-menu-snooze="custom" onSelect={() => setSnoozeDialogOpen(true)}>
+                <Clock /> Own time…
+              </DropdownMenuItem>
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
           {paired && (movedAwayTo || moveTargets.length > 0) && (
             <DropdownMenuSub>
               <DropdownMenuSubTrigger data-oc-move-menu>
@@ -213,6 +278,12 @@ export function SessionMenu({ sessionID }: { sessionID: string }) {
           }}
         />
       )}
+      <SnoozeDialog
+        sessionID={sessionID}
+        title={session?.title ?? "Untitled session"}
+        open={snoozeDialogOpen}
+        onOpenChange={setSnoozeDialogOpen}
+      />
     </>
   );
 }

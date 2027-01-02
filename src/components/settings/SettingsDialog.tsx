@@ -1,6 +1,6 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
-import { ArrowLeft, Blocks, Bell, ChevronLeft, ChevronRight, Info, Network, Palette, Puzzle, ShieldCheck, Smartphone, Terminal, XIcon } from "lucide-react";
+import { ArrowLeft, Blocks, Bell, ChevronLeft, ChevronRight, Clock, Info, Network, Palette, Puzzle, ShieldCheck, Smartphone, Terminal, XIcon } from "lucide-react";
 import { api } from "../../api/client";
 import { Button } from "../ui/button";
 import { Dialog, DialogClose, DialogHeader, DialogOverlay, DialogPortal, DialogTitle } from "../ui/dialog";
@@ -30,6 +30,7 @@ import { ApprovalsNotifier, ApprovalsSection } from "./ApprovalsSection";
 import { AppSection } from "./AppSection";
 import { AppearanceSidebarSection } from "./AppearanceSidebarSection";
 import { NotificationsSection } from "./NotificationsSection";
+import { LimitsSection } from "./LimitsSection";
 import { PermissionSection } from "./PermissionSection";
 // Side-effect imports: these sections self-register `settings.plugins`,
 // `settings.shell` and `settings.appearance` (rendered through <Target>
@@ -127,6 +128,7 @@ export function SettingsDialog() {
       { id: "extensions", label: "Extensions", icon: Blocks },
       { id: "plugins", label: "Plugins", icon: Puzzle },
       { id: "notifications", label: "Notifications", icon: Bell },
+      { id: "limits", label: "Limits", icon: Clock },
       { id: "security", label: "Security", icon: ShieldCheck },
       { id: "machines", label: "Machines", icon: Network },
       { id: "about", label: "About", icon: Info },
@@ -179,7 +181,7 @@ export function SettingsDialog() {
           <DialogHeader className="pr-8">
             <DialogTitle>Settings</DialogTitle>
             <p className="text-xs text-[var(--text-base)]">
-              Extensions · plugins · notifications · security · machines · about · appearance · shell{phone ? " · app" : ""}
+              Extensions · plugins · notifications · limits · security · machines · about · appearance · shell{phone ? " · app" : ""}
             </p>
           </DialogHeader>
 
@@ -201,6 +203,9 @@ export function SettingsDialog() {
               </TabsContent>
               <TabsContent value="notifications">
                 <NotificationsSection />
+              </TabsContent>
+              <TabsContent value="limits">
+                <LimitsSection />
               </TabsContent>
               <TabsContent value="security">
                 <div className="space-y-4">

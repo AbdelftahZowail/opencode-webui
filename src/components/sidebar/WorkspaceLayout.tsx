@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, FolderTree, Plus } from "lucide-react";
 import {
   DRAFT_SESSION_ID,
@@ -17,6 +17,8 @@ import { findHome, sameDirectory, workspaceName } from "../../lib/workspaces";
 import { isSessionUnseen, useActivityVersion, useSessionUnseen } from "../../lib/sessionActivity";
 import { Target } from "../../extensions/registry";
 import { folderLabel } from "./sidebarModel";
+import { isSessionSnoozed, useSessionFlags } from "./sessionFlags";
+import { registerPoller } from "../../lib/scheduler";
 import { machineOfSession, newSessionMachine, setNewSessionMachine, useMachines } from "../../lib/machines";
 import { effectiveMachineFilter, useMachineFilter } from "../machines/machineFilter";
 import "../machines/MachineBadge";
@@ -32,6 +34,7 @@ function useWorkspaceGroups(): SessionGroup[] {
   const queued = useStore((s) => s.queued);
   const activeIDs = useStore((s) => s.activeIDs);
   const current = useStore((s) => s.currentSessionID);
+  const flags = useSessionFlags();
   const activityVersion = useActivityVersion();
   const { self, machines, paired } = useMachines();
   const machineFilter = useMachineFilter();
@@ -52,8 +55,10 @@ function useWorkspaceGroups(): SessionGroup[] {
   return useMemo(() => {
     const buckets = new Map<string, typeof sessions>();
     const machineOf = (s: SessionInfo) => machineOfSession(s.id) ?? null;
+    const now = Date.now();
     for (const s of visibleSessions) {
       if (s.parentID) continue;
+      if (isSessionSnoozed(flags[s.id], { blocked: false, now })) continue;
       const key = `${machineOf(s) ?? ""}\u0000${workspaceName(s.location?.directory, home)}`;
       const list = buckets.get(key) ?? [];
       list.push(s);
@@ -92,7 +97,7 @@ function useWorkspaceGroups(): SessionGroup[] {
     });
     return sorted;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- isLive closes over slices above
-  }, [visibleSessions, home, running, queued, activeIDs, current, activityVersion]);
+  }, [visibleSessions, home, running, queued, activeIDs, current, activityVersion, flags]);
 }
 
 export function WorkspaceSessions() {
@@ -101,6 +106,31 @@ export function WorkspaceSessions() {
   const running = useStore((s) => s.running);
   const queued = useStore((s) => s.queued);
   const pins = useSessionPinRefs();
+  const sessions = useStore((s) => s.sessions);
+  const flags = useSessionFlags();
+  const [now, setNow] = useState(() => Date.now());
+  const [snoozedOpen, setSnoozedOpen] = useState(false);
+  useEffect(
+    () =>
+      registerPoller({
+        name: "workspace-snooze-clock",
+        minInterval: 15_000,
+        run: () => setNow(Date.now()),
+      }),
+    [],
+  );
+  const snoozed = useMemo(
+    () =>
+      sessions
+        .filter((s) => !s.parentID && isSessionSnoozed(flags[s.id], { blocked: false, now }))
+        .sort(
+          (a, b) =>
+            (flags[a.id]?.snoozedUntil ?? 0) - (flags[b.id]?.snoozedUntil ?? 0) ||
+            b.time.updated - a.time.updated ||
+            a.id.localeCompare(b.id),
+        ),
+    [sessions, flags, now],
+  );
   const [extraShown, setExtraShown] = useState<Record<string, number>>({});
   const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<Record<string, boolean>>({});
   const groups = useWorkspaceGroups();
@@ -232,6 +262,43 @@ export function WorkspaceSessions() {
           </section>
         );
       })}
+      {snoozed.length > 0 && (
+        <section data-oc-section-snoozed>
+          <button
+            type="button"
+            data-oc-snoozed-toggle
+            aria-expanded={snoozedOpen}
+            onClick={() => setSnoozedOpen((v) => !v)}
+            className="mb-1 flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] font-medium text-[var(--text-base)] outline-none transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10"
+          >
+            <span>Snoozed</span>
+            <span data-oc-snoozed-count className="font-mono text-[10px]">
+              {snoozed.length}
+            </span>
+            <ChevronDown className={`ml-auto size-3 ${snoozedOpen ? "" : "-rotate-90"}`} />
+          </button>
+          {snoozedOpen && (
+            <div data-oc-snoozed-list>
+              {snoozed.map((s) => (
+                <div key={s.id} className="mb-0.5">
+                  <Target
+                    id="sidebar.sessionRow"
+                    sessionID={s.id}
+                    title={s.title ?? "Untitled session"}
+                    updated={s.time.updated}
+                    selected={s.id === current}
+                    snoozed={true}
+                    snoozedUntil={flags[s.id]?.snoozedUntil}
+                    onSelect={() => void selectSession(s.id)}
+                    folder={folderLabel(s) ?? ""}
+                    machine={(s as SessionInfo & { machine?: string }).machine}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 }
