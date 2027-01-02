@@ -325,7 +325,7 @@ export function LimitsSection() {
             data-oc-limits-switch-model-input
             value={modelSpec}
             onChange={(e) => setModelSpec(e.target.value)}
-            placeholder="Switch gated chats to model (deepseek, opus, provider/model)"
+            placeholder="Switch gated chats to model (provider/model, id or name)"
             className="h-7 min-w-48 flex-1 text-[11px]"
           />
           <Button
