@@ -126,7 +126,7 @@ export function CommandPalette() {
             }}
           >
             <List />
-            <span>Session list — search, pin and switch</span>
+            <span>Find a chat — search, pin and switch</span>
           </CommandItem>
           <CommandItem
             onSelect={() => {

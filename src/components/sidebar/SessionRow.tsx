@@ -198,7 +198,7 @@ export function SessionRow({
             </div>
           </a>
           <div
-            className={`invisible absolute top-1.5 right-2 z-10 flex items-center gap-0.5 rounded-md transition-colors group-hover:visible group-focus-within:visible ${
+            className={`invisible absolute top-1.5 right-2 z-20 flex items-center gap-0.5 rounded-md transition-colors group-hover:visible group-focus-within:visible ${
               selected ? "bg-[var(--surface-raised-base)]" : "bg-[var(--surface-base)] group-hover:bg-[var(--surface-base-hover)]"
             }`}
           >

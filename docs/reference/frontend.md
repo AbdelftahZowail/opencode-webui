@@ -116,12 +116,16 @@ about the shipped frontend and its streaming model.
   Subagent sessions (parentID set) are also managed inside their parent
   conversation (SubagentStrip).
 
-- **Search**: `SearchPanel` shows every matching session progressively and
-  20 message hits per session with Show more (+20). A while-open "This
-  session" toggle searches only the focused session and reads its whole
-  transcript. `lib/searchIndex.ts` invalidates a cached transcript when the
-  session's `time.updated` changes and reports when older messages were not
-  indexed past `MAX_MESSAGE_PAGES`.
+- **Chat finder**: one dialog (`ChatFinder`, target `sessionList.dialog`)
+  replaces both the session list and the search panel. Without typing it lists
+  Pinned, Running and waiting for you, Recent by day, then Settled/Snoozed;
+  typing puts title/folder matches first and "In messages" hits (20 per chat,
+  Show more +20, matched words marked) below without moving the titles above.
+  Scope is All (default) · This folder · This chat, reset on every open;
+  "This chat" searches the whole transcript. `lib/searchIndex.ts` invalidates
+  a cached transcript when the session's `time.updated` changes and reports
+  when older messages were not indexed past `MAX_MESSAGE_PAGES`. Split view
+  uses the same finder with its visible chats excluded.
 - **Settings › Extensions**: a compact index (name, one-line description,
   origin, switch, chevron) opens a separate page per extension with back
   button, details, contract info and settings; paused and settings-less

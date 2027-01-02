@@ -145,7 +145,7 @@ with rich props, so wraps and value-overrides stay surgical.
 | `update.notice` | `state`, `version?`, `currentVersion?`, `error?`, `dismissedVersion?`, `announcement?`, `release?`, callbacks (R11; also the product-notice surface — hub announcements + release notes) |
 | `debug.dialog` | `open`, `info`, `onCopy?`, `onClose` (R11) |
 | `pair.dialog` | `open`, `info` (URLs + masked password + QR URL), `onCopy?`, `onClose` (R11) |
-| `sessionList.dialog` | `open`, `sessions`, `currentSessionID?`, `live?`, `searchResults?`, `searching?`, `pinned?`, `allProjects?`, `onSearch?`, `onTogglePin?`, `onToggleAllProjects?`, `onSelect`, `onRename?`, `onDelete?`, `onClose` (R11 — mounted by `SessionListHost`; server search is **global**, "this project" scopes client-side) |
+| `sessionList.dialog` | `open`, `onClose`, `mode?` (`"switch"` \| `"split"`), `excludeSessionIDs?`, `onStartNew?` — the ONE chat finder (titles/folders, message hits, scopes, pin/rename/delete; mounted by `SessionListHost`, split view mounts `ChatFinder` directly) |
 | `open.picker` | `open`, `sessions`, `projects`, `currentSessionID?`, `currentDirectory?`, `live?`, `worktrees?`, `worktreesLoading?`, `onOpenSession`, `onOpenDirectory`, `onDrillProject?`, `onCreateWorktree?`, `onClose` (R11 — mounted by `OpenPickerHost`) |
 | `settings.appearance` / `settings.shell` / `settings.telemetry` / `settings.machines` | — (R12; `settings.telemetry` = the anonymous-usage opt-out, now the "Usage data" block of Settings › About; it also takes `heading` — pass `heading={false}` when the host supplies the header; `settings.machines` = Settings › Machines) |
 | `machine.badge` | `machineID` — small per-machine label (shown only while paired) |
@@ -167,6 +167,7 @@ first.
 
 | Version | Change | Migration |
 |---|---|---|
+| 3.5.0 | Target `sessionList.dialog` now renders the unified chat finder; its old list/search props (`sessions`, `pinned`, `onSearch`, `onSelect`, …) were replaced by `open`, `onClose`, `mode?`, `excludeSessionIDs?`, `onStartNew?`. The separate `SearchPanel` overlay is gone (Ctrl/Cmd+F, `/sessions`, `/find`, the sidebar field and the split picker all open the same finder); `openFolderPicker({ query })` is the store signal for "Start a new session in <folder>". | Mount with `open`/`onClose`; wraps can read the new props; use `mode="split"` + `excludeSessionIDs` for split view. |
 | 3.4.0 | Target `composer.contextReadout` **removed** — the composer's context readout was rebuilt as the session usage bar (`composer.usageBar`). | Re-register against `composer.usageBar` (`messages`, `model?`, `fallbackCost?`). A `wrap`/`replace` on the old id no longer runs (the target is never rendered). |
 
 ### Entry hygiene (two rules that bite silently)
@@ -646,7 +647,7 @@ extensions break silently on every redesign.
 | `data-oc-attention-section` / `data-oc-shell-section` / `data-oc-appearance-section` / `data-oc-appearance-session-tabs` | Settings › Notifications / Shell / Appearance sections; the Appearance tabs-vs-pins toggle (R5/R12) |
 | `data-oc-directory-picker` / `data-oc-permission-reject` | Directory completion picker (R8) / permission reject dialog (R8) |
 | `data-oc-form-review` | Form Review tab (R13) |
-| `data-oc-session-list-dialog` / `data-oc-session-list-row` / `data-oc-open-picker` / `data-oc-open-session` / `data-oc-open-project` / `data-oc-open-worktree` | R11a session-list dialog + open/recents picker (mounted by `SessionListHost` / `OpenPickerHost`) |
+| `data-oc-chat-finder` / `data-oc-chat-finder-scope` / `data-oc-chat-scope` / `data-oc-chatfinder-start-folder` / `data-oc-finder-row` / `data-oc-session-list-dialog` / `data-oc-open-picker` / `data-oc-open-session` / `data-oc-open-project` / `data-oc-open-worktree` | The one chat finder (scope row, folder-start offer, row, shared finder shell; the old `data-oc-session-list-dialog` anchor stays on the body) + open/recents picker (mounted by `SessionListHost` / `SplitPicker` / `OpenPickerHost`) |
 | `data-oc-permission-fullscreen` / `data-oc-permission-fullscreen-toggle` / `data-oc-permission-settings` | R12 full-screen permission prompt, its per-request toggle, and the Settings › Security toggle |
 
 ```ts

@@ -42,6 +42,7 @@ import {
   openOpenPicker,
   openPair,
   openRunsPanel,
+  openSessionList,
   openStashPanel,
   openTimeline,
   redoSession,
@@ -737,8 +738,8 @@ export function Composer({
       {
         name: "sessions",
         aliases: ["resume", "continue"],
-        description: "Switch session",
-        run: () => go(null),
+        description: "Find a chat",
+        run: () => openSessionList(),
       },
       {
         name: "cd",

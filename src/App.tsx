@@ -15,9 +15,6 @@ const CommandPalette = lazy(() =>
 const HelpDialog = lazy(() =>
   import("./components/HelpDialog").then((m) => ({ default: m.HelpDialog })),
 );
-const SearchPanel = lazy(() =>
-  import("./components/SearchPanel").then((m) => ({ default: m.SearchPanel })),
-);
 const ShellPanel = lazy(() =>
   import("./components/ShellPanel").then((m) => ({ default: m.ShellPanel })),
 );
@@ -64,6 +61,7 @@ import {
   navigateFocused,
   openMobileSidebar,
   openRunsPanel,
+  openSessionList,
   openSplitPicker,
   removeSplitPane,
   pendingRequests,
@@ -86,24 +84,17 @@ import {
   setTabsEnabled,
   setUpdateNotice,
   checkForUpdate,
-  clearSessionSearch,
   createWorktreeForDirectory,
-  deleteSession,
   installUpdate,
   loadWorktrees,
   restartUpdate,
   retryConnection,
-  searchSessions,
-  toggleSessionSearchAllProjects,
-  renameSession,
-  toggleSessionPin,
   startDraftSession,
   startEditAtMessage,
   useSessionTabRefs,
   useStore,
   type DiffSource,
 } from "./store";
-import { filterSessionsToProject } from "./lib/sessionSearch";
 import { getDismissedUpdateVersion, setDismissedUpdateVersion } from "./lib/updateNotice";
 import {
   dismissAnnouncement,
@@ -166,9 +157,6 @@ export default function App() {
   // Mobile keyboard open = only the input box stays above it; the
   // app-level activity strip below gates on this (hidden <sm while typing).
   const kbOpen = useKeyboardOpen();
-  // Global search overlay (search panel) — opened by ⌘F/Ctrl+F or the
-  // sidebar's search button (which fires OPEN_SEARCH_EVENT).
-  const [searchOpen, setSearchOpen] = useState(false);
 
   // Extension page route (/ext/{id}): a purely additional branch — when it
   // matches, it replaces the MAIN pane's surface only; the sidebar, splits,
@@ -272,16 +260,16 @@ export default function App() {
   // both text and image attachment staging.
   useEffect(() => setupPasteHandoff(), []);
 
-  // ⌘F / Ctrl+F (or the sidebar button): open the search overlay. The old
+  // ⌘F / Ctrl+F (and the sidebar field): open the one chat finder. The old
   // always-visible sidebar field is gone; the browser's own find is still
   // shadowed while the app handles it. No-ops under other overlays.
   function focusSessionSearch() {
     if (overlayOpen()) return;
-    setSearchOpen(true);
+    openSessionList();
   }
 
   useEffect(() => {
-    const onOpen = () => setSearchOpen(true);
+    const onOpen = () => openSessionList();
     window.addEventListener(OPEN_SEARCH_EVENT, onOpen);
     return () => window.removeEventListener(OPEN_SEARCH_EVENT, onOpen);
   }, []);
@@ -463,11 +451,6 @@ export default function App() {
       <Suspense fallback={null}>
         <CommandPalette />
       </Suspense>
-      {searchOpen && (
-        <Suspense fallback={null}>
-          <SearchPanel open={searchOpen} onClose={() => setSearchOpen(false)} />
-        </Suspense>
-      )}
       <Suspense fallback={null}>
         <CommandKeybinds />
       </Suspense>
@@ -699,11 +682,9 @@ function UpdateNoticeHost() {
 }
 
 /**
- * R11a session-list host: reads the `uiSignals.sessionList` open tick, the
- * server-search slice, and the SAME R3 pins the sidebar uses, then renders the
- * registered `sessionList.dialog`. "This project" scoping is applied
- * client-side (the engine's search is global); pinned sessions are always
- * retained so the quick-slot column stays complete.
+ * The one chat finder host: reads the `uiSignals.sessionList` open tick and
+ * renders the registered `sessionList.dialog` target (the former session list
+ * and search panel are one finder now).
  */
 function SessionListHost() {
   const tick = useStore((s) => s.uiSignals.sessionList);
@@ -711,56 +692,7 @@ function SessionListHost() {
   useEffect(() => {
     if (tick) setOpen(true);
   }, [tick]);
-
-  const sessions = useStore((s) => s.sessions);
-  const currentSessionID = useStore((s) => s.currentSessionID);
-  const running = useStore((s) => s.running);
-  const queued = useStore((s) => s.queued);
-  const pins = useStore((s) => s.tabs.pins);
-  const results = useStore((s) => s.sessionSearch.results);
-  const searching = useStore((s) => s.sessionSearch.searching);
-  const allProjects = useStore((s) => s.sessionSearch.allProjects);
-  const projectDirectory = useStore((s) =>
-    s.currentSessionID ? sessionDirectory(s.currentSessionID) : null,
-  );
-
-  const scopedSessions = useMemo(
-    () => filterSessionsToProject(sessions, allProjects ? null : projectDirectory, pins),
-    [sessions, allProjects, projectDirectory, pins],
-  );
-  const scopedResults = useMemo(
-    () => (results && !allProjects ? filterSessionsToProject(results, projectDirectory) : results),
-    [results, allProjects, projectDirectory],
-  );
-  const live = useMemo(() => {
-    const out: Record<string, boolean> = {};
-    for (const s of sessions) if (running[s.id] || queued[s.id]) out[s.id] = true;
-    return out;
-  }, [sessions, running, queued]);
-
-  return (
-    <Target
-      id="sessionList.dialog"
-      open={open}
-      sessions={scopedSessions}
-      currentSessionID={currentSessionID}
-      live={live}
-      searchResults={scopedResults}
-      searching={searching}
-      pinned={pins}
-      allProjects={allProjects}
-      onSearch={(q: string, all: boolean) => void searchSessions(q, all)}
-      onToggleAllProjects={toggleSessionSearchAllProjects}
-      onTogglePin={(id: string) => toggleSessionPin(id)}
-      onSelect={(id: string) => void selectSession(id)}
-      onRename={(id: string, title: string) => void renameSession(id, title)}
-      onDelete={(id: string) => void deleteSession(id)}
-      onClose={() => {
-        setOpen(false);
-        clearSessionSearch();
-      }}
-    />
-  );
+  return <Target id="sessionList.dialog" open={open} onClose={() => setOpen(false)} />;
 }
 
 /**

@@ -155,7 +155,6 @@ if (!SLOW_BOOT) {
     for (const load of [
       () => import("./components/CommandPalette"),
       () => import("./components/HelpDialog"),
-      () => import("./components/SearchPanel"),
       () => import("./components/ShellPanel"),
       () => import("./components/SplitPicker"),
       () => import("./components/ActivityStrip"),
