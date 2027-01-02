@@ -9,7 +9,7 @@ the repo beats this file.
 > skill looks for exactly this path. The dated **Entries** below refer to the
 > docs layout at the time of that release.
 
-- **Last released version:** `3.6.0` (tag `v3.6.0`); before it `3.5.0` (tag `v3.5.0`) and `3.4.2` (tag `v3.4.2`) — tag pushed, GitHub Release
+- **Last released version:** `3.6.1` (tag `v3.6.1`); before it `3.6.0` (tag `v3.6.0`), `3.5.0` (tag `v3.5.0`) and `3.4.2` (tag `v3.4.2`) — tag pushed, GitHub Release
   Latest, and **published to npm from the owner's shell (`HOME=/home/zowail`,
   where `npm whoami` → `zowail`)** with `WEBUI_TELEMETRY_KEY` sourced from
   `~/.config/opencode/webui/telemetry.env` (see Credentials + the 3.4.2 entry).
@@ -307,6 +307,14 @@ reproduced (4 consecutive 202s after, hub container never restarted) — if you 
 it again, capture the response body: the repo's `check:telemetry:live` swallows it.
 
 ## Entries
+
+### 3.6.1 — 2027-01-02
+- **Type:** patch. Limits no longer stop a chat whose retry is near or already moved to
+  another model; shared files ignore permission bits except the executable bit.
+- **Gates:** typecheck, build, batteries 77/0, new `scripts/uitest/limits-check.ts` 4/0,
+  shared settings 50/0, file items 31/0, remote agents 57/0, machines 54/0.
+- **Gotcha:** the npm confirmation link expires after a few minutes; start the publish when
+  the owner is at the computer. `npm view` can lag several minutes behind a publish.
 
 ### 3.6.0 — 2027-01-02
 - **Type:** minor. Targets `directory.picker` and `open.picker` removed (now `folder.picker`),
