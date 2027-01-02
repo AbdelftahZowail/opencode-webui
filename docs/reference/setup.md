@@ -12,11 +12,12 @@ users don't pay for `bunx` on every start and the webui comes up with OpenCode.
   (hardlinks — no disk, no network) and the wrapper + `launch.json` point at the
   mirror; that is what keeps `bunx opencode-webui` and the lifecycle plugin
   working across reboots.
-- **Managed engine plugins**: first-run setup writes the built-in engine
-  plugins and every shipped extension's `engine/` payload, each in its own
-  marker-gated directory under `<config>/opencode/plugins/`, which the engine
-  auto-discovers globally. One list derived from the shipped folders drives the
-  whole install/refresh/remove path (no second mechanism):
+- **Managed engine plugins**: first-run setup writes the five built-in engine
+  plugins (lifecycle, shelf, preview, machines, limits) and every shipped
+  extension's `engine/` payload, each in its own marker-gated directory under
+  `<config>/opencode/plugins/`, which the engine auto-discovers globally. One
+  list derived from the shipped folders drives the whole install/refresh/remove
+  path (no second mechanism):
   - `opencode-webui/` — the lifecycle plugin (`server/lifecyclePlugin.ts`,
     embedded CommonJS `{ id, setup }`). Activation is LAZY on the engine's side
     (verified with `check:setup:engine`): the first `/api/plugin` read — i.e.

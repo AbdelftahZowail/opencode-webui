@@ -91,6 +91,8 @@ interface PersistedLimitsState {
   marked: Record<string, MarkedEntry>;
   paused: string[];
   continuations: Record<string, ContinuationRecord>;
+  /** Assistant message ids whose error row came from our own limit interrupt. */
+  suppressedAborts: Record<string, string[]>;
 }
 
 interface ProviderGate {
@@ -150,18 +152,6 @@ const DEFAULT_SETTINGS: LimitSettings = {
   weeklyPace: true,
 };
 
-const MODEL_ALIASES: Record<string, { providerID: string; id: string }> = {
-  deepseek: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
-  ds: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
-  "deepseek-flash": { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
-  "deepseek-fast": { providerID: "opencode-go", id: "deepseek-v4.1-flash-fast" },
-  "deepseek-pro": { providerID: "deepseek", id: "deepseek-v4-pro" },
-  opus: { providerID: "claude-agent", id: "opus" },
-  sonnet: { providerID: "claude-agent", id: "sonnet" },
-  haiku: { providerID: "claude-agent", id: "haiku" },
-  fable: { providerID: "claude-agent", id: "fable" },
-};
-
 function textOf(err: unknown): string {
   if (err instanceof Error) return err.message;
   return String(err);
@@ -208,6 +198,7 @@ function defaultState(): PersistedLimitsState {
     marked: {},
     paused: [],
     continuations: {},
+    suppressedAborts: {},
   };
 }
 
@@ -316,6 +307,13 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
           if (!isSafeSessionKey(id)) continue;
           const rec = cleanRecord(raw, id);
           if (rec) base.continuations[id] = rec;
+        }
+      }
+      if (isObject(parsed.suppressedAborts)) {
+        for (const [id, raw] of Object.entries(parsed.suppressedAborts)) {
+          if (!isSafeSessionKey(id) || !Array.isArray(raw)) continue;
+          const ids = raw.filter((v): v is string => typeof v === "string" && v.length > 0 && v.length <= 256);
+          if (ids.length > 0) base.suppressedAborts[id] = [...new Set(ids)].slice(-50);
         }
       }
       return base;
@@ -957,6 +955,21 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
     return res.ok;
   }
 
+  function suppressAbortMessage(sessionID: string, messageID: unknown): void {
+    if (typeof messageID !== "string" || !messageID || !isSafeSessionKey(sessionID)) return;
+    const list = state.suppressedAborts[sessionID] ?? [];
+    if (list.includes(messageID)) return;
+    list.push(messageID);
+    if (list.length > 50) list.splice(0, list.length - 50);
+    state.suppressedAborts[sessionID] = list;
+    const keys = Object.keys(state.suppressedAborts);
+    if (keys.length > 500) {
+      for (const id of keys.slice(0, keys.length - 500)) delete state.suppressedAborts[id];
+    }
+    saveNow();
+    emitState();
+  }
+
   function deleteContinuation(sessionID: string, reason?: string): void {
     const rec = state.continuations[sessionID];
     if (!rec) return;
@@ -1407,57 +1420,65 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
 
   async function resolveModelTarget(spec: string): Promise<{ model: { providerID: string; id: string } } | { error: string }> {
     const text = String(spec ?? "").trim();
-    if (!text) return { error: "No model given (try: deepseek, or provider/model)." };
+    if (!text) return { error: "No model given (use provider/model, or a model id or name from the engine's list)." };
     const res = await engineJson("/api/model", { signal: AbortSignal.timeout(5_000) });
-    const data = res.ok ? unwrapData(res.body) : null;
+    if (!res.ok) return { error: `Could not read the engine's model list (HTTP ${res.status}).` };
+    const data = unwrapData(res.body);
     const models = (Array.isArray(data) ? data : []).filter(
-      (m): m is Record<string, unknown> => isObject(m) && typeof m.providerID === "string",
+      (m): m is Record<string, unknown> =>
+        isObject(m) &&
+        typeof m.providerID === "string" &&
+        typeof (m.modelID ?? m.id) === "string" &&
+        String(m.modelID ?? m.id).length > 0,
     );
+    if (models.length === 0) return { error: `Unknown model "${text}" — the engine reports no models.` };
     const modelId = (m: Record<string, unknown>): string => String(m.modelID ?? m.id ?? "");
-    let providerID: string | null = null;
-    let id: string | null = null;
-    if (text.includes("/")) {
-      const i = text.indexOf("/");
-      providerID = text.slice(0, i).trim();
-      id = text.slice(i + 1).trim();
-    } else {
-      const alias = MODEL_ALIASES[text.toLowerCase()];
-      if (alias) {
-        providerID = alias.providerID;
-        id = alias.id;
-      }
-    }
-    if (!providerID) {
-      if (models.length === 0) return { error: `Unknown model "${text}" (try deepseek, or provider/model).` };
-      const lower = text.toLowerCase();
-      const matches = models.filter(
-        (m) =>
-          modelId(m).toLowerCase() === lower ||
-          String(m.id ?? "").toLowerCase() === lower ||
-          String(m.name ?? "").toLowerCase() === lower,
-      );
-      if (matches.length === 1) {
-        providerID = String(matches[0]!.providerID);
-        id = modelId(matches[0]!);
-      } else if (matches.length > 1) {
-        return {
-          error:
-            `Several models match "${text}": ` +
-            matches.slice(0, 6).map((m) => `${String(m.providerID)}/${modelId(m)}`).join(", ") +
-            " — use provider/model.",
-        };
-      } else {
-        return { error: `Unknown model "${text}" (try deepseek, deepseek-fast, opus, or provider/model).` };
-      }
-    }
-    if (models.length > 0 && providerID && id) {
-      const found = models.find(
-        (m) => m.providerID === providerID && modelId(m).toLowerCase() === id!.toLowerCase(),
-      );
-      if (found) id = modelId(found);
-    }
-    if (!providerID || !id) return { error: "Could not resolve the model." };
-    return { model: { providerID, id } };
+    const rawId = (m: Record<string, unknown>): string => String(m.id ?? "");
+    const label = (m: Record<string, unknown>): string => `${String(m.providerID)}/${modelId(m)}`;
+    const toModel = (m: Record<string, unknown>) => ({ providerID: String(m.providerID), id: modelId(m) });
+    const tooMany = (matches: Record<string, unknown>[], what: string) => {
+      const shown = matches.slice(0, 12).map(label).join(", ");
+      const more = matches.length > 12 ? `, and ${matches.length - 12} more` : "";
+      return { error: `Several models match ${what} "${text}": ${shown}${more}. Use provider/model.` };
+    };
+    const lower = text.toLowerCase();
+    const slash = lower.indexOf("/");
+    const typedProvider = slash > 0 ? lower.slice(0, slash).trim() : "";
+    const typedId = slash > 0 ? lower.slice(slash + 1).trim() : "";
+
+    // 1. Exact provider/id (also the engine's composite id form).
+    const exactProvider = models.filter((m) => {
+      const provider = String(m.providerID).toLowerCase();
+      const id = modelId(m).toLowerCase();
+      const raw = rawId(m).toLowerCase();
+      if (lower === `${provider}/${id}`) return true;
+      if (raw && (lower === raw || lower === `${provider}/${raw}`)) return true;
+      if (!typedProvider) return false;
+      return typedProvider === provider && (typedId === id || (raw.length > 0 && typedId === raw));
+    });
+    if (exactProvider.length === 1) return { model: toModel(exactProvider[0]!) };
+    if (exactProvider.length > 1) return tooMany(exactProvider, "provider/id");
+
+    // 2. Exact model id / raw id.
+    const exactId = models.filter((m) => {
+      const id = modelId(m).toLowerCase();
+      const raw = rawId(m).toLowerCase();
+      return id === lower || (raw.length > 0 && raw === lower);
+    });
+    if (exactId.length === 1) return { model: toModel(exactId[0]!) };
+    if (exactId.length > 1) return tooMany(exactId, "id");
+
+    // 3. Unique partial match on id or name.
+    const partial = models.filter((m) => {
+      const id = modelId(m).toLowerCase();
+      const raw = rawId(m).toLowerCase();
+      const name = String(m.name ?? "").toLowerCase();
+      const composite = `${String(m.providerID).toLowerCase()}/${id}`;
+      return id.includes(lower) || (raw.length > 0 && raw.includes(lower)) || name.includes(lower) || composite.includes(lower);
+    });
+    if (partial.length === 1) return { model: toModel(partial[0]!) };
+    if (partial.length > 1) return tooMany(partial, "name");
+    return { error: `Unknown model "${text}" — use provider/model, or a model id or name from the engine's list.` };
   }
 
   async function switchModelAction(
@@ -1689,6 +1710,7 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
     if (type === "session.deleted" && sid) {
       delete state.continuations[sid];
       delete state.marked[sid];
+      delete state.suppressedAborts[sid];
       pausedSessions.delete(sid);
       activeSessions.delete(sid);
       pendingBySession.delete(sid);
@@ -1730,6 +1752,7 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
       const err = isObject(data.error) ? (data.error as LimitErrorLike) : null;
       if (err && !isAbortError(err) && isLimitError(err)) {
         clearSnooze(sid, "failed");
+        suppressAbortMessage(sid, data.assistantMessageID);
         const retryAfterMs =
           typeof data.retryAfterMs === "number" && Number.isFinite(data.retryAfterMs) && data.retryAfterMs > 0
             ? data.retryAfterMs
@@ -1751,8 +1774,13 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
       sid
     ) {
       const err = isObject(data.error) ? (data.error as LimitErrorLike) : null;
-      if (!err || isAbortError(err)) return;
+      if (!err) return;
+      if (isAbortError(err)) {
+        if (limitInterrupting.has(sid)) suppressAbortMessage(sid, data.assistantMessageID);
+        return;
+      }
       if (isLimitError(err)) {
+        suppressAbortMessage(sid, data.assistantMessageID);
         void detectLimit(sid, err).catch((err2) =>
           console.error("[webui] limits: detect failed:", textOf(err2)),
         );
@@ -1905,6 +1933,7 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
       marked: { ...state.marked },
       paused: [...pausedSessions],
       continuations: { ...state.continuations },
+      suppressedAborts: { ...state.suppressedAborts },
       snoozed,
       usage: { ...lastUsage },
       maxAttempts: MAX_CONTINUE_ATTEMPTS,

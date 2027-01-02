@@ -180,7 +180,7 @@ async function setup(api) {
               until: { type: "string", description: "Alias for when on snooze." },
               at: { type: "string", description: "For continue_at_reset: absolute local date/time to continue at." },
               duration: { type: "string", description: "For override: 30m, 2h, 1d, or off." },
-              model: { type: "string", description: "For switch: model alias (deepseek, opus, ...) or provider/model." },
+              model: { type: "string", description: "For switch: provider/model, or a model id or name from the engine's model list." },
             },
             required: [],
             additionalProperties: false,
