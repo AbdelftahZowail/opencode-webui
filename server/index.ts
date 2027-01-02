@@ -80,6 +80,7 @@ import { getNotices } from "./notices";
 import {
   clearPidFile,
   ensureSetup,
+  reconcileShippedEnginePlugins,
   resolveLaunchCommand,
   runSetupCli,
   spawnDetached,
@@ -1094,6 +1095,15 @@ async function checkExtensionManifest(immediate: boolean): Promise<boolean> {
   const json = JSON.stringify(manifest);
   if (json === lastManifestJSON) return false;
   lastManifestJSON = json;
+  try {
+    const synced = reconcileShippedEnginePlugins(PKG_VERSION);
+    if (synced?.detail) dbg("extensions plugin sync:", synced.detail);
+  } catch (err) {
+    console.warn(
+      "[webui] could not update shipped extension engine plugins:",
+      err instanceof Error ? err.message : String(err),
+    );
+  }
   extManifestVersion++;
   dbg("extensions manifest v" + extManifestVersion + ":", manifest.length, "entr(ies)");
   broadcastExtensionManifest();

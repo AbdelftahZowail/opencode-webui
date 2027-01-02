@@ -19,6 +19,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   ensureSetup,
   readLaunchConfig,
+  reconcileShippedEnginePlugins,
   renderWrapper,
   resolveLaunchCommand,
   runSetupCli,
@@ -490,6 +491,12 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
       async () => {
         const wrapper = join(bin, "opencode-webui");
         const pluginIndex = join(config, "opencode", "plugins", "opencode-webui", "index.js");
+        const askExtName = "opencode-webui-ext-ask-user";
+        const statusExtName = "opencode-webui-ext-status";
+        const askEngineDir = join(config, "opencode", "plugins", askExtName);
+        const statusEngineDir = join(config, "opencode", "plugins", statusExtName);
+        const askEngineIndex = join(askEngineDir, "index.js");
+        const statusEngineIndex = join(statusEngineDir, "index.js");
         const launch = join(state, "opencode-webui", "launch.json");
 
         assertIsolatedCurrentEnv("ensureSetup");
@@ -512,7 +519,21 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
         );
         check(
           "install: every managed plugin carries the marker",
-          [pluginIndex, shelfIndex, previewIndex, machineIndex].every((p) => existsSync(join(dirname(p), ".opencode-webui.json"))),
+          [pluginIndex, shelfIndex, previewIndex, machineIndex, askEngineIndex, statusEngineIndex].every((p) =>
+            existsSync(join(dirname(p), ".opencode-webui.json")),
+          ),
+        );
+        check(
+          "install: shipped ask-user/status engine payloads written as real copies",
+          [join(ROOT, "webui-extensions", "ask-user", "engine"), askEngineDir].every((p) => existsSync(p)) &&
+            readFileSync(askEngineIndex).equals(readFileSync(join(ROOT, "webui-extensions", "ask-user", "engine", "index.js"))) &&
+            readFileSync(statusEngineIndex).equals(readFileSync(join(ROOT, "webui-extensions", "status", "engine", "index.js"))) &&
+            readFileSync(join(askEngineDir, "package.json")).equals(
+              readFileSync(join(ROOT, "webui-extensions", "ask-user", "engine", "package.json")),
+            ) &&
+            readFileSync(join(statusEngineDir, "package.json")).equals(
+              readFileSync(join(ROOT, "webui-extensions", "status", "engine", "package.json")),
+            ),
         );
         check("install: launch handoff written", readLaunchConfig()?.version === "9.9.9" && readLaunchConfig()?.port === 4097);
         check("install: status reports present", setupStatus().wrapperPresent && setupStatus().pluginPresent);
@@ -567,9 +588,21 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
             un.removed.includes(join(config, "opencode", "plugins", "opencode-webui")) &&
             un.removed.includes(join(config, "opencode", "plugins", SHELF_ENGINE_PLUGIN_ID)) &&
             un.removed.includes(join(config, "opencode", "plugins", PREVIEW_ENGINE_PLUGIN_ID)) &&
-            un.removed.includes(join(config, "opencode", "plugins", MACHINE_ENGINE_PLUGIN_ID)),
+            un.removed.includes(join(config, "opencode", "plugins", MACHINE_ENGINE_PLUGIN_ID)) &&
+            un.removed.includes(askEngineDir) &&
+            un.removed.includes(statusEngineDir),
         );
-        check("uninstall: files gone", !existsSync(wrapper) && !existsSync(pluginIndex) && !existsSync(shelfIndex) && !existsSync(previewIndex) && !existsSync(machineIndex) && !existsSync(launch));
+        check(
+          "uninstall: files gone",
+          !existsSync(wrapper) &&
+            !existsSync(pluginIndex) &&
+            !existsSync(shelfIndex) &&
+            !existsSync(previewIndex) &&
+            !existsSync(machineIndex) &&
+            !existsSync(askEngineIndex) &&
+            !existsSync(statusEngineIndex) &&
+            !existsSync(launch),
+        );
         check("uninstall: mirror gone", !existsSync(join(state, "opencode-webui", "entry")));
         check("uninstall: decline recorded", setupStatus().declined);
 
@@ -606,6 +639,113 @@ async function withEnv(overrides: EnvOverrides, fn: () => void | Promise<void>):
         ensureSetup({ entryUrl: "file:///opt/app/server/index.ts", port: 4097, version: "9.9.9", force: true, quiet: true });
         check("foreign: wrapper untouched", readFileSync(foreign, "utf8").includes("not ours"));
         check("foreign: plugin untouched", readFileSync(join(config, "opencode", "plugins", "opencode-webui", "index.js"), "utf8").includes("someone else"));
+      },
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// shipped extension engine plugins — refill, on/off, shadow, explicit config
+// ---------------------------------------------------------------------------
+{
+  const tmp = mkdtempSync(join(tmpdir(), "webui-setup-shipped-"));
+  const config = join(tmp, "config");
+  const state = join(tmp, "state");
+  const bin = join(tmp, "bin");
+  const plugins = join(config, "opencode", "plugins");
+  const askDir = join(plugins, "opencode-webui-ext-ask-user");
+  const statusDir = join(plugins, "opencode-webui-ext-status");
+  mkdirSync(join(plugins, SHELF_ENGINE_PLUGIN_ID), { recursive: true });
+  mkdirSync(join(plugins, PREVIEW_ENGINE_PLUGIN_ID), { recursive: true });
+  writeFileSync(
+    join(plugins, PREVIEW_ENGINE_PLUGIN_ID, ".opencode-webui.json"),
+    JSON.stringify({ managed: true, managedBy: "opencode-webui", version: "0.0.0" }),
+  );
+  mkdirSync(join(plugins, "opencode-webui"), { recursive: true });
+  writeFileSync(
+    join(plugins, "opencode-webui", ".opencode-webui.json"),
+    JSON.stringify({ managed: true, version: "3.4.2" }),
+  );
+  try {
+    await withEnv(
+      {
+        XDG_CONFIG_HOME: config,
+        XDG_STATE_HOME: state,
+        HOME: tmp,
+        WEBUI_BIN_DIR: bin,
+        WEBUI_NO_SETUP: undefined,
+        WEBUI_NO_PLUGIN: undefined,
+        WEBUI_SANDBOX: undefined,
+        WEBUI_SETUP: "1",
+      },
+      () => {
+        assertIsolatedCurrentEnv("ensureSetup (shipped refill)");
+        ensureSetup({ entryUrl: "file:///opt/app/server/index.ts", port: 4097, version: "9.9.9", force: true, quiet: true });
+        check(
+          "refill: an empty managed plugin dir is ours and gets the plugin",
+          existsSync(join(plugins, SHELF_ENGINE_PLUGIN_ID, "index.js")),
+        );
+        check(
+          "refill: marker-only managed dirs (current and legacy marker) get their plugins",
+          existsSync(join(plugins, PREVIEW_ENGINE_PLUGIN_ID, "index.js")) &&
+            existsSync(join(plugins, "opencode-webui", "index.js")),
+        );
+        check(
+          "shipped: setup installs the engine payloads of enabled shipped extensions",
+          existsSync(join(askDir, "index.js")) && existsSync(join(statusDir, "index.js")),
+        );
+
+        // Settings off writes a pure user shadow with disabled:true.
+        const shadowRoot = join(config, "opencode", "webui-extensions");
+        const askShadow = join(shadowRoot, "ask-user");
+        mkdirSync(askShadow, { recursive: true });
+        writeFileSync(
+          join(askShadow, "manifest.json"),
+          JSON.stringify({ id: "ask-user", name: "Ask user", disabled: true }, null, 2) + "\n",
+        );
+        assertIsolatedCurrentEnv("reconcile shipped off");
+        const off = reconcileShippedEnginePlugins("9.9.9");
+        check(
+          "shipped: off (Settings/disabled shadow) removes its managed plugin live",
+          off?.changed === true && !existsSync(askDir),
+        );
+        check("shipped: an enabled sibling keeps its plugin", existsSync(join(statusDir, "index.js")));
+
+        rmSync(askShadow, { recursive: true, force: true });
+        const on = reconcileShippedEnginePlugins("9.9.9");
+        check(
+          "shipped: turning it back on restores its managed plugin live",
+          on?.changed === true && existsSync(join(askDir, "index.js")),
+        );
+
+        // A user folder under another name still shadows by manifest id.
+        const statusShadow = join(shadowRoot, "my-status");
+        mkdirSync(statusShadow, { recursive: true });
+        writeFileSync(
+          join(statusShadow, "manifest.json"),
+          JSON.stringify({ id: "status", name: "My status" }, null, 2) + "\n",
+        );
+        writeFileSync(join(statusShadow, "index.tsx"), "export const id = \"status\";\n");
+        reconcileShippedEnginePlugins("9.9.9");
+        check("shipped: a user folder with the same id removes the shipped plugin", !existsSync(statusDir));
+        rmSync(statusShadow, { recursive: true, force: true });
+        reconcileShippedEnginePlugins("9.9.9");
+        check("shipped: unshadowing restores the shipped plugin", existsSync(join(statusDir, "index.js")));
+
+        // An explicit plugin entry for the shipped engine/ folder wins: no copy.
+        const engineSource = join(ROOT, "webui-extensions", "ask-user", "engine");
+        const cfgDir = join(config, "opencode");
+        writeFileSync(
+          join(cfgDir, "opencode.jsonc"),
+          `{\n  // user already points the engine at this shipped payload\n  "plugin": [${JSON.stringify(engineSource)},],\n}\n`,
+        );
+        ensureSetup({ entryUrl: "file:///opt/app/server/index.ts", port: 4097, version: "9.9.9", force: true, quiet: true });
+        check(
+          "shipped: an engine folder already listed in opencode.jsonc is not loaded twice",
+          !existsSync(askDir) && existsSync(join(statusDir, "index.js")),
+        );
       },
     );
   } finally {

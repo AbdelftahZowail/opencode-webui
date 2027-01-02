@@ -3,8 +3,10 @@
 An extension folder MAY carry `engine/` — a valid opencode plugin directory
 (a **v2 definition object** `{ id, setup }` that registers tools the model
 calls and prompt hints through `ctx.session.hook("context", …)`, commands).
-This is a **convention, not machinery**: the webui neither loads
-nor hot-reloads it. Engine rules apply, full stop.
+For user/project extensions this is a **convention, not machinery**: the webui
+neither loads nor hot-reloads it (the shipped extensions' own `engine/`
+payloads are installed by first-run setup, see rule 2). Engine rules apply,
+full stop.
 
 ```
 my-extension/
@@ -20,28 +22,35 @@ my-extension/
 1. **Valid plugin, same as any other.** `engine/` must load under the
    engine's own plugin rules (boot-time load). If it doesn't load with the
    engine alone, it won't load here either — debug it as a plugin first.
-2. **Registration is the user's — with ONE deliberate exception.** For an
-   extension's `engine/`, the user points the engine at it (e.g. adds the
-   path to their opencode plugin config); the webui never installs, enables,
-   or configures *extension* engine plugins on the user's behalf. The
-   exception is the webui's **own built-in plugins**
-   (`server/lifecyclePlugin.ts`, `server/shelfEnginePlugin.ts`,
-   `server/previewEnginePlugin.ts` and `server/machineEnginePlugin.ts`): on
-   first run the webui writes them to
-   `<config>/opencode/plugins/opencode-webui/`,
-   `…/plugins/opencode-webui-shelf/`, `…/plugins/opencode-webui-preview/` and
-   `…/plugins/opencode-webui-machines/`, where the engine auto-discovers them —
-   the lifecycle plugin so the proxy starts when OpenCode activates its
-   plugins (lazily, on use), the shelf plugin so the `shelf_*` tools and
-   system hint exist with no extension involved, the preview plugin so the
-   model learns the core `~~~` tilde-fence inline-preview convention (hint
-   only), and the machines plugin for the `machines_list` / `session_move` /
-   `machine_get_files` agent tools (silent while no machine is paired). They
-   install only themselves (separate marker-gated dirs), are announced in the
-   boot banner, and are removed by `opencode-webui uninstall` (or skipped with
+2. **Registration is the user's — with ONE deliberate exception.** For a
+   user/project extension's `engine/`, the user points the engine at it (e.g.
+   adds the path to their opencode plugin config); the webui never installs,
+   enables, or configures those *extension* engine plugins on the user's
+   behalf. The exception is the webui's **own built-in plugins** and the
+   `engine/` payloads of its **shipped** extensions (`webui-extensions/*/engine/`):
+   on first run the webui writes them all through one marker-gated managed
+   plugin path under `<config>/opencode/plugins/` —
+   `opencode-webui/` (lifecycle: starts the proxy when OpenCode activates its
+   plugins, lazily on use), `opencode-webui-shelf/` (`shelf_*` tools + hint),
+   `opencode-webui-preview/` (the `~~~` inline-preview hint only),
+   `opencode-webui-machines/` (`machines_list` / `session_move` /
+   `machine_get_files` / `machine_notes`, silent while no machine is paired),
+   `opencode-webui-limits/` (`limits` tool + pre-call pause hooks) and
+   `opencode-webui-ext-<id>/` for each shipped extension carrying `engine/`
+   (currently `ask-user` → `ask_user` + `user_progress`, `status` →
+   `status_update`). The shipped payloads are real copies, so they do not
+   depend on a versioned app path an update may remove. A shipped extension
+   that is off (manifest `disabled: true`, Settings off/shadow, or shadowed by
+   a user/project folder with the same id) has its managed plugin removed and
+   restored when on; the engine picks up added/removed folders in `plugins/`
+   without a restart (OpenCode 2.7.0). If the user's global `opencode.jsonc`
+   already lists that shipped `engine/` folder, setup does not install a
+   second copy (never load it twice). Installs are announced in the boot
+   banner and removed by `opencode-webui uninstall` (or skipped with
    `WEBUI_NO_PLUGIN=1`). This exception exists because the webui's own
-   lifecycle, core tools and core rendering hints are legitimately the webui's
-   concern; it does not generalize to extension payloads.
+   lifecycle, core tools, core rendering hints and shipped extension tools are
+   legitimately the webui's concern; it does not generalize to user/project
+   extension payloads.
 3. **No webui loading, no webui hot reload.** The webui serves/carries the
    folder's other strata only. Editing `engine/` follows engine semantics:
    restart on edit, unless the plugin implements its own hot pattern (the
