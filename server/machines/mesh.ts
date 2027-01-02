@@ -34,6 +34,19 @@ export interface SelfIdentityKeys {
   publicKey: string;
 }
 
+/**
+ * Which introduction declines stop retrying. Only an explicit decline by the
+ * receiving user or an unpaired block is final; busy, unavailable and already
+ * are transient and must keep the normal retry backoff.
+ */
+export function isFinalIntroductionDecline(error: string | undefined): boolean {
+  if (typeof error !== "string") return false;
+  const prefix = "introduction declined: ";
+  if (!error.startsWith(prefix)) return false;
+  const reason = error.slice(prefix.length).trim();
+  return reason === "declined" || reason === "unpaired";
+}
+
 function publicFromPrivate(privateKeyB64: string): string | null {
   try {
     const priv = createPrivateKey({

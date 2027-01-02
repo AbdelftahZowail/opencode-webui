@@ -15,6 +15,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { homedir, networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { isFinalIntroductionDecline } from "../../server/machines/mesh";
 import { checkPeerUrl } from "../../server/machines/transport";
 import { createReadState } from "../../server/readState";
 
@@ -1697,6 +1698,17 @@ async function run(): Promise<void> {
 
   // ---- 12. mesh: who decides, encrypted only, kept address, replay, one-sided
   {
+    check(
+      "mesh intro retry: only declined and unpaired are final; busy, unavailable and already keep the backoff",
+      isFinalIntroductionDecline("introduction declined: declined") &&
+        isFinalIntroductionDecline("introduction declined: unpaired") &&
+        !isFinalIntroductionDecline("introduction declined: busy") &&
+        !isFinalIntroductionDecline("introduction declined: unavailable") &&
+        !isFinalIntroductionDecline("introduction declined: already") &&
+        !isFinalIntroductionDecline("introduction timed out") &&
+        !isFinalIntroductionDecline(undefined),
+      "declined/unpaired final; busy/unavailable/already/timeout retry",
+    );
     const engX = new FakeEngine("engine-X");
     const engY = new FakeEngine("engine-Y");
     const engZ = new FakeEngine("engine-Z");

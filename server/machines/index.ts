@@ -65,6 +65,7 @@ import {
   ensureSelfIdentity,
   introContributionPayload,
   introSecretTranscript,
+  isFinalIntroductionDecline,
   newIntroductionEphemeral,
   newNonce,
   signIdentity,
@@ -1304,7 +1305,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
                 failures: count,
                 nextAt: Date.now() + introBackoff(count),
               });
-            } else if (/declined/i.test(res.error ?? "")) {
+            } else if (isFinalIntroductionDecline(res.error)) {
               meshIntroAttempts.set(key, { state: "declined", at: Date.now(), failures: count, nextAt: Infinity });
             } else {
               meshIntroAttempts.set(key, {
