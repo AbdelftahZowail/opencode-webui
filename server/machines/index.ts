@@ -46,6 +46,7 @@ import { writeJsonAtomic } from "./moveState";
 import { createRemoteAgents, type RemoteAgentsManager } from "./remoteAgents";
 
 import { createNotesManager, remoteChangedBy, type NotesManager } from "./notes";
+import { createChatReader } from "./chatRead";
 import {
   Link,
   type IncomingHttpRequest,
@@ -604,6 +605,19 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     },
   });
   notes.prunePeers(Object.keys(state.peers));
+  const chatReader = createChatReader({
+    localRequest,
+    peerFetch,
+    self: () => ({ id: state.self.id, name: state.self.name }),
+    machines: () =>
+      listPayload().machines.map((m) => ({
+        id: String(m.id),
+        name: String(m.name ?? m.id),
+        online: m.online === true,
+        encrypted: m.encrypted === true,
+        everyHopEncrypted: m.everyHopEncrypted === true,
+      })),
+  });
 
   function noteControlMessage(): Record<string, unknown> {
     return { t: "note", from: state.self.id, ...notes.snapshotForPeer() };
@@ -2947,6 +2961,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       if (denied) return denied;
       return remoteAgents.handleAgentRoute(req, url);
     }
+    if (url.pathname === "/api/webui/move/agent/chat-read") {
+      const denied = verifyAgentRequest(req, srv);
+      if (denied) return denied;
+      return chatReader.handleAgentRequest(req);
+    }
     if (url.pathname === "/api/webui/move/agent/notes/hint") {
       const denied = verifyAgentRequest(req, srv);
       if (denied) return denied;
@@ -3136,6 +3155,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         );
       }
       return Response.json({ error: "method not allowed" }, { status: 405 });
+    }
+    if (path === "/api/webui/move/peer/chat-read") {
+      if (!peer) return Response.json({ error: "peer identity is required" }, { status: 403 });
+      return chatReader.handlePeerRequest(req, peer);
     }
     const movePath =
       path.startsWith("/api/webui/move/") ||

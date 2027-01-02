@@ -207,9 +207,11 @@ Additive contract extension (no registry shape or `EXT_API_VERSION` change):
   default is the text-selection bar (Reply / Ask aside / Copy) mounted once
   per message row.
 - **DOM anchors**: `data-oc-mention-group` (`= kind`) and
-  `data-oc-mention-kind` (`= kind`) on the composer `@` menu groups/rows;
-  `data-oc-selection-menu` and `data-oc-selection-action`
-  (`= reply | ask-aside | copy`) on the selection bar and its buttons.
+  `data-oc-mention-kind` (`= kind`) on the composer `@` menu groups/rows
+  (including `chat` = Chats); `data-oc-chat-mention` (`= chat id`) on a
+  clickable `@chat` mention in a user message; `data-oc-selection-menu` and
+  `data-oc-selection-action` (`= reply | ask-aside | copy`) on the selection bar
+  and its buttons.
 
 ## 6. Hot paths — no refreshes, no restarts
 

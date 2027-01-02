@@ -30,7 +30,7 @@ import {
   promptFilesToHistory,
 } from "./lib/attachments";
 import { BoundedMap } from "./lib/boundedMap";
-import { stripMachineMentionNotes } from "./lib/machineMentions";
+import { stripMentionNotes } from "./lib/mentionNotes";
 import {
   confirmSentDraft,
   findPreparedSentDraft,
@@ -3116,10 +3116,10 @@ function retireRestoredLiveOrphans(sessionID: string, history: MessageInfo[]) {
   if (!nextLive.some((live) => live.sessionID === sessionID)) clearPersistedLive(sessionID);
 }
 
-/** User-facing copy of an engine message: hide our own trailing machine note. */
+/** User-facing copy of an engine message: hide our own trailing mention notes. */
 function displayMessage(message: MessageInfo): MessageInfo {
   if (message.type !== "user") return message;
-  const visible = stripMachineMentionNotes(message.text ?? "");
+  const visible = stripMentionNotes(message.text ?? "");
   return visible === message.text ? message : { ...message, text: visible };
 }
 
@@ -6842,7 +6842,7 @@ function isOwnIdleAdmission(sessionID: string, text: string): boolean {
     (m) =>
       m.type === "user" &&
       m.id.startsWith("msg_local_") &&
-      stripMachineMentionNotes(m.text) === stripMachineMentionNotes(text),
+      stripMentionNotes(m.text) === stripMentionNotes(text),
   );
 }
 
@@ -7201,7 +7201,7 @@ function appendOptimisticUserMessage(sid: string, text: string, files?: PromptFi
   const optimistic: MessageInfo = {
     id,
     type: "user",
-    text: stripMachineMentionNotes(text),
+    text: stripMentionNotes(text),
     time: { created: Date.now() },
     ...(files && files.length > 0 ? { files: promptFilesToHistory(files) } : {}),
   };
