@@ -1,5 +1,7 @@
 # Machines — several webui proxies, one hub
 
+Connecting machines may still change in later versions.
+
 A webui proxy can be paired with other webui proxies. Each paired machine is
 listed by every other paired machine, can be controlled through one proxy's
 API (including relaying through one intermediate machine), and contributes its

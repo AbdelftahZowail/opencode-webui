@@ -5177,6 +5177,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       platform: deps.selfInfo.platform,
     }),
     machineList: () => listPayload(),
+    unpairedMachineName: (id) => state.unpaired[id]?.name ?? localUnpaired.get(id) ?? null,
     machineEncrypted,
     localRequest,
     peerFetch,

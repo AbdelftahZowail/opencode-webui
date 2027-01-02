@@ -170,6 +170,8 @@ export interface MoveDeps {
   port: number;
   self: () => MoveMachine;
   machineList: () => MachineListPayload;
+  /** Name of a machine the user unpaired on this machine, if any. */
+  unpairedMachineName?: (machineId: string) => string | null;
   machineEncrypted: (machineId: string) => boolean;
   localRequest: (path: string, init?: RequestInit) => Promise<Response>;
   peerFetch: (machineId: string, path: string, init?: RequestInit) => Promise<Response>;
@@ -1036,6 +1038,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
     movesFile.incoming = incomingMap;
     movesFile.departures = departures;
     writeJsonAtomic(movesFilePath(deps.sandbox, deps.port), movesFile);
+  }
+
+  function unpairedTargetMessage(machineId: string, sessionID: string): string | null {
+    const name = deps.unpairedMachineName?.(machineId)?.trim();
+    if (!name) return null;
+    const original = marksFile.marks[sessionID]?.movedFrom === machineId;
+    return original
+      ? `${name} is no longer connected to this machine. Pair it again to bring the chat back.`
+      : `${name} is no longer connected to this machine. Pair it again to move the chat there.`;
   }
 
   function saveMarks(): void {
@@ -2350,6 +2361,10 @@ export function createMoves(deps: MoveDeps): MovesManager {
 
       const list = deps.machineList();
       const target = list.machines.find((m) => m.id === input.to);
+      if (!target) {
+        const plain = unpairedTargetMessage(input.to, input.sessionID);
+        if (plain) throw new MoveHttpError(409, plain);
+      }
       const targetName = target && typeof target.name === "string" ? target.name : input.to;
       const now = Date.now();
       const record: MoveRecord = {
@@ -2969,7 +2984,11 @@ export function createMoves(deps: MoveDeps): MovesManager {
       const pre = await peerJson(active, rec.to, "/api/webui/move/dest/preflight", basePayload);
       checkCancel(active);
       if (!pre.ok) {
-        const msg = pre.error || "destination preflight failed";
+        let msg = pre.error || "destination preflight failed";
+        if (pre.status === 404 && /^unknown machine:/.test(msg)) {
+          const plain = unpairedTargetMessage(rec.to, rec.sessionID);
+          if (plain) msg = plain;
+        }
         if ((pre.status >= 400 && pre.status < 500) || pre.status === 507) throw new MoveRefusalError(msg);
         throw new Error(msg);
       }
@@ -9837,6 +9856,15 @@ export function createMoves(deps: MoveDeps): MovesManager {
         }
         if (bringBack) {
           const dest = deps.machineList().machines.find((m) => m.id === destId);
+          if (!dest) {
+            const unpairedName = deps.unpairedMachineName?.(destId)?.trim();
+            if (unpairedName) {
+              return Response.json(
+                { error: `${unpairedName} is no longer connected to this machine. Pair it again to bring the chat back.` },
+                { status: 409 },
+              );
+            }
+          }
           const destName = dest && typeof dest.name === "string" ? dest.name : destId;
           if (!dest || dest.online !== true) {
             return Response.json(

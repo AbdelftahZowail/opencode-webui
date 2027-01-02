@@ -48,6 +48,14 @@ function networkModeLabel(mode: MachineNetworkMode): string {
   return NETWORK_MODES.find((m) => m.value === mode)?.label ?? "All";
 }
 
+function ExperimentalLabel() {
+  return (
+    <span className="shrink-0 rounded-sm border border-[var(--border-weak-base)] px-1 py-px text-[10px] leading-tight text-[var(--text-weaker)]">
+      Experimental
+    </span>
+  );
+}
+
 export function MachinesSection() {
   const { self, machines, paired } = useMachines();
   const sharedSnap = useSharedSettings();
@@ -289,7 +297,12 @@ export function MachinesSection() {
   if (!self) {
     return (
       <div data-oc-machines-section className="space-y-4">
-        <SectionHeader title="Machines" note="pair this webui with your other machines" />
+        <SectionHeader
+          title="Machines"
+          label={<ExperimentalLabel />}
+          note="pair this webui with your other machines"
+        />
+        <p className="-mt-2 text-[11px] text-[var(--text-base)]">Connecting machines may still change in later versions.</p>
         <p className="py-6 text-center text-xs text-[var(--text-weaker)]">Loading…</p>
       </div>
     );
@@ -297,7 +310,12 @@ export function MachinesSection() {
 
   return (
     <div data-oc-machines-section className="space-y-5">
-      <SectionHeader title="Machines" note="pair this webui with your other machines" />
+      <SectionHeader
+        title="Machines"
+        label={<ExperimentalLabel />}
+        note="pair this webui with your other machines"
+      />
+      <p className="-mt-2 text-[11px] text-[var(--text-base)]">Connecting machines may still change in later versions.</p>
 
       <div className="flex items-start gap-2 rounded-md border border-[var(--surface-warning-base)] bg-[var(--surface-warning-weak)] px-2.5 py-2 text-[11px] text-[var(--surface-warning-strong)]">
         <ShieldCheck className="mt-0.5 size-3.5 shrink-0" />
