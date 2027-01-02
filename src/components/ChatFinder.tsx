@@ -92,14 +92,18 @@ type ViewSection = {
   label: string;
   kind: "sessions" | "messages";
   rows: ViewRow[];
+  /** Present on the "Chats" section when more title matches are folded away. */
+  showAllTitles?: number;
 };
 
 type NavEntry =
   | { key: string; kind: "session"; session: SessionInfo }
-  | { key: string; kind: "hit"; session: SessionInfo; hit: MessageHit };
+  | { key: string; kind: "hit"; session: SessionInfo; hit: MessageHit }
+  | { key: string; kind: "showAll" };
 
 const HITS_PER_SESSION = 20;
 const HITS_STEP = 20;
+const TITLE_PREVIEW = 8;
 const SEARCH_MIN = 2;
 
 function emptyHits(): ContentHits {
@@ -188,6 +192,7 @@ export function ChatFinder({
   const [contentSearching, setContentSearching] = useState(false);
   const [hitsKey, setHitsKey] = useState("");
   const [hitLimits, setHitLimits] = useState<Record<string, number>>({});
+  const [showAllTitles, setShowAllTitles] = useState(false);
   const [extraDirs, setExtraDirs] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -209,6 +214,7 @@ export function ChatFinder({
     setRenaming(null);
     setPendingDelete(null);
     setHitLimits({});
+    setShowAllTitles(false);
     setError(null);
     setContentHits(emptyHits());
     setContentTruncated(new Set());
@@ -409,6 +415,7 @@ export function ChatFinder({
 
   useEffect(() => {
     setHitLimits({});
+    setShowAllTitles(false);
   }, [trimmed, scope]);
 
   useEffect(() => {
@@ -563,11 +570,14 @@ export function ChatFinder({
     if (trimmed) {
       const out: ViewSection[] = [];
       if (titleRows.length > 0) {
+        const folded = titleRows.length > TITLE_PREVIEW && !showAllTitles;
+        const shown = folded ? titleRows.slice(0, TITLE_PREVIEW) : titleRows;
         out.push({
           key: "titles",
           label: "Chats",
           kind: "sessions",
-          rows: titleRows.map((session) => ({ session, quickSlot: quickSlotOf(session.id) })),
+          rows: shown.map((session) => ({ session, quickSlot: quickSlotOf(session.id) })),
+          ...(folded ? { showAllTitles: titleRows.length } : {}),
         });
       }
       if (messageRows.length > 0) {
@@ -658,7 +668,7 @@ export function ChatFinder({
     }
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- quickSlotOf reads pinById
-  }, [trimmed, titleRows, messageRows, scopePool, pins, excluded, stateByID, pinById]);
+  }, [trimmed, titleRows, messageRows, scopePool, pins, excluded, stateByID, pinById, showAllTitles]);
 
   const flat = useMemo<NavEntry[]>(() => {
     const out: NavEntry[] = [];
@@ -676,6 +686,7 @@ export function ChatFinder({
           }
         }
       }
+      if (section.showAllTitles) out.push({ key: "show-all-titles", kind: "showAll" });
     }
     return out;
   }, [viewSections, hitLimits]);
@@ -808,13 +819,14 @@ export function ChatFinder({
       const item = flat[sel];
       if (item) {
         if (item.kind === "session") chooseSession(item.session);
-        else chooseHit(item.session, item.hit);
+        else if (item.kind === "hit") chooseHit(item.session, item.hit);
+        else setShowAllTitles(true);
       }
       return;
     }
     const item = flat[sel];
     // Real shortcuts that work while the search field owns focus.
-    if (!onControl && e.altKey && !e.ctrlKey && !e.metaKey && item) {
+    if (!onControl && e.altKey && !e.ctrlKey && !e.metaKey && item && item.kind !== "showAll") {
       if (e.code === "KeyP") {
         e.preventDefault();
         toggleSessionPin(item.session.id);
@@ -834,7 +846,7 @@ export function ChatFinder({
     if (typing || onControl) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-    if (!item) return;
+    if (!item || item.kind === "showAll") return;
     const session = item.session;
     if (e.key >= "1" && e.key <= "9") {
       const quick = flat.find(
@@ -1054,6 +1066,25 @@ export function ChatFinder({
     );
   };
 
+  const renderShowAllRow = (count: number) => {
+    const key = "show-all-titles";
+    const index = indexByKey.get(key) ?? -1;
+    const highlighted = index >= 0 && index === sel;
+    return (
+      <FinderRow
+        key={key}
+        dataOc="chat-show-all"
+        selected={highlighted}
+        onHover={index >= 0 ? () => setHi(index) : undefined}
+        onSelect={() => setShowAllTitles(true)}
+        icon={<span className="size-2" aria-hidden />}
+        title={
+          <span className="text-[var(--text-weak)]">Show all {count} chats</span>
+        }
+      />
+    );
+  };
+
   const renderMessageRow = (row: ViewRow) => {
     const s = row.session;
     const hits = row.hits ?? [];
@@ -1245,9 +1276,14 @@ export function ChatFinder({
         ) : hasResults ? (
           viewSections.map((section) => (
             <FinderSection key={section.key} label={section.label}>
-              {section.kind === "messages"
-                ? section.rows.map(renderMessageRow)
-                : section.rows.map((row) => renderSessionRow(row))}
+              {section.kind === "messages" ? (
+                section.rows.map(renderMessageRow)
+              ) : (
+                <>
+                  {section.rows.map((row) => renderSessionRow(row))}
+                  {section.showAllTitles ? renderShowAllRow(section.showAllTitles) : null}
+                </>
+              )}
             </FinderSection>
           ))
         ) : trimmed ? (
