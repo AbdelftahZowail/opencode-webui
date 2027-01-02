@@ -81,6 +81,7 @@ import {
   type TabSlice,
 } from "./lib/sessionTabs";
 import { publishEvent } from "./lib/eventBus";
+import { getLimitsState, subscribeLimitsState } from "./lib/limits";
 import { promptWithSkills, type PromptSkillAttachment } from "./lib/promptSkills";
 import type { SessionStatsInfo } from "./lib/stats";
 import { registerPoller, startScheduler } from "./lib/scheduler";
@@ -2792,6 +2793,7 @@ function liveAssistantFromPersisted(sessionID: string, message: AssistantMessage
     streams[livePartKey(livePart)] = laneFromSnapshot(part.text);
     return livePart;
   });
+  const suppressed = isSuppressedLimitMessage(sessionID, message.id);
   const assistant: LiveAssistant = {
     sessionID,
     id: message.id,
@@ -2802,9 +2804,9 @@ function liveAssistantFromPersisted(sessionID: string, message: AssistantMessage
     reasoning: "",
     tools: new Map(),
     streams,
-    finish: message.finish,
+    finish: suppressed ? undefined : message.finish,
     cost: message.cost,
-    error: message.error,
+    error: suppressed ? undefined : message.error,
     started: message.time.created,
     startedWall: Date.now(),
     completed: message.time.completed,
@@ -3116,11 +3118,62 @@ function retireRestoredLiveOrphans(sessionID: string, history: MessageInfo[]) {
   if (!nextLive.some((live) => live.sessionID === sessionID)) clearPersistedLive(sessionID);
 }
 
-/** User-facing copy of an engine message: hide our own trailing mention notes. */
-function displayMessage(message: MessageInfo): MessageInfo {
-  if (message.type !== "user") return message;
-  const visible = stripMentionNotes(message.text ?? "");
-  return visible === message.text ? message : { ...message, text: visible };
+interface LimitsSuppressedAbortsState {
+  suppressedAborts?: Record<string, string[] | undefined>;
+}
+
+/** True for the assistant message our own limit interrupt aborted. */
+function isSuppressedLimitMessage(sessionID: string | undefined, messageID: string | undefined): boolean {
+  if (!sessionID || !messageID) return false;
+  const limits = getLimitsState() as unknown as LimitsSuppressedAbortsState | null;
+  const ids = limits?.suppressedAborts?.[sessionID];
+  return Array.isArray(ids) && ids.includes(messageID);
+}
+
+/** User-facing copy of an engine message: hide our own trailing mention notes,
+ *  and the aborted error row from our own usage-limit interrupt (the notice is
+ *  the whole story there; a real abort, failure or user Stop still shows). */
+function displayMessage(sessionID: string, message: MessageInfo): MessageInfo {
+  let next = message;
+  if (next.type === "assistant" && isSuppressedLimitMessage(sessionID, next.id)) {
+    next = { ...next, error: undefined, finish: undefined };
+  }
+  if (next.type === "user") {
+    const visible = stripMentionNotes(next.text ?? "");
+    if (visible !== next.text) next = { ...next, text: visible };
+  }
+  return next;
+}
+
+/** Limits state loads asynchronously (and can update live): strip the hidden
+ *  error from messages/live entries that arrived before it did. */
+function reconcileSuppressedLimitErrors(): void {
+  let nextMessages: State["messages"] | null = null;
+  for (const [sessionID, list] of Object.entries(state.messages)) {
+    let changed = false;
+    const cleaned = list.map((m) => {
+      if (m.type !== "assistant" || !isSuppressedLimitMessage(sessionID, m.id)) return m;
+      if (m.error === undefined && m.finish === undefined) return m;
+      changed = true;
+      return { ...m, error: undefined, finish: undefined };
+    });
+    if (changed) {
+      nextMessages ??= { ...state.messages };
+      nextMessages[sessionID] = cleaned;
+    }
+  }
+  let liveChanged = false;
+  const nextLive = state.live.map((assistant) => {
+    if (!isSuppressedLimitMessage(assistant.sessionID, assistant.id)) return assistant;
+    if (assistant.error === undefined && assistant.finish === undefined) return assistant;
+    liveChanged = true;
+    return { ...assistant, error: undefined, finish: undefined };
+  });
+  if (!nextMessages && !liveChanged) return;
+  setState({
+    ...(nextMessages ? { messages: nextMessages } : {}),
+    ...(liveChanged ? { live: nextLive } : {}),
+  });
 }
 
 function applyFetchedMessages(
@@ -3128,7 +3181,7 @@ function applyFetchedMessages(
   rawHistory: MessageInfo[],
   opts: { onAdded?: (m: MessageInfo) => void; fullHistory?: boolean } = {},
 ) {
-  const history = rawHistory.map(displayMessage);
+  const history = rawHistory.map((m) => displayMessage(sessionID, m));
   hydrateLiveFromHistory(sessionID, history);
   const fullHistoryLoaded = opts.fullHistory === true || state.messageLoad[sessionID]?.loaded === true;
   const prevIDs = new Set((state.messages[sessionID] ?? []).map((m) => m.id));
@@ -3262,7 +3315,7 @@ function applyBackfilledMessages(
   opts: { onAdded?: (m: MessageInfo) => void } = {},
 ) {
   if (rawOlder.length === 0) return;
-  const older = rawOlder.map(displayMessage);
+  const older = rawOlder.map((m) => displayMessage(sessionID, m));
   const existing = state.messages[sessionID] ?? [];
   const byID = new Map(existing.map((m) => [m.id, m]));
   const added: MessageInfo[] = [];
@@ -3914,14 +3967,18 @@ function finishRun(sessionID: string, type: string, error?: StructuredError) {
   }
   const active = lastLiveAssistant(sessionID);
   if (active) {
+    const suppressed = isSuppressedLimitMessage(sessionID, active.id);
     patchLiveAssistant(active.id, {
-      finish:
-        type === "session.execution.succeeded"
+      finish: suppressed
+        ? undefined
+        : type === "session.execution.succeeded"
           ? "stop"
           : type === "session.execution.failed"
             ? "error"
             : "interrupted",
-      error: error ?? (type === "session.execution.succeeded" ? undefined : active.error),
+      error: suppressed
+        ? undefined
+        : (error ?? (type === "session.execution.succeeded" ? undefined : active.error)),
     });
   }
   void settleLiveMessages(sessionID);
@@ -4230,11 +4287,13 @@ export function handleEvent(event: V2Event) {
       }
       if (forLive(data.sessionID) && data.assistantMessageID && data.error) {
         patchLiveAssistant(data.assistantMessageID, {
-          error: {
-            type: data.error.type,
-            message: `Retrying${data.at ? ` at ${new Date(data.at).toLocaleTimeString()}` : ""} — ${data.error.message}`,
-            status: data.error.status,
-          },
+          error: isSuppressedLimitMessage(data.sessionID, data.assistantMessageID)
+            ? undefined
+            : {
+                type: data.error.type,
+                message: `Retrying${data.at ? ` at ${new Date(data.at).toLocaleTimeString()}` : ""} — ${data.error.message}`,
+                status: data.error.status,
+              },
         });
       }
       break;
@@ -4318,13 +4377,19 @@ export function handleEvent(event: V2Event) {
       break;
 
     case "session.step.failed":
-      if (data.sessionID && data.error && !isAbortLikeError(data.error)) {
+      if (
+        data.sessionID &&
+        data.error &&
+        !isAbortLikeError(data.error) &&
+        !isSuppressedLimitMessage(data.sessionID, data.assistantMessageID)
+      ) {
         pushRunNotice(data.sessionID, "failed", `${data.error.type}: ${data.error.message}`, event.created);
       }
       if (forLive(data.sessionID) && data.assistantMessageID) {
+        const suppressed = isSuppressedLimitMessage(data.sessionID, data.assistantMessageID);
         patchLiveAssistant(data.assistantMessageID, {
-          finish: "error",
-          error: data.error,
+          finish: suppressed ? undefined : "error",
+          error: suppressed ? undefined : data.error,
           cost: data.cost,
           completed: event.created,
         });
@@ -4950,6 +5015,8 @@ export function startStore() {
   if (started) return;
   started = true;
   log("boot", "start");
+  subscribeLimitsState(() => reconcileSuppressedLimitErrors());
+  reconcileSuppressedLimitErrors();
   restoreDraftCleanups();
   log("boot", `build pending-panel-v6`);
   if (typeof window !== "undefined") {

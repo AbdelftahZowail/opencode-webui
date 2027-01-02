@@ -75,6 +75,10 @@ instead of bricking the proxy. The API-sync scripts share that module. Explicit
 | `server/ext/` | Proxy-stratum loader + mount points (`routes`, `middleware`, `onEvent`, `pollers`, KV) |
 | `server/userExtensions.ts` | Browser-stratum folder discovery: one loader, three sources, manifest gating |
 | `server/setup.ts` | First-run setup: global command, managed engine plugins, launch handoff, pidfile; CLI (`update`/`stop`/`restart`/`uninstall`) |
+| `server/limits.ts` | Usage limits brain: limit-stop continue/snooze, pause-before-limit, timers, state (`server/limitsUsage.ts`, `server/limitsError.ts` helpers; routes `/api/webui/limits/*`; see `docs/reference/limits.md`) |
+| `server/limitsEnginePlugin.ts` | Embedded engine payload installing the `limits` tool + pause hooks |
+| `src/lib/limits.ts` | Browser mirror of the proxy limits state (`webui.limits`) + limit actions |
+| `src/components/LimitsNotice.tsx` | Failed-turn usage-limit notice: Continue at reset/now, snooze, pick a time |
 | `server/lifecyclePlugin.ts` | The built-in OpenCode lifecycle plugin source — starts the proxy when the engine loads |
 | `server/config.ts` | Serve/security config + `config` CLI |
 | `server/telemetry.ts` | Anonymous usage heartbeat: opt-out, release-gated, fail-open; the wire allowlist (see `docs/reference/telemetry.md`) |
@@ -304,6 +308,7 @@ explicit paths — never `git add -A`.
 | check a route's status (have / client-only / gap) | `docs/reference/coverage.md` |
 | understand the chat UI / streaming / rendering | `docs/reference/frontend.md` |
 | work on first-run setup / the managed plugins | `docs/reference/setup.md` |
+| touch usage limits, limit stop, pause-before-limit, snooze, or the `limits` tool | `docs/reference/limits.md` |
 | deploy, reverse-proxy, auth/env, serve config | `docs/operations.md` |
 | touch anonymous usage telemetry | `docs/reference/telemetry.md` |
 | touch product notices / the notice surface | `docs/reference/notices.md` |
