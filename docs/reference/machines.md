@@ -99,10 +99,16 @@ When A is paired with B and B is paired with C (both links encrypted), B
 introduces A and C so they get their **own** direct encrypted pairing, which
 keeps working after B is off or unpaired. This also happens for machines paired
 before this version: as soon as both links are upgraded and connected they
-exchange identity keys and B introduces them. It happens by itself in **Full
-autonomy**; in **Ask me first** B asks one approval (`machine_introduce`,
-"Connect A and C directly") on the deciding machine B before the introduction
-starts.
+exchange identity keys and B introduces them. B needs no approval of its own:
+the machines that get the new trusted machine decide by their own mode — A and
+C each accept at once in **Full autonomy**, or each asks one approval
+(`machine_introduce`, "Add <machine> as a trusted machine") in **Ask me
+first**. An accepted introduction is remembered, so if approval takes minutes
+the introduction runs as soon as both sides have approved. Failed or timed-out
+introductions retry with backoff (1, 5, 15 minutes) until both sides announce
+each other; an introduced peer that never connected may be introduced again
+with a fresh secret. Introduced peers only ever connect over an encrypted
+address; a plain address is never dialed for them.
 
 Cryptography and identity: each machine has a long-term Ed25519 identity key
 pair in its 0600 state file (`self.identityPrivateKey` / `identityPublicKey`).
@@ -127,9 +133,13 @@ Unpairing asks **Only here** or **From all my machines**:
 `DELETE /api/webui/machines/<id>` defaults to `here`; `?scope=all` removes the
 pairing locally and asks every other directly paired machine to remove that
 machine too (peers propagate it over the existing links, skipping the target and
-already-visited machines, so it reaches relayed machines as well). A machine
-reached only through a relay can be unpaired with `scope=all`; `here` still
-answers 409 because there is no local pairing record.
+already-visited machines, so it reaches relayed machines as well). Each machine
+that would lose a pair through this decides by its own mode (full removes at
+once, ask shows one approval there). The unpair carries its time; a machine
+ignores it when its local pair was added later (for example after pairing the
+machine again), and a peer that confirmed an unpair is not sent it again. A
+machine reached only through a relay can be unpaired with `scope=all`; `here`
+still answers 409 because there is no local pairing record.
 
 ### Transport rules
 
@@ -203,26 +213,32 @@ link-local, `.local`) and **public** (everything else, typically the configured
 `publicUrl`): the configured `publicUrl`, the origin the browser last used for
 this WebUI (kept per kind, so moving to a new Tailscale/reverse-proxy URL
 replaces the old one), and the non-loopback interface addresses when the proxy
-is bound to them. Loopback is kept as a fallback for isolated/local checks.
-The kinds are only Tailscale, local and public; no tunnel option is offered.
+is bound to them. Loopback is kept as a fallback for isolated/local checks and
+is not announced to peers (only with the test loopback switch), because the
+receiver would dial itself. The kinds are only Tailscale, local and public; no
+tunnel option is offered.
 
 Addresses are exchanged over **encrypted** links only (`addresses { list }`
 control, sent on link open and whenever the local list changes, checked every
-3 s). A peer's list is stored on its peer record; old legacy `dialUrl` is
-updated to the best advertised address when a new list arrives. On dial the
-machine tries the allowed candidates in kind order Tailscale → local → public
-(encrypted ones first within a kind), skipping any address the local network
-mode forbids and falling through to the next when a candidate cannot be reached.
-The best **reachable** allowed address is used. Once a peer has authenticated
-an encrypted link, only encrypted candidates are eligible and an unencrypted
-incoming link is refused, so encryption never drops (and an encrypted link is
-never replaced by a plain one).
+3 s). A peer's list is stored on its peer record. The address the user paired
+with, and the last address that actually worked, stay on `dialUrl` and remain
+dial candidates even when a new announced list no longer includes them. On dial
+the machine tries the allowed candidates with encrypted addresses before
+unencrypted ones, then in kind order Tailscale → local → public, skipping any
+address the local network mode forbids and falling through to the next when a
+candidate cannot be reached. The best **reachable** allowed address is used;
+introduced peers only consider encrypted candidates. Once a peer has
+authenticated an encrypted link, only encrypted candidates are eligible and an
+unencrypted incoming link is refused, so encryption never drops (and an
+encrypted link is never replaced by a plain one).
 
 When the peer's address list changes, or a better candidate appears, the dialing
 side establishes the new link **first** (same peer id and shared secret, so
 identity stays pinned), switches new requests to it, and lets the old link drain
 its in-flight HTTP/WebSocket streams before closing it — a running request is
 neither lost nor replayed. The old route is closed when its last stream ends.
+Probing an unreachable better address backs off from 5 s up to 10 minutes; it
+starts fresh when this machine's own addresses change.
 When both sides of an introduced pair can dial, the lexicographically smaller
 machine id is the preferred client role, so simultaneous dials settle on one
 link. If no direct address is reachable, the one-hop relay through the middle
@@ -312,7 +328,8 @@ Control messages:
 | `unpair.ack { id }` | confirmation that the peer forgot the pair (sent before it closes) |
 | `addresses { list: [{ url, kind }] }` | this machine's current addresses (sent only over encrypted links) |
 | `engine { ok }` | whether this machine's OpenCode engine is running |
-| `intro.offer { introId, introducer, peer }` | ask a peer to accept a mesh introduction |
+| `intro.offer { introId, introducer, peer }` | ask a peer to accept a mesh introduction (the receiving machine decides by its own approval mode) |
+| `intro.ready { peerId }` | an approved receiving machine asks the introducer to run the introduction |
 | `intro.reply { introId, from, identityKey, ephemeralKey, nonce, signature, addresses }` | one side's signed contribution, relayed by the introducer |
 | `intro.result { introId, introducer, peer, ephemeralKey, nonce, signature }` | the other side's contribution and addresses |
 | `intro.decline { introId, reason }` | already paired / unpaired / busy |

@@ -84,6 +84,19 @@ export interface UnpairedRecord {
   name: string;
 }
 
+export interface GlobalUnpairRecord {
+  at: number;
+  /** Peers that confirmed this unpair; never replayed to them again. */
+  confirmedBy?: string[];
+}
+
+export interface AcceptedIntroductionRecord {
+  introducerId: string;
+  peerId: string;
+  identityKey: string;
+  at: number;
+}
+
 export interface MachineState {
   self: SelfRecord;
   peers: Record<string, PeerRecord>;
@@ -91,7 +104,9 @@ export interface MachineState {
   /** Machines the user unpaired; never comes back through an introduction. */
   unpaired: Record<string, UnpairedRecord>;
   /** Unpairs chosen "from all my machines" that still need to reach every peer. */
-  globalUnpairs: Record<string, { at: number }>;
+  globalUnpairs: Record<string, GlobalUnpairRecord>;
+  /** Introductions this machine already approved (remembered across retries). */
+  acceptedIntroductions: Record<string, AcceptedIntroductionRecord>;
 }
 
 export const MACHINE_ID_RE = /^mch_[A-Z2-7]{16,}$/;
@@ -259,17 +274,40 @@ export function loadMachineState(path: string): MachineState {
       if (r && Date.now() - r.revokedAt >= REVOCATION_TTL_MS) prunedRevocation = true;
     }
   }
-  const globalUnpairs: Record<string, { at: number }> = {};
+  const globalUnpairs: Record<string, GlobalUnpairRecord> = {};
   if (input.globalUnpairs && typeof input.globalUnpairs === "object" && !Array.isArray(input.globalUnpairs)) {
     for (const [id, raw] of Object.entries(input.globalUnpairs as Record<string, unknown>)) {
       if (!MACHINE_ID_RE.test(id) || peers[id]) continue;
-      const at = raw && typeof raw === "object" && !Array.isArray(raw) && typeof (raw as Record<string, unknown>).at === "number"
-        ? ((raw as Record<string, unknown>).at as number)
-        : Date.now();
-      globalUnpairs[id] = { at };
+      const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+      const at = typeof obj.at === "number" && Number.isFinite(obj.at) ? obj.at : Date.now();
+      const confirmedBy = Array.isArray(obj.confirmedBy)
+        ? [...new Set(obj.confirmedBy.filter((v): v is string => typeof v === "string" && MACHINE_ID_RE.test(v)))].slice(0, 64)
+        : [];
+      globalUnpairs[id] = { at, ...(confirmedBy.length > 0 ? { confirmedBy } : {}) };
     }
   }
-  const state: MachineState = { self, peers, revocations, unpaired, globalUnpairs };
+  const acceptedIntroductions: Record<string, AcceptedIntroductionRecord> = {};
+  if (input.acceptedIntroductions && typeof input.acceptedIntroductions === "object" && !Array.isArray(input.acceptedIntroductions)) {
+    let count = 0;
+    for (const [key, raw] of Object.entries(input.acceptedIntroductions as Record<string, unknown>)) {
+      if (count >= 64) break;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const r = raw as Record<string, unknown>;
+      if (typeof r.introducerId !== "string" || !MACHINE_ID_RE.test(r.introducerId)) continue;
+      if (typeof r.peerId !== "string" || !MACHINE_ID_RE.test(r.peerId)) continue;
+      if (typeof r.identityKey !== "string" || r.identityKey.length < 16 || r.identityKey.length > 400) continue;
+      const derivedKey = `${r.introducerId}|${r.peerId}`;
+      if (key !== derivedKey) continue;
+      acceptedIntroductions[key] = {
+        introducerId: r.introducerId,
+        peerId: r.peerId,
+        identityKey: r.identityKey,
+        at: typeof r.at === "number" && Number.isFinite(r.at) ? r.at : Date.now(),
+      };
+      count++;
+    }
+  }
+  const state: MachineState = { self, peers, revocations, unpaired, globalUnpairs, acceptedIntroductions };
   if (!existsSync(path) || !parsed || prunedRevocation) {
     try {
       saveMachineState(path, state);

@@ -168,7 +168,7 @@ export interface ApprovalsDeps {
   configInvite: (req: Request, url: URL) => Response;
   configJoin: (invite: string) => Promise<Response>;
   configRename: (name: string) => Promise<Response>;
-  configUnpair: (machine: string) => Promise<Response>;
+  configUnpair: (machine: string, params?: Record<string, string>) => Promise<Response>;
   configIntroduce?: (params: Record<string, string>) => Promise<Response>;
 }
 
@@ -213,7 +213,7 @@ export function approvalKindLabel(kind: ApprovalKind): string {
     case "machine_join": return "Join a machine";
     case "machine_rename": return "Rename this machine";
     case "machine_unpair": return "Unpair a machine";
-    case "machine_introduce": return "Connect two machines directly";
+    case "machine_introduce": return "Accept an introduced machine";
     case "shell": return "Run a command";
     case "fetch_files": return "Fetch files";
     case "move_chat": return "Move a chat";
@@ -744,7 +744,7 @@ export function createApprovals(deps: ApprovalsDeps): {
       if (!deps.configIntroduce) return { ok: false, error: "introduction is not available" };
       res = await deps.configIntroduce(p);
     } else {
-      res = await deps.configUnpair(p.machine || "");
+      res = await deps.configUnpair(p.machine || "", p);
     }
     let data: Record<string, unknown> = {};
     try {
@@ -755,12 +755,12 @@ export function createApprovals(deps: ApprovalsDeps): {
     }
     if (!res.ok) return { ok: false, error: str(data.error, 1000) || "HTTP " + res.status };
     if (rec.kind === "machine_introduce") {
-      const a = p.aName || p.aId || "machine";
-      const b = p.bName || p.bId || "machine";
+      const introducer = p.introducerName || p.introducerId || "a paired machine";
+      const peer = p.peerName || p.peerId || "machine";
       return {
         ok: true,
         data,
-        output: typeof data.output === "string" ? data.output : "Connecting " + a + " and " + b + " directly.",
+        output: typeof data.output === "string" ? data.output : "Accepted " + peer + " introduced by " + introducer + ".",
       };
     }
     if (rec.kind === "machine_invite") {

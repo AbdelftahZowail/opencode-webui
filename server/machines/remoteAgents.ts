@@ -67,12 +67,15 @@ export interface RemoteAgentsManager {
   sync: () => void;
   replayPendingConfirmation: () => void;
   gateAgentAction: (path: string, body: Record<string, unknown>, signal?: AbortSignal) => Promise<Response | null>;
-  requestIntroductionApproval: (input: {
-    aId: string;
-    aName: string;
-    bId: string;
-    bName: string;
-  }) => Promise<{ ok: boolean; pending?: boolean; error?: string }>;
+  requestMeshApproval: (input: {
+    kind: "machine_introduce" | "machine_unpair";
+    summary: string;
+    detail?: string;
+    params: Record<string, string>;
+    requesterMachineId: string;
+    requesterMachineName: string;
+    requestId: string;
+  }) => Promise<{ pending: boolean; approved: boolean; denied: boolean; error?: string }>;
   onPeerRemoved: (peerId: string) => void;
   dispose: () => void;
 }
@@ -1441,43 +1444,47 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     return deps.self();
   }
 
-  async function requestIntroductionApproval(input: {
-    aId: string;
-    aName: string;
-    bId: string;
-    bName: string;
-  }): Promise<{ ok: boolean; pending?: boolean; error?: string }> {
+  async function requestMeshApproval(input: {
+    kind: "machine_introduce" | "machine_unpair";
+    summary: string;
+    detail?: string;
+    params: Record<string, string>;
+    requesterMachineId: string;
+    requesterMachineName: string;
+    requestId: string;
+  }): Promise<{ pending: boolean; approved: boolean; denied: boolean; error?: string }> {
     const self = approvalSelf();
-    const ids = [input.aId, input.bId].sort();
-    const params: Record<string, string> = {
-      aId: input.aId,
-      aName: input.aName,
-      bId: input.bId,
-      bName: input.bName,
-    };
-    try {
-      const res = await approvals.request({
-        kind: "machine_introduce",
-        summary: "Connect " + input.aName + " and " + input.bName + " directly",
-        detail:
-          "This machine (" + self.name + ") introduces them. They get their own direct encrypted link that keeps working without this machine. " +
-          "This machine never learns their new secret.",
-        params,
-        requesterMachineId: self.id,
-        requesterMachineName: self.name,
+    const ask = (requestId: string) =>
+      approvals.request({
+        kind: input.kind,
+        summary: input.summary,
+        ...(input.detail ? { detail: input.detail } : {}),
+        params: input.params,
+        requesterMachineId: input.requesterMachineId,
+        requesterMachineName: input.requesterMachineName,
         sessionID: "mesh",
         chatTitle: "Machines",
         chatMachineId: self.id,
         chatMachineName: self.name,
-        requestId: "intro:" + ids.join(":"),
+        requestId,
       });
-      if (res.pending) return { ok: true, pending: true };
+    try {
+      let res = await ask(input.requestId);
+      if (!res.pending && res.record.status === "expired") {
+        res = await ask(input.requestId + ":" + Date.now().toString(36));
+      }
+      if (res.pending) return { pending: true, approved: false, denied: false };
       const rec = res.record;
-      if (rec.status === "pending" || rec.executing === true) return { ok: true, pending: true };
-      if (rec.ok === false) return { ok: false, error: rec.error || "introduction failed" };
-      return { ok: true };
+      if (rec.status === "pending" || rec.executing === true) return { pending: true, approved: false, denied: false };
+      if (rec.status === "approved" && rec.ok !== false) return { pending: false, approved: true, denied: false };
+      return { pending: false, approved: false, denied: true, error: rec.error || rec.status };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      return {
+        pending: false,
+        approved: false,
+        denied: true,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 
@@ -2673,7 +2680,7 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     handlePeerRoute,
     handleBrowserRoute,
     gateAgentAction,
-    requestIntroductionApproval,
+    requestMeshApproval,
     start,
     sync,
     replayPendingConfirmation,
