@@ -69,6 +69,8 @@ export type EngineResolverState = {
 export type EngineResolver = {
   /** Resolve a usable engine endpoint, or throw an actionable error. */
   endpoint: () => Promise<EngineEndpoint>;
+  /** Last memoized endpoint without resolving/spawning, if any. */
+  peek: () => EngineEndpoint | null;
   /** Drop the memo so the next call re-resolves. Never spawns by itself. */
   invalidate: (reason: string) => void;
   /** Breaker/memo snapshot (diagnostics + the guard check). */
@@ -174,5 +176,7 @@ export function createEngineResolver(deps: EngineResolverDeps): EngineResolver {
     };
   }
 
-  return { endpoint, invalidate, state };
+  const peek = (): EngineEndpoint | null => current;
+
+  return { endpoint, peek, invalidate, state };
 }

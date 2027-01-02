@@ -204,8 +204,7 @@ link-local, `.local`) and **public** (everything else, typically the configured
 this WebUI (kept per kind, so moving to a new Tailscale/reverse-proxy URL
 replaces the old one), and the non-loopback interface addresses when the proxy
 is bound to them. Loopback is kept as a fallback for isolated/local checks.
-OpenTunnel was removed (its hosted service never issued certificates), so the
-kinds are only Tailscale, local and public.
+The kinds are only Tailscale, local and public; no tunnel option is offered.
 
 Addresses are exchanged over **encrypted** links only (`addresses { list }`
 control, sent on link open and whenever the local list changes, checked every
@@ -228,6 +227,24 @@ When both sides of an introduced pair can dial, the lexicographically smaller
 machine id is the preferred client role, so simultaneous dials settle on one
 link. If no direct address is reachable, the one-hop relay through the middle
 machine stays available (the UI says "through <machine>" and why).
+
+### Offline reasons
+
+An offline machine says why, in plain words, and since when:
+`offline: { code, text, since, detail? }` is stored on the peer record and in
+the machine list. Codes: **machine not reachable** (DNS/timeout/no route/TCP
+failure or a closed link), **WebUI is not running** (connection refused on the
+machine's port), **OpenCode is not running on <name>** (the link is up and the
+remote proxy reports via the `engine { ok }` control that its engine is not
+answering — each proxy probes its engine's `/api/info` every 4 s and on link
+open), **certificate check failed** (TLS/certificate error), **refused by
+network mode** (the network mode forbids every candidate route), and
+`machine not reachable through <relay>` for a relayed machine whose relay is up
+but reports it offline. `since` is kept while the machine stays continuously
+offline and cleared on a successful authenticated link. A relayed machine that
+is online shows **through <relay>** plus why it is not direct yet (no direct
+connection yet: introduction awaiting approval or no reachable direct address).
+The offline line appears on the machine row and in the chat's offline banner.
 
 ## Link authentication and protocol
 

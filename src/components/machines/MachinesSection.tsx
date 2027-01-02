@@ -4,7 +4,9 @@ import { autoRegister } from "../../extensions/registry";
 import {
   createInvite,
   fetchConnectInfo,
+  formatSince,
   joinMachine,
+  machineOfflineInfo,
   previewNetworkMode,
   renameSelf,
   setNetworkMode,
@@ -465,38 +467,40 @@ export function MachinesSection() {
         ) : (
           <div className="space-y-1.5">
             {machines.map((m) => {
-              const viaName = m.via ? (machineName.get(m.via) ?? "another machine") : null;
+              const viaName = m.via ? (m.viaName ?? machineName.get(m.via) ?? "another machine") : null;
+              const offlineInfo = machineOfflineInfo(m);
+              const offline = !!offlineInfo;
               const confirming = confirmUnpair === m.id;
               return (
                 <div
                   key={m.id}
                   data-oc-machine-row={m.id}
-                  data-oc-machine-online={m.online ? "true" : "false"}
+                  data-oc-machine-online={offline ? "false" : "true"}
                   className="rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] px-2.5 py-2"
                 >
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                     <span
                       aria-hidden
                       className={`size-2 shrink-0 rounded-full ${
-                        m.online ? "bg-[var(--surface-success-strong)]" : "bg-[var(--text-weaker)]"
+                        offline ? "bg-[var(--text-weaker)]" : "bg-[var(--surface-success-strong)]"
                       }`}
                     />
                     <span className="min-w-0 truncate text-sm font-medium text-[var(--text-strong)]" data-oc-machine-name={m.name}>
                       {m.name}
                     </span>
                     <span
-                      data-oc-machine-status={m.online ? "online" : "offline"}
+                      data-oc-machine-status={offline ? "offline" : "online"}
                       className={`rounded-sm px-1 py-px font-mono text-[10px] uppercase tracking-wide ${
-                        m.online
+                        !offline
                           ? "bg-[var(--surface-success-weak)] text-[var(--surface-success-strong)]"
                           : "bg-[var(--surface-base)] text-[var(--text-weaker)]"
                       }`}
                     >
-                      {m.online ? "online" : "offline"}
+                      {offline ? "offline" : "online"}
                     </span>
                     {viaName ? (
                       <span className="text-xs text-[var(--text-weak)]" data-oc-machine-via>
-                        via {viaName}
+                        through {viaName}
                       </span>
                     ) : (
                       <span className="text-xs text-[var(--text-weaker)]" data-oc-machine-via>
@@ -515,6 +519,20 @@ export function MachinesSection() {
                       {m.lastSeen ? `last seen ${timeAgo(m.lastSeen)}` : "never seen"}
                     </span>
                   </div>
+                  {viaName && m.viaReason && (
+                    <p data-oc-machine-via-why className="mt-1 text-[11px] text-[var(--text-weaker)]">
+                      {m.viaReason}
+                    </p>
+                  )}
+                  {offlineInfo && (
+                    <p
+                      data-oc-machine-offline-reason={offlineInfo.code}
+                      className="mt-1 text-[11px] text-[var(--surface-warning-strong)]"
+                    >
+                      {offlineInfo.text}
+                      {offlineInfo.since ? ` · since ${formatSince(offlineInfo.since)}` : ""}
+                    </p>
+                  )}
 
                   {loadLines[m.id] && (
                     <p

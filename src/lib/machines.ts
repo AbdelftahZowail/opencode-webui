@@ -27,6 +27,24 @@ export interface NetworkCutPeer {
   relayed?: boolean;
 }
 
+export interface MachineAddress {
+  url: string;
+  kind: string;
+}
+
+export interface MachineRoute {
+  url: string;
+  kind: string;
+  at?: number;
+}
+
+export interface MachineOffline {
+  code: string;
+  text: string;
+  since: number;
+  detail?: string;
+}
+
 export type Machine = {
   id: string;
   name: string;
@@ -40,6 +58,13 @@ export type Machine = {
   self: boolean;
   /** Per-machine connection mode (only on self). */
   networkMode?: MachineNetworkMode;
+  addresses?: MachineAddress[];
+  route?: MachineRoute | null;
+  offline?: MachineOffline | null;
+  engineOk?: boolean | null;
+  direct?: boolean;
+  viaName?: string | null;
+  viaReason?: string | null;
 };
 
 export type MoveStep =
@@ -157,6 +182,13 @@ interface WireMachine {
   platform?: string | null;
   home?: string | null;
   lastSeen?: number | null;
+  addresses?: unknown;
+  route?: unknown;
+  offline?: unknown;
+  engineOk?: unknown;
+  direct?: unknown;
+  viaName?: unknown;
+  viaReason?: unknown;
 }
 interface WireConnectNotice {
   id?: unknown;
@@ -271,11 +303,21 @@ function setMachines(next: MachinesSnapshot): void {
         m.name === n.name &&
         m.online === n.online &&
         m.via === n.via &&
+        m.viaName === n.viaName &&
+        m.viaReason === n.viaReason &&
         m.encrypted === n.encrypted &&
         m.version === n.version &&
         m.platform === n.platform &&
         m.home === n.home &&
-        m.lastSeen === n.lastSeen
+        m.lastSeen === n.lastSeen &&
+        m.route?.url === n.route?.url &&
+        m.engineOk === n.engineOk &&
+        m.offline?.code === n.offline?.code &&
+        m.offline?.text === n.offline?.text &&
+        m.offline?.since === n.offline?.since &&
+        m.offline?.detail === n.offline?.detail &&
+        (m.addresses?.length ?? 0) === (n.addresses?.length ?? 0) &&
+        (m.addresses ?? []).every((a, j) => a.url === n.addresses?.[j]?.url && a.kind === n.addresses?.[j]?.kind)
       );
     }) &&
     snapshot.connectNotices.length === next.connectNotices.length &&
@@ -289,7 +331,35 @@ function setMachines(next: MachinesSnapshot): void {
   notifyFocusedMachineChanged();
 }
 
+function toOffline(raw: unknown): MachineOffline | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.code !== "string" || typeof o.text !== "string") return null;
+  return {
+    code: o.code,
+    text: o.text,
+    since: typeof o.since === "number" ? o.since : 0,
+    ...(typeof o.detail === "string" && o.detail ? { detail: o.detail } : {}),
+  };
+}
+
 function toMachine(m: WireMachine): Machine {
+  const addresses: MachineAddress[] = [];
+  if (Array.isArray(m.addresses)) {
+    for (const raw of m.addresses) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const a = raw as Record<string, unknown>;
+      if (typeof a.url !== "string" || typeof a.kind !== "string") continue;
+      addresses.push({ url: a.url, kind: a.kind });
+    }
+  }
+  let route: MachineRoute | null = null;
+  if (m.route && typeof m.route === "object" && !Array.isArray(m.route)) {
+    const r = m.route as Record<string, unknown>;
+    if (typeof r.url === "string" && typeof r.kind === "string") {
+      route = { url: r.url, kind: r.kind, ...(typeof r.at === "number" ? { at: r.at } : {}) };
+    }
+  }
   return {
     id: m.id,
     name: m.name,
@@ -301,6 +371,13 @@ function toMachine(m: WireMachine): Machine {
     home: m.home ?? null,
     lastSeen: typeof m.lastSeen === "number" ? m.lastSeen : null,
     self: false,
+    addresses,
+    route,
+    offline: toOffline(m.offline),
+    engineOk: typeof m.engineOk === "boolean" ? m.engineOk : null,
+    ...(typeof m.direct === "boolean" ? { direct: m.direct } : {}),
+    ...(typeof m.viaName === "string" ? { viaName: m.viaName } : {}),
+    ...(typeof m.viaReason === "string" ? { viaReason: m.viaReason } : {}),
   };
 }
 
@@ -518,11 +595,62 @@ export function clearSessionMachines(): void {
   learnedSessionMachines.clear();
 }
 
+export function machineOfflineInfo(m: Machine | null | undefined): MachineOffline | null {
+  if (!m) return null;
+  if (m.offline) return m.offline;
+  if (!m.online) {
+    return {
+      code: "machine-unreachable",
+      text: m.viaName ? `machine not reachable through ${m.viaName}` : "machine not reachable",
+      since: m.lastSeen ?? 0,
+    };
+  }
+  return null;
+}
+
+export function isMachineUsable(m: Machine | null | undefined): boolean {
+  if (!m) return false;
+  if (!m.online) return false;
+  if (m.offline?.code === "opencode-not-running") return false;
+  return true;
+}
+
+export function formatSince(ms: number | null | undefined): string {
+  if (!ms || !Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  return d.toLocaleString(undefined, sameDay ? { timeStyle: "short" } : { dateStyle: "medium", timeStyle: "short" });
+}
+
 export function isSessionOffline(sessionID: string | null | undefined): boolean {
   const mid = machineOfSession(sessionID);
   if (!mid) return false;
   const m = getMachine(mid);
-  return !m || !m.online;
+  return !isMachineUsable(m);
+}
+
+export function sessionOfflineInfo(sessionID: string | null | undefined): {
+  offline: boolean;
+  text: string;
+  since: number | null;
+  machineName: string | null;
+} {
+  const mid = machineOfSession(sessionID);
+  if (!mid) return { offline: false, text: "", since: null, machineName: null };
+  const m = getMachine(mid);
+  if (!m) return { offline: true, text: "machine not reachable", since: null, machineName: null };
+  if (!isMachineUsable(m)) {
+    const info = machineOfflineInfo(m);
+    return {
+      offline: true,
+      text: info?.text ?? (m.viaName ? `machine not reachable through ${m.viaName}` : "machine not reachable"),
+      since: info?.since ?? null,
+      machineName: m.name,
+    };
+  }
+  return { offline: false, text: "", since: null, machineName: m.name };
 }
 
 // ---- focused machine (for location-less calls) ----------------------------

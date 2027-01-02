@@ -1,5 +1,5 @@
 import { Filter } from "lucide-react";
-import { useMachines } from "../../lib/machines";
+import { isMachineUsable, useMachines } from "../../lib/machines";
 import { effectiveMachineFilter, setMachineFilter, useMachineFilter } from "./machineFilter";
 
 /** Quiet machine filter for the session list (only shown once paired). */
@@ -34,7 +34,7 @@ export function MachineFilterBar() {
         {machines.map((m) => (
           <option key={m.id} data-oc-machine-filter-option={m.id} value={m.id}>
             {m.name}
-            {m.online ? "" : " (offline)"}
+            {isMachineUsable(m) ? "" : " (offline)"}
           </option>
         ))}
       </select>

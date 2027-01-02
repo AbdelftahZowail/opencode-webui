@@ -219,7 +219,13 @@ interface DialCandidate {
 interface DialAttempt {
   link: Link | null;
   error?: string;
-  code?: "machine-unreachable" | "webui-not-running" | "certificate" | "network-mode" | "unknown";
+  code?:
+    | "machine-unreachable"
+    | "webui-not-running"
+    | "opencode-not-running"
+    | "certificate"
+    | "network-mode"
+    | "unknown";
   detail?: string;
   stopLoop?: boolean;
 }
@@ -566,8 +572,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   const pendingIntroOffers = new Map<string, PendingIntroOffer>();
   const meshIntroAttempts = new Map<string, { state: string; at: number }>();
   const peerEngineOk = new Map<string, boolean>();
+  const relayedOfflineSince = new Map<string, number>();
   const localUnpaired = new Map<string, string>();
   let localEngineOk = true;
+  let engineProbeBusy = false;
   let server: BunServer | null = null;
   let disposed = false;
   let lastMachinesJSON = "";
@@ -862,7 +870,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       const viaLink = linksByPeer.get(via);
       if (!viaLink) continue;
       for (const [id, p] of map) {
-        if (id === state.self.id || state.peers[id]) continue;
+        if (id === state.self.id || state.peers[id] || localUnpaired.has(id)) continue;
         const entry = { ...p, via, everyHopEncrypted: viaLink.encrypted === true && p.encrypted === true };
         const prev = out.get(id);
         if (!prev) out.set(id, entry);
@@ -877,6 +885,14 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     for (const peer of Object.values(state.peers)) {
       const link = linksByPeer.get(peer.id);
       const online = !!link && isLinkAllowed(link);
+      const offline = online
+        ? peer.offline
+        : peer.offline ?? {
+            code: "machine-unreachable",
+            text: "machine not reachable",
+            since: peer.lastSeen ?? peer.addressesAt ?? Date.now(),
+          };
+      const engineOk = online ? peerEngineOk.get(peer.id) ?? null : null;
       machines.push({
         id: peer.id,
         name: peer.name,
@@ -890,13 +906,27 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         lastSeen: peer.lastSeen,
         addresses: peer.addresses,
         route: linkRoutes.get(peer.id) ?? null,
+        offline,
+        engineOk,
+        direct: true,
       });
     }
     for (const p of relayedMachines().values()) {
+      const viaName = state.peers[p.via]?.name ?? p.via;
+      const online = p.online;
+      if (online) relayedOfflineSince.delete(p.id);
+      else if (!relayedOfflineSince.has(p.id)) relayedOfflineSince.set(p.id, Date.now());
+      const offline = online
+        ? null
+        : {
+            code: "machine-unreachable",
+            text: `machine not reachable through ${viaName}`,
+            since: relayedOfflineSince.get(p.id) ?? Date.now(),
+          };
       machines.push({
         id: p.id,
         name: p.name,
-        online: p.online,
+        online,
         via: p.via,
         encrypted: false,
         everyHopEncrypted: p.everyHopEncrypted,
@@ -906,7 +936,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         lastSeen: null,
         addresses: [],
         route: null,
-        viaName: state.peers[p.via]?.name ?? p.via,
+        offline,
+        engineOk: null,
+        direct: false,
+        viaName,
+        viaReason: online
+          ? "no direct connection yet (waiting for introduction approval or no direct address reachable)"
+          : undefined,
       });
     }
     machines.sort((a, b) => String(a.id).localeCompare(String(b.id)));
@@ -953,18 +989,24 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       networkMode = mode;
       saveNetworkMode(deps.stateFile, mode);
     }
+    const cutIds: string[] = [];
     for (const peer of Object.values(state.peers)) {
       const link = linksByPeer.get(peer.id);
       if (!link) continue;
       if (!originAllowed(mode, linkOrigins.get(peer.id))) {
+        cutIds.push(peer.id);
         link.close(4003, "not allowed by network mode");
       }
     }
+    for (const id of cutIds) notePeerOffline(id, "network-mode");
     if (changed) {
       for (const peer of Object.values(state.peers)) {
         if (!canDialPeer(peer)) continue;
-        const { candidates } = await getDialCandidates(peer, peer.encrypted === true);
+        const { candidates, failures } = await getDialCandidates(peer, peer.encrypted === true);
         if (candidates.length > 0) startDial(peer.id);
+        else if (failures.length > 0 && failures.every((f) => f.reason === "network-mode")) {
+          notePeerOffline(peer.id, "network-mode");
+        }
       }
       for (const rev of Object.values(state.revocations)) {
         if (!rev.dialUrl) continue;
@@ -1106,6 +1148,21 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       nonce: reply.nonce,
     });
     return verifyIdentity(reply.identityKey, payload, reply.signature);
+  }
+
+  async function refreshLocalEngineHealth(force = false): Promise<void> {
+    if (engineProbeBusy || disposed) return;
+    engineProbeBusy = true;
+    try {
+      const ok = deps.engineHealthy ? await deps.engineHealthy().catch(() => false) : true;
+      const changed = ok !== localEngineOk;
+      localEngineOk = ok;
+      if (changed || force) {
+        for (const link of linksByPeer.values()) link.sendControl({ t: "engine", ok });
+      }
+    } finally {
+      engineProbeBusy = false;
+    }
   }
 
   function scheduleMeshIntroductions(): void {
@@ -1347,6 +1404,38 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     })();
   }
 
+  function offlineWords(code: NonNullable<DialAttempt["code"]>, peerName?: string): string {
+    if (code === "network-mode") return `refused by network mode (${networkModeLabel(networkMode)})`;
+    if (code === "certificate") return "certificate check failed";
+    if (code === "webui-not-running") return "WebUI is not running";
+    if (code === "opencode-not-running") return peerName ? `OpenCode is not running on ${peerName}` : "OpenCode is not running";
+    return "machine not reachable";
+  }
+
+  function notePeerOffline(
+    peerId: string,
+    code: NonNullable<DialAttempt["code"]>,
+    detail?: string,
+  ): void {
+    const peer = state.peers[peerId];
+    if (!peer) return;
+    const text = offlineWords(code, peer.name);
+    const since = peer.offline?.since ?? Date.now();
+    const cleanDetail = detail && detail.length > 0 ? detail.slice(0, 280) : undefined;
+    if (
+      peer.offline &&
+      peer.offline.code === code &&
+      peer.offline.text === text &&
+      peer.offline.since === since &&
+      peer.offline.detail === cleanDetail
+    ) {
+      return;
+    }
+    peer.offline = { code, text, since, ...(cleanDetail ? { detail: cleanDetail } : {}) };
+    save();
+    notifyChanged();
+  }
+
   function updatePeerOfflineFromEngine(peerId: string): void {
     const peer = state.peers[peerId];
     if (!peer) return;
@@ -1354,15 +1443,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     if (ok === false) {
       const link = linksByPeer.get(peerId);
       if (!link || !isLinkAllowed(link)) return;
-      if (peer.offline?.code !== "opencode-not-running") {
-        peer.offline = {
-          code: "opencode-not-running",
-          text: "OpenCode is not running on " + peer.name,
-          since: peer.offline?.since ?? Date.now(),
-        };
-        save();
-        notifyChanged();
-      }
+      notePeerOffline(peer.id, "opencode-not-running");
     } else if (ok === true && peer.offline?.code === "opencode-not-running") {
       peer.offline = null;
       save();
@@ -1806,7 +1887,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     sendReservationsToLink(link);
     sendNoteToLink(link);
     sendAddressesToLink(link);
-    if (link.encrypted === true) link.sendControl({ t: "engine", ok: localEngineOk });
+    link.sendControl({ t: "engine", ok: localEngineOk });
+    void refreshLocalEngineHealth(true);
     if (Object.keys(state.globalUnpairs).length > 0) void replayGlobalUnpairsToLink(link);
     scheduleMeshIntroductions();
     return link;
@@ -1817,9 +1899,12 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     linksByPeer.delete(link.peerId);
     linkOrigins.delete(link.peerId);
     linkRoutes.delete(link.peerId);
+    peerEngineOk.delete(link.peerId);
     const peer = state.peers[link.peerId];
     if (peer) {
       peer.lastSeen = Date.now();
+      const since = peer.offline?.since ?? Date.now();
+      peer.offline = { code: "machine-unreachable", text: "machine not reachable", since };
       save();
     }
     relayedVia.delete(link.peerId);
@@ -1885,7 +1970,6 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       return;
     }
     if (t === "engine") {
-      if (link.encrypted !== true) return;
       peerEngineOk.set(link.peerId, msg.ok === true);
       updatePeerOfflineFromEngine(link.peerId);
       return;
@@ -2644,6 +2728,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
             await res.link.whenClosed();
           } else {
             failures++;
+            notePeerOffline(peerId, res.code ?? "machine-unreachable", res.detail);
             if (res.stopLoop) break;
           }
         }
@@ -4923,6 +5008,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     for (const peer of Object.values(state.peers)) evaluatePeerRoute(peer.id);
   }, 3_000);
   addressTicker.unref?.();
+  const engineTicker = setInterval(() => {
+    if (disposed) return;
+    if (Object.keys(state.peers).length === 0) return;
+    void refreshLocalEngineHealth();
+  }, 4_000);
+  engineTicker.unref?.();
+  if (Object.keys(state.peers).length > 0) void refreshLocalEngineHealth(true);
   for (const rev of Object.values(state.revocations)) {
     if (rev.dialUrl) startRevocationLoop(rev.id);
   }

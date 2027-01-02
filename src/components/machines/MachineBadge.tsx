@@ -1,5 +1,5 @@
 import { autoRegister } from "../../extensions/registry";
-import { useMachines } from "../../lib/machines";
+import { formatSince, isMachineUsable, machineOfflineInfo, useMachines } from "../../lib/machines";
 
 /**
  * Quiet per-machine label (target `machine.badge`, prop `machineID`).
@@ -26,9 +26,14 @@ export function MachineBadge({ machineID }: { machineID?: string | null }) {
   if (!paired || !machineID) return null;
   const machine = machineID === self?.id ? self : machines.find((m) => m.id === machineID);
   const name = machine?.name ?? machineID.slice(0, 10);
-  const offline = machine ? !machine.online : false;
+  const offline = machine ? !isMachineUsable(machine) : false;
+  const offlineInfo = machine ? machineOfflineInfo(machine) : null;
   const color = colorFor(machineID);
-  const title = `${name}${offline ? " (offline)" : ""}${machine?.via ? " — via relay" : ""}`;
+  const title = `${name}${
+    offlineInfo
+      ? ` — offline: ${offlineInfo.text}${offlineInfo.since ? ` since ${formatSince(offlineInfo.since)}` : ""}`
+      : ""
+  }${machine?.via ? ` — through ${machine.viaName ?? "relay"}` : ""}`;
   return (
     <span
       data-oc-machine-badge={machineID}
