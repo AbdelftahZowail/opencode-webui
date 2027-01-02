@@ -673,6 +673,102 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     return out;
   }
 
+  function connectAddresses(req: Request, url: URL): {
+    self: { id: string; name: string };
+    mode: NetworkMode;
+    addresses: Array<{
+      url: string;
+      kind: StoredAddressKind;
+      kindLabel: string;
+      reachable: boolean;
+      encrypted: boolean;
+    }>;
+    hiddenCount: number;
+  } {
+    const kindLabel = (kind: StoredAddressKind): string => {
+      if (kind === "tailscale") return "Tailscale";
+      if (kind === "local") return "This network";
+      if (kind === "public") return "Public";
+      if (kind === "loopback") return "This machine";
+      return "Other";
+    };
+    const kindOffered = (kind: StoredAddressKind): boolean => {
+      if (kind === "loopback") return true;
+      if (networkMode === "all") return true;
+      if (networkMode === "tailscale") return kind === "tailscale";
+      return kind === "local";
+    };
+    const origin = requestOrigin(req, url);
+    const entries = new Map<string, { url: string; kind: StoredAddressKind; reachable: boolean }>();
+    const add = (raw: string | null | undefined, reachable: boolean): void => {
+      if (!raw) return;
+      const normalized = raw.trim().replace(/\/+$/, "");
+      if (!normalized) return;
+      try {
+        const u = new URL(normalized);
+        if (u.protocol !== "http:" && u.protocol !== "https:") return;
+        if (u.username || u.password) return;
+      } catch {
+        return;
+      }
+      if (entries.has(normalized)) return;
+      entries.set(normalized, { url: normalized, kind: addressKindForUrl(normalized), reachable });
+    };
+    add(deps.publicUrl, true);
+    add(origin, true);
+    for (const observed of state.self.observedUrls ?? []) add(observed, true);
+    const bind = hostnameOf(deps.bindHost);
+    const wildcard = isWildcardHostname(deps.bindHost) || isWildcardHostname(bind);
+    const loopbackBind = isLoopbackHostname(bind);
+    const ifaces = networkInterfaces();
+    for (const ifEntries of Object.values(ifaces)) {
+      if (!ifEntries) continue;
+      for (const entry of ifEntries) {
+        if (entry.internal) continue;
+        const addr = entry.address;
+        if (addr === "127.0.0.1" || addr === "::1" || addr.startsWith("127.")) continue;
+        const hostPort = entry.family === "IPv6" && !addr.startsWith("::ffff:") ? `[${addr}]` : addr;
+        const reachable =
+          wildcard || (!loopbackBind && addr.toLowerCase() === bind.toLowerCase());
+        add(`http://${hostPort}:${deps.port}`, reachable);
+      }
+    }
+    let hiddenCount = 0;
+    const addresses: Array<{
+      url: string;
+      kind: StoredAddressKind;
+      kindLabel: string;
+      reachable: boolean;
+      encrypted: boolean;
+    }> = [];
+    for (const entry of entries.values()) {
+      if (!kindOffered(entry.kind)) {
+        hiddenCount++;
+        continue;
+      }
+      const check = checkPeerUrl(entry.url, { testLoopbackEncrypted });
+      addresses.push({
+        url: entry.url,
+        kind: entry.kind,
+        kindLabel: kindLabel(entry.kind),
+        reachable: entry.reachable,
+        encrypted: check.ok === true && check.encrypted === true,
+      });
+    }
+    addresses.sort((a, b) => {
+      const rank = addressRank(a.kind) - addressRank(b.kind);
+      if (rank !== 0) return rank;
+      if (a.reachable !== b.reachable) return a.reachable ? -1 : 1;
+      return a.url.localeCompare(b.url);
+    });
+    return {
+      self: { id: state.self.id, name: state.self.name },
+      mode: networkMode,
+      addresses,
+      hiddenCount,
+    };
+  }
+
   function notifyChanged(): void {
     remoteAgents?.sync();
     const json = JSON.stringify(listPayload());
@@ -4409,6 +4505,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     if (path === "/api/webui/mesh/unpair") {
       return handleMeshUnpair(req, peer);
+    }
+    if (path === "/api/webui/machines/connect") {
+      if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      return Response.json(connectAddresses(req, url));
     }
     if (path === "/api/webui/machines") {
       if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });

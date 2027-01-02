@@ -3,12 +3,14 @@ import { Check, Copy, Pencil, QrCode as QrIcon, RefreshCw, Save, ShieldCheck, Un
 import { autoRegister } from "../../extensions/registry";
 import {
   createInvite,
+  fetchConnectInfo,
   joinMachine,
   previewNetworkMode,
   renameSelf,
   setNetworkMode,
   unpairMachine,
   useMachines,
+  type ConnectInfo,
   type MachineNetworkMode,
   type NetworkCutPeer,
 } from "../../lib/machines";
@@ -338,6 +340,8 @@ export function MachinesSection() {
           <MachineNoteBlock machineId={self.id} />
         </div>
       </section>
+
+      <MachineConnectPanel mode={self.networkMode ?? "all"} />
 
       <section data-oc-machine-network className="space-y-2">
         <h4 className="text-[12px] font-medium text-[var(--text-strong)]">Machine connections</h4>
@@ -704,6 +708,208 @@ export function MachinesSection() {
   );
 }
 
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(area);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function MachineConnectPanel({ mode }: { mode: MachineNetworkMode }) {
+  const [info, setInfo] = useState<ConnectInfo | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
+
+  async function load() {
+    setLoading(true);
+    setError(null);
+    try {
+      const next = await fetchConnectInfo();
+      setInfo(next);
+      setSelected((prev) => {
+        if (prev && next.addresses.some((a) => a.url === prev)) return prev;
+        return (next.addresses.find((a) => a.reachable) ?? next.addresses[0])?.url ?? null;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void load();
+  }, [mode]);
+
+  const selectedAddress = info?.addresses.find((a) => a.url === selected) ?? null;
+  const qr = useMemo<QrMatrix | null>(() => {
+    if (!selectedAddress) return null;
+    try {
+      return encodeQr(selectedAddress.url, "M");
+    } catch {
+      return null;
+    }
+  }, [selectedAddress?.url]);
+
+  async function copy(url: string) {
+    if (await copyText(url)) {
+      setCopied(url);
+      setTimeout(() => setCopied((cur) => (cur === url ? null : cur)), 1400);
+    }
+  }
+
+  return (
+    <section data-oc-machine-connect className="space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <h4 className="text-[12px] font-medium text-[var(--text-strong)]">Connect to this machine</h4>
+        <Button
+          data-oc-connect-refresh
+          size="xs"
+          variant="ghost"
+          disabled={loading}
+          onClick={() => void load()}
+        >
+          <RefreshCw className={loading ? "animate-spin" : ""} />
+          Refresh
+        </Button>
+      </div>
+      <div className="rounded-md border border-[var(--border-weak-base)] bg-[var(--surface-raised-base)] p-2.5">
+        <p className="text-[11px] leading-relaxed text-[var(--text-weaker)]">
+          Open this WebUI on your phone or another machine. Choose an address to show its QR code or copy it.
+        </p>
+        {error && (
+          <div className="mt-2" data-oc-connect-error>
+            <ErrorNote message={error} />
+          </div>
+        )}
+        {info && info.addresses.length === 0 && (
+          <p data-oc-connect-empty className="mt-2 text-xs text-[var(--text-weak)]">
+            No address is offered by the current machine connection mode ({networkModeLabel(info.mode)}).
+          </p>
+        )}
+        {info && info.addresses.length > 0 && (
+          <div className="mt-2 grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
+            <div className="min-w-0 space-y-1.5">
+              {info.addresses.map((addr) => {
+                const active = selectedAddress?.url === addr.url;
+                return (
+                  <div
+                    key={addr.url}
+                    data-oc-connect-address={addr.url}
+                    data-oc-connect-kind={addr.kind}
+                    data-oc-connect-selected={active ? "true" : "false"}
+                    className={`flex flex-wrap items-center gap-2 rounded-md border px-2 py-1.5 text-xs ${
+                      active
+                        ? "border-[var(--border-selected)] bg-[var(--surface-selected-weak)]"
+                        : "border-[var(--border-weak-base)] bg-[var(--surface-base)]"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      data-oc-connect-choose={addr.kind}
+                      aria-pressed={active}
+                      onClick={() => setSelected(addr.url)}
+                      className="min-w-0 flex-1 cursor-pointer text-left"
+                    >
+                      <span className="flex flex-wrap items-center gap-1.5">
+                        <span className="rounded-sm bg-[var(--surface-inset-base)] px-1 py-px text-[10px] font-medium uppercase tracking-wide text-[var(--text-weak)]">
+                          {addr.kindLabel}
+                        </span>
+                        <span
+                          data-oc-connect-reachable={addr.reachable ? "true" : "false"}
+                          className={`text-[10px] ${
+                            addr.reachable ? "text-[var(--surface-success-strong)]" : "text-[var(--surface-warning-strong)]"
+                          }`}
+                        >
+                          {addr.reachable ? "reachable" : "not reachable"}
+                        </span>
+                        <span
+                          data-oc-connect-encrypted={addr.encrypted ? "true" : "false"}
+                          className={`text-[10px] ${
+                            addr.encrypted ? "text-[var(--surface-success-strong)]" : "text-[var(--text-weaker)]"
+                          }`}
+                        >
+                          {addr.encrypted ? "encrypted" : "not encrypted"}
+                        </span>
+                      </span>
+                      <span className="mt-0.5 block break-all font-mono text-[11px] text-[var(--text-base)]">
+                        {addr.url}
+                      </span>
+                    </button>
+                    <Button
+                      data-oc-connect-copy={addr.kind}
+                      size="xs"
+                      variant="ghost"
+                      aria-label={`Copy ${addr.url}`}
+                      onClick={() => void copy(addr.url)}
+                    >
+                      {copied === addr.url ? <Check /> : <Copy />}
+                      {copied === addr.url ? "Copied" : "Copy"}
+                    </Button>
+                  </div>
+                );
+              })}
+              {info.hiddenCount > 0 && (
+                <p data-oc-connect-hidden className="text-[10px] text-[var(--text-weaker)]">
+                  {info.hiddenCount} address{info.hiddenCount === 1 ? "" : "es"} hidden by the machine connection
+                  mode ({networkModeLabel(info.mode)}).
+                </p>
+              )}
+            </div>
+            {selectedAddress && (
+              <div data-oc-connect-selected-panel={selectedAddress.kind} className="flex flex-col items-center gap-1.5 sm:w-44">
+                <div
+                  data-oc-connect-qr
+                  className="rounded-lg bg-white p-2"
+                  title={`QR for ${selectedAddress.url}`}
+                >
+                  {qr ? (
+                    <QrSvg matrix={qr} label="Connect address QR code" />
+                  ) : (
+                    <div className="flex size-36 items-center justify-center p-2 text-center text-[10px] text-black/70">
+                      Address is too long for a QR — copy it instead.
+                    </div>
+                  )}
+                </div>
+                <p className="max-w-full break-all text-center font-mono text-[10px] text-[var(--text-weak)]">
+                  {selectedAddress.url}
+                </p>
+                <Button
+                  data-oc-connect-copy-selected
+                  size="xs"
+                  variant="outline"
+                  onClick={() => void copy(selectedAddress.url)}
+                >
+                  {copied === selectedAddress.url ? <Check /> : <Copy />}
+                  {copied === selectedAddress.url ? "Copied" : "Copy address"}
+                </Button>
+                <p className="text-center text-[10px] text-[var(--text-weaker)]">
+                  Scan on a phone or paste it in another browser.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
 
 const NOTE_HEADINGS = ["What it is", "Available here", "Good for", "Do not", "Notes"] as const;
 
@@ -1158,13 +1364,13 @@ function formatCountdown(ms: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
-function QrSvg({ matrix }: { matrix: QrMatrix }) {
+function QrSvg({ matrix, label = "Machine invite QR code" }: { matrix: QrMatrix; label?: string }) {
   const quiet = 4;
   const side = matrix.size + quiet * 2;
   return (
     <svg
       role="img"
-      aria-label="Machine invite QR code"
+      aria-label={label}
       viewBox={`0 0 ${side} ${side}`}
       className="size-36 fill-black"
       shapeRendering="crispEdges"

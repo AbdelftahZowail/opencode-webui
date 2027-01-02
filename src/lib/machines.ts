@@ -745,6 +745,60 @@ export function setNewSessionMachine(id: string | null): void {
 
 // ---- pairing actions ------------------------------------------------------
 
+export type ConnectAddressKind = "tailscale" | "local" | "public" | "loopback" | "unknown";
+
+export interface ConnectAddress {
+  url: string;
+  kind: ConnectAddressKind;
+  kindLabel: string;
+  reachable: boolean;
+  encrypted: boolean;
+}
+
+export interface ConnectInfo {
+  self: { id: string; name: string };
+  mode: MachineNetworkMode;
+  addresses: ConnectAddress[];
+  hiddenCount: number;
+}
+
+export async function fetchConnectInfo(): Promise<ConnectInfo> {
+  const body = await localJson<{
+    self?: { id?: unknown; name?: unknown };
+    mode?: unknown;
+    addresses?: unknown;
+    hiddenCount?: unknown;
+  }>("/api/webui/machines/connect");
+  const addresses: ConnectAddress[] = [];
+  if (Array.isArray(body.addresses)) {
+    for (const raw of body.addresses) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const a = raw as Record<string, unknown>;
+      if (typeof a.url !== "string" || a.url.length === 0) continue;
+      const kind: ConnectAddressKind =
+        a.kind === "tailscale" || a.kind === "local" || a.kind === "public" || a.kind === "loopback"
+          ? a.kind
+          : "unknown";
+      addresses.push({
+        url: a.url,
+        kind,
+        kindLabel: typeof a.kindLabel === "string" && a.kindLabel ? a.kindLabel : kind,
+        reachable: a.reachable === true,
+        encrypted: a.encrypted === true,
+      });
+    }
+  }
+  return {
+    self: {
+      id: typeof body.self?.id === "string" ? body.self.id : "",
+      name: typeof body.self?.name === "string" ? body.self.name : "",
+    },
+    mode: body.mode === "tailscale" || body.mode === "local" ? body.mode : "all",
+    addresses,
+    hiddenCount: typeof body.hiddenCount === "number" ? body.hiddenCount : 0,
+  };
+}
+
 export async function createInvite(): Promise<{ invite: string; expiresAt: number }> {
   return localPost<{ invite: string; expiresAt: number }>("/api/webui/machines/invite");
 }

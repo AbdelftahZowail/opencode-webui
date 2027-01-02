@@ -380,6 +380,14 @@ encrypted); only the notes feature reads it.
 
 Other browser-facing routes (cookie auth):
 
+- `GET /api/webui/machines/connect` → `{ self: { id, name }, mode,
+  addresses: [{ url, kind, kindLabel, reachable, encrypted }], hiddenCount }`
+  — the Connect screen data for this machine: every known Tailscale, local,
+  public or loopback address, with reachability (interface still present /
+  configured public URL / observed origin), the transport encryption bit from
+  `checkPeerUrl`, and a `kindLabel`. Addresses forbidden by the local network
+  mode are not in `addresses` (only counted in `hiddenCount`). Settings ›
+  Machines shows them with a QR code for the chosen one and a copy button.
 - `PATCH /api/webui/machines/network { mode, preview? }` → `{ ok, mode,
   changed, dropped }` (set the local network mode; `preview: true` returns
   `{ ok, preview: true, mode, cut }` without applying)
