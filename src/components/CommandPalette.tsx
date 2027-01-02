@@ -15,7 +15,7 @@ import {
   CommandShortcut,
 } from "./ui/command";
 import { STREAM_MODE_SHORT, getPrefs, nextStreamMode, setPref, subscribePrefs, type Prefs } from "../prefs";
-import { newSession, openOpenPicker, openSessionList, selectSession, useStore } from "../store";
+import { newSession, openFolderPicker, openSessionList, selectSession, useStore } from "../store";
 import { useHotkeys } from "../hooks/useHotkeys";
 
 interface ThemeEntry {
@@ -126,16 +126,16 @@ export function CommandPalette() {
             }}
           >
             <List />
-            <span>Session list — search, pin and switch</span>
+            <span>Find a chat — search, pin and switch</span>
           </CommandItem>
           <CommandItem
             onSelect={() => {
               setOpen(false);
-              openOpenPicker();
+              openFolderPicker({ mode: "new", query: "" });
             }}
           >
             <FolderOpen />
-            <span>Open a session or project…</span>
+            <span>Open a folder…</span>
           </CommandItem>
           <CommandItem
             onSelect={() => setPref("showReasoning", !prefs.showReasoning)}

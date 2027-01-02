@@ -3,7 +3,9 @@ import { ArrowLeft, Columns2, Menu, Plus } from "lucide-react";
 import { ImageViewer } from "./components/ImageViewer";
 import { ConnectDialog } from "./components/ConnectDialog";
 import { openSettings } from "./components/settings/SettingsDialog";
-import { machineOfSession, useMachines } from "./lib/machines";
+import { machineOfSession, setNewSessionMachine, useMachines } from "./lib/machines";
+import { findHome } from "./lib/workspaces";
+import { contractHome } from "./lib/dirRecents";
 // Side-effect: self-register the machine badge + move notice targets.
 import "./components/machines/MachineBadge";
 import "./components/machines/MoveNotices";
@@ -14,9 +16,6 @@ const CommandPalette = lazy(() =>
 );
 const HelpDialog = lazy(() =>
   import("./components/HelpDialog").then((m) => ({ default: m.HelpDialog })),
-);
-const SearchPanel = lazy(() =>
-  import("./components/SearchPanel").then((m) => ({ default: m.SearchPanel })),
 );
 const ShellPanel = lazy(() =>
   import("./components/ShellPanel").then((m) => ({ default: m.ShellPanel })),
@@ -64,6 +63,7 @@ import {
   navigateFocused,
   openMobileSidebar,
   openRunsPanel,
+  openSessionList,
   openSplitPicker,
   removeSplitPane,
   pendingRequests,
@@ -86,24 +86,19 @@ import {
   setTabsEnabled,
   setUpdateNotice,
   checkForUpdate,
-  clearSessionSearch,
-  createWorktreeForDirectory,
-  deleteSession,
+  addSplitPane,
+  closeFolderPicker,
+  createRealSession,
   installUpdate,
-  loadWorktrees,
+  moveSessionToDirectory,
   restartUpdate,
   retryConnection,
-  searchSessions,
-  toggleSessionSearchAllProjects,
-  renameSession,
-  toggleSessionPin,
   startDraftSession,
   startEditAtMessage,
   useSessionTabRefs,
   useStore,
   type DiffSource,
 } from "./store";
-import { filterSessionsToProject } from "./lib/sessionSearch";
 import { getDismissedUpdateVersion, setDismissedUpdateVersion } from "./lib/updateNotice";
 import {
   dismissAnnouncement,
@@ -111,7 +106,6 @@ import {
   matchingRelease,
   pickAnnouncement,
 } from "./lib/notices";
-import type { ProjectInfo } from "./api/client";
 
 /** Extension page routes: /ext/{id} (id auto-derived from the extension id). */
 const EXT_ROUTE_RE = /^\/ext\/([A-Za-z0-9_-]+)$/;
@@ -166,9 +160,6 @@ export default function App() {
   // Mobile keyboard open = only the input box stays above it; the
   // app-level activity strip below gates on this (hidden <sm while typing).
   const kbOpen = useKeyboardOpen();
-  // Global search overlay (search panel) — opened by ⌘F/Ctrl+F or the
-  // sidebar's search button (which fires OPEN_SEARCH_EVENT).
-  const [searchOpen, setSearchOpen] = useState(false);
 
   // Extension page route (/ext/{id}): a purely additional branch — when it
   // matches, it replaces the MAIN pane's surface only; the sidebar, splits,
@@ -272,16 +263,16 @@ export default function App() {
   // both text and image attachment staging.
   useEffect(() => setupPasteHandoff(), []);
 
-  // ⌘F / Ctrl+F (or the sidebar button): open the search overlay. The old
+  // ⌘F / Ctrl+F (and the sidebar field): open the one chat finder. The old
   // always-visible sidebar field is gone; the browser's own find is still
   // shadowed while the app handles it. No-ops under other overlays.
   function focusSessionSearch() {
     if (overlayOpen()) return;
-    setSearchOpen(true);
+    openSessionList();
   }
 
   useEffect(() => {
-    const onOpen = () => setSearchOpen(true);
+    const onOpen = () => openSessionList();
     window.addEventListener(OPEN_SEARCH_EVENT, onOpen);
     return () => window.removeEventListener(OPEN_SEARCH_EVENT, onOpen);
   }, []);
@@ -463,11 +454,6 @@ export default function App() {
       <Suspense fallback={null}>
         <CommandPalette />
       </Suspense>
-      {searchOpen && (
-        <Suspense fallback={null}>
-          <SearchPanel open={searchOpen} onClose={() => setSearchOpen(false)} />
-        </Suspense>
-      )}
       <Suspense fallback={null}>
         <CommandKeybinds />
       </Suspense>
@@ -488,9 +474,9 @@ export default function App() {
       <DebugHost />
       <PairHost />
       <UpdateNoticeHost />
-      {/* R11a mounted dialogs: the session list + the open/recents picker. */}
+      {/* R11a mounted dialogs: the session list + the one folder picker. */}
       <SessionListHost />
-      <OpenPickerHost />
+      <FolderPickerHost />
       {/* The app's ONLY ShellPanel instance: trigger-less (hidden-span
           trigger), opened by requestShellPanel() ticks from the runs panel /
           composer chips — the sidebar no longer hosts one. */}
@@ -699,11 +685,9 @@ function UpdateNoticeHost() {
 }
 
 /**
- * R11a session-list host: reads the `uiSignals.sessionList` open tick, the
- * server-search slice, and the SAME R3 pins the sidebar uses, then renders the
- * registered `sessionList.dialog`. "This project" scoping is applied
- * client-side (the engine's search is global); pinned sessions are always
- * retained so the quick-slot column stays complete.
+ * The one chat finder host: reads the `uiSignals.sessionList` open tick and
+ * renders the registered `sessionList.dialog` target (the former session list
+ * and search panel are one finder now).
  */
 function SessionListHost() {
   const tick = useStore((s) => s.uiSignals.sessionList);
@@ -711,110 +695,64 @@ function SessionListHost() {
   useEffect(() => {
     if (tick) setOpen(true);
   }, [tick]);
-
-  const sessions = useStore((s) => s.sessions);
-  const currentSessionID = useStore((s) => s.currentSessionID);
-  const running = useStore((s) => s.running);
-  const queued = useStore((s) => s.queued);
-  const pins = useStore((s) => s.tabs.pins);
-  const results = useStore((s) => s.sessionSearch.results);
-  const searching = useStore((s) => s.sessionSearch.searching);
-  const allProjects = useStore((s) => s.sessionSearch.allProjects);
-  const projectDirectory = useStore((s) =>
-    s.currentSessionID ? sessionDirectory(s.currentSessionID) : null,
-  );
-
-  const scopedSessions = useMemo(
-    () => filterSessionsToProject(sessions, allProjects ? null : projectDirectory, pins),
-    [sessions, allProjects, projectDirectory, pins],
-  );
-  const scopedResults = useMemo(
-    () => (results && !allProjects ? filterSessionsToProject(results, projectDirectory) : results),
-    [results, allProjects, projectDirectory],
-  );
-  const live = useMemo(() => {
-    const out: Record<string, boolean> = {};
-    for (const s of sessions) if (running[s.id] || queued[s.id]) out[s.id] = true;
-    return out;
-  }, [sessions, running, queued]);
-
-  return (
-    <Target
-      id="sessionList.dialog"
-      open={open}
-      sessions={scopedSessions}
-      currentSessionID={currentSessionID}
-      live={live}
-      searchResults={scopedResults}
-      searching={searching}
-      pinned={pins}
-      allProjects={allProjects}
-      onSearch={(q: string, all: boolean) => void searchSessions(q, all)}
-      onToggleAllProjects={toggleSessionSearchAllProjects}
-      onTogglePin={(id: string) => toggleSessionPin(id)}
-      onSelect={(id: string) => void selectSession(id)}
-      onRename={(id: string, title: string) => void renameSession(id, title)}
-      onDelete={(id: string) => void deleteSession(id)}
-      onClose={() => {
-        setOpen(false);
-        clearSessionSearch();
-      }}
-    />
-  );
+  return <Target id="sessionList.dialog" open={open} onClose={() => setOpen(false)} />;
 }
 
 /**
- * R11a open-picker host: reads the `uiSignals.openPicker` open tick, loads the
- * project list on open, and renders the registered `open.picker`. Drilling a
- * project loads its worktrees through the existing store action; ctrl+n creates
- * one inline; Enter on a directory opens a fresh draft session there.
+ * Wave 6 folder-picker host: reads the one `folderPicker` request from the
+ * store and renders the registered `folder.picker`. New chat starts a draft in
+ * the chosen folder (remembering its machine), split creates the session and
+ * opens it beside the current one, move applies `/cd`-style directory changes.
  */
-function OpenPickerHost() {
-  const tick = useStore((s) => s.uiSignals.openPicker);
-  const [open, setOpen] = useState(false);
-  const [projects, setProjects] = useState<ProjectInfo[]>([]);
-  useEffect(() => {
-    if (tick) setOpen(true);
-  }, [tick]);
-  useEffect(() => {
-    if (!open) return;
-    void api
-      .projectList()
-      .then((list) => setProjects(Array.isArray(list) ? list : []))
-      .catch(() => {});
-  }, [open]);
-
+function FolderPickerHost() {
+  const request = useStore((s) => s.folderPicker);
   const sessions = useStore((s) => s.sessions);
-  const currentSessionID = useStore((s) => s.currentSessionID);
-  const running = useStore((s) => s.running);
-  const queued = useStore((s) => s.queued);
-  const worktrees = useStore((s) => s.worktrees);
-  const worktreesBusy = useStore((s) => s.worktreesBusy);
-  const currentDirectory = useStore((s) =>
-    s.currentSessionID ? sessionDirectory(s.currentSessionID) : null,
-  );
-  const live = useMemo(() => {
-    const out: Record<string, boolean> = {};
-    for (const s of sessions) if (running[s.id] || queued[s.id]) out[s.id] = true;
-    return out;
-  }, [sessions, running, queued]);
+  const home = useMemo(() => findHome(sessions.map((s) => s.location?.directory)), [sessions]);
+  const open = !!request;
+  const mode = request?.mode ?? "new";
+
+  const handlePick = async (directory: string, machine: string | null) => {
+    if (!request) return;
+    if (mode === "new") {
+      setNewSessionMachine(machine);
+      startDraftSession(directory);
+      return;
+    }
+    if (mode === "split") {
+      const sid = await createRealSession(directory, machine);
+      const ok = await addSplitPane(sid);
+      if (!ok) throw new Error("No free split slots");
+      return;
+    }
+    const sid = request.sessionID;
+    if (!sid) return;
+    if (isDraftSession(sid)) {
+      setNewSessionMachine(machine);
+      startDraftSession(directory);
+      notify({ title: `New sessions open in ${contractHome(directory, home)}` });
+      return;
+    }
+    try {
+      await moveSessionToDirectory(sid, directory);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Move failed: ${msg}`);
+    }
+    notify({ title: `Moved to ${contractHome(directory, home)}` });
+  };
 
   return (
     <Target
-      id="open.picker"
+      key={request?.tick ?? 0}
+      id="folder.picker"
       open={open}
-      sessions={sessions}
-      projects={projects}
-      currentSessionID={currentSessionID}
-      currentDirectory={currentDirectory}
-      live={live}
-      worktrees={worktrees}
-      worktreesLoading={worktreesBusy}
-      onOpenSession={(id: string) => void selectSession(id)}
-      onOpenDirectory={(directory: string) => startDraftSession(directory)}
-      onDrillProject={(directory: string) => void loadWorktrees(directory)}
-      onCreateWorktree={(directory: string) => createWorktreeForDirectory(directory)}
-      onClose={() => setOpen(false)}
+      mode={mode}
+      query={request?.query ?? ""}
+      directory={request?.directory ?? null}
+      machine={request?.machine}
+      sessionID={request?.sessionID ?? null}
+      onPick={handlePick}
+      onClose={() => closeFolderPicker()}
     />
   );
 }

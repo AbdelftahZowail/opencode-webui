@@ -30,7 +30,7 @@ optional (`auth: none`) for private networks/proxies, but reachable-without-a-
 password changes need explicit confirmation.
 
 - **Repo**: https://github.com/AbdelftahZowail/opencode-webui
-- **This skill's version**: 3.5.0 (matches the `v3.5.0` git tag —
+- **This skill's version**: 3.6.0 (matches the `v3.6.0` git tag —
   the file links below are pinned to it, so they always describe the code
   this skill was generated with)
 - **A running instance exposes its version** at `GET /api/webui/config` →
@@ -43,20 +43,20 @@ fetch the exact file at the pinned tag instead of reading a local clone:
 
 | File | Purpose |
 | --- | --- |
-| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.5.0/webui-extensions/README.md | Full authoring guide — the source of truth for strata/kinds/hooks/anchors |
-| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.5.0/src/extensions/registry.tsx | The extension registry — exact register() shapes per kind |
-| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.5.0/src/extensions/context.ts | Activation context — the `activate(ctx)` entry, disposal, and the full `ctx` surface |
-| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.5.0/src/extensions/slots.tsx | Slot ids (placement contract) + the Slot renderer |
-| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.5.0/src/extensions/manifest.ts | Manifest contract — settings schema + requires parsing/checks |
-| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.5.0/src/extensions/hooks.ts | Shared fireHooks runner — how open hook events fire |
-| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.5.0/src/lib/domKit.ts | DOM-stratum kit (foreign/watch/styles) + the data-oc-* anchor table |
-| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.5.0/src/lib/storeFacade.ts | Curated store surface extensions get as `store` (raw module = `advanced.store`) |
-| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.5.0/src/lib/eventBus.ts | Event bus — raw engine events + derived lifecycle, frame-batched |
-| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.5.0/src/lib/extSettings.ts | Per-extension declared settings — schema, resolve, persist, subscribe |
-| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.5.0/src/lib/extBus.ts | Extension-to-extension peer bus (publish/subscribe) |
-| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.5.0/server/ext/types.ts | Proxy-stratum types — server.ts routes/middleware/onEvent/pollers shapes |
-| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.5.0/docs/reference/extension-system-spec.md | The v2 decision record — strata, precedence, deletions, acceptance checks |
-| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.5.0/src/store.ts | The raw store module (reachable as `advanced.store`; prefer the facade) |
+| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.6.0/webui-extensions/README.md | Full authoring guide — the source of truth for strata/kinds/hooks/anchors |
+| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.6.0/src/extensions/registry.tsx | The extension registry — exact register() shapes per kind |
+| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.6.0/src/extensions/context.ts | Activation context — the `activate(ctx)` entry, disposal, and the full `ctx` surface |
+| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.6.0/src/extensions/slots.tsx | Slot ids (placement contract) + the Slot renderer |
+| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.6.0/src/extensions/manifest.ts | Manifest contract — settings schema + requires parsing/checks |
+| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.6.0/src/extensions/hooks.ts | Shared fireHooks runner — how open hook events fire |
+| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.6.0/src/lib/domKit.ts | DOM-stratum kit (foreign/watch/styles) + the data-oc-* anchor table |
+| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.6.0/src/lib/storeFacade.ts | Curated store surface extensions get as `store` (raw module = `advanced.store`) |
+| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.6.0/src/lib/eventBus.ts | Event bus — raw engine events + derived lifecycle, frame-batched |
+| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.6.0/src/lib/extSettings.ts | Per-extension declared settings — schema, resolve, persist, subscribe |
+| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.6.0/src/lib/extBus.ts | Extension-to-extension peer bus (publish/subscribe) |
+| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.6.0/server/ext/types.ts | Proxy-stratum types — server.ts routes/middleware/onEvent/pollers shapes |
+| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.6.0/docs/reference/extension-system-spec.md | The v2 decision record — strata, precedence, deletions, acceptance checks |
+| https://raw.githubusercontent.com/AbdelftahZowail/opencode-webui/v3.6.0/src/store.ts | The raw store module (reachable as `advanced.store`; prefer the facade) |
 
 ## Environment
 
@@ -237,7 +237,7 @@ own the fragility").
 | `data-oc-worktree-panel` + `data-oc-worktree-row` + `data-oc-worktree-confirm` | WorktreePanel root, one per worktree, the inline remove confirm |
 | `data-oc-workspace-worktrees` | The WorkspacePicker dropdown section that hosts `worktree.panel` |
 | `data-oc-machine-badge` (`= machineID`) + `data-oc-machine-name` + `data-oc-machine-offline` / `data-oc-machines-section` + `data-oc-machine-self` + `data-oc-machine-self-name` + `data-oc-machine-self-id` + `data-oc-machine-self-save` + `data-oc-machine-list` + `data-oc-machines-empty` + `data-oc-machine-row` (`= id`) + `data-oc-machine-load` (`= id`) + `data-oc-machine-status` + `data-oc-machine-online` + `data-oc-machine-via` + `data-oc-machine-encrypted` + `data-oc-machine-lastseen` + `data-oc-machine-unpair` + `data-oc-machine-unpair-confirm` + `data-oc-machine-unpair-cancel` + `data-oc-machine-unpair-notice` + `data-oc-machine-add` + `data-oc-create-invite` + `data-oc-invite` + `data-oc-invite-qr` + `data-oc-invite-text` + `data-oc-invite-expiry` + `data-oc-copy-invite` + `data-oc-invite-input` + `data-oc-join-machine` + `data-oc-join-error` + `data-oc-join-success` + `data-oc-machine-note` (`= id`) + `data-oc-machine-note-locked` (`= id`) + `data-oc-machine-note-stale` (`= id`) + `data-oc-machine-note-guidance-list` + `data-oc-machine-note-guidance` (`= path`) + `data-oc-machine-note-guidance-stale` + `data-oc-machine-note-body` + `data-oc-machine-note-empty` + `data-oc-machine-note-write` (`= id`) + `data-oc-machine-note-take-agents-md` + `data-oc-machine-note-edit` (`= id`) + `data-oc-machine-note-version` + `data-oc-machine-note-editor` (`= id`) + `data-oc-machine-note-markdown` + `data-oc-machine-note-save` (`= id`) + `data-oc-machine-note-cancel` + `data-oc-machine-note-saved` + `data-oc-machine-note-conflict` + `data-oc-machine-note-facts` + `data-oc-machine-note-history` + `data-oc-machine-note-history-row` (`= version`) + `data-oc-machine-note-restore` (`= version`) | Machine badge label/name/offline marker, and Settings › Machines section, self identity, paired list, invite and join controls, and the per-machine note reading/editor block (facts, fixed guidance, folded history/restore) |
-| `data-oc-machine-filter` + `data-oc-machine-filter-select` + `data-oc-machine-filter-option` (`= id`) + `data-oc-session-machine` (`= id`) + `data-oc-session-offline` + `data-oc-new-session-machine` (`= id \| self`) + `data-oc-new-session-no-folders` + `data-oc-workspace-machine` (`= id`) | Sidebar machine filter and options, per-session machine/offline markers, new-session machine choices, workspace machine marker |
+| `data-oc-machine-filter` + `data-oc-machine-filter-select` + `data-oc-machine-filter-option` (`= id`) + `data-oc-session-machine` (`= id`) + `data-oc-session-offline` + `data-oc-new-session-menu` + `data-oc-new-session-workspace-trigger` + `data-oc-new-session-folder-label` (`= path`) + `data-oc-new-session-folder-name` + `data-oc-new-session-machine-name` + `data-oc-workspace-machine` (`= id`) | Sidebar machine filter and options, per-session machine/offline markers, new-session split button (folder/machine label + picker trigger), workspace machine marker |
 | `data-oc-machine-offline` + `data-oc-machine-offline-line` + `data-oc-composer-input[disabled]` + `data-oc-composer-send[disabled]` | Offline-session composer container/line and disabled input/send controls |
 | `data-oc-move-menu` + `data-oc-move-to` (`= target machine id`) + `data-oc-move-dialog` + `data-oc-move-target` + `data-oc-move-continue` + `data-oc-move-instruction` + `data-oc-move-start` + `data-oc-move-error` + `data-oc-move-notices` + `data-oc-move-card` + `data-oc-move-progress` (`= moveID`) + `data-oc-move-step` + `data-oc-move-phase` + `data-oc-move-cancel` (`= moveID`) + `data-oc-move-summary` + `data-oc-move-show-list` + `data-oc-move-collapse` + `data-oc-move-dismiss-all` + `data-oc-move-outcome` (`= moveID`) + `data-oc-move-outcome-step` + `data-oc-move-outcome-title` + `data-oc-move-outcome-error` + `data-oc-move-details` + `data-oc-move-try-again` (`= moveID`) + `data-oc-move-outcome-stayed` + `data-oc-move-outcome-older-copy` + `data-oc-move-older-copy` (`= older copy session id`) + `data-oc-move-agent-notice` (`= moveID`) + `data-oc-move-notice-dismiss` (`= moveID`) + `data-oc-move-notice-open` (`= moveID`) + `data-oc-move-phone-line` + `data-oc-move-sheet` + `data-oc-move-live` + `data-oc-moved-banner` + `data-oc-moved-from-banner` + `data-oc-moved-warning` + `data-oc-move-open-there` + `data-oc-move-take-back` | Session move menu/dialog, move progress and result card/phone sheet, moved-away/from banner and its open/take-back controls |
 | `data-oc-plugins-section` + `data-oc-plugin` | Settings › Plugins section; `data-oc-plugin` is one per plugin (keyed by source) |
@@ -257,9 +257,10 @@ own the fragility").
 | `data-oc-tool-patch` / `data-oc-tool-question` / `data-oc-question-row` / `data-oc-tool-skill` / `data-oc-tool-diagnostics` / `data-oc-tool-denied` / `data-oc-tool-badge` | Tool-card patch/question/skill bodies, diagnostics, denied marker, badge (R10) |
 | `data-oc-diff-image` / `data-oc-diff-base` / `data-oc-diff-help` / `data-oc-diff-wrap` | Diff viewer image pane, base picker, shortcut help, wrap toggle (R7/R12) |
 | `data-oc-attention-section` / `data-oc-shell-section` / `data-oc-appearance-section` / `data-oc-appearance-session-tabs` | Settings › Notifications / Shell / Appearance sections; the Appearance tabs-vs-pins toggle (R5/R12) |
-| `data-oc-directory-picker` / `data-oc-permission-reject` | Directory completion picker (R8) / permission reject dialog (R8) |
+| `data-oc-permission-reject` | Permission reject dialog (R8) |
 | `data-oc-form-review` | Form Review tab (R13) |
-| `data-oc-session-list-dialog` / `data-oc-session-list-row` / `data-oc-open-picker` / `data-oc-open-session` / `data-oc-open-project` / `data-oc-open-worktree` | R11a session-list dialog + open/recents picker (mounted by `SessionListHost` / `OpenPickerHost`) |
+| `data-oc-session-list-dialog` / `data-oc-session-list-row` | R11a session-list dialog (mounted by `SessionListHost`) |
+| `data-oc-folder-picker` / `data-oc-finder-search` / `data-oc-finder-body` / `data-oc-finder-row` / `data-oc-finder-mark` + `data-oc-folder-machines` / `data-oc-folder-machine` (`= id`) / `data-oc-folder-browse` / `data-oc-folder-path` / `data-oc-folder-recent` / `data-oc-folder-project` / `data-oc-folder-worktree` / `data-oc-folder-worktree-more` / `data-oc-folder-disk` / `data-oc-folder-other-machine` / `data-oc-folder-browse-here` / `data-oc-folder-breadcrumb` / `data-oc-folder-crumb` / `data-oc-folder-child` / `data-oc-folder-start` / `data-oc-folder-hidden-toggle` / `data-oc-folder-back` / `data-oc-folder-up` | Wave 6 one folder picker (mounted by `FolderPickerHost`): dialog root, search/body/rows/highlights, machine tabs, browse row, path/recent/project/worktree/disk/other-machine rows, per-row browse button, breadcrumb + parts, browse child rows, fixed start button, hidden switch, back/up controls |
 | `data-oc-permission-fullscreen` / `data-oc-permission-fullscreen-toggle` / `data-oc-permission-settings` | R12 full-screen permission prompt, its per-request toggle, and the Settings › Security toggle |
 
 ## Sandbox (iterate without touching the user's webui)

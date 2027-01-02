@@ -2,7 +2,6 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent,
 import {
   FolderTree,
   Library,
-  List,
   PanelLeftClose,
   PanelLeftOpen,
   Search,
@@ -21,7 +20,7 @@ import {
   useStore,
 } from "../store";
 import { baselineOpened, markSessionOpened } from "../lib/sessionActivity";
-import { OPEN_SEARCH_EVENT } from "../lib/uiEvents";
+import { SEARCH_KBD } from "../lib/platform";
 import { autoRegister, Target } from "../extensions/registry";
 import { Slot } from "../extensions/slots";
 import { Button } from "@/components/ui/button";
@@ -175,7 +174,6 @@ export function Sidebar() {
   };
 
   const toggleSidebar = () => setSidebarCollapsed((prev) => !prev);
-  const openSearch = () => window.dispatchEvent(new Event(OPEN_SEARCH_EVENT));
 
   return (
     <>
@@ -219,19 +217,12 @@ export function Sidebar() {
                 variant="ghost"
                 size="icon"
                 className="max-md:size-10"
-                onClick={openSearch}
-                title="Search sessions (Ctrl/Cmd+F)"
+                onClick={openSessionList}
+                title={`Find a chat (${SEARCH_KBD})`}
+                aria-label="Find a chat"
+                data-oc-find-chat
               >
                 <Search />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="max-md:size-10"
-                onClick={openSessionList}
-                title="Session list"
-              >
-                <List />
               </Button>
               <Button
                 variant="ghost"
@@ -261,24 +252,6 @@ export function Sidebar() {
                     variant="ghost"
                     size="icon"
                     className="max-md:size-10"
-                    onClick={openSearch}
-                    title="Search sessions (Ctrl/Cmd+F)"
-                  >
-                    <Search />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="max-md:size-10"
-                    onClick={openSessionList}
-                    title="Session list — search, pin and switch"
-                  >
-                    <List />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="max-md:size-10"
                     onClick={toggleSidebar}
                     title="Collapse sidebar"
                   >
@@ -290,6 +263,19 @@ export function Sidebar() {
                 <NewSessionMenu workspace={newSessionWorkspace} />
                 <Slot id="sidebar.header.actions" sessionID={current} />
               </div>
+              <button
+                type="button"
+                onClick={openSessionList}
+                data-oc-find-chat
+                title={`Find a chat (${SEARCH_KBD})`}
+                className="flex h-8 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md border border-[var(--border-base)] bg-[var(--input-base)] px-2 text-left text-[11px] text-[var(--text-weak)] transition-colors hover:border-[var(--border-selected)] hover:text-[var(--text-strong)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:h-10"
+              >
+                <Search className="size-3.5 shrink-0 text-[var(--text-weaker)]" />
+                <span className="min-w-0 flex-1 truncate">Find a chat</span>
+                <span className="hidden shrink-0 rounded border border-[var(--border-weak-base)] px-1 font-mono text-[10px] text-[var(--text-weaker)] [@media(hover:hover)]:inline-flex">
+                  {SEARCH_KBD}
+                </span>
+              </button>
             </>
           )}
         </div>
@@ -332,7 +318,7 @@ export function Sidebar() {
                 )}
               </div>
             </ScrollArea>
-            <SidebarFooter compact={sidebarWidth < 270} onFiles={() => setFilesOpen(true)} />
+            <SidebarFooter onFiles={() => setFilesOpen(true)} />
           </>
         )}
 
@@ -398,16 +384,55 @@ export function Sidebar() {
   );
 }
 
-function SidebarFooter({ compact, onFiles }: { compact: boolean; onFiles: () => void }) {
-  const itemCls = compact
-    ? "inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10"
-    : "inline-flex min-w-0 shrink-0 cursor-pointer items-center gap-1 rounded-md px-1 py-1 text-[11px] text-[var(--text-base)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10 max-md:min-w-10 max-md:justify-center max-md:px-1";
+function SidebarFooter({ onFiles }: { onFiles: () => void }) {
+  // Never let labels overlap: when the real content (including entries an
+  // extension injects into this row) does not fit, every entry falls back to
+  // icon-only. Measured per width / child change, never polled.
+  const footerRef = useRef<HTMLDivElement>(null);
+  const [iconOnly, setIconOnly] = useState(false);
+  const lastWidth = useRef(-1);
+
+  useLayoutEffect(() => {
+    const footer = footerRef.current;
+    if (!footer) return;
+    const measure = () => {
+      const wasIconOnly = footer.getAttribute("data-icon-only") === "true";
+      // Temporarily reveal the labels so we measure the real, full width.
+      footer.removeAttribute("data-icon-only");
+      const left = footer.firstElementChild as HTMLElement | null;
+      const overflowing =
+        footer.scrollWidth > footer.clientWidth + 1 ||
+        (!!left && left.scrollWidth > left.clientWidth + 1);
+      if (wasIconOnly) footer.setAttribute("data-icon-only", "true");
+      setIconOnly(overflowing);
+    };
+    measure();
+    lastWidth.current = footer.clientWidth;
+    const resize = new ResizeObserver(() => {
+      if (footer.clientWidth === lastWidth.current) return;
+      lastWidth.current = footer.clientWidth;
+      measure();
+    });
+    resize.observe(footer);
+    const mutate = new MutationObserver(() => measure());
+    mutate.observe(footer, { childList: true, subtree: true });
+    return () => {
+      resize.disconnect();
+      mutate.disconnect();
+    };
+  }, []);
+
+  const itemCls =
+    "inline-flex min-w-0 shrink-0 cursor-pointer items-center gap-1 rounded-md px-1 py-1 text-[11px] text-[var(--text-base)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 group-data-[icon-only=true]:size-8 group-data-[icon-only=true]:justify-center group-data-[icon-only=true]:gap-0 group-data-[icon-only=true]:px-0 max-md:min-h-10 max-md:min-w-10 max-md:justify-center max-md:px-1";
+  const labelCls = "group-data-[icon-only=true]:hidden";
   return (
     <div
+      ref={footerRef}
       data-oc-footer
-      className="flex min-w-0 items-center justify-between gap-1.5 border-t border-border px-2.5 py-2 text-xs text-[var(--text-base)]"
+      data-icon-only={iconOnly ? "true" : undefined}
+      className="group flex min-w-0 items-center justify-between gap-1.5 border-t border-border px-2.5 py-2 text-xs text-[var(--text-base)]"
     >
-      <div className="flex min-w-0 items-center gap-1">
+      <div className="flex min-w-0 items-center gap-1 overflow-hidden">
         <button
           type="button"
           onClick={() => openSettings()}
@@ -417,7 +442,7 @@ function SidebarFooter({ compact, onFiles }: { compact: boolean; onFiles: () => 
           className={itemCls}
         >
           <SettingsIcon className="size-3.5 shrink-0" />
-          {!compact && <span>Settings</span>}
+          <span className={labelCls}>Settings</span>
         </button>
         <button
           type="button"
@@ -428,7 +453,7 @@ function SidebarFooter({ compact, onFiles }: { compact: boolean; onFiles: () => 
           className={itemCls}
         >
           <FolderTree className="size-3.5 shrink-0" />
-          {!compact && <span>Files</span>}
+          <span className={labelCls}>Files</span>
         </button>
         <a
           href="/shelf"
@@ -439,10 +464,10 @@ function SidebarFooter({ compact, onFiles }: { compact: boolean; onFiles: () => 
           className={itemCls}
         >
           <Library className="size-3.5 shrink-0" />
-          {!compact && <span>Shelf</span>}
+          <span className={labelCls}>Shelf</span>
         </a>
       </div>
-      <SidebarMoreMenu compact={compact} />
+      <SidebarMoreMenu />
     </div>
   );
 }

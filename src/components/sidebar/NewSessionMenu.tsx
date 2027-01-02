@@ -1,21 +1,30 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, ChevronDown, Folder, FolderOpen, Laptop, Monitor, Plus } from "lucide-react";
-import { isDraftSession, newSessionHref, startDraftSession, useStore } from "../../store";
-import { findHome } from "../../lib/workspaces";
-import { machineOfSession, newSessionMachine, setNewSessionMachine, useMachines } from "../../lib/machines";
-import type { SessionInfo } from "../../api/types";
-import { Target } from "../../extensions/registry";
-import { Button } from "../ui/button";
+import { Folder, Laptop, Monitor, Plus } from "lucide-react";
 import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "../ui/dropdown-menu";
-import "../DirectoryPicker";
+  isDraftSession,
+  newSessionHref,
+  openFolderPicker,
+  startDraftSession,
+  useStore,
+} from "../../store";
+import { findHome } from "../../lib/workspaces";
+import { lastSegment } from "../../lib/dirRecents";
+import {
+  machineOfSession,
+  newSessionMachine,
+  setNewSessionMachine,
+  subscribeMachineFocus,
+  useMachines,
+} from "../../lib/machines";
+import type { SessionInfo } from "../../api/types";
+import { Button } from "../ui/button";
 
+/**
+ * Wave 6 — the sidebar's New session split button:
+ * left "New session" starts at once in the folder shown; right part shows that
+ * folder's name (+ machine when paired) with a folder icon and opens the one
+ * folder picker. The plain dropdown is gone.
+ */
 export function NewSessionMenu({
   workspace,
   collapsed = false,
@@ -27,44 +36,23 @@ export function NewSessionMenu({
   const current = useStore((s) => s.currentSessionID);
   const pending = useStore((s) => s.pendingWorkspace);
   const { self, machines, paired } = useMachines();
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const [machine, setMachineState] = useState<string | null>(null);
+  const [, bump] = useState(0);
 
-  // The remembered machine (null = this machine). Normalize self's id to null.
-  useEffect(() => {
-    if (!paired) {
-      setMachineState(null);
-      return;
-    }
-    const stored = newSessionMachine();
-    setMachineState(stored && stored !== self?.id ? stored : null);
-  }, [paired, self?.id]);
+  // Re-render when the remembered new-session machine changes (picker / host).
+  useEffect(() => subscribeMachineFocus(() => bump((v) => v + 1)), []);
 
-  const selectMachine = (id: string | null) => {
-    const next = id && id !== self?.id ? id : null;
-    setMachineState(next);
-    setNewSessionMachine(next);
-  };
-
-  const machineOf = (s: SessionInfo) => machineOfSession(s.id) ?? self?.id;
-
+  const storedMachine = newSessionMachine();
+  const machine = paired && storedMachine && storedMachine !== self?.id ? storedMachine : null;
   const targetID = machine ?? self?.id ?? "self";
   const targetMachine = machine ? (machines.find((m) => m.id === machine) ?? null) : self;
+
+  const machineOf = (s: SessionInfo) => machineOfSession(s.id) ?? self?.id;
 
   const scopedSessions = useMemo(
     () => (paired ? sessions.filter((s) => machineOf(s) === targetID) : sessions),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- machineOf closes over self.id
     [sessions, paired, targetID, self?.id],
   );
-
-  const folders = useMemo(() => {
-    const set = new Set<string>();
-    for (const s of scopedSessions) {
-      const directory = s.location?.directory;
-      if (directory) set.add(directory);
-    }
-    return [...set].sort((a, b) => a.localeCompare(b));
-  }, [scopedSessions]);
 
   const home = useMemo(
     () => targetMachine?.home || findHome(scopedSessions.map((s) => s.location?.directory)),
@@ -85,8 +73,7 @@ export function NewSessionMenu({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- machineOf closes over self.id
   }, [paired, workspace, current, sessions, self?.id]);
 
-  const workspaceForSelected =
-    !paired || !workspace || workspaceMachine === targetID ? workspace : null;
+  const workspaceForSelected = !paired || !workspace || workspaceMachine === targetID ? workspace : null;
 
   const currentDirectory = useMemo(() => {
     if (pending && (!paired || pending === workspaceForSelected)) return pending;
@@ -97,6 +84,21 @@ export function NewSessionMenu({
     return null;
   }, [pending, workspaceForSelected, paired, current, scopedSessions]);
 
+  const remoteDefault = machine ? (targetMachine?.home ?? null) : null;
+  const displayedFolder =
+    currentDirectory ?? workspaceForSelected ?? (paired ? remoteDefault : null) ?? home ?? workspace ?? null;
+  const folderName = displayedFolder
+    ? displayedFolder === home
+      ? "~"
+      : lastSegment(displayedFolder) || displayedFolder
+    : home
+      ? "~"
+      : "Choose folder";
+  const machineName = paired ? (targetMachine?.name ?? (machine ? "Machine" : "This machine")) : null;
+  const folderTitle = displayedFolder
+    ? `New session folder: ${displayedFolder}${machineName ? ` on ${machineName}` : ""}`
+    : "Choose the folder for a new session";
+
   const startHere = () => {
     if (!paired) {
       startDraftSession(workspace ?? null);
@@ -104,43 +106,61 @@ export function NewSessionMenu({
     }
     if (machine) setNewSessionMachine(machine);
     const remote = !!machine && machine !== self?.id;
-    const chosen =
-      remote && !workspaceForSelected ? (targetMachine?.home ?? null) : (workspaceForSelected ?? null);
+    const chosen = remote && !workspaceForSelected ? remoteDefault : (workspaceForSelected ?? null);
     startDraftSession(chosen);
   };
 
-  const startInFolder = (directory: string) => {
-    startDraftSession(directory);
+  const openPicker = () => {
+    openFolderPicker({
+      mode: "new",
+      query: "",
+      directory: displayedFolder ?? null,
+      machine: paired ? machine : null,
+    });
   };
-
-  const machineOptions = [
-    { id: null as string | null, name: self?.name ?? "This machine", online: true, self: true },
-    ...machines.map((m) => ({ id: m.id as string | null, name: m.name, online: m.online, self: false })),
-  ];
 
   if (collapsed) {
     return (
-      <Button asChild variant="default" size="icon" className="max-md:size-10">
-        <a
-          href={newSessionHref(workspace)}
-          aria-label="New session"
-          title="New session"
-          data-oc-new-session
-          onClick={(event) => {
-            if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-            event.preventDefault();
-            startHere();
-          }}
+      <div className="flex flex-col items-center gap-1" data-oc-new-session-menu>
+        <Button asChild variant="default" size="icon" className="max-md:size-10">
+          <a
+            href={newSessionHref(workspace)}
+            aria-label="New session"
+            title={folderTitle}
+            data-oc-new-session
+            onClick={(event) => {
+              if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              startHere();
+            }}
+          >
+            <Plus />
+          </a>
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="max-md:size-10"
+          data-oc-new-session-workspace-trigger
+          aria-label="Choose folder for new session"
+          title={folderTitle}
+          onClick={openPicker}
         >
-          <Plus />
-        </a>
-      </Button>
+          <Folder className="size-4" />
+        </Button>
+      </div>
     );
   }
 
   return (
-    <div className="flex shrink-0 items-stretch" data-oc-new-session-menu>
-      <Button asChild variant="default" size="sm" className="rounded-r-none max-md:h-10 max-md:px-3">
+    <div className="flex w-full min-w-0 shrink-0 items-stretch" data-oc-new-session-menu>
+      <Button
+        asChild
+        variant="default"
+        size="sm"
+        className="min-w-0 flex-1 rounded-r-none max-md:h-10 max-md:px-3"
+      >
         <a
           href={newSessionHref(workspace)}
           aria-label="New session"
@@ -155,106 +175,35 @@ export function NewSessionMenu({
           <span className="truncate">New session</span>
         </a>
       </Button>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant="default"
-            size="icon-sm"
-            className="-ml-px rounded-l-none border-l border-[color-mix(in_oklch,var(--primary-foreground)_26%,transparent)] max-md:size-10"
-            data-oc-new-session-workspace-trigger
-            aria-label="Choose machine and workspace for new session"
-            title={
-              paired && targetMachine
-                ? `New session on ${targetMachine.name}${currentDirectory ? ` in ${currentDirectory}` : ""}`
-                : currentDirectory
-                  ? `New session in ${currentDirectory}`
-                  : "Choose workspace for new session"
-            }
-          >
-            <ChevronDown className="size-3.5 max-md:size-4" />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent side="bottom" align="start" className="w-72">
-          {paired && (
-            <>
-              <DropdownMenuLabel className="text-[10px] font-normal tracking-wide text-[var(--text-weaker)] uppercase">
-                Machine
-              </DropdownMenuLabel>
-              {machineOptions.map((opt) => {
-                const selected = (opt.id ?? null) === machine;
-                return (
-                  <DropdownMenuItem
-                    key={opt.id ?? "self"}
-                    data-oc-new-session-machine={opt.id ?? "self"}
-                    disabled={!opt.online}
-                    onSelect={(event) => {
-                      event.preventDefault();
-                      selectMachine(opt.id);
-                    }}
-                  >
-                    <span className="flex size-3.5 shrink-0 items-center justify-center">
-                      {selected ? <Check className="size-3.5 text-[var(--border-selected)]" /> : null}
-                    </span>
-                    {opt.self ? (
-                      <Monitor className="size-3.5 shrink-0 text-[var(--text-weak)]" />
-                    ) : (
-                      <Laptop className="size-3.5 shrink-0 text-[var(--text-weak)]" />
-                    )}
-                    <span className="min-w-0 flex-1 truncate">
-                      {opt.name}
-                      {opt.self ? " (this machine)" : ""}
-                    </span>
-                    {!opt.online && (
-                      <span className="shrink-0 font-mono text-[10px] text-[var(--text-weaker)]">offline</span>
-                    )}
-                  </DropdownMenuItem>
-                );
-              })}
-              <DropdownMenuSeparator />
-              <DropdownMenuLabel className="text-[10px] font-normal tracking-wide text-[var(--text-weaker)] uppercase">
-                Folder{targetMachine ? ` on ${targetMachine.name}` : ""}
-              </DropdownMenuLabel>
-            </>
-          )}
-          {folders.map((directory) => (
-            <DropdownMenuItem
-              key={directory}
-              data-oc-new-session-folder={directory}
-              onSelect={() => startInFolder(directory)}
-            >
-              <Folder className="size-3.5 shrink-0" />
-              <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
-                {directory === home ? "~" : directory}
-              </span>
-            </DropdownMenuItem>
-          ))}
-          {paired && folders.length === 0 && (
-            <DropdownMenuItem disabled data-oc-new-session-no-folders>
-              <span className="text-[11px] text-[var(--text-weaker)]">No folders on this machine yet</span>
-            </DropdownMenuItem>
-          )}
-          {(folders.length > 0 || paired) && <DropdownMenuSeparator />}
-          <DropdownMenuItem data-oc-new-session-browse onSelect={() => setPickerOpen(true)}>
-            <FolderOpen className="size-3.5 shrink-0" />
-            <span>Browse…</span>
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
-      {pickerOpen && (
-        <Target
-          id="directory.picker"
-          machine={machine}
-          location={(workspaceForSelected ?? currentDirectory) ?? undefined}
-          home={home}
-          project={(workspaceForSelected ?? currentDirectory) ?? undefined}
-          currentDirectory={(workspaceForSelected ?? currentDirectory) ?? undefined}
-          onPick={(directory: string) => {
-            setPickerOpen(false);
-            startInFolder(directory);
-          }}
-          onClose={() => setPickerOpen(false)}
-        />
-      )}
+      <Button
+        type="button"
+        variant="default"
+        size="sm"
+        className="-ml-px max-w-[58%] min-w-0 shrink-0 rounded-l-none border-l border-[color-mix(in_oklch,var(--primary-foreground)_26%,transparent)] px-2 max-md:h-10"
+        data-oc-new-session-workspace-trigger
+        data-oc-new-session-folder-label={displayedFolder ?? ""}
+        aria-label={folderTitle}
+        title={folderTitle}
+        onClick={openPicker}
+      >
+        <Folder className="size-3.5 shrink-0" />
+        <span className="min-w-0 truncate text-[11px]" data-oc-new-session-folder-name>
+          {folderName}
+        </span>
+        {paired && machineName ? (
+          <>
+            <span className="shrink-0 opacity-50">·</span>
+            {machine ? (
+              <Laptop className="size-3 shrink-0 opacity-80" />
+            ) : (
+              <Monitor className="size-3 shrink-0 opacity-80" />
+            )}
+            <span className="hidden min-w-0 truncate text-[10px] opacity-80 sm:inline" data-oc-new-session-machine-name>
+              {machineName}
+            </span>
+          </>
+        ) : null}
+      </Button>
     </div>
   );
 }

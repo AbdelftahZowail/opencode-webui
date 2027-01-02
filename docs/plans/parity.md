@@ -642,10 +642,10 @@ freeze shared seams first, then parallelize only what touches nothing shared.
 | R5 attention | `lib/attention.ts` | `store.ts`, `prefs.ts`, `SettingsDialog.tsx` |
 | R6 stats | `StatsPanel.tsx`, `lib/stats.ts` | `api/client.ts`, mount point |
 | R7 diff | `DiffImagePane.tsx`, `lib/diffBranches.ts` | `DiffViewer.tsx`, `api/client.ts` |
-| R8 composer | `lib/dirRecents.ts`, `DirectoryPicker.tsx`, `PermissionRejectDialog.tsx` | `Composer.tsx`, `FilePicker.tsx`, `PendingRequestsPanel.tsx`, `store.ts` |
+| R8 composer | `lib/dirRecents.ts`, `FolderPicker.tsx`, `PermissionRejectDialog.tsx` | `Composer.tsx`, `FilePicker.tsx`, `PendingRequestsPanel.tsx`, `store.ts` |
 | R9 transcript | `lib/grouping.ts`, `TurnTokens.tsx` | `MessageItem.tsx`, `Conversation.tsx`, `store.ts` |
 | R10 tool cards | `ToolPatchBody.tsx`, `ToolQuestionBody.tsx`, `lib/diagnostics.ts` | `ToolCard.tsx` |
-| R11 overlays | `ErrorDetailsDialog.tsx`, `ReconnectOverlay.tsx`, `UpdateNotice.tsx`, `DebugDialog.tsx`, `PairDialog.tsx`, `SessionListDialog.tsx`, `OpenPicker.tsx` | `App.tsx`, `Sidebar.tsx` |
+| R11 overlays | `ErrorDetailsDialog.tsx`, `ReconnectOverlay.tsx`, `UpdateNotice.tsx`, `DebugDialog.tsx`, `PairDialog.tsx`, `SessionListDialog.tsx`, `FolderPicker.tsx` | `App.tsx`, `Sidebar.tsx` |
 | R12 settings/themes | `lib/themeFiles.ts`, `ShellSection.tsx` | `SettingsDialog.tsx`, `prefs.ts`, `theme/*` |
 | R13 forms | `lib/formDraft.ts`, `FormReview.tsx` | `PendingRequestsPanel.tsx` |
 | R14 extension API | *contract* — registry/slots/docs | `extensions/registry.tsx`, `slots.tsx`, `extensionApi.ts` |
@@ -839,10 +839,10 @@ remain owed (this build leaves the tree uncommitted).
 | R5 attention | done | `lib/attention.ts`, Settings › Notifications, MCP toast action | sound *packs*/*files* → WebAudio presets (§9.3) |
 | R6 stats | done | `stats.panel`, `lib/stats.ts`, `api.sessionStats`, `/stats` route | tool breakdown (endpoint queried with `tools:"none"`) |
 | R7 diff completeness | done | committed source, base-branch picker, image pane, `s`/`b`/`d`/`?`, vim scroll, per-file menu | image blob at the *turn boundary* (no endpoint) |
-| R8 composer | done | `directory.picker`, `permission.reject`, `lib/dirRecents.ts`, `lib/paste.ts`, `/cd`, reject-with-message | `/editor` (§1 non-goal) |
+| R8 composer | done | `folder.picker`, `permission.reject`, `lib/dirRecents.ts`, `lib/paste.ts`, `/cd`, reject-with-message | `/editor` (§1 non-goal) |
 | R9 transcript fidelity | done | `turn.tokens`, `lib/grouping.ts`, scroll anchor + jump-to-latest | cross-message grouping (would restructure the transcript + break `message:*` targets) |
 | R10 tool cards | done | `tool.patch`, `tool.question`, `tool.skill`, `lib/diagnostics.ts`, `lib/toolOutput.ts` | none |
-| R11 overlays | done | `errorDetails.dialog`, `reconnect.overlay`, `update.notice`, `debug.dialog`, `pair.dialog`, `sessionList.dialog`, `open.picker`, `lib/qr.ts`, `api.pairCode`, `lib/sessionSearch.ts`; proxy `GET /api/webui/update/check` + `POST /api/webui/update` | update install no-ops on the **dev**/**binary** channels (published only); engine session search has no project scope → "this project" is a client-side directory filter; `/editor` (§1 non-goal) |
+| R11 overlays | done | `errorDetails.dialog`, `reconnect.overlay`, `update.notice`, `debug.dialog`, `pair.dialog`, `sessionList.dialog`, `folder.picker`, `lib/qr.ts`, `api.pairCode`, `lib/sessionSearch.ts`; proxy `GET /api/webui/update/check` + `POST /api/webui/update` | update install no-ops on the **dev**/**binary** channels (published only); engine session search has no project scope → "this project" is a client-side directory filter; `/editor` (§1 non-goal) |
 | R12 settings/themes | done | `settings.appearance`, `settings.shell`, `lib/themeFiles.ts`, dark/light/system + pin/free, custom theme files, auto-accept, diff-wrap, permission-prompt-fullscreen (Settings › Security; panel `ctrl/⌘+f`; anchors `data-oc-permission-fullscreen` / `-toggle` / `-settings`) | plugin-installed *in-memory* themes (no engine route) |
 | R13 forms | done | `form.review`, `lib/formDraft.ts` (`when` rules, ack gating, drafts, review) | form validators (`min/max/pattern`) not surfaced (outside the four rows) |
 | R14 extension API (code-block renderers) | **partial** | `markdown.codeBlock` collection; `markdown.registerCodeBlockRenderer` bridge key; `lib/markdown/codeBlockRenderers.ts`; built-in `markdown.mermaid`/`markdown.latex`; `EXT_API_VERSION` 3 | `ui.panel`, `ui.tabs`, imperative dialogs, `attention`, keymap layers (demand-gated) |
