@@ -645,6 +645,17 @@ async function startProxy(name: string, port: number, engineUrl: string, extra: 
   return handle;
 }
 
+async function setFullAutonomy(h: ProxyHandle): Promise<void> {
+  const r = await jsonGet<{ ok?: boolean; mode?: string }>(`${h.base}/api/webui/approvals/mode`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mode: "full" }),
+  });
+  if (r.status !== 200 || r.body.mode !== "full") {
+    throw new Error(`could not set full autonomy on ${h.name}: ${r.status} ${JSON.stringify(r.body)}`);
+  }
+}
+
 async function stopProxy(name: string): Promise<void> {
   const handle = proxies.get(name);
   if (!handle) return;
@@ -2274,18 +2285,28 @@ async function run(): Promise<void> {
       writeFileSync(join(repoB, ".env"), "ENV=B-not-sent-back\n");
       const beforeTree = hashTree(repoA, { excludeGit: true });
       // Route the return through a relay proxy R so A and B reach each other
-      // over a relayed (always unencrypted) link without touching state files.
+      // over a relayed (always unencrypted) link. Detach their direct pairing
+      // without unpairing either side (no unpaired block): remove the peer
+      // records while stopped, so both can still see each other through R.
+      await stopProxy("A");
+      await stopProxy("B");
+      const dropPeer = (h: ProxyHandle, peerId: string): void => {
+        const st = JSON.parse(readFileSync(h.stateFile, "utf8")) as Record<string, unknown>;
+        for (const key of ["peers", "revocations", "unpaired", "globalUnpairs"]) {
+          const bag = st[key];
+          if (bag && typeof bag === "object" && !Array.isArray(bag)) {
+            delete (bag as Record<string, unknown>)[peerId];
+          }
+        }
+        writeFileSync(h.stateFile, JSON.stringify(st, null, 2) + "\n");
+      };
+      dropPeer(A, idB);
+      dropPeer(B, idA);
+      A = await restartProxy(A);
+      B = await restartProxy(B);
       const engR = new FakeMoveEngine("engine-R");
       enginesList.push(engR);
       const R = await startProxy("R", freePort(), engR.url);
-      const unpaired = await jsonGet<{ ok?: boolean }>(`${A.base}/api/webui/machines/${idB}`, { method: "DELETE" });
-      if (unpaired.status !== 200) throw new Error(`unpair A-B failed: ${unpaired.status} ${JSON.stringify(unpaired.body)}`);
-      const goneDirect = await pollUntil(async () => {
-        const la = await machines(A.base);
-        const lb = await machines(B.base);
-        return !la.machines.some((m) => m.id === idB && m.via == null) && !lb.machines.some((m) => m.id === idA && m.via == null);
-      }, 10_000, 100);
-      if (!goneDirect) throw new Error("A/B direct pair did not disappear before relay setup");
       const { inviteId: idR } = await pairProxies(R, A);
       await pairProxies(R, B);
       const online = await pollUntil(async () => {
@@ -2324,6 +2345,50 @@ async function run(): Promise<void> {
         throw new Error(`A/B did not reconnect encrypted after relay cleanup: ${JSON.stringify(encryptedDirect)}`);
       }
     }
+
+    // 5c-2b: moving a chat back to its original machine after that machine was
+    // unpaired says so in plain words instead of an unknown-machine id.
+    {
+      const sid = "ses_unpaired_original";
+      const repoA = join(A.home, "work", "unpaired-original");
+      const repoB = join(B.home, "work", "unpaired-original");
+      initRepo(repoA);
+      writeFileSync(join(repoA, ".gitignore"), ".env\n");
+      writeFileSync(join(repoA, "tracked.txt"), "base\n");
+      commitAll(repoA, "base");
+      writeFileSync(join(repoA, ".env"), "ENV=KEEP\n");
+      engA.createSession(sid, repoA);
+      engB.projects.add(repoB);
+      const first = await moveSession(A.base, sid, idB);
+      const aOnB = (await machines(B.base)).machines.find((m) => m.id === idA);
+      const nameA = typeof aOnB?.name === "string" ? aOnB.name : "";
+      const unpaired = await jsonGet<{ ok?: boolean }>(`${A.base}/api/webui/machines/${idB}`, { method: "DELETE" });
+      const gone = await pollUntil(async () => !(await machines(B.base)).machines.some((m) => m.id === idA), 10_000, 100);
+      const attempt = await startMove(B.base, { sessionID: sid, to: idA, by: "user" });
+      const errText = typeof attempt.body.error === "string" ? attempt.body.error : "";
+      const expected = `${nameA} is no longer connected to this machine. Pair it again to bring the chat back.`;
+      check(
+        "unpaired original machine: moving the chat back says plainly to pair it again",
+        first.done?.step === "done" &&
+          unpaired.status === 200 &&
+          gone &&
+          attempt.status === 409 &&
+          errText === expected &&
+          !errText.includes("unknown machine"),
+        `status=${attempt.status} err=${errText}`,
+      );
+      await pairProxies(A, B);
+      const restored = await waitOnline();
+      const again = (await machines(A.base)).machines.find((m) => m.id === idB);
+      if (!restored || again?.via != null || again?.encrypted !== true) {
+        throw new Error(`A/B did not reconnect after unpaired-original check: ${JSON.stringify(again)}`);
+      }
+    }
+
+    // The remaining agent-tool checks are about file/move behavior, not the
+    // approval prompt; let the isolated fixtures approve their own actions.
+    await setFullAutonomy(A);
+    await setFullAutonomy(B);
 
     // 5c-3: nested git repository forces a separate worktree, original intact.
     {
@@ -6388,7 +6453,17 @@ try {
   await run();
 } catch (err) {
   failed++;
-  const msg = `FAIL setup/fatal — ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`;
+  let detail = "";
+  if (err instanceof Error) detail = err.stack?.trim() || err.message || err.name || String(err);
+  else if (typeof err === "string") detail = err || "(empty string thrown)";
+  else {
+    try {
+      detail = JSON.stringify(err) ?? String(err);
+    } catch {
+      detail = String(err);
+    }
+  }
+  const msg = `FAIL setup/fatal — ${detail || "(no error details)"}`;
   failures.push(msg);
   console.log(msg);
 } finally {
