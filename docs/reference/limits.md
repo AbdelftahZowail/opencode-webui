@@ -17,6 +17,15 @@ that reports a usage-limit error.
   waiting for a permission or answer (`blocked`), and it offers/continues when
   the user switches to an account or model with room. It never switches
   accounts on its own.
+- **Near retries are left to run:** a `session.retry.scheduled` that starts
+  within 60 s is not interrupted, recorded or shown as a limit (and its snooze
+  is untouched); if the turn then succeeds nothing is left behind. Only a retry
+  due later than 60 s (or without an `at`) is taken over immediately. If the
+  same limit keeps coming back on the same model with short retries, the 4th
+  consecutive retry is taken over; the count resets on success, a model change
+  and a new execution. A model switch since the step started means it was
+  already handled, so no record/notice/interrupt is made; the same check is
+  repeated right before interrupting.
 - **Pause before the limit:** for marked chats (plus their subagents and linked
   brother agents), the proxy holds prompts and refuses retries while a known
   provider is past the 5-hour stop threshold or ahead of the weekly pace line.
@@ -87,7 +96,8 @@ loopback bridge. Actions: `status`, `list`, `continue_at_reset`, `continue_now`,
 against the engine's own model list: exact `provider/id`, exact id, then a
 unique partial match on id or name; several matches return the list. The plugin's
 pre-call hooks hold marked-chat prompts while paused, and its retry hook refuses
-retries while paused.
+retries while paused without overwriting another plugin's retry decision unless
+the chat is really paused.
 
 ## Beside the old `claude-pause` plugin
 

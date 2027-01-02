@@ -39,6 +39,12 @@ const GATED_TTL_MS = 3000;
 const GATE_POLL_OFF_MS = 120_000;
 const GATE_POLL_ON_MS = 30_000;
 const MAX_SNOOZE_MS = 366 * 24 * 60 * 60 * 1000;
+/** A retry due within this window is left to the engine to run. */
+const NEAR_RETRY_WINDOW_MS = 60_000;
+/** Consecutive near retries of the same limit on the same model before take-over. */
+const NEAR_RETRY_TAKEOVER_COUNT = 4;
+/** Let a session.retry.scheduled right after session.step.failed cancel the notice. */
+const STEP_FAILURE_GRACE_MS = 250;
 
 type ProviderSourceKey = ProviderSource;
 
@@ -253,6 +259,16 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
   const pauseInterrupting = new Set<string>();
   const limitInterrupting = new Set<string>();
   const lastLimitInterruptAt = new Map<string, number>();
+  /** Model that started the current/last step (the one that can fail). */
+  const stepModels = new Map<string, string>();
+  /** Last model seen for the session (step.started / model.selected / get). */
+  const currentModels = new Map<string, string>();
+  /** Consecutive near limit retries per session while the model stays the same. */
+  const nearLimitRetries = new Map<string, { model: string; type: string; count: number }>();
+  const pendingStepFailures = new Map<
+    string,
+    { timer: ReturnType<typeof setTimeout>; err: LimitErrorLike; messageID: unknown }
+  >();
   const firing = new Set<string>();
   const lastFireTry = new Map<string, number>();
   const pendingOwners = new Map<string, string>();
@@ -458,6 +474,49 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
       if (slash > 0) return model.slice(0, slash);
     }
     return null;
+  }
+
+  function modelKeyOf(value: unknown): string | null {
+    if (typeof value === "string") {
+      const text = value.trim();
+      const slash = text.indexOf("/");
+      if (slash > 0 && slash < text.length - 1) return text;
+      return null;
+    }
+    if (!isObject(value)) return null;
+    const provider = value.providerID ?? value.provider;
+    const id = value.id ?? value.modelID ?? value.model;
+    if (typeof provider !== "string" || !provider.trim() || typeof id !== "string" || !id.trim()) return null;
+    return `${provider.trim()}/${id.trim()}`;
+  }
+
+  function modelKeyOfSession(info: Record<string, unknown> | null | undefined): string | null {
+    if (!info) return null;
+    return modelKeyOf(info.model);
+  }
+
+  function resetNearLimitRetries(sessionID: string): void {
+    nearLimitRetries.delete(sessionID);
+  }
+
+  function cancelPendingStepFailure(sessionID: string): void {
+    const pending = pendingStepFailures.get(sessionID);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pendingStepFailures.delete(sessionID);
+  }
+
+  async function modelChangedSince(sessionID: string, failedModel: string | null): Promise<boolean> {
+    if (!failedModel) return false;
+    const hint = currentModels.get(sessionID);
+    if (hint && hint !== failedModel) return true;
+    const info = await getSession(sessionID);
+    const nowKey = modelKeyOfSession(info);
+    if (nowKey) {
+      currentModels.set(sessionID, nowKey);
+      return nowKey !== failedModel;
+    }
+    return !!hint && hint !== failedModel;
   }
 
   async function listChildren(sessionID: string): Promise<Array<{ id: string }>> {
@@ -1010,12 +1069,19 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
     return { resetAt: null };
   }
 
-  async function stopEngineRetry(sessionID: string): Promise<void> {
+  async function stopEngineRetry(
+    sessionID: string,
+    failedModel: string | null = null,
+    messageID?: unknown,
+  ): Promise<"stopped" | "changed" | "throttled"> {
+    // detectLimit awaited network calls; re-check the model right before interrupting.
+    if (failedModel && (await modelChangedSince(sessionID, failedModel))) return "changed";
     const now = Date.now();
     const last = lastLimitInterruptAt.get(sessionID) ?? 0;
-    if (now - last < 2000) return;
+    if (now - last < 2000) return "throttled";
     lastLimitInterruptAt.set(sessionID, now);
     limitInterrupting.add(sessionID);
+    if (messageID !== undefined) suppressAbortMessage(sessionID, messageID);
     try {
       await engineJson(`/api/session/${encodeURIComponent(sessionID)}/interrupt`, {
         method: "POST",
@@ -1026,22 +1092,30 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
     } finally {
       setTimeout(() => limitInterrupting.delete(sessionID), 4_000).unref?.();
     }
+    return "stopped";
   }
 
   async function detectLimit(
     sessionID: string,
     err: LimitErrorLike,
     hintResetAt?: number | null,
-  ): Promise<void> {
+    failedModel: string | null = null,
+  ): Promise<boolean> {
     const now = Date.now();
     const message = `${String(err.type ?? "error")}: ${String(err.message ?? "")}`.trim();
     const existing = state.continuations[sessionID];
     if (existing && existing.status !== "continuing") {
-      if (now - existing.updatedAt < 10_000) return; // duplicate event for the same failed turn
+      if (now - existing.updatedAt < 10_000) return false; // duplicate event for the same failed turn
     }
     const chained = !!existing && existing.status === "continuing";
     const attempts = chained ? existing!.attempts : 0;
     const info = await getSession(sessionID);
+    if (failedModel) {
+      const nowKey = modelKeyOfSession(info);
+      if (nowKey) currentModels.set(sessionID, nowKey);
+      const currentKey = nowKey ?? currentModels.get(sessionID) ?? null;
+      if (currentKey && currentKey !== failedModel) return false; // someone already handled it
+    }
     const providerID = providerOfSession(info) ?? existing?.providerID ?? null;
     const source = providerSource(providerID);
     const reset = await resetForSession(sessionID, message, now);
@@ -1051,6 +1125,7 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
       resetAt = Math.floor(hintResetAt);
       resetSource = "error";
     }
+    if (failedModel && (await modelChangedSince(sessionID, failedModel))) return false;
     const base: ContinuationRecord = {
       sessionID,
       status: "limited",
@@ -1092,6 +1167,28 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
     state.continuations[sessionID] = base;
     saveNow();
     emitState();
+    return true;
+  }
+
+  function scheduleStepFailure(sessionID: string, err: LimitErrorLike, messageID: unknown): void {
+    cancelPendingStepFailure(sessionID);
+    const failedModel = stepModels.get(sessionID) ?? currentModels.get(sessionID) ?? null;
+    const timer = setTimeout(() => {
+      const pending = pendingStepFailures.get(sessionID);
+      if (!pending || pending.timer !== timer) return;
+      pendingStepFailures.delete(sessionID);
+      void (async () => {
+        const recorded = await detectLimit(sessionID, err, null, failedModel).catch((err2) => {
+          console.error("[webui] limits: detect failed:", textOf(err2));
+          return false;
+        });
+        if (!recorded) return;
+        void clearSnoozeChain(sessionID, "failed");
+        suppressAbortMessage(sessionID, messageID);
+      })();
+    }, STEP_FAILURE_GRACE_MS);
+    timer.unref?.();
+    pendingStepFailures.set(sessionID, { timer, err, messageID });
   }
 
   async function fireContinuation(sessionID: string): Promise<void> {
@@ -1676,7 +1773,11 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
       }
       if (type === "session.error" || type === "session.execution.failed" || type === "session.step.failed") {
         const err = isObject(data.error) ? (data.error as LimitErrorLike) : null;
-        if (!err || !isAbortError(err)) void clearSnoozeChain(sid, "failed");
+        if (type === "session.step.failed" && err && isLimitError(err)) {
+          // Deferred with the limit decision: a near retry must not change snooze.
+        } else if (!err || !isAbortError(err)) {
+          void clearSnoozeChain(sid, "failed");
+        }
       }
       if (type === "session.inbox.enqueued") {
         const item = isObject(data.item) ? data.item : null;
@@ -1689,18 +1790,37 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
 
     // Active-run tracking for pause interrupts.
     if (sid) {
-      if (type === "session.execution.started") activeSessions.add(sid);
-      else if (
+      if (type === "session.execution.started") {
+        activeSessions.add(sid);
+        resetNearLimitRetries(sid);
+        stepModels.delete(sid);
+        cancelPendingStepFailure(sid);
+      } else if (
         type === "session.execution.succeeded" ||
         type === "session.execution.failed" ||
         type === "session.execution.interrupted"
       ) {
         activeSessions.delete(sid);
+        if (type === "session.execution.succeeded") resetNearLimitRetries(sid);
       } else if (type === "session.status") {
         const status = isObject(data.status) ? data.status.type : null;
         if (status === "busy") activeSessions.add(sid);
         else if (status === "idle") activeSessions.delete(sid);
       }
+    }
+
+    if (sid && type === "session.step.started") {
+      const key = modelKeyOf(data.model);
+      if (key) {
+        const prev = currentModels.get(sid);
+        if (prev && prev !== key) resetNearLimitRetries(sid);
+        stepModels.set(sid, key);
+        currentModels.set(sid, key);
+      }
+      cancelPendingStepFailure(sid);
+    } else if (sid && type === "session.step.ended") {
+      resetNearLimitRetries(sid);
+      cancelPendingStepFailure(sid);
     }
 
     if (type === "session.created" || type === "session.deleted" || type === "session.model.selected" || type === "session.moved") {
@@ -1714,6 +1834,10 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
       pausedSessions.delete(sid);
       activeSessions.delete(sid);
       pendingBySession.delete(sid);
+      stepModels.delete(sid);
+      currentModels.delete(sid);
+      resetNearLimitRetries(sid);
+      cancelPendingStepFailure(sid);
       clearSnooze(sid, "deleted");
       saveNow();
       nextGateEvalAt = 0;
@@ -1723,6 +1847,13 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
 
     if (type === "session.model.selected" && sid) {
       const model = isObject(data.model) ? data.model : null;
+      const modelKey = modelKeyOf(model);
+      if (modelKey) {
+        const prev = currentModels.get(sid) ?? stepModels.get(sid) ?? null;
+        if (prev && prev !== modelKey) resetNearLimitRetries(sid);
+        currentModels.set(sid, modelKey);
+      }
+      cancelPendingStepFailure(sid);
       let providerID = model && typeof model.providerID === "string" ? model.providerID : null;
       if (!providerID) {
         void getSession(sid).then((info) => {
@@ -1738,6 +1869,8 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
     }
 
     if (type === "session.execution.succeeded" && sid) {
+      resetNearLimitRetries(sid);
+      cancelPendingStepFailure(sid);
       const rec = state.continuations[sid];
       if (rec) deleteContinuation(sid, "succeeded");
       return;
@@ -1751,19 +1884,38 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
     if (type === "session.retry.scheduled" && sid) {
       const err = isObject(data.error) ? (data.error as LimitErrorLike) : null;
       if (err && !isAbortError(err) && isLimitError(err)) {
-        clearSnooze(sid, "failed");
-        suppressAbortMessage(sid, data.assistantMessageID);
+        cancelPendingStepFailure(sid);
+        const failedModel = stepModels.get(sid) ?? currentModels.get(sid) ?? null;
+        const messageID = data.assistantMessageID;
         const retryAfterMs =
           typeof data.retryAfterMs === "number" && Number.isFinite(data.retryAfterMs) && data.retryAfterMs > 0
             ? data.retryAfterMs
             : null;
-        const atHint = typeof data.at === "number" && Number.isFinite(data.at) && data.at > Date.now() ? data.at : null;
+        const at = typeof data.at === "number" && Number.isFinite(data.at) ? data.at : null;
+        const atHint = at !== null && at > Date.now() ? at : null;
         const hint = retryAfterMs !== null ? Date.now() + retryAfterMs : atHint;
+        const near = at !== null && at - Date.now() <= NEAR_RETRY_WINDOW_MS;
         void (async () => {
-          await detectLimit(sid, err, hint).catch((err2) =>
-            console.error("[webui] limits: detect retry failed:", textOf(err2)),
-          );
-          await stopEngineRetry(sid);
+          if (await modelChangedSince(sid, failedModel)) {
+            resetNearLimitRetries(sid);
+            return;
+          }
+          if (near) {
+            const typeKey = String(err.type ?? "");
+            const prev = nearLimitRetries.get(sid);
+            const same = !!prev && prev.model === (failedModel ?? "") && prev.type === typeKey;
+            const count = same ? prev.count + 1 : 1;
+            nearLimitRetries.set(sid, { model: failedModel ?? "", type: typeKey, count });
+            if (count < NEAR_RETRY_TAKEOVER_COUNT) return;
+          }
+          clearSnooze(sid, "failed");
+          const recorded = await detectLimit(sid, err, hint, failedModel).catch((err2) => {
+            console.error("[webui] limits: detect retry failed:", textOf(err2));
+            return false;
+          });
+          if (!recorded) return;
+          const stopped = await stopEngineRetry(sid, failedModel, messageID);
+          if (stopped === "changed") deleteContinuation(sid, "model changed");
         })();
       }
       return;
@@ -1780,10 +1932,17 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
         return;
       }
       if (isLimitError(err)) {
-        suppressAbortMessage(sid, data.assistantMessageID);
-        void detectLimit(sid, err).catch((err2) =>
-          console.error("[webui] limits: detect failed:", textOf(err2)),
-        );
+        if (type === "session.step.failed") {
+          scheduleStepFailure(sid, err, data.assistantMessageID);
+        } else {
+          cancelPendingStepFailure(sid);
+          const failedModel = stepModels.get(sid) ?? currentModels.get(sid) ?? null;
+          void detectLimit(sid, err, null, failedModel)
+            .then((recorded) => {
+              if (recorded) suppressAbortMessage(sid, data.assistantMessageID);
+            })
+            .catch((err2) => console.error("[webui] limits: detect failed:", textOf(err2)));
+        }
       } else {
         const rec = state.continuations[sid];
         if (rec?.status === "continuing") deleteContinuation(sid, "other error");
@@ -2237,6 +2396,7 @@ export function createLimits(deps: LimitsDeps): LimitsManager {
       clearInterval(tickTimer);
       tickTimer = null;
     }
+    for (const sid of [...pendingStepFailures.keys()]) cancelPendingStepFailure(sid);
     started = false;
   }
 

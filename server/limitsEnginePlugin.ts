@@ -135,7 +135,8 @@ async function setup(api) {
         try {
           res = await call("POST", "/api/webui/limits/agent/gate", { sessionID: String(event.sessionID) }, event.signal);
         } catch (err) { return; }
-        if (res && res.wait) event.decision = { retry: false };
+        // Never overwrite another plugin's retry decision unless the chat is really paused.
+        if (res && res.wait === true) event.decision = { retry: false };
       });
     } catch (err) {}
   }
