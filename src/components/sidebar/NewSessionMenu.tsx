@@ -8,7 +8,7 @@ import {
   useStore,
 } from "../../store";
 import { findHome } from "../../lib/workspaces";
-import { lastSegment } from "../../lib/dirRecents";
+import { contractHome, lastSegment, normalizePath } from "../../lib/dirRecents";
 import {
   machineOfSession,
   newSessionMachine,
@@ -54,10 +54,17 @@ export function NewSessionMenu({
     [sessions, paired, targetID, self?.id],
   );
 
-  const home = useMemo(
-    () => targetMachine?.home || findHome(scopedSessions.map((s) => s.location?.directory)),
-    [targetMachine?.home, scopedSessions],
-  );
+  const home = useMemo(() => {
+    const machineHome = targetMachine?.home ? normalizePath(targetMachine.home) : undefined;
+    const dirs = scopedSessions.map((s) => s.location?.directory);
+    const sessionHome = findHome(dirs);
+    const underMachineHome =
+      !!machineHome &&
+      dirs.some((d) => !!d && (d === machineHome || d.startsWith(`${machineHome}/`)));
+    if (machineHome && (underMachineHome || !sessionHome)) return machineHome;
+    if (sessionHome) return sessionHome;
+    return machineHome || findHome(sessions.map((s) => s.location?.directory));
+  }, [targetMachine?.home, scopedSessions, sessions]);
 
   // Which machine the ambient workspace belongs to (so a remembered remote
   // machine never inherits a local path, and vice versa).
@@ -89,14 +96,14 @@ export function NewSessionMenu({
     currentDirectory ?? workspaceForSelected ?? (paired ? remoteDefault : null) ?? home ?? workspace ?? null;
   const folderName = displayedFolder
     ? displayedFolder === home
-      ? "~"
+      ? "Home"
       : lastSegment(displayedFolder) || displayedFolder
     : home
-      ? "~"
+      ? "Home"
       : "Choose folder";
   const machineName = paired ? (targetMachine?.name ?? (machine ? "Machine" : "This machine")) : null;
   const folderTitle = displayedFolder
-    ? `New session folder: ${displayedFolder}${machineName ? ` on ${machineName}` : ""}`
+    ? `New session folder: ${contractHome(displayedFolder, home)}${machineName ? ` on ${machineName}` : ""}`
     : "Choose the folder for a new session";
 
   const startHere = () => {

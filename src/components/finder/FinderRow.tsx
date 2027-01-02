@@ -46,6 +46,8 @@ export interface FinderRowProps {
   rowRef?: React.Ref<HTMLDivElement>;
   dataOc?: string;
   className?: string;
+  /** Vertical alignment; center is for single-line rows (e.g. Browse view). */
+  align?: "start" | "center";
   /** Extra detail lines inside the row body. */
   children?: ReactNode;
 }
@@ -65,6 +67,7 @@ export function FinderRow({
   rowRef,
   dataOc,
   className,
+  align = "start",
   children,
 }: FinderRowProps) {
   const ownRef = useRef<HTMLDivElement>(null);
@@ -87,7 +90,8 @@ export function FinderRow({
       onMouseMove={disabled ? undefined : onHover}
       onClick={disabled ? undefined : onSelect}
       className={cn(
-        "group flex min-h-11 min-w-0 cursor-pointer items-start gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors sm:min-h-0",
+        "group flex min-h-11 min-w-0 cursor-pointer gap-2.5 rounded-md px-2.5 py-1.5 text-left transition-colors sm:min-h-0",
+        align === "center" ? "items-center" : "items-start",
         indent && "pl-7",
         selected
           ? "bg-[var(--surface-raised-base-active)]"
@@ -96,7 +100,13 @@ export function FinderRow({
         className,
       )}
     >
-      {icon ? <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center text-[var(--text-weaker)]">{icon}</span> : null}
+      {icon ? (
+        <span
+          className={`${align === "center" ? "" : "mt-0.5"} flex size-4 shrink-0 items-center justify-center text-[var(--text-weaker)]`}
+        >
+          {icon}
+        </span>
+      ) : null}
       <span className="min-w-0 flex-1">
         <span className="block truncate text-[13px] leading-5 text-[var(--text-strong)]">{title}</span>
         {subtitle ? (
@@ -105,13 +115,15 @@ export function FinderRow({
         {children}
       </span>
       {trailing ? (
-        <span className="mt-0.5 flex max-w-[45%] shrink-0 items-center gap-2 text-[11px] text-[var(--text-weaker)]">
+        <span
+          className={`${align === "center" ? "" : "mt-0.5"} flex max-w-[45%] shrink-0 items-center gap-2 text-[11px] text-[var(--text-weaker)]`}
+        >
           {trailing}
         </span>
       ) : null}
       {actions ? (
         <span
-          className="mt-0.5 flex shrink-0 items-center gap-0.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-data-[selected=true]:opacity-100 sm:focus-within:opacity-100"
+          className={`${align === "center" ? "" : "mt-0.5"} flex shrink-0 items-center gap-0.5 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-data-[selected=true]:opacity-100 sm:focus-within:opacity-100`}
           onClick={(e) => e.stopPropagation()}
         >
           {actions}
