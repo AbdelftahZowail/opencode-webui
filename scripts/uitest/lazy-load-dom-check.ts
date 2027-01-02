@@ -167,7 +167,7 @@ try {
   async function gotoSession(): Promise<void> {
     await cdp!.call("Page.navigate", { url: sessionURL });
     await waitExpr(
-      `document.querySelectorAll("[data-oc-transcript] [data-message-id]").length === 2 && document.body.innerText.includes("LAZY_DOM_ANSWER") && !!document.querySelector("[data-oc-composer-input]")`,
+      `document.querySelectorAll("[data-oc-transcript-rows] > [data-message-id]").length === 2 && document.body.innerText.includes("LAZY_DOM_ANSWER") && !!document.querySelector("[data-oc-composer-input]")`,
     );
   }
   async function hasChunk(part: string): Promise<boolean> {
@@ -179,7 +179,7 @@ try {
   await gotoSession();
   const initial = (await cdp.evaluate(
     `JSON.stringify({
-      rows: document.querySelectorAll("[data-oc-transcript] [data-message-id]").length,
+      rows: document.querySelectorAll("[data-oc-transcript-rows] > [data-message-id]").length,
       text: document.body.innerText.includes("LAZY_DOM_ANSWER"),
       composer: !!document.querySelector("[data-oc-composer-input]"),
       sidebar: !!document.querySelector("[data-oc-sidebar], aside"),
@@ -198,7 +198,7 @@ try {
   const settingsOk = await waitExpr(`!!document.querySelector('[role="dialog"]') && document.body.innerText.includes("Settings")`);
   check("settings dialog opens", settingsOk, String(await cdp.evaluate(`JSON.stringify({ dialogs: document.querySelectorAll('[role="dialog"]').length, btns: [...document.querySelectorAll('button[title="Settings"]')].length, text: document.body.innerText.slice(-200) })`)));
   await cdp.call("Page.navigate", { url: sessionURL });
-  await waitExpr(`document.querySelectorAll("[data-oc-transcript] [data-message-id]").length === 2`);
+  await waitExpr(`document.querySelectorAll("[data-oc-transcript-rows] > [data-message-id]").length === 2`);
 
   // Shelf route -> lazy ShelfPage chunk
   await cdp.evaluate(
@@ -212,7 +212,11 @@ try {
   // Stats route -> lazy StatsPanel chunk
   await gotoSession();
   await cdp.evaluate(
-    `(() => { const el = document.querySelector('a[title^="Stats"]'); el?.click(); return !!el; })()`,
+    `(() => { const el = document.querySelector('[data-oc-footer-more]'); if (!el) return false; el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" })); el.click(); return true; })()`,
+  );
+  await waitExpr(`!!document.querySelector('[data-oc-more-item="stats"]')`, 5000);
+  await cdp.evaluate(
+    `(() => { const el = document.querySelector('[data-oc-more-item="stats"]'); el?.click(); return !!el; })()`,
   );
   const statsOk = await waitExpr(`location.pathname === "/stats" && !!document.querySelector("[data-oc-stats]")`);
   await waitExpr(`performance.getEntriesByType("resource").some(e => /\\/assets\\/StatsPanel-/.test(e.name))`, 8000);
@@ -229,28 +233,20 @@ try {
   check("command palette opens via lazy chunk", palOk && (await hasChunk("CommandPalette")));
   await shot("palette");
 
-  // Search panel -> lazy chunk + input DOM
+  // Chat finder -> lazy chunks + dialog DOM
   await gotoSession();
-  await cdp.evaluate(
-    `(() => { const el = document.querySelector('button[title^="Search sessions"]'); el?.click(); return !!el; })()`,
-  );
-  const searchOk = await waitExpr(`!!document.querySelector('input[placeholder="Search sessions and messages"]')`);
-  await waitExpr(`performance.getEntriesByType("resource").some(e => /\\/assets\\/SearchPanel-/.test(e.name))`, 8000);
-  check("search panel opens via lazy chunk", searchOk && (await hasChunk("SearchPanel")));
-  await shot("search");
-
-  // Session list dialog -> lazy chunk + dialog DOM
-  await gotoSession();
-  await cdp.evaluate(
-    `(() => { const el = document.querySelector('button[title="Session list"]'); el?.click(); return !!el; })()`,
-  );
   const clickRes = await cdp.evaluate(
-    `(() => { const els = [...document.querySelectorAll('button[title^="Session list"]')]; const el = els.find(x => x.offsetParent !== null) ?? els[0]; el?.click(); return JSON.stringify({ n: els.length, clicked: !!el, titles: els.map(x=>x.title) }); })()`,
+    `(() => { const els = [...document.querySelectorAll('[data-oc-find-chat]')]; const el = els.find(x => x.offsetParent !== null) ?? els[0]; el?.click(); return JSON.stringify({ n: els.length, clicked: !!el }); })()`,
   );
-  const listOk = await waitExpr(`!!document.querySelector('[data-oc-session-list-dialog]')`, 8000);
+  const finderOk = await waitExpr(`!!document.querySelector('[data-oc-chat-finder]')`, 8000);
   await waitExpr(`performance.getEntriesByType("resource").some(e => /\\/assets\\/SessionListDialog-/.test(e.name))`, 8000);
-  check("session list dialog opens via lazy chunk", listOk && (await hasChunk("SessionListDialog")), String(clickRes) + " " + String(await cdp.evaluate(`JSON.stringify({ dialogs: document.querySelectorAll('[role="dialog"]').length, text: document.body.innerText.slice(-120) })`)));
-  await shot("sessionlist");
+  await waitExpr(`performance.getEntriesByType("resource").some(e => /\\/assets\\/ChatFinder-/.test(e.name))`, 8000);
+  check(
+    "chat finder opens via lazy chunk",
+    finderOk && (await hasChunk("SessionListDialog")) && (await hasChunk("ChatFinder")),
+    String(clickRes) + " " + String(await cdp.evaluate(`JSON.stringify({ dialogs: document.querySelectorAll('[role="dialog"]').length, text: document.body.innerText.slice(-120) })`)),
+  );
+  await shot("finder");
 
   const errs = cdp.consoleLines.filter((l) => l.startsWith("exception:"));
   check("no uncaught page errors", errs.length === 0, errs.slice(0, 3).join(" | "));

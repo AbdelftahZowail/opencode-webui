@@ -1802,8 +1802,9 @@ to a later change.
 - Sidebar/session list: `data-oc-machine-filter`,
   `data-oc-machine-filter-select`, `data-oc-machine-filter-option` (`= id`),
   `data-oc-session-machine` (`= id`), `data-oc-session-offline`,
-  `data-oc-new-session-machine` (`= id | self`),
-  `data-oc-new-session-no-folders`,
+  `data-oc-new-session-menu`, `data-oc-new-session-workspace-trigger`,
+  `data-oc-new-session-folder-label` (`= path`),
+  `data-oc-new-session-folder-name`, `data-oc-new-session-machine-name`,
   `data-oc-workspace-machine` (`= id`).
 - Offline composer: `data-oc-machine-offline` (container),
   `data-oc-machine-offline-line`, `data-oc-composer-input[disabled]`,

@@ -23,7 +23,7 @@ const KEYBINDS: [string, string][] = [
   ["Alt+W", "Close session tab"],
   ["Alt+Shift+T", "Reopen closed tab"],
   ["Alt+1 … Alt+9 / Alt+0", "Go to tab (or quick slot) 1–10"],
-  ["⌘F / Ctrl+F", "Search sessions"],
+  ["⌘F / Ctrl+F", "Find a chat (titles, folders, messages)"],
   ["Ctrl+K", "Kill the selected shell (Runs panel)"],
   ["/", "Slash commands & skills"],
   ["@", "Reference files"],

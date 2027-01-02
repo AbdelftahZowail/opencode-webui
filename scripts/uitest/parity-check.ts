@@ -95,11 +95,6 @@ const knownGaps: KnownGap[] = [
     where: "src/components/Composer.tsx:577",
     detail: "TUI also accepts /open, /settings, /status, /mcps, /pair, /debug; webui exposes those surfaces via chrome (palette/sidebar/header/settings) but not as slash aliases.",
   },
-  {
-    id: "webui-search-no-keyboard-navigation",
-    where: "src/components/SearchPanel.tsx:293",
-    detail: "TUI session-list search is a DialogSelect (arrow + enter); webui search results are click-only.",
-  },
 ];
 
 const rep = new Reporter();

@@ -673,6 +673,24 @@ export interface State {
    * is scoped to the focused session's project subtree client-side.
    */
   sessionSearch: SessionSearchState;
+  /** Wave 6 — the one folder picker request; null = closed. */
+  folderPicker: FolderPickerRequest | null;
+}
+
+/** Wave 6 — the one folder picker's open request (new chat / move / split). */
+export interface FolderPickerRequest {
+  /** Monotonic tick so reopening with the same options remounts fresh state. */
+  tick: number;
+  /** What happens with the chosen folder (default "new"). */
+  mode?: "new" | "move" | "split";
+  /** Initial search text (e.g. chatfind's "Start a new session in <folder>"). */
+  query?: string;
+  /** Starting folder for browse / path resolution. */
+  directory?: string | null;
+  /** Session being moved (move mode). */
+  sessionID?: string | null;
+  /** Explicit starting machine (null = this machine). */
+  machine?: string | null;
 }
 
 /** R11a — the session-list dialog's server-search slice (see State.sessionSearch). */
@@ -709,9 +727,8 @@ export interface UiSignals {
   mcp: number;
   debug: number;
   pair: number;
-  /** R11a one-shot open requests for the session-list dialog / open picker. */
+  /** R11a one-shot open requests for the session-list dialog. */
   sessionList: number;
-  openPicker: number;
 }
 
 // ---- R3 session-tab persistence ------------------------------------------
@@ -765,7 +782,7 @@ const initialState: State = {
   tabs: loadTabs(),
   shellPanelTick: 0,
   shellPanelMachine: null,
-  uiSignals: { models: 0, agents: 0, themes: 0, explorer: 0, runsDialog: 0, help: 0, variants: 0, mcp: 0, debug: 0, pair: 0, sessionList: 0, openPicker: 0 },
+  uiSignals: { models: 0, agents: 0, themes: 0, explorer: 0, runsDialog: 0, help: 0, variants: 0, mcp: 0, debug: 0, pair: 0, sessionList: 0 },
   revertPrompt: null,
   revertFiles: [],
   runsPanelOpen: false,
@@ -807,6 +824,7 @@ const initialState: State = {
   updateCheck: null,
   notices: null,
   sessionSearch: { query: "", allProjects: false, results: null, searching: false },
+  folderPicker: null,
 };
 
 let state: State = initialState;
@@ -5332,8 +5350,17 @@ export function openPair() { signalUI("pair"); }
 /** Ask the R11 session-list dialog to open (see State.uiSignals). */
 export function openSessionList() { signalUI("sessionList"); }
 
-/** Ask the R11 open / recents picker to open (see State.uiSignals). */
-export function openOpenPicker() { signalUI("openPicker"); }
+/** Wave 6 — open the one folder picker (new chat / move / split). */
+export function openFolderPicker(opts: Omit<FolderPickerRequest, "tick"> = {}) {
+  const tick = (state.folderPicker?.tick ?? 0) + 1;
+  setState({ folderPicker: { ...opts, tick } });
+}
+
+/** Close the folder picker (no-op when already closed). */
+export function closeFolderPicker() {
+  if (!state.folderPicker) return;
+  setState({ folderPicker: null });
+}
 
 // ---- R11 error details + update notice ------------------------------------
 //
