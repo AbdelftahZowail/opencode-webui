@@ -3,7 +3,9 @@ import { ArrowLeft, Columns2, Menu, Plus } from "lucide-react";
 import { ImageViewer } from "./components/ImageViewer";
 import { ConnectDialog } from "./components/ConnectDialog";
 import { openSettings } from "./components/settings/SettingsDialog";
-import { machineOfSession, useMachines } from "./lib/machines";
+import { machineOfSession, setNewSessionMachine, useMachines } from "./lib/machines";
+import { findHome } from "./lib/workspaces";
+import { contractHome } from "./lib/dirRecents";
 // Side-effect: self-register the machine badge + move notice targets.
 import "./components/machines/MachineBadge";
 import "./components/machines/MoveNotices";
@@ -87,10 +89,12 @@ import {
   setUpdateNotice,
   checkForUpdate,
   clearSessionSearch,
-  createWorktreeForDirectory,
+  addSplitPane,
+  closeFolderPicker,
+  createRealSession,
   deleteSession,
   installUpdate,
-  loadWorktrees,
+  moveSessionToDirectory,
   restartUpdate,
   retryConnection,
   searchSessions,
@@ -111,7 +115,6 @@ import {
   matchingRelease,
   pickAnnouncement,
 } from "./lib/notices";
-import type { ProjectInfo } from "./api/client";
 
 /** Extension page routes: /ext/{id} (id auto-derived from the extension id). */
 const EXT_ROUTE_RE = /^\/ext\/([A-Za-z0-9_-]+)$/;
@@ -488,9 +491,9 @@ export default function App() {
       <DebugHost />
       <PairHost />
       <UpdateNoticeHost />
-      {/* R11a mounted dialogs: the session list + the open/recents picker. */}
+      {/* R11a mounted dialogs: the session list + the one folder picker. */}
       <SessionListHost />
-      <OpenPickerHost />
+      <FolderPickerHost />
       {/* The app's ONLY ShellPanel instance: trigger-less (hidden-span
           trigger), opened by requestShellPanel() ticks from the runs panel /
           composer chips — the sidebar no longer hosts one. */}
@@ -764,57 +767,60 @@ function SessionListHost() {
 }
 
 /**
- * R11a open-picker host: reads the `uiSignals.openPicker` open tick, loads the
- * project list on open, and renders the registered `open.picker`. Drilling a
- * project loads its worktrees through the existing store action; ctrl+n creates
- * one inline; Enter on a directory opens a fresh draft session there.
+ * Wave 6 folder-picker host: reads the one `folderPicker` request from the
+ * store and renders the registered `folder.picker`. New chat starts a draft in
+ * the chosen folder (remembering its machine), split creates the session and
+ * opens it beside the current one, move applies `/cd`-style directory changes.
  */
-function OpenPickerHost() {
-  const tick = useStore((s) => s.uiSignals.openPicker);
-  const [open, setOpen] = useState(false);
-  const [projects, setProjects] = useState<ProjectInfo[]>([]);
-  useEffect(() => {
-    if (tick) setOpen(true);
-  }, [tick]);
-  useEffect(() => {
-    if (!open) return;
-    void api
-      .projectList()
-      .then((list) => setProjects(Array.isArray(list) ? list : []))
-      .catch(() => {});
-  }, [open]);
-
+function FolderPickerHost() {
+  const request = useStore((s) => s.folderPicker);
   const sessions = useStore((s) => s.sessions);
-  const currentSessionID = useStore((s) => s.currentSessionID);
-  const running = useStore((s) => s.running);
-  const queued = useStore((s) => s.queued);
-  const worktrees = useStore((s) => s.worktrees);
-  const worktreesBusy = useStore((s) => s.worktreesBusy);
-  const currentDirectory = useStore((s) =>
-    s.currentSessionID ? sessionDirectory(s.currentSessionID) : null,
-  );
-  const live = useMemo(() => {
-    const out: Record<string, boolean> = {};
-    for (const s of sessions) if (running[s.id] || queued[s.id]) out[s.id] = true;
-    return out;
-  }, [sessions, running, queued]);
+  const home = useMemo(() => findHome(sessions.map((s) => s.location?.directory)), [sessions]);
+  const open = !!request;
+  const mode = request?.mode ?? "new";
+
+  const handlePick = async (directory: string, machine: string | null) => {
+    if (!request) return;
+    if (mode === "new") {
+      setNewSessionMachine(machine);
+      startDraftSession(directory);
+      return;
+    }
+    if (mode === "split") {
+      const sid = await createRealSession(directory, machine);
+      const ok = await addSplitPane(sid);
+      if (!ok) throw new Error("No free split slots");
+      return;
+    }
+    const sid = request.sessionID;
+    if (!sid) return;
+    if (isDraftSession(sid)) {
+      setNewSessionMachine(machine);
+      startDraftSession(directory);
+      notify({ title: `New sessions open in ${contractHome(directory, home)}` });
+      return;
+    }
+    try {
+      await moveSessionToDirectory(sid, directory);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Move failed: ${msg}`);
+    }
+    notify({ title: `Moved to ${contractHome(directory, home)}` });
+  };
 
   return (
     <Target
-      id="open.picker"
+      key={request?.tick ?? 0}
+      id="folder.picker"
       open={open}
-      sessions={sessions}
-      projects={projects}
-      currentSessionID={currentSessionID}
-      currentDirectory={currentDirectory}
-      live={live}
-      worktrees={worktrees}
-      worktreesLoading={worktreesBusy}
-      onOpenSession={(id: string) => void selectSession(id)}
-      onOpenDirectory={(directory: string) => startDraftSession(directory)}
-      onDrillProject={(directory: string) => void loadWorktrees(directory)}
-      onCreateWorktree={(directory: string) => createWorktreeForDirectory(directory)}
-      onClose={() => setOpen(false)}
+      mode={mode}
+      query={request?.query ?? ""}
+      directory={request?.directory ?? null}
+      machine={request?.machine}
+      sessionID={request?.sessionID ?? null}
+      onPick={handlePick}
+      onClose={() => closeFolderPicker()}
     />
   );
 }

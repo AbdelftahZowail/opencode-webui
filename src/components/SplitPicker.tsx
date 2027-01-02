@@ -1,22 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Dialog as DialogPrimitive } from "radix-ui";
-import { ArrowLeft, Folder, Plus, SquareSplitHorizontal, XIcon } from "lucide-react";
-import { api, type LocationInfo, type ProjectInfo } from "../api/client";
-import {
-  addSplitPane,
-  closeSplitPicker,
-  createRealSession,
-  isDraftSession,
-  useStore,
-} from "../store";
-import { Spinner, timeAgo } from "./ui";
+import { Plus, SquareSplitHorizontal, XIcon } from "lucide-react";
+import { addSplitPane, closeSplitPicker, isDraftSession, openFolderPicker, useStore } from "../store";
+import { timeAgo } from "./ui";
 import { machineOfSession, newSessionMachine } from "../lib/machines";
 
 /**
- * The "open a session in a split" dialog (VS Code split-editor parity).
- * Two modes: pick an EXISTING session (type-to-filter, keyboard-first) or
- * start a brand-new one in a chosen workspace. Overlay click / Esc close
- * via Radix; the app-wide Esc handler already yields to [role="dialog"].
+ * The "open a session in a split" dialog (VS Code split-editor parity):
+ * pick an EXISTING session (type-to-filter, keyboard-first), or start a new
+ * session through the shared folder picker in split mode. Overlay click / Esc
+ * close via Radix; the app-wide Esc handler already yields to [role="dialog"].
  */
 
 const contentCls =
@@ -49,18 +42,11 @@ function SplitPickerDialog() {
       : undefined,
   );
 
-  const [mode, setMode] = useState<"sessions" | "workspace">("sessions");
   const [query, setQuery] = useState("");
   /** Highlight index into `filtered`; reset on every query change. */
   const [hi, setHi] = useState(0);
-  const [location, setLocation] = useState<LocationInfo | null>(null);
-  const [projects, setProjects] = useState<ProjectInfo[]>([]);
-  const [wsLoading, setWsLoading] = useState(false);
-  /** Key of the workspace option currently creating its session (busy guard). */
-  const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const wsLoadedRef = useRef(false);
 
   // Sessions already visible in ANY pane are not candidates.
   const excluded = useMemo(() => new Set(panes.map((p) => p.sessionID)), [panes]);
@@ -91,64 +77,23 @@ function SplitPickerDialog() {
       ? newSessionMachine()
       : null;
 
-  // Workspace list is fetched ONCE per dialog open, on first need — same
-  // data/pattern as WorkspacePicker's refresh().
-  function enterWorkspaces() {
-    setMode("workspace");
-    setError(null);
-    if (focusedSession && focusedMachine === undefined) {
-      setError("Session owner is unknown");
-      return;
-    }
-    if (wsLoadedRef.current) return;
-    wsLoadedRef.current = true;
-    setWsLoading(true);
-    void Promise.all([api.locationInfo(focusedMachine), api.projectList(focusedMachine)])
-      .then(([loc, list]) => {
-        setLocation(loc);
-        setProjects(list);
-      })
-      .catch(() => setError("Could not load workspaces"))
-      .finally(() => setWsLoading(false));
-  }
-
-  function backToSessions() {
-    setMode("sessions");
-    setError(null);
-  }
-
   function pick(id: string) {
     void addSplitPane(id).then((ok) => {
       if (!ok) setError("Already open in a pane, or no free slots");
     });
   }
 
-  async function chooseWorkspace(key: string, directory: string | null) {
-    if (busyKey) return; // double-submit guard
-    if (focusedSession && focusedMachine === undefined) {
-      setError("Session owner is unknown");
-      return;
-    }
-    setBusyKey(key);
-    setError(null);
-    try {
-      const sid = await createRealSession(directory, focusedMachine);
-      const ok = await addSplitPane(sid);
-      if (!ok) setError("No free split slots");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyKey(null);
-    }
+  // Workspace mode is the shared folder picker (Wave 6), opened in split mode.
+  function startNewSessionInSplit() {
+    closeSplitPicker();
+    openFolderPicker({
+      mode: "split",
+      sessionID: currentSessionID && !isDraftSession(currentSessionID) ? currentSessionID : null,
+      directory: focusedDir ?? null,
+      machine: focusedMachine ?? null,
+      query: "",
+    });
   }
-
-  const projectDirs = useMemo(() => {
-    const seen = new Set<string>();
-    for (const d of projects) {
-      if (d.directory) seen.add(d.directory);
-    }
-    return [...seen];
-  }, [projects]);
 
   return (
     <DialogPrimitive.Root
@@ -178,9 +123,7 @@ function SplitPickerDialog() {
             </span>
           </DialogPrimitive.Title>
 
-          {mode === "sessions" ? (
-            <>
-              <input
+          <input
                 ref={inputRef}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
@@ -204,91 +147,38 @@ function SplitPickerDialog() {
                 spellCheck={false}
               />
 
-              {/* Pinned action: create a brand-new session into the next split. */}
-              <button
-                type="button"
-                onClick={enterWorkspaces}
-                disabled={busyKey !== null}
-                className="flex w-full cursor-pointer items-center gap-2 rounded-md border border-dashed border-[var(--border-weak-base)] px-2 py-1.5 text-left text-sm text-[var(--text-weak)] transition-colors hover:border-[var(--border-selected)] hover:text-[var(--text-strong)] disabled:pointer-events-none disabled:opacity-50"
-              >
-                <Plus className="size-3.5 shrink-0" />
-                Start new session
-              </button>
+          {/* Pinned action: create a brand-new session into the next split. */}
+          <button
+            type="button"
+            onClick={startNewSessionInSplit}
+            className="flex w-full cursor-pointer items-center gap-2 rounded-md border border-dashed border-[var(--border-weak-base)] px-2 py-1.5 text-left text-sm text-[var(--text-weak)] transition-colors hover:border-[var(--border-selected)] hover:text-[var(--text-strong)] disabled:pointer-events-none disabled:opacity-50"
+          >
+            <Plus className="size-3.5 shrink-0" />
+            Start new session
+          </button>
 
-              <div className="-mx-1 max-h-72 overflow-y-auto px-1">
-                {filtered.length === 0 ? (
-                  <p className="px-2 py-6 text-center text-xs text-[var(--text-weaker)]">
-                    {q ? "No matching sessions" : "Every session is already in a pane"}
-                  </p>
-                ) : (
-                  filtered.map((s, i) => (
-                    <PickerRow
-                      key={s.id}
-                      title={s.title || `session ${s.id.slice(0, 8)}…`}
-                      dir={s.location.directory}
-                      at={s.time.updated}
-                      // Green-pulse live marker, same idiom as
-                      // Sidebar/SubagentStrip: running OR queued counts.
-                      running={!!runningMap[s.id] || !!queuedMap[s.id] || activeIDs.includes(s.id)}
-                      highlighted={i === sel}
-                      onHover={() => setHi(i)}
-                      onPick={() => pick(s.id)}
-                    />
-                  ))
-                )}
-              </div>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={backToSessions}
-                className="flex cursor-pointer items-center gap-1 self-start rounded-md px-1 py-0.5 text-xs text-[var(--text-weaker)] transition-colors hover:text-[var(--text-strong)]"
-              >
-                <ArrowLeft className="size-3" /> all sessions
-              </button>
-
-              <div className="-mx-1 max-h-80 overflow-y-auto px-1">
-                {wsLoading ? (
-                  <div className="flex items-center gap-2 px-2 py-6 text-xs text-[var(--text-weaker)]">
-                    <Spinner className="size-3" /> Loading workspaces…
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-0.5">
-                    <WorkspaceRow
-                      label="Default workspace"
-                      sub={location?.directory}
-                      busy={busyKey === "default"}
-                      disabled={busyKey !== null}
-                      onChoose={() => chooseWorkspace("default", null)}
-                    />
-                    {focusedDir && focusedSession && (
-                      <WorkspaceRow
-                        label={`same as ${focusedSession.title ?? "current session"}`}
-                        sub={focusedDir}
-                        busy={busyKey === "focused"}
-                        disabled={busyKey !== null}
-                        onChoose={() => chooseWorkspace("focused", focusedDir)}
-                      />
-                    )}
-                    {projectDirs.map((d) => (
-                      <WorkspaceRow
-                        key={d}
-                        label={baseName(d)}
-                        sub={d}
-                        busy={busyKey === d}
-                        disabled={busyKey !== null}
-                        onChoose={() => chooseWorkspace(d, d)}
-                      />
-                    ))}
-                    {projectDirs.length === 0 && !focusedDir && (
-                      <p className="px-2 py-4 text-center text-xs text-[var(--text-weaker)]">No workspaces</p>
-                    )}
-                  </div>
-                )}
-              </div>
-            </>
-          )}
+          <div className="-mx-1 max-h-72 overflow-y-auto px-1">
+            {filtered.length === 0 ? (
+              <p className="px-2 py-6 text-center text-xs text-[var(--text-weaker)]">
+                {q ? "No matching sessions" : "Every session is already in a pane"}
+              </p>
+            ) : (
+              filtered.map((s, i) => (
+                <PickerRow
+                  key={s.id}
+                  title={s.title || `session ${s.id.slice(0, 8)}…`}
+                  dir={s.location.directory}
+                  at={s.time.updated}
+                  // Green-pulse live marker, same idiom as
+                  // Sidebar/SubagentStrip: running OR queued counts.
+                  running={!!runningMap[s.id] || !!queuedMap[s.id] || activeIDs.includes(s.id)}
+                  highlighted={i === sel}
+                  onHover={() => setHi(i)}
+                  onPick={() => pick(s.id)}
+                />
+              ))
+            )}
+          </div>
 
           {error && <p className="text-xs text-[var(--surface-critical-strong)]">{error}</p>}
           <p className="text-xs text-[var(--text-weaker)]">
@@ -309,12 +199,6 @@ function SplitPickerDialog() {
       </DialogPrimitive.Portal>
     </DialogPrimitive.Root>
   );
-}
-
-/** Sidebar-style workspace label: collapse /home/<user> to "~", else full path. */
-function baseName(path: string): string {
-  const parts = path.split("/").filter(Boolean);
-  return parts.length > 0 ? parts[parts.length - 1]! : path;
 }
 
 /** One candidate session row; keeps the arrow-highlight scrolled into view. */
@@ -367,29 +251,3 @@ function PickerRow({
   );
 }
 
-/** One workspace choice for the "start new session" flow. */
-function WorkspaceRow({
-  label,
-  sub,
-  busy,
-  disabled,
-  onChoose,
-}: {
-  label: string;
-  sub?: string;
-  busy: boolean;
-  disabled: boolean;
-  onChoose: () => void;
-}) {
-  return (
-    <button type="button" onClick={onChoose} disabled={disabled} className={busy ? rowActive : rowIdle}>
-      {busy ? (
-        <Spinner className="size-3.5 shrink-0" />
-      ) : (
-        <Folder className="size-3.5 shrink-0 text-[var(--text-weaker)]" />
-      )}
-      <span className="min-w-0 shrink truncate">{label}</span>
-      {sub && <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-[var(--text-weaker)]">{sub}</span>}
-    </button>
-  );
-}
