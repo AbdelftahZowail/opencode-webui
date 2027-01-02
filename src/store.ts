@@ -1556,8 +1556,8 @@ subscribeMoved(() => {
 });
 
 const refreshQueuesRead = new CoalescedRead(() => doRefreshQueues());
-// Remote confirmations are event driven: the page only asks the proxy for the
-// list after a remote.confirmation event and stops once the list is empty.
+// Approval notifications are event driven: the page only asks the proxy for
+// the list after a webui.approval.changed event and stops once the list is empty.
 let remoteConfirmationsWanted = false;
 let remoteConfirmationsGen = 0;
 
@@ -3955,19 +3955,13 @@ export function handleEvent(event: V2Event) {
   const { type, data } = event;
   // Machines layer sees every event first (machines.changed / move progress).
   handleMachineEvent({ type, data, machine: event.machine ?? null });
-  if (type === "remote.confirmation") {
+  if (type === "webui.approval.changed") {
     const status = (data as { status?: unknown } | undefined)?.status;
     if (status === "pending" || status === undefined || state.confirmations.length > 0) {
       remoteConfirmationsWanted = true;
       remoteConfirmationsGen++;
     }
     if (remoteConfirmationsWanted) void refreshQueues({ after: nowTick() });
-    return;
-  }
-  if (type === "webui.confirmation") {
-    remoteConfirmationsWanted = true;
-    remoteConfirmationsGen++;
-    void refreshQueues({ after: nowTick() });
     return;
   }
   if (type === "webui.move") {
@@ -7819,22 +7813,6 @@ export async function replyPermission(
   return true;
 }
 
-export async function replyConfirmation(
-  id: string,
-  decision: "approve" | "deny",
-): Promise<boolean> {
-  try {
-    await api.replyRemoteConfirmation(id, decision);
-  } catch (err) {
-    log("panel", `confirmation ${decision} FAILED ${id}:`, err instanceof Error ? err.message : String(err));
-    return false;
-  }
-  const left = state.confirmations.filter((c) => c.id !== id);
-  if (left.length === 0) remoteConfirmationsWanted = false;
-  setState({ confirmations: left });
-  return true;
-}
-
 export async function replyForm(
   formID: string,
   answer: Record<string, string | number | boolean | string[]>,
@@ -7927,7 +7905,7 @@ export async function rejectQuestion(requestID: string) {
 export function cancelPendingRequest(item: PendingRequest) {
   if (item.kind === "permission") void replyPermission(item.req.id, "reject");
   else if (item.kind === "question") void rejectQuestion(item.req.id);
-  else if (item.kind === "confirmation") void replyConfirmation(item.req.id, "deny");
+  else if (item.kind === "confirmation") return;
   else void cancelForm(item.req.id);
 }
 

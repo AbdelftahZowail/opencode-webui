@@ -21,7 +21,7 @@ import {
   MACHINE_ENGINE_PLUGIN_SOURCE,
 } from "../../server/machineEnginePlugin";
 import { AGENT_MEMORY_COST_BYTES } from "../../server/machines/load";
-import { CONFIRM_TTL_MS, createConfirmations } from "../../server/machines/remoteAgentConfirm";
+import { APPROVAL_TTL_MS, createApprovals } from "../../server/machines/approvals";
 import {
   ANSWERED_TOGETHER_TEXT,
   createRemoteAgentPeer,
@@ -124,7 +124,7 @@ async function startIsolated(root: string, artifactsDir: string, mockModel: Mock
     return await start({
       root,
       artifactsDir,
-      env: { HOME: root, WEBUI_LOAD_PROC_ROOT: procRoot },
+      env: { HOME: root, WEBUI_LOAD_PROC_ROOT: procRoot, WEBUI_MACHINES_TEST_LOOPBACK_ENCRYPTED: "1" },
       mockModel,
       timeouts: { engineMs: 90_000, proxyMs: 60_000 },
     });
@@ -395,36 +395,50 @@ try {
     (MACHINE_ENGINE_PLUGIN_SOURCE.match(/fs\.watch\(/g) ?? []).length === 1 &&
       !MACHINE_ENGINE_PLUGIN_SOURCE.includes("setInterval"),);
   check("capacity: helper cost is 300 MB", AGENT_MEMORY_COST_BYTES === 300 * 1024 * 1024, String(AGENT_MEMORY_COST_BYTES));
-  // Confirmation expiry unit (10 min, expired cannot be approved).
+  const approvalsDeps = (dir: string) => ({
+    stateFile: join(dir, "machines.json"),
+    port: 0,
+    self: () => ({ id: "mch_A", name: "A", home: dir }),
+    configInvite: () => Response.json({}),
+    configJoin: async () => Response.json({}),
+    configRename: async () => Response.json({}),
+    configUnpair: async () => Response.json({}),
+  });
+  const approvalAsk = (sessionID: string, name: string) => ({
+    kind: "machine_rename" as const,
+    summary: "Rename this machine to " + name,
+    params: { name },
+    requesterMachineId: "mch_A",
+    requesterMachineName: "A",
+    sessionID,
+    chatTitle: "chat",
+    chatMachineId: "mch_A",
+    chatMachineName: "A",
+  });
+  // Approval expiry unit (10 min, expired cannot be approved).
   {
     const dir = join(SCRATCH, "confirm-unit");
     mkdirSync(dir, { recursive: true });
     const file = join(dir, "machines.json");
-    const store = createConfirmations(file);
-    const rec = store.ask({
-      action: "machine_rename",
-      params: { name: "x" },
-      summary: "Rename this machine to x",
-      machineId: "mch_A",
-      machineName: "A",
-      sessionID: "ses_x",
-      chatTitle: "chat",
-    });
-    const saved = JSON.parse(readFileSync(join(dir, "remote-agent-confirmations.json"), "utf8")) as {
+    const store = createApprovals(approvalsDeps(dir));
+    const asked = await store.request(approvalAsk("ses_x", "x"));
+    const rec = asked.record;
+    const saved = JSON.parse(readFileSync(join(dir, "approvals.json"), "utf8")) as {
       records: Record<string, { expiresAt: number; createdAt: number }>;
     };
     saved.records[rec.id]!.expiresAt = Date.now() - 1;
-    writeFileSync(join(dir, "remote-agent-confirmations.json"), JSON.stringify(saved));
-    const reloaded = createConfirmations(file);
+    writeFileSync(join(dir, "approvals.json"), JSON.stringify(saved));
+    const reloaded = createApprovals(approvalsDeps(dir));
     const got = reloaded.get(rec.id);
-    const decided = await reloaded.decide(rec.id, "approve", async () => ({ ok: true, output: "nope" }));
-    check("confirmations: TTL is 10 minutes and expired ones cannot be approved",
-      CONFIRM_TTL_MS === 10 * 60 * 1000 &&
+    const decided = await reloaded.decide(rec.id, "approve");
+    check("approvals: TTL is 10 minutes and expired ones cannot be approved",
+      APPROVAL_TTL_MS === 10 * 60 * 1000 &&
         got?.status === "expired" &&
         reloaded.listPending().length === 0 &&
         !decided.ok &&
         decided.status === 410,
-      `ttl=${CONFIRM_TTL_MS} got=${String(got?.status)}`,);
+      `ttl=${APPROVAL_TTL_MS} got=${String(got?.status)}`,);
+    void file;
   }
   // Result cap unit: bytes, UTF-8 safe, no marker bypass.
   {
@@ -433,60 +447,68 @@ try {
       outs.every((o) => Buffer.byteLength(o, "utf8") <= MAX_RESULT_CHARS && o.includes("Result truncated at 200 KB") && o.includes("read the chat on X") && !o.includes("\uFFFD")),
       outs.map((o) => Buffer.byteLength(o, "utf8")).join(","));
   }
-  // Confirmation rules unit: crash unclear, limits 10/chat + 30 total, same open request dedupes.
+  // Approval rules unit: crash unclear, limits 10/chat + 30 total, same open request dedupes.
   {
     const dir = join(SCRATCH, "confirm-rules");
     mkdirSync(dir, { recursive: true });
-    const store = createConfirmations(join(dir, "machines.json"));
-    const mk = (sessionID: string, name: string) => ({ action: "machine_rename" as const, params: { name }, summary: "Rename this machine to " + name, machineId: "mch_A", machineName: "A", sessionID, chatTitle: "c" });
-    const first = store.ask(mk("ses_a", "N0")), again = store.ask(mk("ses_a", "N0"));
+    const store = createApprovals(approvalsDeps(dir));
+    const mk = (sessionID: string, name: string) => approvalAsk(sessionID, name);
+    const first = (await store.request(mk("ses_a", "N0"))).record;
+    const again = (await store.request(mk("ses_a", "N0"))).record;
     let perChatRefusal = "";
-    for (let i = 1; i <= 10; i++) { try { store.ask(mk("ses_a", "N" + i)); } catch (err) { perChatRefusal = String((err as { message?: string }).message ?? err); } }
-    for (const sid of ["ses_b", "ses_c"]) for (let i = 0; i < 10; i++) store.ask(mk(sid, "T" + sid + "-" + i));
+    for (let i = 1; i <= 10; i++) { try { await store.request(mk("ses_a", "N" + i)); } catch (err) { perChatRefusal = String((err as { message?: string }).message ?? err); } }
+    for (const sid of ["ses_b", "ses_c"]) for (let i = 0; i < 10; i++) await store.request(mk(sid, "T" + sid + "-" + i));
     let totalRefusal = "";
-    try { store.ask(mk("ses_d", "D0")); } catch (err) { totalRefusal = String((err as { message?: string }).message ?? err); }
-    check("confirmations: same open request returns existing; max 10 per chat and 30 total with clear refusal",
+    try { await store.request(mk("ses_d", "D0")); } catch (err) { totalRefusal = String((err as { message?: string }).message ?? err); }
+    check("approvals: same open request returns existing; max 10 per chat and 30 total with clear refusal",
       first.id === again.id && store.listPending().length === 30 && perChatRefusal.includes("max 10") && totalRefusal.includes("max 30"),
       `same=${first.id === again.id} pending=${store.listPending().length} chat=${perChatRefusal.slice(0, 40)} total=${totalRefusal.slice(0, 40)}`);
     const execDir = join(SCRATCH, "confirm-exec");
     mkdirSync(execDir, { recursive: true });
-    const execStore = createConfirmations(join(execDir, "machines.json"));
-    const execFirst = execStore.ask(mk("ses_exec", "EXEC"));
     let releaseExec: () => void = () => {};
     const execGate = new Promise<void>((resolve) => { releaseExec = resolve; });
     let execStarted = false;
-    const execDeciding = execStore.decide(execFirst.id, "approve", async () => {
-      execStarted = true;
-      await execGate;
-      return { ok: true, output: "ran" };
+    const execStore = createApprovals({
+      ...approvalsDeps(execDir),
+      configRename: async () => {
+        execStarted = true;
+        await execGate;
+        return Response.json({ ok: true, self: { name: "EXEC" } });
+      },
     });
+    const execFirst = (await execStore.request(mk("ses_exec", "EXEC"))).record;
+    const execDeciding = await execStore.decide(execFirst.id, "approve");
     await pollUntil(() => execStarted, 1000, 5);
     const execDuring = execStore.get(execFirst.id);
     const execDuringStatus = execDuring?.status;
     const execDuringExecuting = execDuring?.executing === true;
-    const execAgain = execStore.ask(mk("ses_exec", "EXEC"));
+    const execAgain = (await execStore.request(mk("ses_exec", "EXEC"))).record;
     const execPending = execStore.listPending().length;
-    const execRaw = JSON.parse(readFileSync(join(execDir, "remote-agent-confirmations.json"), "utf8")) as { records: Record<string, unknown> };
+    const execRaw = JSON.parse(readFileSync(join(execDir, "approvals.json"), "utf8")) as { records: Record<string, unknown> };
     releaseExec();
-    const execDecided = await execDeciding;
-    check("confirmations: same request while first is approved+executing returns existing",
-      execAgain.id === execFirst.id && execDuringStatus === "approved" && execDuringExecuting &&
-        execPending === 0 && Object.keys(execRaw.records).length === 1 && execStarted && execDecided.ok,
+    await pollUntil(() => {
+      const r = execStore.get(execFirst.id);
+      return !!r && !r.executing;
+    }, 1000, 10);
+    check("approvals: same request while first is approved+executing returns existing",
+      execAgain.id === execFirst.id && execDeciding.ok && execDuringStatus === "approved" && execDuringExecuting &&
+        execPending === 0 && Object.keys(execRaw.records).length === 1 && execStarted,
       `same=${execAgain.id === execFirst.id} pending=${execPending} records=${Object.keys(execRaw.records).length}`);
     const crashDir = join(SCRATCH, "confirm-crash");
     mkdirSync(crashDir, { recursive: true });
-    const crashFile = join(crashDir, "machines.json"), crashJson = join(crashDir, "remote-agent-confirmations.json");
-    const rec = createConfirmations(crashFile).ask(mk("ses_x", "Stuck"));
+    const crashFile = join(crashDir, "machines.json"), crashJson = join(crashDir, "approvals.json");
+    const rec = (await createApprovals(approvalsDeps(crashDir)).request(mk("ses_x", "Stuck"))).record;
     const saved = JSON.parse(readFileSync(crashJson, "utf8")) as { records: Record<string, { status: string; executing?: boolean; expiresAt: number }> };
     Object.assign(saved.records[rec.id]!, { status: "approved", executing: true, expiresAt: Date.now() - 1000 });
     writeFileSync(crashJson, JSON.stringify(saved));
-    const reloaded = createConfirmations(crashFile), got = reloaded.get(rec.id);
+    const reloaded = createApprovals(approvalsDeps(crashDir)), got = reloaded.get(rec.id);
     let executed = 0;
-    const replay = await reloaded.decide(rec.id, "approve", async () => { executed++; return { ok: true, output: "ran" }; });
-    check("confirmations: crash during approval reloads as unclear, never pending, never runs again",
+    const replay = await reloaded.decide(rec.id, "approve");
+    check("approvals: crash during approval reloads as unclear, never pending, never runs again",
       got?.status === "unclear" && got?.executing !== true && String(got?.error).includes("unclear, please check") &&
-        reloaded.listPending().length === 0 && reloaded.listUnclear().length === 1 && !replay.ok && replay.status === 409 && executed === 0,
+        reloaded.listPending().length === 0 && reloaded.listRecent().length === 1 && !replay.ok && replay.status === 409 && executed === 0,
       `status=${String(got?.status)} pending=${reloaded.listPending().length} executed=${executed}`);
+    void crashFile;
   }
   // L1 unit: >250 messages, newest-backwards cursors, complete window; gone prompt needs two looks 10s apart.
   {
@@ -1110,31 +1132,32 @@ try {
   const cfgPrompt = await post(`${a.proxy.url}/api/session/${configID}/prompt`, { text: "rename this machine" });
   check("config tool prompt accepted", cfgPrompt.status === 200);
   const pendingListed = await pollUntil(async () => {
-    const r = await j(`${a.proxy.url}/api/webui/remote-agent/confirmations`);
-    const list = Array.isArray(r.body.confirmations) ? (r.body.confirmations as Array<Record<string, unknown>>) : [];
-    return list.some((c) => c.action === "machine_rename" && c.sessionID === configID && c.summary === "Rename this machine to A-CONFIRMED-NAME");
+    const r = await j(`${a.proxy.url}/api/webui/approvals`);
+    const list = Array.isArray(r.body.pending) ? (r.body.pending as Array<Record<string, unknown>>) : [];
+    return list.some((c) => c.kind === "machine_rename" && c.sessionID === configID && c.summary === "Rename this machine to A-CONFIRMED-NAME");
   }, 20_000, 200);
-  const pendingRes = await j(`${a.proxy.url}/api/webui/remote-agent/confirmations`);
-  const confirmations = (Array.isArray(pendingRes.body.confirmations) ? pendingRes.body.confirmations : []) as Array<Record<string, unknown>>;
-  const pendingConfirm = confirmations.find((c) => c.action === "machine_rename" && c.sessionID === configID);
+  const pendingRes = await j(`${a.proxy.url}/api/webui/approvals`);
+  const confirmations = (Array.isArray(pendingRes.body.pending) ? pendingRes.body.pending : []) as Array<Record<string, unknown>>;
+  const pendingConfirm = confirmations.find((c) => c.kind === "machine_rename" && c.sessionID === configID);
   const confirmID = String(pendingConfirm?.id ?? "");
   const permsNow = (await a.client.sessionPermissions(configID)) as Array<Record<string, unknown>>;
   const nameWaiting = String(((await j(`${a.proxy.url}/api/webui/machines`)).body.self as Json | undefined)?.name ?? "");
-  check("machine_rename is a proxy-held pending confirmation with what/machine/chat, no engine permission, no rename yet",
+  check("machine_rename is a proxy-held pending approval with what/machine/chat, no engine permission, no rename yet",
     pendingListed &&
       !!confirmID &&
-      confirmations.some((c) => c.machineId === idA && c.machineName === beforeName && c.chatTitle === "config gate") &&
+      confirmations.some((c) => c.decidingMachineId === idA && c.decidingMachineName === beforeName && c.chatTitle === "config gate") &&
       !permsNow.some((p) => String(p.action ?? "").startsWith("machine_")) &&
       nameWaiting === beforeName &&
       typeof pendingConfirm?.expiresAt === "number",
     `id=${confirmID} pending=${confirmations.length} perms=${permsNow.length}`,);
-  // Agent token can only ask/read: it cannot list or decide browser confirmations.
-  const tokenList = await agentCall(A_ROOT, a.proxy.port, "GET", "/api/webui/remote-agent/confirmations");
-  const tokenConfirm = await agentCall(A_ROOT, a.proxy.port, "POST", `/api/webui/remote-agent/confirmations/${encodeURIComponent(confirmID)}`, { decision: "approve", });
+  // Agent token can only ask/read: it cannot list or decide browser approvals.
+  const tokenList = await agentCall(A_ROOT, a.proxy.port, "GET", "/api/webui/approvals");
+  const tokenConfirm = await agentCall(A_ROOT, a.proxy.port, "POST", `/api/webui/approvals/${encodeURIComponent(confirmID)}/decide`, { decision: "approve", machineId: idA, });
+  const tokenMode = await agentCall(A_ROOT, a.proxy.port, "PUT", "/api/webui/approvals/mode", { mode: "full" });
   const oldConfigRoute = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/config/rename", { name: "OldRoute" });
-  check("agent token cannot list/confirm via the browser route and old config routes are gone",
-    tokenList.status === 403 && tokenConfirm.status === 403 && oldConfigRoute.status === 404,
-    `list=${tokenList.status} confirm=${tokenConfirm.status} old=${oldConfigRoute.status}`,);
+  check("agent token cannot list/decide/change mode via the browser route and old config routes are gone",
+    tokenList.status === 403 && tokenConfirm.status === 403 && tokenMode.status === 403 && oldConfigRoute.status === 404,
+    `list=${tokenList.status} confirm=${tokenConfirm.status} mode=${tokenMode.status} old=${oldConfigRoute.status}`,);
 
   // ---- Browser look: helper row + confirmation (desktop and phone) ---------
   let shots: string[] = [];
@@ -1204,13 +1227,16 @@ try {
       }
       await launched.close().catch(() => undefined);
     }
-    // Approve through the real browser click.
+    // Approve through the real browser click: chat notification opens Settings › Security › Approvals.
     await a.ui.goto(`/session/${configID}`);
     await sleep(500);
-    await a.ui.waitForSelector("[data-oc-confirmation-approve]", { timeoutMs: 15_000 });
-    await a.ui.click("[data-oc-confirmation-approve]");
+    await a.ui.waitForSelector("[data-oc-confirmation-open]", { timeoutMs: 15_000 });
+    await a.ui.click("[data-oc-confirmation-open]");
+    await a.ui.waitForSelector("[data-oc-approval-approve]", { timeoutMs: 15_000 });
+    await a.ui.screenshot(join(EVIDENCE_DIR, "remote-agents-approvals-desktop.png"));
+    await a.ui.click("[data-oc-approval-approve]");
   } else {
-    const res = confirmID ? await post(`${a.proxy.url}/api/webui/remote-agent/confirmations/${encodeURIComponent(confirmID)}`, { decision: "approve" }) : { status: 0 };
+    const res = confirmID ? await post(`${a.proxy.url}/api/webui/approvals/${encodeURIComponent(confirmID)}/decide`, { decision: "approve", machineId: idA }) : { status: 0 };
     check("confirmation approve fallback (no browser)", res.status === 200, String(res.status));
   }
   const cfgDone = await pollUntil(async () => {
@@ -1221,21 +1247,21 @@ try {
   check("approved machine_rename runs once and renames this machine", cfgDone && renamed === "A-CONFIRMED-NAME", `name=${renamed}`);
   // Deny path via direct ask by name: the machine id is fixed at ask time.
   const bName = String(((await j(`${b.proxy.url}/api/webui/machines`)).body.self as Json | undefined)?.name ?? "");
-  const askDeny = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/confirm/ask", {
+  const askDeny = await agentCall(A_ROOT, a.proxy.port, "POST", "/api/webui/remote-agent/agent/approval/ask", {
     action: "machine_unpair",
     sessionID: configID,
     params: { machine: bName },
   });
-  const denyRecs = JSON.parse(readFileSync(join(A_ROOT, "state", "opencode-webui", `remote-agent-confirmations.sandbox-${a.proxy.port}.json`), "utf8")) as {
+  const denyRecs = JSON.parse(readFileSync(join(A_ROOT, "state", "opencode-webui", `approvals.sandbox-${a.proxy.port}.json`), "utf8")) as {
     records: Record<string, { params?: { machine?: string } }>;
   };
   const fixedId = denyRecs.records[String(askDeny.body.id ?? "")]?.params?.machine === idB;
-  const parseDeny = await agentCall(A_ROOT, a.proxy.port, "GET", `/api/webui/remote-agent/agent/confirm/${encodeURIComponent(String(askDeny.body.id ?? ""))}`);
+  const parseDeny = await agentCall(A_ROOT, a.proxy.port, "GET", `/api/webui/remote-agent/agent/approval/${encodeURIComponent(String(askDeny.body.id ?? ""))}`);
   const denyPending = parseDeny.status === 200 && parseDeny.body.status === "pending";
-  const denyDecide = await post(`${a.proxy.url}/api/webui/remote-agent/confirmations/${encodeURIComponent(String(askDeny.body.id ?? ""))}`, { decision: "deny" });
-  const parseDenied = await agentCall(A_ROOT, a.proxy.port, "GET", `/api/webui/remote-agent/agent/confirm/${encodeURIComponent(String(askDeny.body.id ?? ""))}`);
+  const denyDecide = await post(`${a.proxy.url}/api/webui/approvals/${encodeURIComponent(String(askDeny.body.id ?? ""))}/decide`, { decision: "deny", machineId: idA });
+  const parseDenied = await agentCall(A_ROOT, a.proxy.port, "GET", `/api/webui/remote-agent/agent/approval/${encodeURIComponent(String(askDeny.body.id ?? ""))}`);
   const stillPaired = ((await j(`${a.proxy.url}/api/webui/machines`)).body.machines as Array<Record<string, unknown>> | undefined)?.some((m) => m.id === idB);
-  check("denied confirmation does not unpair and the agent reads the denial",
+  check("denied approval does not unpair and the agent reads the denial",
     denyPending && fixedId && denyDecide.status === 200 && parseDenied.status === 403 && parseDenied.body.status === "denied" && !!stillPaired,
     `decide=${denyDecide.status} agent=${parseDenied.status}:${String(parseDenied.body.status)} fixedId=${fixedId}`,);
 
@@ -1552,15 +1578,15 @@ try {
   await stopPid(a.proxy.pid);
   await sleep(400);
   // Simulate a proxy crash while a confirmation was executing; restart must mark it unclear and tell the chat.
-  const crashId = "rcf_crashcheck00000000001";
-  const crashFile = join(A_ROOT, "state", "opencode-webui", `remote-agent-confirmations.sandbox-${a.proxy.port}.json`);
-  let crashStore: { version: number; records: Record<string, unknown> } = { version: 1, records: {} };
+  const crashId = "apr_crashcheck00000000001";
+  const crashFile = join(A_ROOT, "state", "opencode-webui", `approvals.sandbox-${a.proxy.port}.json`);
+  let crashStore: { version: number; mode?: string; rules?: unknown[]; records: Record<string, unknown>; jobs?: unknown; watches?: unknown } = { version: 2, mode: "ask", rules: [], records: {}, jobs: {}, watches: {} };
   try { crashStore = JSON.parse(readFileSync(crashFile, "utf8")); } catch { /* fresh */ }
-  crashStore.records[crashId] = { id: crashId, action: "machine_rename", params: { name: "SHOULD_NOT_RENAME" }, summary: "Rename this machine to SHOULD_NOT_RENAME", machineId: idA, machineName: "A", sessionID: configID, chatTitle: "config gate", status: "approved", executing: true, createdAt: Date.now() - 5000, expiresAt: Date.now() - 1000, decidedAt: Date.now() - 4000 };
+  crashStore.records[crashId] = { id: crashId, kind: "machine_rename", params: { name: "SHOULD_NOT_RENAME" }, summary: "Rename this machine to SHOULD_NOT_RENAME", requesterMachineId: idA, requesterMachineName: "A", sessionID: configID, chatTitle: "config gate", chatMachineId: idA, chatMachineName: "A", status: "approved", executing: true, createdAt: Date.now() - 5000, expiresAt: Date.now() - 1000, decidedAt: Date.now() - 4000 };
   writeFileSync(crashFile, JSON.stringify(crashStore));
   await spawnProxyFor(a, A_ROOT, procA);
-  const crashAgent = await agentCall(A_ROOT, a.proxy.port, "GET", `/api/webui/remote-agent/agent/confirm/${crashId}`);
-  const crashDecide = await post(`${a.proxy.url}/api/webui/remote-agent/confirmations/${crashId}`, { decision: "approve" });
+  const crashAgent = await agentCall(A_ROOT, a.proxy.port, "GET", `/api/webui/remote-agent/agent/approval/${crashId}`);
+  const crashDecide = await post(`${a.proxy.url}/api/webui/approvals/${crashId}/decide`, { decision: "approve", machineId: idA });
   const crashNoticed = await pollUntil(async () => JSON.stringify((await getExport(a, configID)).messages).includes("unclear, please check"), 10_000, 200);
   const crashName = String(((await j(`${a.proxy.url}/api/webui/machines`)).body.self as Json | undefined)?.name ?? "");
   check("crash during approval: restarted proxy answers unclear, gives the chat a line, and never runs the action",

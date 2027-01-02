@@ -247,7 +247,7 @@ export function isDeniedOverLink(method: string, path: string): boolean {
   if (path === "/api/webui/update" && m === "POST") return true;
   if (path === "/api/webui/telemetry" && m === "PUT") return true;
   if (path === "/api/webui/machines" || path.startsWith("/api/webui/machines/")) return true;
-  if (path === "/api/webui/remote-agent/confirmations" || path.startsWith("/api/webui/remote-agent/confirmations/")) {
+  if (path === "/api/webui/approvals" || path.startsWith("/api/webui/approvals/")) {
     return true;
   }
   if (
@@ -841,6 +841,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
+    remoteAgents?.onPeerRemoved(peerId);
     deps.onPeerRemoved?.(peerId);
   }
 
@@ -894,6 +895,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
+    remoteAgents?.onPeerRemoved(peerId);
     deps.onPeerRemoved?.(peerId);
     if (!tell) {
       if (link) link.close(4002, "unpaired");
@@ -1847,13 +1849,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
   }
 
-  // The agent config tool runs a browser-approved confirmation; while its
-  // machine_join action executes, that approved record names the chat.
+  // The agent config tool runs through an approval; while its machine_join
+  // action executes, that approved record names the chat.
   function activeAgentJoinBy(): ConnectNoticeBy {
     try {
       const base = deps.stateFile.split("/").pop() || "machines.json";
-      const confirmFile = join(dirname(deps.stateFile), base.replace(/^machines/, "remote-agent-confirmations"));
-      const parsed = JSON.parse(readFileSync(confirmFile, "utf8")) as Record<string, unknown>;
+      const approvalsFile = join(dirname(deps.stateFile), base.replace(/^machines/, "approvals"));
+      const parsed = JSON.parse(readFileSync(approvalsFile, "utf8")) as Record<string, unknown>;
       const rawRecords =
         parsed && typeof parsed === "object" && parsed.records && typeof parsed.records === "object"
           ? Object.values(parsed.records as Record<string, unknown>)
@@ -1863,7 +1865,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       for (const item of rawRecords) {
         if (!item || typeof item !== "object" || Array.isArray(item)) continue;
         const rec = item as Record<string, unknown>;
-        if (rec.action !== "machine_join" || rec.status !== "approved" || rec.executing !== true) continue;
+        if (rec.kind !== "machine_join" || rec.status !== "approved" || rec.executing !== true) continue;
         const decided = typeof rec.decidedAt === "number" ? rec.decidedAt : 0;
         if (!best || decided >= bestDecided) {
           best = rec;
@@ -3030,6 +3032,28 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       }
       return Response.json({ error: "method not allowed" }, { status: 405 });
     }
+    if (
+      remoteAgents &&
+      (url.pathname === "/api/webui/move/agent/session-move" ||
+        url.pathname === "/api/webui/move/agent/get-files")
+    ) {
+      const denied = verifyAgentRequest(req, srv);
+      if (denied) return denied;
+      let actionBody: Record<string, unknown> = {};
+      try {
+        const text = await req.clone().text();
+        if (text) {
+          const parsed: unknown = JSON.parse(text);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            actionBody = parsed as Record<string, unknown>;
+          }
+        }
+      } catch {
+        /* let the move route report bad bodies */
+      }
+      const gate = await remoteAgents.gateAgentAction(url.pathname, actionBody, req.signal);
+      if (gate) return gate;
+    }
     if (moves && url.pathname.startsWith("/api/webui/move/agent/")) {
       const moveRes = await moves.handlePublicRoute(req, url, srv);
       if (moveRes !== null) return moveRes;
@@ -3059,9 +3083,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     const peer = opts.peer;
     const path = url.pathname;
     const method = req.method.toUpperCase();
-    if (remoteAgents && path.startsWith("/api/webui/remote-agent/confirmations")) {
+    if (remoteAgents && path.startsWith("/api/webui/approvals")) {
       if (trusted || peer || req.headers.get("authorization")) {
-        return Response.json({ error: "user confirmation is only available in the logged-in browser" }, { status: 403 });
+        return Response.json({ error: "approvals are only available in the logged-in browser" }, { status: 403 });
       }
       const res = await remoteAgents.handleBrowserRoute(req, url);
       return res ?? Response.json({ error: "not found" }, { status: 404 });

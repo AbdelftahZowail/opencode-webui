@@ -1115,6 +1115,15 @@ restarts the engine for it. While paired it registers:
   frames). Destination cleanup is idempotent even for an unknown move.
 - The built-in `subagent` tool gains optional `machine` and `directory`
   arguments and routes remote starts and follow-ups (see "Remote agents").
+- The built-in `shell` tool gains optional `machine` (id or name from
+  `machines_list`) and uses its existing `workdir` as the working directory on
+  that machine (home when omitted). Remote commands run only over a direct
+  encrypted link; output, exit code, timeout, background runs (with one
+  completion notification back in the chat) and stopping match local. Without
+  `machine` the transformed tool calls the original local execute unchanged,
+  byte for byte, including when the webui is not running. A cut link produces
+  one plain "outcome unknown" answer and the command is never started twice.
+  The machines system hint says that `shell` takes a machine.
 
 - `machine_notes { action?, machine?, section?, text?, baseVersion? }` —
   the ONE new tool in the same plugin. Read (default; `machine` omitted means
@@ -1635,8 +1644,16 @@ to a later change.
 - Offline composer: `data-oc-machine-offline` (container),
   `data-oc-machine-offline-line`, `data-oc-composer-input[disabled]`,
   `data-oc-composer-send[disabled]`.
-- Pending confirmation (config tools): `data-oc-confirmation-summary`,
-  `data-oc-confirmation-approve`, `data-oc-confirmation-deny`.
+- Approvals: `data-oc-approvals-section`, `data-oc-approval-mode`,
+  `data-oc-approval-mode-ask`, `data-oc-approval-mode-full`,
+  `data-oc-approval-pending`, `data-oc-approval-request` (`= id`),
+  `data-oc-approval-summary`, `data-oc-approval-command`,
+  `data-oc-approval-approve`, `data-oc-approval-deny`,
+  `data-oc-approval-always`, `data-oc-approval-rules`,
+  `data-oc-approval-rule` (`= id`), `data-oc-approval-rule-remove`,
+  `data-oc-approval-recent`, `data-oc-approval-recent-row` (`= id`).
+  Chat notification: `data-oc-confirmation-summary` (kept),
+  `data-oc-confirmation-open`, `data-oc-confirmation-open-approvals`.
 - Connect notices: `data-oc-connect-notices`, `data-oc-connect-notice`
   (`= notice id`), `data-oc-connect-title`, `data-oc-connect-meta`,
   `data-oc-connect-machines` (`= notice id`), `data-oc-connect-ok`
@@ -1822,31 +1839,48 @@ is refused. Local subagent children inherit the same effective level through
 the engine parent chain. Files stay on X's disk; fetching uses
 `machine_get_files` and nothing merges automatically.
 
+### Approvals and per-machine autonomy
+
 Connection tools (`machine_invite`, `machine_join`, `machine_rename`,
-`machine_unpair`) never touch the password or security settings. Each asks the
-local proxy to create a **pending confirmation** (what, which machine, which
-chat) held by the proxy, shown in the existing pending-requests panel; only a
-logged-in browser can approve or deny it. The agent's bridge token can only
-ask and read the outcome — it cannot list/decide browser confirmations, and
-the old direct config routes are gone. The confirmation expires after 10
-minutes; `machine_unpair` fixes the machine id at ask time and approval uses
-that id. The same open request returns the existing confirmation (including while
-the first approval is approved and still executing), and at most 10 open
-confirmations per chat and 30 in total are allowed (above that the agent gets
-a clear refusal). A crash while an approval is executing reloads
-as `unclear, please check`: the agent reads that answer, the chat gets a
-visible line, and it is never pending forever nor run a second time. Neither
-auto-accept nor autopilot can answer a confirmation (it is not an engine
-permission request, and the plugin no longer calls `permission.assert` or
-appends ask rules). Honest boundary: programs of the same user can read and
-change files anyway — same-UID code can edit the state files or read the
-bridge token; this flow makes approval visible and explicit in the UI, not an
-OS security boundary.
+`machine_unpair`) never touch the password or security settings. They share
+one approvals store (`approvals.json`, 0600) with remote shell commands,
+`machine_get_files` and agent `session_move`. Each machine has one local mode,
+default **Ask me first**:
+
+- **Ask me first** — the action waits as a pending approval (what, full
+  command, which chat, which machine, when) on the machine where the thing
+  happens. A logged-in browser on that machine or on the chat's machine gets a
+  WebUI notification opening Settings › Security › Approvals, with Approve,
+  Deny and **Always allow this kind from `<machine>`** (rules are listed and
+  removable there). The agent waits; requests expire after 10 minutes; the
+  same open request returns the existing one; limits are 10 open per chat and
+  30 total. A crash while executing reloads as `unclear, please check`,
+  tells the chat once, and never runs the action again. Only over an encrypted
+  direct link may a command run on another machine.
+- **Full autonomy** — agents connect, unpair, rename, run commands elsewhere,
+  fetch files and move chats without asking or waiting. Every action is still
+  in the plain "Recent actions" list on that page (no pop-up per command);
+  connect notices stay as before.
+
+The mode is local to each machine, never shared by default, and can only be
+changed in a logged-in browser — never through an agent tool, the agent
+bridge, or a peer link. The agent bridge token can ask/read its own request
+but cannot list approvals, decide them or change the mode. The browser-only
+routes are `/api/webui/approvals` (GET mode/pending/rules/recent, PUT
+`/mode`, POST `/<id>/decide` with `decision: approve|deny|always` and optional
+`machineId` for a paired machine's request, DELETE `/rules/<id>`); peer
+routes live under `/api/webui/remote-agent/peer/approvals/*`; agent routes
+are `/api/webui/remote-agent/agent/approval/ask`, `.../approval/<id>` and
+`.../shell`. Old confirmation routes and files are gone. Neither auto-accept
+nor autopilot can answer an approval. Honest boundary: programs of the same
+user can read and change files anyway — same-UID code can edit the state files
+or read the bridge token; this flow makes approval visible and explicit in the
+UI, not an OS security boundary.
 
 ### Module split
 
 `server/machines/remoteAgents.ts` is now the caller-facing manager (start,
-follow-up, monitor, delivery, confirmations, routing). The pieces live in
+follow-up, monitor, delivery, approvals, remote shell, gated move/fetch, routing). The pieces live in
 small shared modules:
 
 - `server/machines/engineRpc.ts` — local-engine REST helpers (`jsonInit`,
@@ -1863,6 +1897,7 @@ small shared modules:
   status/follow-up/stop/deliver, moved-helper adoption).
 - `server/machines/remoteAgentState.ts` — durable state shapes, validators,
   bounds/pruning, result cap and the read-only move-mark reader.
-- `server/machines/remoteAgentConfirm.ts` — the proxy-held config
-  confirmations (10-minute TTL, open limits 10/chat + 30 total, crash
-  `unclear`, bounded records).
+- `server/machines/approvals.ts` — the one approvals store: per-machine
+  mode and always-allow rules, pending approvals, recent actions, shell job
+  records and background-command watches (10-minute TTL, open limits 10/chat
+  + 30 total, crash `unclear` / lost-job unknown, never run twice).

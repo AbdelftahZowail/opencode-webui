@@ -37,7 +37,7 @@ import {
 
 export interface RemoteConfirmationInfo {
   id: string;
-  action: "machine_invite" | "machine_join" | "machine_rename" | "machine_unpair";
+  action: string;
   summary: string;
   machineId: string;
   machineName: string;
@@ -1321,23 +1321,39 @@ const apiRaw = {
   permissionSavedDelete: (id: string) =>
     request<unknown>(`/api/permission/saved/${id}`, { method: "DELETE" }),
 
-  // proxy-held remote-agent confirmations (only the logged-in browser uses these)
-  remoteConfirmations: () =>
-    request<{ confirmations: RemoteConfirmationInfo[] }>(
-      "/api/webui/remote-agent/confirmations",
+  // Browser-held approvals waiting for this logged-in browser (local and remote)
+  remoteConfirmations: async () => {
+    const res = await request<{
+      self?: { id?: string };
+      pending?: Array<Record<string, unknown>>;
+    }>(
+      "/api/webui/approvals",
       undefined,
       { machine: null },
-    ),
-  replyRemoteConfirmation: (id: string, decision: "approve" | "deny") =>
-    request<{ ok: boolean }>(
-      `/api/webui/remote-agent/confirmations/${encodeURIComponent(id)}`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ decision }),
-      },
-      { machine: null },
-    ),
+    );
+    const selfId = typeof res.self?.id === "string" ? res.self.id : "";
+    const list = Array.isArray(res.pending) ? res.pending : [];
+    const confirmations: RemoteConfirmationInfo[] = [];
+    for (const item of list) {
+      const id = typeof item.id === "string" ? item.id : "";
+      if (!id) continue;
+      const chatMachineId = typeof item.chatMachineId === "string" ? item.chatMachineId : "";
+      if (selfId && chatMachineId && chatMachineId !== selfId) continue;
+      confirmations.push({
+        id,
+        action: typeof item.kind === "string" ? item.kind : "",
+        summary: typeof item.summary === "string" ? item.summary : "",
+        machineId: typeof item.decidingMachineId === "string" ? item.decidingMachineId : "",
+        machineName: typeof item.decidingMachineName === "string" ? item.decidingMachineName : "",
+        sessionID: typeof item.sessionID === "string" ? item.sessionID : "",
+        chatTitle: typeof item.chatTitle === "string" ? item.chatTitle : "",
+        status: "pending",
+        createdAt: typeof item.createdAt === "number" ? item.createdAt : Date.now(),
+        expiresAt: typeof item.expiresAt === "number" ? item.expiresAt : Date.now(),
+      });
+    }
+    return { confirmations };
+  },
 
   // forms
   /**
