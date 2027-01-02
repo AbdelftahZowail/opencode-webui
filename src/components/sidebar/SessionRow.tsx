@@ -197,7 +197,11 @@ export function SessionRow({
               </span>
             </div>
           </a>
-          <div className="invisible absolute top-1.5 right-2 flex items-center gap-0.5 group-hover:visible group-focus-within:visible">
+          <div
+            className={`invisible absolute top-1.5 right-2 z-10 flex items-center gap-0.5 rounded-md transition-colors group-hover:visible group-focus-within:visible ${
+              selected ? "bg-[var(--surface-raised-base)]" : "bg-[var(--surface-base)] group-hover:bg-[var(--surface-base-hover)]"
+            }`}
+          >
             {onToggleSettle && (
               <button
                 type="button"

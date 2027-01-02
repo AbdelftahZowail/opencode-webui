@@ -69,7 +69,7 @@ function WebUIVersion() {
   );
 }
 
-export function SidebarMoreMenu({ collapsed = false, compact = false }: { collapsed?: boolean; compact?: boolean }) {
+export function SidebarMoreMenu({ collapsed = false }: { collapsed?: boolean }) {
   const [, setRegistryVersion] = useState(0);
   const updateAvailable = useStore(
     (s) => s.updateCheck?.updateAvailable === true || s.updateNotice?.state === "available",
@@ -82,10 +82,9 @@ export function SidebarMoreMenu({ collapsed = false, compact = false }: { collap
     window.dispatchEvent(new Event(EXT_NAVIGATE_EVENT));
   };
 
-  const iconOnly = collapsed || compact;
-  const triggerCls = iconOnly
+  const triggerCls = collapsed
     ? "relative inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-base)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:size-10"
-    : "relative inline-flex min-w-0 shrink-0 cursor-pointer items-center gap-1 rounded-md px-1 py-1 text-[11px] text-[var(--text-base)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 max-md:min-h-10 max-md:min-w-10 max-md:justify-center max-md:px-1";
+    : "relative inline-flex min-w-0 shrink-0 cursor-pointer items-center gap-1 rounded-md px-1 py-1 text-[11px] text-[var(--text-base)] transition-colors hover:bg-[var(--surface-base-hover)] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 group-data-[icon-only=true]:size-8 group-data-[icon-only=true]:justify-center group-data-[icon-only=true]:gap-0 group-data-[icon-only=true]:px-0 max-md:min-h-10 max-md:min-w-10 max-md:justify-center max-md:px-1";
 
   return (
     <DropdownMenu>
@@ -98,7 +97,7 @@ export function SidebarMoreMenu({ collapsed = false, compact = false }: { collap
           className={triggerCls}
         >
           <MoreHorizontal className="size-4 shrink-0" />
-          {!iconOnly && <span>More</span>}
+          {!collapsed && <span className="group-data-[icon-only=true]:hidden">More</span>}
           {updateAvailable && (
             <span
               data-oc-footer-update-dot
