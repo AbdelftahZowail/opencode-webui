@@ -1,5 +1,5 @@
 import { useMemo, useState, useSyncExternalStore } from "react";
-import { Archive, ArchiveRestore, Pin, PinOff, X } from "lucide-react";
+import { Archive, ArchiveRestore, BellOff, Clock, Pin, PinOff, X } from "lucide-react";
 import {
   deleteSession,
   prefetchSession,
@@ -25,6 +25,9 @@ import {
 } from "../ui/context-menu";
 import { SessionUnseenBadge } from "../SessionUnseenBadge";
 import { isSessionOffline, useMachines } from "../../lib/machines";
+import { useLimitsState } from "../../lib/limits";
+import { snoozePresets } from "../../lib/limits";
+import { SnoozeDialog, snoozeChat, unsnoozeChat } from "./snooze";
 // Side-effect: self-register the `machine.badge` target rendered below.
 import "../machines/MachineBadge";
 
@@ -42,6 +45,9 @@ export interface SessionRowProps {
   folder?: string | null;
   /** Derived settled state (drives Un-settle and context-menu wording). */
   settled?: boolean;
+  /** Derived snoozed state (folded Snoozed group row). */
+  snoozed?: boolean;
+  snoozedUntil?: number;
   /** Toggle settle / un-settle; absent on rows that cannot be settled. */
   onToggleSettle?: () => void;
   /** Optional machine id from the session payload (rendered only if target exists). */
@@ -80,11 +86,20 @@ export function SessionRow({
   onSelect,
   folder,
   settled = false,
+  snoozed = false,
+  snoozedUntil,
   onToggleSettle,
   machine,
   depth = 0,
 }: SessionRowProps) {
   const version = useRegistryVersion();
+  const limits = useLimitsState();
+  const [snoozeDialogOpen, setSnoozeDialogOpen] = useState(false);
+  const resetKnown =
+    (typeof limits?.continuations[id]?.resetAt === "number" && (limits?.continuations[id]?.resetAt ?? 0) > Date.now()) ||
+    Object.values(limits?.usage ?? {}).some((usage) =>
+      (usage?.windows ?? []).some((w) => w.resetsAt && Date.parse(w.resetsAt) > Date.now()),
+    );
   const extensionMenus = useMemo(
     () => getContributions<ContextMenuContribution>("contextMenu.session"),
     [version],
@@ -104,6 +119,7 @@ export function SessionRow({
   const unseen = unseenOverride ?? (!selected && !live && derivedUnseen);
 
   return (
+    <>
     <ContextMenu>
       <ContextMenuTrigger asChild>
         <div
@@ -111,6 +127,8 @@ export function SessionRow({
           data-oc-session-id={id}
           data-oc-session-title={title}
           data-oc-settled={settled ? "true" : "false"}
+          data-oc-snoozed={snoozed ? "true" : "false"}
+          data-oc-snoozed-until={snoozed && snoozedUntil ? String(snoozedUntil) : undefined}
           data-oc-session-depth={depth}
           data-oc-subagent-row={depth > 0 ? "true" : "false"}
           data-oc-session-machine={machine ?? undefined}
@@ -241,7 +259,47 @@ export function SessionRow({
           </div>
         </div>
       </ContextMenuTrigger>
-      <ContextMenuContent className="min-w-40" data-oc-session-menu={id}>
+      <ContextMenuContent className="min-w-44" data-oc-session-menu={id}>
+        {depth === 0 && (
+          <>
+            {snoozed && (
+              <ContextMenuItem data-oc-context-unsnooze onSelect={() => void unsnoozeChat(id, title)}>
+                <BellOff className="size-3.5" />
+                Unsnooze
+              </ContextMenuItem>
+            )}
+            <ContextMenuItem
+              data-oc-context-snooze="1h"
+              onSelect={() => void snoozeChat(id, title, snoozePresets().hour)}
+            >
+              <Clock className="size-3.5" /> Snooze 1 hour
+            </ContextMenuItem>
+            <ContextMenuItem
+              data-oc-context-snooze="evening"
+              onSelect={() => void snoozeChat(id, title, snoozePresets().evening)}
+            >
+              <Clock className="size-3.5" /> Snooze this evening
+            </ContextMenuItem>
+            <ContextMenuItem
+              data-oc-context-snooze="morning"
+              onSelect={() => void snoozeChat(id, title, snoozePresets().morning)}
+            >
+              <Clock className="size-3.5" /> Snooze tomorrow morning
+            </ContextMenuItem>
+            <ContextMenuItem
+              data-oc-context-snooze="reset"
+              disabled={!resetKnown}
+              title={resetKnown ? "Snooze until the next known usage reset" : "No usage reset time is known"}
+              onSelect={() => void snoozeChat(id, title, "reset")}
+            >
+              <Clock className="size-3.5" /> Until reset
+            </ContextMenuItem>
+            <ContextMenuItem data-oc-context-snooze="custom" onSelect={() => setSnoozeDialogOpen(true)}>
+              <Clock className="size-3.5" /> Snooze until…
+            </ContextMenuItem>
+            <ContextMenuSeparator />
+          </>
+        )}
         {extensionMenus.map((item) => (
           <ContextMenuItem
             key={item.id}
@@ -276,5 +334,14 @@ export function SessionRow({
         </ContextMenuItem>
       </ContextMenuContent>
     </ContextMenu>
+    {depth === 0 && (
+      <SnoozeDialog
+        sessionID={id}
+        title={title}
+        open={snoozeDialogOpen}
+        onOpenChange={setSnoozeDialogOpen}
+      />
+    )}
+    </>
   );
 }

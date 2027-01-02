@@ -1,7 +1,8 @@
 /**
- * Shared per-session sidebar flags: settledAt / keptAt timestamps, stored as
- * one JSON object in the proxy state directory. Max-size pruned, debounced
- * atomic writes, and pushed to browsers as a webui.sessionFlags event.
+ * Shared per-session sidebar flags: settledAt / keptAt / snoozedUntil /
+ * snoozedAt timestamps, stored as one JSON object in the proxy state
+ * directory. Max-size pruned, debounced atomic writes, and pushed to browsers
+ * as a webui.sessionFlags event.
  */
 
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
@@ -19,10 +20,16 @@ export function sessionFlagsPath(sandbox: boolean, port: number): string {
 export interface SessionFlag {
   settledAt?: number;
   keptAt?: number;
+  /** Absolute local epoch ms when a snoozed chat returns to the active list. */
+  snoozedUntil?: number;
+  /** When the chat was snoozed (for early-wake diagnostics / UI). */
+  snoozedAt?: number;
 }
 
+const FLAG_KEYS = ["settledAt", "keptAt", "snoozedUntil", "snoozedAt"] as const;
+
 type FlagMap = Record<string, SessionFlag>;
-type FlagPatch = { settledAt?: number | null; keptAt?: number | null };
+type FlagPatch = Partial<Record<(typeof FLAG_KEYS)[number], number | null>>;
 
 function isSafeSessionKey(key: string): boolean {
   if (key.length === 0 || key.length > 256) return false;
@@ -39,8 +46,9 @@ function cleanFlag(raw: unknown): SessionFlag | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   const out: SessionFlag = {};
-  if (validTimestamp(r.settledAt)) out.settledAt = Math.floor(r.settledAt);
-  if (validTimestamp(r.keptAt)) out.keptAt = Math.floor(r.keptAt);
+  for (const key of FLAG_KEYS) {
+    if (validTimestamp(r[key])) out[key] = Math.floor(r[key]);
+  }
   return out;
 }
 
@@ -62,7 +70,7 @@ export function parseFlagsBody(
     }
     const patchRaw = value as Record<string, unknown>;
     const patch: FlagPatch = {};
-    for (const key of ["settledAt", "keptAt"] as const) {
+    for (const key of FLAG_KEYS) {
       if (!(key in patchRaw)) continue;
       const v = patchRaw[key];
       if (v === null) patch[key] = null;
@@ -90,7 +98,7 @@ export function createSessionFlags(opts: { stateFile: string; debounceMs?: numbe
       for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) {
         if (!isSafeSessionKey(id)) continue;
         const clean = cleanFlag(value);
-        if (clean && (clean.settledAt !== undefined || clean.keptAt !== undefined)) state[id] = clean;
+        if (clean && FLAG_KEYS.some((key) => clean[key] !== undefined)) state[id] = clean;
       }
       prune(state);
     }
@@ -101,11 +109,16 @@ export function createSessionFlags(opts: { stateFile: string; debounceMs?: numbe
   function prune(map: FlagMap): void {
     const ids = Object.keys(map);
     if (ids.length <= MAX_SESSION_FLAGS) return;
-    ids.sort((a, b) => {
-      const at = Math.max(map[a]!.settledAt ?? 0, map[a]!.keptAt ?? 0);
-      const bt = Math.max(map[b]!.settledAt ?? 0, map[b]!.keptAt ?? 0);
-      return bt - at;
-    });
+    const freshness = (flag: SessionFlag | undefined): number => {
+      if (!flag) return 0;
+      return Math.max(
+        flag.settledAt ?? 0,
+        flag.keptAt ?? 0,
+        flag.snoozedAt ?? 0,
+        flag.snoozedUntil ?? 0,
+      );
+    };
+    ids.sort((a, b) => freshness(map[b]) - freshness(map[a]));
     for (const id of ids.slice(MAX_SESSION_FLAGS)) delete map[id];
   }
 
@@ -162,7 +175,7 @@ export function createSessionFlags(opts: { stateFile: string; debounceMs?: numbe
         if (!isSafeSessionKey(id)) continue;
         const prev = state[id] ?? {};
         const next: SessionFlag = { ...prev };
-        for (const key of ["settledAt", "keptAt"] as const) {
+        for (const key of FLAG_KEYS) {
           if (!(key in patch)) continue;
           const value = patch[key];
           if (value === null || value === undefined) delete next[key];
@@ -171,7 +184,7 @@ export function createSessionFlags(opts: { stateFile: string; debounceMs?: numbe
         const before = JSON.stringify(prev);
         const after = JSON.stringify(next);
         if (before === after) continue;
-        if (next.settledAt === undefined && next.keptAt === undefined) delete state[id];
+        if (!FLAG_KEYS.some((key) => next[key] !== undefined)) delete state[id];
         else state[id] = next;
         changed[id] = { ...(state[id] ?? {}) };
         any = true;

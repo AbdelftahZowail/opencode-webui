@@ -3,7 +3,7 @@ import { prefetchSession, selectSession, sessionHref, useSessionPinRefs, useStor
 import type { SessionInfo } from "../../api/types";
 import { useSessionUnseen } from "../../lib/sessionActivity";
 import { useSidebarPrefs } from "./sidebarPrefs";
-import { isSessionSettled, useSessionFlags } from "./sessionFlags";
+import { isSessionSettled, isSessionSnoozed, useSessionFlags } from "./sessionFlags";
 import { useStableActiveOrder } from "./sidebarModel";
 
 function RailSessionLink({
@@ -92,6 +92,9 @@ export function CollapsedActiveRail() {
         isLive(session.id) ||
         pendingIDs.has(session.id) ||
         children.some((c) => isLive(c.id) || pendingIDs.has(c.id));
+      if (isSessionSnoozed(flags[session.id], { blocked: pendingIDs.has(session.id) })) {
+        continue;
+      }
       if (
         isSessionSettled(session, flags[session.id], {
           autoSettleDays: prefs.autoSettleDays,
