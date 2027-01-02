@@ -134,6 +134,27 @@ encrypted path. It takes effect only when `WEBUI_SANDBOX=1` and the bind host
 is loopback; it is read from the process environment only and is never
 accepted from a request or config file.
 
+### Network mode (per machine)
+
+Settings › Machines has a per-machine **Machine connections** mode:
+**All** (default, today's behaviour), **Tailscale only** (loopback + Tailscale
+addresses), and **This network only** (loopback + private LAN addresses). It is
+stored locally beside the machine state (`machines.network.json` /
+`machines.sandbox-<port>.network.json`, never exchanged with peers) and
+governs machine connections only: the browser login and its port are
+unchanged. It is enforced on incoming pair requests and link upgrades using
+the real socket address (the rightmost `X-Forwarded-For` only when
+`trustProxy` is on, never an untrusted header), on accepted links and on every
+machine-to-machine request over them, and on outgoing pair/join, link dial and
+revocation URLs using their resolved address(es) rather than a host header.
+Outgoing checks that fail only because a name cannot be resolved right now
+(wake-up, DNS not ready) are reported as a lookup failure and go through the
+normal dial/revocation retry backoff; only a network-mode refusal or an invalid
+URL stops the loop. Loopback always works. Changing the mode closes links (including relayed
+machines reached through them) that are no longer allowed and names them;
+`PATCH /api/webui/machines/network { mode, preview?: true }` returns the
+`cut` list before applying, or `{ ok, mode, changed, dropped }` when applied.
+
 ## Link authentication and protocol
 
 The joining side is the WebSocket client (stream ids odd), the accepting side
@@ -257,7 +278,8 @@ machine id.
 
 ```json
 {
-  "self": { "id": "mch_…", "name": "…", "version": "…", "platform": "…", "home": "…" },
+  "self": { "id": "mch_…", "name": "…", "version": "…", "platform": "…", "home": "…",
+    "networkMode": "all" },
   "machines": [
     { "id": "mch_…", "name": "…", "online": true, "via": null, "encrypted": true,
       "everyHopEncrypted": true, "version": "…", "platform": "…", "home": "…",
@@ -278,6 +300,9 @@ encrypted); only the notes feature reads it.
 
 Other browser-facing routes (cookie auth):
 
+- `PATCH /api/webui/machines/network { mode, preview? }` → `{ ok, mode,
+  changed, dropped }` (set the local network mode; `preview: true` returns
+  `{ ok, preview: true, mode, cut }` without applying)
 - `POST /api/webui/machines/invite` → `{ invite, expiresAt }`
 - `POST /api/webui/machines/join { invite }` → `{ ok, machine: { id, name } }`
 - `DELETE /api/webui/machines/connect-notices/<noticeId>` → `{ ok, dismissed }`

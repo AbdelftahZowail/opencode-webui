@@ -47,6 +47,18 @@ import { createRemoteAgents, type RemoteAgentsManager } from "./remoteAgents";
 
 import { createNotesManager, remoteChangedBy, type NotesManager } from "./notes";
 import {
+  checkOutgoingUrl,
+  incomingAllowed,
+  loadNetworkMode,
+  networkModeLabel,
+  networkRefusal,
+  originAllowed,
+  parseNetworkMode,
+  saveNetworkMode,
+  type LinkOrigin,
+  type NetworkMode,
+} from "./network";
+import {
   Link,
   type IncomingHttpRequest,
   type IncomingWsRequest,
@@ -154,6 +166,8 @@ interface PeerInfo {
 interface IncomingConn {
   ws: BunWs;
   socket: LinkSocket;
+  /** Real socket address (or forwarded one behind trustProxy) that opened the link. */
+  address: string;
   peerId: string | null;
   secret: string | null;
   nonceC: string | null;
@@ -380,6 +394,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     isLoopbackHostname(bindName);
   const checkDialUrl = (raw: string) => checkPeerUrl(raw, { testLoopbackEncrypted });
 
+  let networkMode: NetworkMode = loadNetworkMode(deps.stateFile);
+
   // Never keep a stored "encrypted: true" that this connection cannot prove:
   // dial-side peers are rechecked against their URL, accepting-side peers are
   // cleared until the next authenticated link connect refreshes the flag.
@@ -398,6 +414,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   let connectNotices = loadConnectNotices(connectNoticesFile);
   const invites = new Map<string, InviteEntry>();
   const linksByPeer = new Map<string, Link>();
+  const linkOrigins = new Map<string, LinkOrigin>();
   const relayedVia = new Map<string, Map<string, RelayedPeer>>();
   const incomingConns = new Map<object, IncomingConn>();
   const dialLoops = new Set<string>();
@@ -535,14 +552,15 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   function listPayload() {
     const machines: Array<Record<string, unknown>> = [];
     for (const peer of Object.values(state.peers)) {
-      const online = linksByPeer.has(peer.id);
+      const link = linksByPeer.get(peer.id);
+      const online = !!link && isLinkAllowed(link);
       machines.push({
         id: peer.id,
         name: peer.name,
         online,
         via: null,
-        encrypted: peer.encrypted,
-        everyHopEncrypted: linksByPeer.get(peer.id)?.encrypted === true,
+        encrypted: online && link?.encrypted === true,
+        everyHopEncrypted: online && link?.encrypted === true,
         version: peer.version,
         platform: peer.platform,
         home: peer.home,
@@ -568,7 +586,66 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       .slice()
       .sort((a, b) => b.at - a.at || a.id.localeCompare(b.id))
       .map((n) => ({ ...n, by: n.by ? { ...n.by } : null }));
-    return { self: selfInfo(), machines, connectNotices: notices };
+    return {
+      self: { ...selfInfo(), networkMode },
+      machines,
+      connectNotices: notices,
+    };
+  }
+
+  function isLinkAllowed(link: Link): boolean {
+    return originAllowed(networkMode, linkOrigins.get(link.peerId));
+  }
+
+  function cutPeersForMode(mode: NetworkMode): Array<{ id: string; name: string; relayed?: boolean }> {
+    const out = new Map<string, { id: string; name: string; relayed?: boolean }>();
+    for (const peer of Object.values(state.peers)) {
+      const link = linksByPeer.get(peer.id);
+      if (!link) continue;
+      if (!originAllowed(mode, linkOrigins.get(peer.id))) {
+        out.set(peer.id, { id: peer.id, name: peer.name });
+      }
+    }
+    for (const [via, map] of relayedVia) {
+      if (!out.has(via)) continue;
+      for (const [id, p] of map) {
+        if (p.online && !out.has(id)) out.set(id, { id, name: p.name, relayed: true });
+      }
+    }
+    return [...out.values()];
+  }
+
+  async function applyNetworkMode(mode: NetworkMode): Promise<{
+    changed: boolean;
+    dropped: Array<{ id: string; name: string; relayed?: boolean }>;
+  }> {
+    const changed = mode !== networkMode;
+    const dropped = cutPeersForMode(mode);
+    if (changed) {
+      networkMode = mode;
+      saveNetworkMode(deps.stateFile, mode);
+    }
+    for (const peer of Object.values(state.peers)) {
+      const link = linksByPeer.get(peer.id);
+      if (!link) continue;
+      if (!originAllowed(mode, linkOrigins.get(peer.id))) {
+        link.close(4003, "not allowed by network mode");
+      }
+    }
+    if (changed) {
+      for (const peer of Object.values(state.peers)) {
+        if (!peer.dialUrl) continue;
+        const check = await checkOutgoingUrl(peer.dialUrl, networkMode, { testLoopbackEncrypted });
+        if (check.ok || check.reason === "lookup") startDial(peer.id);
+      }
+      for (const rev of Object.values(state.revocations)) {
+        if (!rev.dialUrl) continue;
+        const check = await checkOutgoingUrl(rev.dialUrl, networkMode, { testLoopbackEncrypted });
+        if (check.ok || check.reason === "lookup") startRevocationLoop(rev.id);
+      }
+    }
+    notifyChanged();
+    return { changed, dropped };
   }
 
   const notes: NotesManager = createNotesManager({
@@ -667,12 +744,12 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     if (id === state.self.id) return { kind: "self" };
     if (state.peers[id]) {
       const link = linksByPeer.get(id);
-      return link ? { kind: "direct", link } : { kind: "offline" };
+      return link && isLinkAllowed(link) ? { kind: "direct", link } : { kind: "offline" };
     }
     const relayed = relayedMachines().get(id);
     if (relayed) {
       const link = linksByPeer.get(relayed.via);
-      if (link && relayed.online) return { kind: "relay", link, target: id };
+      if (link && isLinkAllowed(link) && relayed.online) return { kind: "relay", link, target: id };
       return { kind: "offline" };
     }
     return { kind: "unknown" };
@@ -693,6 +770,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     socket: LinkSocket,
     info: PeerInfo,
     encrypted: boolean,
+    origin?: LinkOrigin,
   ): Link {
     const old = linksByPeer.get(peerId);
     const peer = state.peers[peerId];
@@ -705,6 +783,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       secretTag: peer?.secret ?? "",
     });
     linksByPeer.set(peerId, link);
+    if (origin) linkOrigins.set(peerId, origin);
+    else linkOrigins.delete(peerId);
     link.start();
     if (old && old !== link) old.close(4000, "replaced");
     if (peer) {
@@ -727,6 +807,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   function handleLinkClosed(link: Link): void {
     if (linksByPeer.get(link.peerId) !== link) return;
     linksByPeer.delete(link.peerId);
+    linkOrigins.delete(link.peerId);
     const peer = state.peers[link.peerId];
     if (peer) {
       peer.lastSeen = Date.now();
@@ -820,6 +901,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     const link = linksByPeer.get(peerId);
     if (link) {
       linksByPeer.delete(peerId);
+      linkOrigins.delete(peerId);
       link.close(4002, "unpaired");
     }
     let changed = false;
@@ -871,7 +953,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     const link = linksByPeer.get(peerId) ?? null;
     // Cut local trust and access at once; the link is removed from the
     // current-link map before anything is awaited.
-    if (link) linksByPeer.delete(peerId);
+    if (link) {
+      linksByPeer.delete(peerId);
+      linkOrigins.delete(peerId);
+    }
     delete state.peers[peerId];
     let revocation: RevocationRecord | null = null;
     if (tell) {
@@ -921,6 +1006,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   // ---- Handshake + dialing -------------------------------------------------
 
   function handleIncomingHandshake(conn: IncomingConn, data: unknown): void {
+    if (!incomingAllowed(networkMode, conn.address)) {
+      conn.socket.close(4003, `not allowed by network mode: ${networkModeLabel(networkMode)}`);
+      return;
+    }
     if (typeof data !== "string") {
       conn.socket.close(1008, "expected JSON");
       return;
@@ -1030,6 +1119,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       clearTimeout(conn.timer);
       conn.timer = null;
     }
+    const origin: LinkOrigin = { addresses: [conn.address] };
+    if (!originAllowed(networkMode, origin)) {
+      conn.socket.close(4003, `not allowed by network mode: ${networkModeLabel(networkMode)}`);
+      return;
+    }
     conn.socket.send(JSON.stringify({ t: "ready", v: PROTOCOL_VERSION }));
     conn.link = activateLink(
       conn.peerId,
@@ -1037,19 +1131,15 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       conn.socket,
       conn.helloInfo ?? { name: null, version: null, platform: null, home: null },
       conn.encrypted,
+      origin,
     );
   }
 
-  function deliverRevocation(rev: RevocationRecord): Promise<boolean> {
+  function deliverRevocation(rev: RevocationRecord, targetUrl: string): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
-      const dialUrl = rev.dialUrl;
-      if (!dialUrl) {
-        resolve(false);
-        return;
-      }
       let ws: WebSocket;
       try {
-        ws = new WebSocket(toWsUrl(dialUrl) + "/api/webui/machines/link");
+        ws = new WebSocket(toWsUrl(targetUrl) + "/api/webui/machines/link");
         ws.binaryType = "arraybuffer";
       } catch {
         resolve(false);
@@ -1174,13 +1264,18 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           break;
         }
         if (!rev.dialUrl) break;
-        const ok = await deliverRevocation(rev);
-        if (ok) {
-          if (state.revocations[peerId] === rev) {
-            delete state.revocations[peerId];
-            save();
+        const check = await checkOutgoingUrl(rev.dialUrl, networkMode, { testLoopbackEncrypted });
+        if (!check.ok || !check.url) {
+          if (check.reason !== "lookup") break;
+        } else {
+          const ok = await deliverRevocation(rev, check.url);
+          if (ok) {
+            if (state.revocations[peerId] === rev) {
+              delete state.revocations[peerId];
+              save();
+            }
+            break;
           }
-          break;
         }
         if (disposed) break;
         const after = state.revocations[peerId];
@@ -1197,16 +1292,25 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     })();
   }
 
-  function dialOnce(peerId: string, peer: PeerRecord): Promise<Link | null> {
+  function dialOnce(
+    peerId: string,
+    peer: PeerRecord,
+    check: { url: string; encrypted: boolean; addresses: string[] },
+  ): Promise<Link | null> {
     return new Promise<Link | null>((resolve) => {
       const dialUrl = peer.dialUrl;
       if (!dialUrl) {
         resolve(null);
         return;
       }
+      const origin: LinkOrigin = { addresses: check.addresses };
+      if (!originAllowed(networkMode, origin)) {
+        resolve(null);
+        return;
+      }
       let ws: WebSocket;
       try {
-        ws = new WebSocket(toWsUrl(dialUrl) + "/api/webui/machines/link");
+        ws = new WebSocket(toWsUrl(check.url) + "/api/webui/machines/link");
         ws.binaryType = "arraybuffer";
       } catch {
         resolve(null);
@@ -1216,8 +1320,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       let link: Link | null = null;
       let settled = false;
       let nonceC = "";
-      const dialCheck = checkDialUrl(dialUrl);
-      const dialEncrypted = dialCheck.ok && dialCheck.encrypted === true;
+      const dialEncrypted = check.encrypted === true;
       const serverInfo: PeerInfo = { name: null, version: null, platform: null, home: null };
 
       const timer = setTimeout(() => fail("handshake timeout"), 12_000);
@@ -1328,9 +1431,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
             fail("peer changed");
             return;
           }
+          if (!originAllowed(networkMode, origin)) {
+            fail("not allowed by network mode");
+            return;
+          }
           clearTimeout(timer);
           settled = true;
-          link = activateLink(peerId, "client", socket, serverInfo, dialEncrypted);
+          link = activateLink(peerId, "client", socket, serverInfo, dialEncrypted, origin);
           resolve(link);
           return;
         }
@@ -1362,12 +1469,22 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           await active.whenClosed();
           failures = 0;
         } else {
-          const link = await dialOnce(peerId, current);
-          if (link) {
-            failures = 0;
-            await link.whenClosed();
-          } else {
+          const check = await checkOutgoingUrl(current.dialUrl, networkMode, { testLoopbackEncrypted });
+          if (!check.ok || !check.url) {
+            if (check.reason !== "lookup") break;
             failures++;
+          } else {
+            const link = await dialOnce(peerId, current, {
+              url: check.url,
+              encrypted: check.encrypted === true,
+              addresses: check.addresses ?? [],
+            });
+            if (link) {
+              failures = 0;
+              await link.whenClosed();
+            } else {
+              failures++;
+            }
           }
         }
         if (disposed) break;
@@ -1481,6 +1598,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       incoming.respondJson(403, { error: "link no longer trusted" });
       return;
     }
+    if (!isLinkAllowed(link)) {
+      incoming.respondJson(403, { error: "not allowed by network mode" });
+      link.close(4003, "not allowed by network mode");
+      return;
+    }
     const identity = resolveLinkPeer(link, incoming);
     if (!identity.ok) {
       incoming.respondJson(400, { error: identity.error });
@@ -1570,6 +1692,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     const pathname = req.path.split("?")[0] ?? req.path;
     if (linksByPeer.get(link.peerId) !== link) {
       req.reject(403, "link no longer trusted");
+      return;
+    }
+    if (!isLinkAllowed(link)) {
+      req.reject(403, "not allowed by network mode");
+      link.close(4003, "not allowed by network mode");
       return;
     }
     const identity = resolveLinkPeer(link, req);
@@ -1880,7 +2007,14 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   }
 
   async function handlePair(req: Request, srv: BunServer): Promise<Response> {
-    const ip = peerIP(req, srv, deps.trustProxy);
+    const address = peerIP(req, srv, deps.trustProxy);
+    if (!incomingAllowed(networkMode, address)) {
+      return Response.json(
+        { error: `pairing refused: ${networkRefusal(networkMode)}` },
+        { status: 403 },
+      );
+    }
+    const ip = address;
     const limit = rateLimitStatus(ip, "pair");
     if (limit.limited) {
       return Response.json(
@@ -2050,11 +2184,16 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
 
     const errors: string[] = [];
-    const candidates: Array<{ url: string; encrypted: boolean }> = [];
+    const candidates: Array<{ url: string; encrypted: boolean; addresses: string[] }> = [];
     for (const raw of invite.urls) {
-      const check = checkDialUrl(raw);
-      if (check.ok && check.url) candidates.push({ url: check.url, encrypted: check.encrypted === true });
-      else if (!check.ok && check.error) errors.push(check.error);
+      const check = await checkOutgoingUrl(raw, networkMode, { testLoopbackEncrypted });
+      if (check.ok && check.url) {
+        candidates.push({
+          url: check.url,
+          encrypted: check.encrypted === true,
+          addresses: check.addresses ?? [],
+        });
+      } else if (!check.ok && check.error) errors.push(check.error);
     }
     if (candidates.length === 0) {
       return Response.json({ error: `could not pair: ${errors.join("; ") || "invite has no usable addresses"}` }, { status: 400 });
@@ -2740,11 +2879,12 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   function listDirectPeers(): Array<{ id: string; name: string; online: boolean; encrypted: boolean }> {
     const out = Object.values(state.peers).map((peer) => {
       const link = linksByPeer.get(peer.id);
+      const online = !!link && isLinkAllowed(link);
       return {
         id: peer.id,
         name: peer.name,
-        online: !!link,
-        encrypted: link?.encrypted === true,
+        online,
+        encrypted: online && link?.encrypted === true,
       };
     });
     out.sort((a, b) => a.id.localeCompare(b.id));
@@ -2755,12 +2895,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     const peer = state.peers[peerId];
     if (!peer) return { known: false, online: false, encrypted: false, name: "" };
     const link = linksByPeer.get(peerId);
+    const online = !!link && isLinkAllowed(link);
     // Transport classification is read from the live connection, never from
     // the stored pairing record.
     return {
       known: true,
-      online: !!link,
-      encrypted: link?.encrypted === true,
+      online,
+      encrypted: online && link?.encrypted === true,
       name: peer.name,
     };
   }
@@ -2773,7 +2914,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     const peer = state.peers[peerId];
     if (!peer) return Response.json({ error: "unknown machine" }, { status: 404 });
     const link = linksByPeer.get(peerId);
-    if (!link) return Response.json({ error: "machine offline", offline: true }, { status: 503 });
+    if (!link || !isLinkAllowed(link)) return Response.json({ error: "machine offline", offline: true }, { status: 503 });
     if (link.encrypted !== true) {
       return Response.json({ error: "encrypted link required" }, { status: 403 });
     }
@@ -3064,9 +3205,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     if (url.pathname === "/api/webui/machines/link") {
       if (req.method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const address = peerIP(req, srv, deps.trustProxy);
+      if (!incomingAllowed(networkMode, address)) {
+        return Response.json({ error: networkRefusal(networkMode) }, { status: 403 });
+      }
       const upgrade = (req.headers.get("upgrade") ?? "").toLowerCase();
       if (upgrade !== "websocket") return Response.json({ error: "websocket required" }, { status: 426 });
-      const ok = srv.upgrade(req, { data: { kind: "machine-link" } });
+      const ok = srv.upgrade(req, { data: { kind: "machine-link", address } });
       if (!ok) return Response.json({ error: "websocket upgrade failed" }, { status: 400 });
       return undefined;
     }
@@ -3253,6 +3398,43 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       }
       return Response.json({ error: "method not allowed" }, { status: 405 });
     }
+    if (path === "/api/webui/machines/network") {
+      if (method !== "PATCH") return Response.json({ error: "method not allowed" }, { status: 405 });
+      const rawBody = await readBodyLimited(req, 4 * 1024);
+      if (!rawBody.ok) {
+        return Response.json(
+          { error: rawBody.tooLarge ? "request body too large" : "invalid request body" },
+          { status: rawBody.tooLarge ? 413 : 400 },
+        );
+      }
+      let parsedBody: Record<string, unknown>;
+      try {
+        const raw: unknown = JSON.parse(rawBody.text || "{}");
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("shape");
+        parsedBody = raw as Record<string, unknown>;
+      } catch {
+        return Response.json({ error: "invalid JSON body" }, { status: 400 });
+      }
+      const nextMode = parseNetworkMode(parsedBody.mode);
+      if (!nextMode) {
+        return Response.json({ error: 'mode must be "all", "tailscale" or "local"' }, { status: 400 });
+      }
+      if (parsedBody.preview === true) {
+        return Response.json({
+          ok: true,
+          preview: true,
+          mode: nextMode,
+          cut: cutPeersForMode(nextMode),
+        });
+      }
+      const applied = await applyNetworkMode(nextMode);
+      return Response.json({
+        ok: true,
+        mode: networkMode,
+        changed: applied.changed,
+        dropped: applied.dropped,
+      });
+    }
     if (path === "/api/webui/machines/invite") {
       if (method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
       return handleInvite(req, url);
@@ -3318,9 +3500,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function onLinkOpen(ws: BunWs): void {
     const socket = wrapServerWs(ws);
+    const meta = ws.data as unknown as { kind?: string; address?: string } | undefined;
     const conn: IncomingConn = {
       ws,
       socket,
+      address: typeof meta?.address === "string" && meta.address.length > 0 ? meta.address : "unknown",
       peerId: null,
       secret: null,
       nonceC: null,

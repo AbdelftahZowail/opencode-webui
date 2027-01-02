@@ -19,6 +19,14 @@
  */
 import { useEffect, useSyncExternalStore } from "react";
 
+export type MachineNetworkMode = "all" | "tailscale" | "local";
+
+export interface NetworkCutPeer {
+  id: string;
+  name: string;
+  relayed?: boolean;
+}
+
 export type Machine = {
   id: string;
   name: string;
@@ -30,6 +38,8 @@ export type Machine = {
   home: string | null;
   lastSeen: number | null;
   self: boolean;
+  /** Per-machine connection mode (only on self). */
+  networkMode?: MachineNetworkMode;
 };
 
 export type MoveStep =
@@ -132,6 +142,7 @@ interface WireSelf {
   version?: string | null;
   platform?: string | null;
   home?: string | null;
+  networkMode?: unknown;
 }
 interface WireMachine {
   id: string;
@@ -243,6 +254,7 @@ function setMachines(next: MachinesSnapshot): void {
     snapshot.paired === next.paired &&
     snapshot.self?.id === next.self?.id &&
     snapshot.self?.name === next.self?.name &&
+    snapshot.self?.networkMode === next.self?.networkMode &&
     snapshot.machines.length === next.machines.length &&
     snapshot.machines.every((m, i) => {
       const n = next.machines[i];
@@ -287,6 +299,10 @@ function toMachine(m: WireMachine): Machine {
 
 function applyWire(body: WireMachines): void {
   const selfRaw = body.self;
+  const selfMode: MachineNetworkMode | undefined =
+    selfRaw?.networkMode === "all" || selfRaw?.networkMode === "tailscale" || selfRaw?.networkMode === "local"
+      ? selfRaw.networkMode
+      : undefined;
   const self: Machine | null = selfRaw
     ? {
         id: selfRaw.id,
@@ -299,6 +315,7 @@ function applyWire(body: WireMachines): void {
         home: selfRaw.home ?? null,
         lastSeen: null,
         self: true,
+        ...(selfMode ? { networkMode: selfMode } : {}),
       }
     : snapshot.self;
   const machines = Array.isArray(body.machines) ? body.machines.map(toMachine) : [];
@@ -763,6 +780,45 @@ export async function renameSelf(name: string): Promise<void> {
     });
   }
   await refreshMachines();
+}
+
+export async function previewNetworkMode(
+  mode: MachineNetworkMode,
+): Promise<{ mode: MachineNetworkMode; cut: NetworkCutPeer[] }> {
+  const res = await localJson<{ mode?: MachineNetworkMode; cut?: NetworkCutPeer[] }>(
+    "/api/webui/machines/network",
+    {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode, preview: true }),
+    },
+  );
+  return {
+    mode: res.mode ?? mode,
+    cut: Array.isArray(res.cut) ? res.cut : [],
+  };
+}
+
+export async function setNetworkMode(mode: MachineNetworkMode): Promise<{
+  mode: MachineNetworkMode;
+  changed: boolean;
+  dropped: NetworkCutPeer[];
+}> {
+  const res = await localJson<{
+    mode?: MachineNetworkMode;
+    changed?: boolean;
+    dropped?: NetworkCutPeer[];
+  }>("/api/webui/machines/network", {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ mode }),
+  });
+  await refreshMachines();
+  return {
+    mode: res.mode ?? mode,
+    changed: res.changed === true,
+    dropped: Array.isArray(res.dropped) ? res.dropped : [],
+  };
 }
 
 export async function unpairMachine(id: string): Promise<{ notified: boolean }> {
