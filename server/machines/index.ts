@@ -203,6 +203,27 @@ interface RelayedPeer {
   encrypted: boolean;
 }
 
+interface LinkRoute {
+  url: string;
+  kind: StoredAddressKind;
+  at: number;
+}
+
+interface DialCandidate {
+  url: string;
+  kind: StoredAddressKind;
+  encrypted: boolean;
+  addresses: string[];
+}
+
+interface DialAttempt {
+  link: Link | null;
+  error?: string;
+  code?: "machine-unreachable" | "webui-not-running" | "certificate" | "network-mode" | "unknown";
+  detail?: string;
+  stopLoop?: boolean;
+}
+
 interface IntroSide {
   id: string;
   name: string;
@@ -525,6 +546,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   const invites = new Map<string, InviteEntry>();
   const linksByPeer = new Map<string, Link>();
   const linkOrigins = new Map<string, LinkOrigin>();
+  const linkRoutes = new Map<string, LinkRoute>();
+  const routeProbes = new Set<string>();
+  const routeProbeAfter = new Map<string, number>();
+  let lastAdvertisedJson = "";
   const relayedVia = new Map<string, Map<string, RelayedPeer>>();
   const announcedPeers = new Map<string, Set<string>>();
   const incomingConns = new Map<object, IncomingConn>();
@@ -590,9 +615,14 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     if (!normalized) return;
     const prev = state.self.observedUrls ?? [];
     if (prev.includes(normalized)) return;
-    const next = [normalized, ...prev].slice(0, 12);
+    const newKind = addressKindForUrl(normalized);
+    const kept = newKind === "loopback"
+      ? prev.filter((u) => addressKindForUrl(u) !== "loopback")
+      : prev;
+    const next = [normalized, ...kept].slice(0, 12);
     state.self.observedUrls = next;
     save();
+    broadcastAdvertisedAddresses();
   }
 
   /** Local addresses this machine can advertise to peers, classified by kind. */
@@ -762,6 +792,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         platform: peer.platform,
         home: peer.home,
         lastSeen: peer.lastSeen,
+        addresses: peer.addresses,
+        route: linkRoutes.get(peer.id) ?? null,
       });
     }
     for (const p of relayedMachines().values()) {
@@ -776,6 +808,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         platform: null,
         home: null,
         lastSeen: null,
+        addresses: [],
+        route: null,
+        viaName: state.peers[p.via]?.name ?? p.via,
       });
     }
     machines.sort((a, b) => String(a.id).localeCompare(String(b.id)));
@@ -831,9 +866,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     if (changed) {
       for (const peer of Object.values(state.peers)) {
-        if (!peer.dialUrl) continue;
-        const check = await checkOutgoingUrl(peer.dialUrl, networkMode, { testLoopbackEncrypted });
-        if (check.ok || check.reason === "lookup") startDial(peer.id);
+        if (!canDialPeer(peer)) continue;
+        const { candidates } = await getDialCandidates(peer, peer.encrypted === true);
+        if (candidates.length > 0) startDial(peer.id);
       }
       for (const rev of Object.values(state.revocations)) {
         if (!rev.dialUrl) continue;
@@ -912,7 +947,21 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function sendAddressesToLink(link: Link): void {
     if (link.encrypted !== true) return;
-    link.sendControl({ t: "addresses", list: collectLocalAddresses() });
+    const list = collectLocalAddresses();
+    lastAdvertisedJson = JSON.stringify(list);
+    link.sendControl({ t: "addresses", list });
+  }
+
+  function broadcastAdvertisedAddresses(): void {
+    const list = collectLocalAddresses();
+    const json = JSON.stringify(list);
+    if (json === lastAdvertisedJson) return;
+    lastAdvertisedJson = json;
+    for (const link of linksByPeer.values()) {
+      if (link.encrypted === true) link.sendControl({ t: "addresses", list });
+    }
+    for (const peer of Object.values(state.peers)) evaluatePeerRoute(peer.id);
+    notifyChanged();
   }
 
   function addressRank(kind: StoredAddressKind): number {
@@ -925,7 +974,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   function pickBestDialUrl(addresses: StoredAddress[]): string | null {
     let best: StoredAddress | null = null;
     for (const a of addresses) {
-      if (!best || addressRank(a.kind) < addressRank(best.kind)) best = a;
+      if (
+        !best ||
+        addressRank(a.kind) < addressRank(best.kind) ||
+        (addressRank(a.kind) === addressRank(best.kind) && a.url < best.url)
+      ) {
+        best = a;
+      }
     }
     return best?.url ?? null;
   }
@@ -1012,8 +1067,188 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
   }
 
-  function evaluatePeerRoute(_peerId: string): void {
-    /* multi-address route selection is added in the addresses step */
+  function canDialPeer(peer: PeerRecord): boolean {
+    return peer.dialUrl !== null || (peer.origin === "introduced" && peer.addresses.length > 0);
+  }
+
+  function isRouteProber(peerId: string): boolean {
+    const peer = state.peers[peerId];
+    if (!peer || disposed) return false;
+    if (peer.origin === "introduced") return state.self.id < peerId;
+    return !!peer.dialUrl;
+  }
+
+  function peerAddressOptions(peer: PeerRecord): Array<{ url: string; kind: StoredAddressKind }> {
+    const out: Array<{ url: string; kind: StoredAddressKind }> = [];
+    const add = (url: string, kind?: StoredAddressKind): void => {
+      const normalized = url.trim().replace(/\/+$/, "");
+      if (!normalized) return;
+      if (out.some((a) => a.url === normalized)) return;
+      out.push({ url: normalized, kind: kind ?? addressKindForUrl(normalized) });
+    };
+    for (const a of peer.addresses) add(a.url, a.kind);
+    if (peer.dialUrl) add(peer.dialUrl);
+    return out;
+  }
+
+  async function getDialCandidates(
+    peer: PeerRecord,
+    requireEncrypted: boolean,
+  ): Promise<{
+    candidates: DialCandidate[];
+    failures: Array<{ url: string; reason?: string; error?: string }>;
+  }> {
+    const options = peerAddressOptions(peer);
+    const candidates: DialCandidate[] = [];
+    const failures: Array<{ url: string; reason?: string; error?: string }> = [];
+    for (const opt of options) {
+      const check = await checkOutgoingUrl(opt.url, networkMode, { testLoopbackEncrypted });
+      if (!check.ok || !check.url) {
+        failures.push({ url: opt.url, reason: check.reason, error: check.error });
+        continue;
+      }
+      if (requireEncrypted && check.encrypted !== true) {
+        failures.push({ url: check.url, reason: "encrypted", error: "that address is not encrypted" });
+        continue;
+      }
+      candidates.push({
+        url: check.url,
+        kind: opt.kind,
+        encrypted: check.encrypted === true,
+        addresses: check.addresses ?? [],
+      });
+    }
+    candidates.sort((a, b) => {
+      const rank = addressRank(a.kind) - addressRank(b.kind);
+      if (rank !== 0) return rank;
+      if (a.encrypted !== b.encrypted) return a.encrypted ? -1 : 1;
+      return a.url.localeCompare(b.url);
+    });
+    return { candidates, failures };
+  }
+
+  async function classifyDialProbe(url: string): Promise<{ code: DialAttempt["code"]; detail?: string }> {
+    const check = checkPeerUrl(url, { testLoopbackEncrypted });
+    if (!check.ok) return { code: "unknown", detail: check.error };
+    try {
+      const res = await fetch(`${url}/api/webui/config`, {
+        method: "GET",
+        redirect: "manual",
+        signal: AbortSignal.timeout(2_500),
+      });
+      await res.body?.cancel().catch(() => undefined);
+      return { code: "unknown", detail: `WebUI answered HTTP ${res.status} but the machine link failed` };
+    } catch (err) {
+      const e = err as { message?: string; code?: string; cause?: { code?: string; message?: string } };
+      const text = [e?.message, e?.code, e?.cause?.code, e?.cause?.message].filter(Boolean).join(" ").toLowerCase();
+      if (/cert|tls|ssl|self.signed|unable to verify|x509|handshake/.test(text)) {
+        return { code: "certificate", detail: e?.message?.slice(0, 160) };
+      }
+      if (/econnrefused|connection refused|refused/.test(text)) {
+        return { code: "webui-not-running", detail: "connection refused" };
+      }
+      if (/enotfound|eai_again|dns|resolve/.test(text)) {
+        return { code: "machine-unreachable", detail: "name did not resolve" };
+      }
+      return { code: "machine-unreachable", detail: e?.message?.slice(0, 160) };
+    }
+  }
+
+  async function dialBest(
+    peerId: string,
+    peer: PeerRecord,
+    requireEncrypted: boolean,
+    timeoutMs = 6_000,
+  ): Promise<{ link: Link | null; candidate?: DialCandidate; code?: NonNullable<DialAttempt["code"]>; detail?: string; stopLoop?: boolean }> {
+    const { candidates, failures } = await getDialCandidates(peer, requireEncrypted);
+    if (candidates.length === 0) {
+      if (failures.length > 0 && failures.every((f) => f.reason === "network-mode")) {
+        return { link: null, code: "network-mode", detail: `not allowed by ${networkModeLabel(networkMode)}`, stopLoop: true };
+      }
+      if (failures.some((f) => f.reason === "lookup")) {
+        return { link: null, code: "machine-unreachable", detail: "name did not resolve" };
+      }
+      if (failures.length > 0 && failures.every((f) => f.reason === "encrypted")) {
+        return { link: null, code: "machine-unreachable", detail: "no encrypted route is reachable" };
+      }
+      if (failures.length > 0) {
+        return { link: null, code: "machine-unreachable", detail: failures[0]?.error };
+      }
+      return { link: null, code: "machine-unreachable", detail: "no known address" };
+    }
+    let lastError = "";
+    for (const cand of candidates) {
+      const attempt = await dialOnce(peerId, peer, cand, timeoutMs);
+      if (attempt.link) return { link: attempt.link, candidate: cand };
+      if (attempt.stopLoop) {
+        return { link: null, candidate: cand, code: attempt.code ?? "network-mode", detail: attempt.detail ?? attempt.error, stopLoop: true };
+      }
+      lastError = attempt.error || lastError;
+    }
+    const probes = await Promise.all(candidates.slice(0, 6).map((c) => classifyDialProbe(c.url)));
+    let code: NonNullable<DialAttempt["code"]> = "machine-unreachable";
+    let detail: string | undefined = lastError;
+    if (probes.some((p) => p.code === "certificate")) {
+      code = "certificate";
+      detail = probes.find((p) => p.code === "certificate")?.detail;
+    } else if (probes.some((p) => p.code === "webui-not-running")) {
+      code = "webui-not-running";
+      detail = probes.find((p) => p.code === "webui-not-running")?.detail;
+    } else {
+      code = "machine-unreachable";
+      detail = probes.find((p) => p.code === "machine-unreachable")?.detail ?? lastError;
+    }
+    return { link: null, code, detail };
+  }
+
+  function evaluatePeerRoute(peerId: string): void {
+    if (disposed) return;
+    const peer = state.peers[peerId];
+    if (!peer || !canDialPeer(peer) || !isRouteProber(peerId)) return;
+    const active = linksByPeer.get(peerId);
+    if (!active || !active.isOpen) {
+      startDial(peerId);
+      return;
+    }
+    if (routeProbes.has(peerId)) return;
+    if (Date.now() < (routeProbeAfter.get(peerId) ?? 0)) return;
+    routeProbes.add(peerId);
+    void (async () => {
+      try {
+        const requireEncrypted = active.encrypted === true || peer.encrypted === true;
+        const { candidates } = await getDialCandidates(peer, requireEncrypted);
+        const currentLive = linksByPeer.get(peerId);
+        if (!currentLive || !currentLive.isOpen) return;
+        if (candidates.length === 0) return;
+        const route = linkRoutes.get(peerId);
+        let targets: DialCandidate[];
+        if (currentLive.role === "server") {
+          targets = [candidates[0]!];
+        } else {
+          const currentUrl = route?.url ?? null;
+          const idx = currentUrl ? candidates.findIndex((c) => c.url === currentUrl) : -1;
+          if (idx < 0) targets = candidates;
+          else targets = candidates.filter((c) => addressRank(c.kind) < addressRank(candidates[idx]!.kind));
+        }
+        if (targets.length === 0) {
+          routeProbeAfter.delete(peerId);
+          return;
+        }
+        for (const cand of targets) {
+          const res = await dialOnce(peerId, peer, cand, 6_000);
+          if (res.link) {
+            const liveNow = linksByPeer.get(peerId);
+            if (liveNow && linkRoutes.get(peerId)?.url === cand.url) {
+              routeProbeAfter.delete(peerId);
+              return;
+            }
+          }
+        }
+        routeProbeAfter.set(peerId, Date.now() + 5_000);
+      } finally {
+        routeProbes.delete(peerId);
+      }
+    })();
   }
 
   function updatePeerOfflineFromEngine(peerId: string): void {
@@ -1386,6 +1621,32 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     onControl: (link, msg) => onAppControl(link, msg),
   };
 
+  function drainOldLink(old: Link): void {
+    if (!old.isOpen) return;
+    const closeNow = (): void => {
+      try {
+        old.close(4000, "replaced");
+      } catch {
+        /* already closed */
+      }
+    };
+    if (old.streamCount === 0) {
+      closeNow();
+      return;
+    }
+    const timer = setInterval(() => {
+      if (!old.isOpen) {
+        clearInterval(timer);
+        return;
+      }
+      if (old.streamCount === 0) {
+        clearInterval(timer);
+        closeNow();
+      }
+    }, 150);
+    timer.unref?.();
+  }
+
   function activateLink(
     peerId: string,
     role: "client" | "server",
@@ -1393,9 +1654,31 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     info: PeerInfo,
     encrypted: boolean,
     origin?: LinkOrigin,
+    route?: LinkRoute,
   ): Link {
     const old = linksByPeer.get(peerId);
     const peer = state.peers[peerId];
+    if (old && old.isOpen) {
+      if ((old.encrypted === true || peer?.encrypted === true) && encrypted !== true) {
+        try {
+          socket.close(4000, "encrypted route required");
+        } catch {
+          /* ignore */
+        }
+        return old;
+      }
+      if (peer?.origin === "introduced") {
+        const preferredRole = state.self.id < peerId ? "client" : "server";
+        if (old.role === preferredRole && role !== preferredRole) {
+          try {
+            socket.close(4000, "preferred route already open");
+          } catch {
+            /* ignore */
+          }
+          return old;
+        }
+      }
+    }
     const link = new Link({
       role,
       peerId,
@@ -1405,14 +1688,17 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       secretTag: peer?.secret ?? "",
     });
     linksByPeer.set(peerId, link);
+    if (route) linkRoutes.set(peerId, route);
+    else linkRoutes.delete(peerId);
     if (origin) linkOrigins.set(peerId, origin);
     else linkOrigins.delete(peerId);
     link.start();
-    if (old && old !== link) old.close(4000, "replaced");
+    if (old && old !== link) drainOldLink(old);
     if (peer) {
       applyPeerInfo(peer, info);
       peer.encrypted = encrypted;
       peer.lastSeen = Date.now();
+      if (peer.offline) peer.offline = null;
       save();
       syncConnectNoticeEncryption(peerId, encrypted);
     }
@@ -1434,6 +1720,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     if (linksByPeer.get(link.peerId) !== link) return;
     linksByPeer.delete(link.peerId);
     linkOrigins.delete(link.peerId);
+    linkRoutes.delete(link.peerId);
     const peer = state.peers[link.peerId];
     if (peer) {
       peer.lastSeen = Date.now();
@@ -1490,8 +1777,12 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       if (link.encrypted !== true) return;
       const peer = state.peers[link.peerId];
       if (!peer) return;
-      peer.addresses = cleanAddressList(msg.list);
+      const nextAddresses = cleanAddressList(msg.list);
+      peer.addresses = nextAddresses;
       peer.addressesAt = Date.now();
+      if (peer.dialUrl !== null && nextAddresses.length > 0) {
+        peer.dialUrl = pickBestDialUrl(nextAddresses);
+      }
       save();
       notifyChanged();
       evaluatePeerRoute(peer.id);
@@ -1567,6 +1858,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     if (link) {
       linksByPeer.delete(peerId);
       linkOrigins.delete(peerId);
+      linkRoutes.delete(peerId);
       link.close(4002, "unpaired");
     }
     let changed = false;
@@ -1623,6 +1915,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     if (link) {
       linksByPeer.delete(peerId);
       linkOrigins.delete(peerId);
+      linkRoutes.delete(peerId);
     }
     markUnpaired(peerId, peer.name);
     delete state.peers[peerId];
@@ -2068,17 +2361,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   function dialOnce(
     peerId: string,
     peer: PeerRecord,
-    check: { url: string; encrypted: boolean; addresses: string[] },
-  ): Promise<Link | null> {
-    return new Promise<Link | null>((resolve) => {
-      const dialUrl = peer.dialUrl;
-      if (!dialUrl) {
-        resolve(null);
-        return;
-      }
+    check: DialCandidate,
+    timeoutMs = 12_000,
+  ): Promise<DialAttempt> {
+    return new Promise<DialAttempt>((resolve) => {
       const origin: LinkOrigin = { addresses: check.addresses };
       if (!originAllowed(networkMode, origin)) {
-        resolve(null);
+        resolve({ link: null, error: `not allowed by ${networkModeLabel(networkMode)}`, code: "network-mode", stopLoop: true });
         return;
       }
       let ws: WebSocket;
@@ -2086,7 +2375,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         ws = new WebSocket(toWsUrl(check.url) + "/api/webui/machines/link");
         ws.binaryType = "arraybuffer";
       } catch {
-        resolve(null);
+        resolve({ link: null, error: "invalid address" });
         return;
       }
       const socket = wrapClientWs(ws);
@@ -2096,7 +2385,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       const dialEncrypted = check.encrypted === true;
       const serverInfo: PeerInfo = { name: null, version: null, platform: null, home: null, identityKey: null };
 
-      const timer = setTimeout(() => fail("handshake timeout"), 12_000);
+      const timer = setTimeout(() => fail("handshake timeout"), timeoutMs);
       timer.unref?.();
 
       const fail = (reason: string): void => {
@@ -2110,7 +2399,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
             /* ignore */
           }
         }
-        resolve(null);
+        resolve({ link: null, error: reason });
       };
 
       ws.addEventListener("open", () => {
@@ -2153,7 +2442,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           return;
         }
         const current = state.peers[peerId];
-        if (!current || current.dialUrl !== dialUrl) {
+        if (!current || current.secret !== peer.secret) {
           fail("peer gone");
           return;
         }
@@ -2216,8 +2505,12 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           }
           clearTimeout(timer);
           settled = true;
-          link = activateLink(peerId, "client", socket, serverInfo, dialEncrypted, origin);
-          resolve(link);
+          link = activateLink(peerId, "client", socket, serverInfo, dialEncrypted, origin, {
+            url: check.url,
+            kind: check.kind,
+            at: Date.now(),
+          });
+          resolve({ link });
           return;
         }
         fail("unexpected handshake message");
@@ -2236,39 +2529,31 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function startDial(peerId: string): void {
     const peer = state.peers[peerId];
-    if (!peer?.dialUrl || dialLoops.has(peerId)) return;
+    if (!peer || !canDialPeer(peer) || dialLoops.has(peerId)) return;
     dialLoops.add(peerId);
     void (async () => {
       let failures = 0;
       while (!disposed) {
         const current = state.peers[peerId];
-        if (!current?.dialUrl) break;
+        if (!current || !canDialPeer(current)) break;
         const active = linksByPeer.get(peerId);
         if (active) {
           await active.whenClosed();
           failures = 0;
         } else {
-          const check = await checkOutgoingUrl(current.dialUrl, networkMode, { testLoopbackEncrypted });
-          if (!check.ok || !check.url) {
-            if (check.reason !== "lookup") break;
-            failures++;
+          const requireEncrypted = current.encrypted === true;
+          const res = await dialBest(peerId, current, requireEncrypted);
+          if (res.link) {
+            failures = 0;
+            await res.link.whenClosed();
           } else {
-            const link = await dialOnce(peerId, current, {
-              url: check.url,
-              encrypted: check.encrypted === true,
-              addresses: check.addresses ?? [],
-            });
-            if (link) {
-              failures = 0;
-              await link.whenClosed();
-            } else {
-              failures++;
-            }
+            failures++;
+            if (res.stopLoop) break;
           }
         }
         if (disposed) break;
         const after = state.peers[peerId];
-        if (!after?.dialUrl) break;
+        if (!after || !canDialPeer(after)) break;
         const base = Math.min(60_000, 1_000 * 2 ** Math.min(failures, 6));
         const delay = Math.max(1_000, Math.min(60_000, base * (0.75 + Math.random() * 0.5)));
         await sleep(delay);
@@ -4028,6 +4313,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   ): Promise<Response | undefined | null> {
     const trusted = opts.trusted === true;
     const peer = opts.peer;
+    if (!trusted && !peer) rememberOrigin(requestOrigin(req, url));
     const path = url.pathname;
     const method = req.method.toUpperCase();
     if (remoteAgents && path.startsWith("/api/webui/approvals")) {
@@ -4529,8 +4815,14 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   // Initial announcements/state snapshot (no event until a real change).
   lastMachinesJSON = JSON.stringify(listPayload());
   for (const peer of Object.values(state.peers)) {
-    if (peer.dialUrl) startDial(peer.id);
+    if (canDialPeer(peer)) startDial(peer.id);
   }
+  const addressTicker = setInterval(() => {
+    if (disposed) return;
+    broadcastAdvertisedAddresses();
+    for (const peer of Object.values(state.peers)) evaluatePeerRoute(peer.id);
+  }, 3_000);
+  addressTicker.unref?.();
   for (const rev of Object.values(state.revocations)) {
     if (rev.dialUrl) startRevocationLoop(rev.id);
   }

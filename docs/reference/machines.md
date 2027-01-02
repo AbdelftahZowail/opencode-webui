@@ -195,6 +195,40 @@ machines reached through them) that are no longer allowed and names them;
 `PATCH /api/webui/machines/network { mode, preview?: true }` returns the
 `cut` list before applying, or `{ ok, mode, changed, dropped }` when applied.
 
+### Several addresses per machine
+
+Each machine keeps a list of its own addresses by kind — **Tailscale**
+(`100.64/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`), **local** (private LAN,
+link-local, `.local`) and **public** (everything else, typically the configured
+`publicUrl`): the configured `publicUrl`, the origin the browser last used for
+this WebUI (kept per kind, so moving to a new Tailscale/reverse-proxy URL
+replaces the old one), and the non-loopback interface addresses when the proxy
+is bound to them. Loopback is kept as a fallback for isolated/local checks.
+OpenTunnel was removed (its hosted service never issued certificates), so the
+kinds are only Tailscale, local and public.
+
+Addresses are exchanged over **encrypted** links only (`addresses { list }`
+control, sent on link open and whenever the local list changes, checked every
+3 s). A peer's list is stored on its peer record; old legacy `dialUrl` is
+updated to the best advertised address when a new list arrives. On dial the
+machine tries the allowed candidates in kind order Tailscale → local → public
+(encrypted ones first within a kind), skipping any address the local network
+mode forbids and falling through to the next when a candidate cannot be reached.
+The best **reachable** allowed address is used. Once a peer has authenticated
+an encrypted link, only encrypted candidates are eligible and an unencrypted
+incoming link is refused, so encryption never drops (and an encrypted link is
+never replaced by a plain one).
+
+When the peer's address list changes, or a better candidate appears, the dialing
+side establishes the new link **first** (same peer id and shared secret, so
+identity stays pinned), switches new requests to it, and lets the old link drain
+its in-flight HTTP/WebSocket streams before closing it — a running request is
+neither lost nor replayed. The old route is closed when its last stream ends.
+When both sides of an introduced pair can dial, the lexicographically smaller
+machine id is the preferred client role, so simultaneous dials settle on one
+link. If no direct address is reachable, the one-hop relay through the middle
+machine stays available (the UI says "through <machine>" and why).
+
 ## Link authentication and protocol
 
 The joining side is the WebSocket client (stream ids odd), the accepting side
