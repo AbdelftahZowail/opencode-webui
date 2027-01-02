@@ -34,7 +34,6 @@ import {
 import { findHome } from "../lib/workspaces";
 import { useStore } from "../store";
 import { Button } from "./ui/button";
-import { Switch } from "./ui/switch";
 import { timeAgo } from "./ui";
 import { FinderDialog } from "./finder/FinderDialog";
 import {
@@ -155,6 +154,13 @@ function parentPath(dir: string): string {
   return n.slice(0, idx);
 }
 
+/** Row label for a folder: the home folder is always shown as "Home". */
+function folderTitle(dir: string, home?: string): string {
+  const norm = normalizePath(dir);
+  if (home && norm === normalizePath(home)) return "Home";
+  return lastSegment(norm) || norm;
+}
+
 function breadcrumbParts(dir: string, home?: string): { label: string; path: string }[] {
   const norm = normalizePath(dir);
   const h = home ? normalizePath(home) : "";
@@ -246,6 +252,7 @@ export function FolderPicker({
   const projectsRef = useRef<Record<string, ProjectEntry>>({});
   const worktreesRef = useRef<Record<string, WorktreeEntry>>({});
   const aliveRef = useRef(true);
+  const breadcrumbRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     aliveRef.current = true;
     return () => {
@@ -323,11 +330,15 @@ export function FolderPicker({
   );
 
   const home = useMemo(() => {
-    if (selectedTab.home) return selectedTab.home;
-    const found = findHome(machineSessions.map((s) => s.location?.directory));
-    if (found) return normalizePath(found);
-    const dirs = sessions.map((s) => s.location?.directory);
-    return findHome(dirs);
+    const machineHome = selectedTab.home;
+    const dirs = machineSessions.map((s) => s.location?.directory);
+    const sessionHome = findHome(dirs);
+    const underMachineHome =
+      !!machineHome &&
+      dirs.some((d) => !!d && (d === machineHome || d.startsWith(`${machineHome}/`)));
+    if (machineHome && (underMachineHome || !sessionHome)) return normalizePath(machineHome);
+    if (sessionHome) return normalizePath(sessionHome);
+    return machineHome ? normalizePath(machineHome) : findHome(sessions.map((s) => s.location?.directory));
   }, [selectedTab.home, machineSessions, sessions]);
 
   const homeForMachine = (id: string | null): string | undefined => {
@@ -538,17 +549,34 @@ export function FolderPicker({
     };
   }, [open, view, browseDir, machineUsable, targetMachine]);
 
-  // Reset selection when the view itself changes, and clear transient errors.
+  // Reset selection when the view/machine/query changes, and clear transient errors.
   useEffect(() => {
     setActiveId(null);
     setActionError(null);
-  }, [view, targetMachine]);
+  }, [view, targetMachine, query]);
 
   useEffect(() => {
     if (!open) return;
     const el = document.querySelector("[data-oc-folder-picker] [data-oc-finder-body]");
     if (el) el.scrollTop = 0;
   }, [open, view, browseDir]);
+
+  // Phone: keep the current folder (the end of the breadcrumb) in view.
+  useEffect(() => {
+    if (view !== "browse") return;
+    const el = breadcrumbRef.current;
+    if (!el) return;
+    const keepEnd = () => {
+      el.scrollLeft = el.scrollWidth;
+    };
+    const raf = requestAnimationFrame(keepEnd);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(keepEnd) : null;
+    ro?.observe(el);
+    return () => {
+      cancelAnimationFrame(raf);
+      ro?.disconnect();
+    };
+  }, [view, browseDir, targetMachine]);
 
   // --- derived: folders view ------------------------------------------------
 
@@ -561,22 +589,23 @@ export function FolderPicker({
       ? {
           id: `path:${resolvedPath}`,
           dir: resolvedPath,
-          name: resolvedPath === home ? "~" : lastSegment(resolvedPath) || resolvedPath,
+          name: folderTitle(resolvedPath, home),
           subtitle: contractHome(resolvedPath, home),
         }
       : null;
+  const browseStartDir = pathRow?.dir ?? startDirectory ?? home ?? undefined;
 
   const recentRows = useMemo(() => {
     const rows = recentFolders
       .map((f) => {
-        const name = lastSegment(f.directory) || f.directory;
+        const name = folderTitle(f.directory, home);
         const score = rawQuery ? matchScore(rawQuery, name, f.directory) : 1;
         return { ...f, id: `recent:${f.directory}`, name, score };
       })
       .filter((r) => r.score > 0);
     if (rawQuery) rows.sort((a, b) => b.score - a.score || b.lastUsed - a.lastUsed);
     return rows;
-  }, [recentFolders, rawQuery]);
+  }, [recentFolders, rawQuery, home]);
 
   const projects = useMemo(
     () =>
@@ -602,7 +631,7 @@ export function FolderPicker({
       const dir = normalizePath(p.directory);
       if (!dir || seen.has(dir) || recentSet.has(dir)) continue;
       seen.add(dir);
-      const name = lastSegment(dir) || p.id;
+      const name = folderTitle(dir, home) || p.id;
       const score = rawQuery ? matchScore(rawQuery, name, dir) : 1;
       if (score <= 0) continue;
       const wkey = `${pKey}\u0000${dir}`;
@@ -613,7 +642,7 @@ export function FolderPicker({
               .filter((w) => !!w.directory)
               .map((w) => {
                 const wd = normalizePath(w.directory);
-                const wname = lastSegment(wd) || wd;
+                const wname = folderTitle(wd, home);
                 return {
                   id: `worktree:${wd}`,
                   directory: wd,
@@ -641,7 +670,7 @@ export function FolderPicker({
     if (rawQuery) out.sort((a, b) => b.score - a.score);
     return out;
     // worktreesVersion + expandedWorktrees trigger recompute from the ref caches
-  }, [projects, recentSet, rawQuery, pKey, worktreesVersion, expandedWorktrees]);
+  }, [projects, recentSet, rawQuery, pKey, worktreesVersion, expandedWorktrees, home]);
 
   const diskRows = useMemo(() => {
     if (!rawQuery || diskState.status !== "ready") return [];
@@ -655,7 +684,7 @@ export function FolderPicker({
       const dir = resolveEntryPath(e.path, home);
       if (!dir || seen.has(dir)) continue;
       seen.add(dir);
-      const name = lastSegment(dir) || dir;
+      const name = folderTitle(dir, home);
       const score = matchScore(rawQuery, name, dir);
       if (score <= 0) continue;
       out.push({ id: `disk:${dir}`, dir, name, score });
@@ -692,7 +721,7 @@ export function FolderPicker({
       }
       const otherHome = homeForMachine(tab.id);
       for (const f of map.values()) {
-        const name = lastSegment(f.directory) || f.directory;
+        const name = folderTitle(f.directory, otherHome);
         const score = matchScore(rawQuery, name, f.directory);
         if (score <= 0) continue;
         out.push({
@@ -717,10 +746,18 @@ export function FolderPicker({
   const browseChildren = useMemo(() => {
     if (browseState.status !== "ready") return [];
     const items = browseState.entries
-      .map((entry) => ({ entry, name: lastSegment(entry.path) || entry.path }))
-      .filter(({ name }) => showHidden || !name.startsWith("."))
-      .map(({ entry, name }) => ({
+      .map((entry) => {
+        const rawName = lastSegment(entry.path) || entry.path;
+        return {
+          entry,
+          rawName,
+          name: showHidden || !rawName.startsWith(".") ? folderTitle(entry.path, home) : rawName,
+        };
+      })
+      .filter(({ rawName }) => showHidden || !rawName.startsWith("."))
+      .map(({ entry, name, rawName }) => ({
         entry,
+        rawName,
         name,
         score: rawQuery ? matchScore(rawQuery, name, entry.path) : 1,
       }))
@@ -728,7 +765,7 @@ export function FolderPicker({
     if (rawQuery) items.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
     else items.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
     return items;
-  }, [browseState, showHidden, rawQuery]);
+  }, [browseState, showHidden, rawQuery, home]);
 
   // Known git folders (projects + worktrees cached for this machine) for marks.
   const knownGitDirs = useMemo(() => {
@@ -825,11 +862,6 @@ export function FolderPicker({
       const { id, dir } = pathRow;
       navRows.push({ id, run: () => void choose(dir, targetMachine) });
     }
-    const browseStartForRow = pathRow?.dir ?? (startDirectory ?? home ?? undefined);
-    navRows.push({
-      id: "browse",
-      run: () => startBrowse(browseStartForRow, targetMachine),
-    });
     for (const r of recentRows) {
       navRows.push({ id: r.id, run: () => void choose(r.directory, targetMachine) });
     }
@@ -851,8 +883,29 @@ export function FolderPicker({
     for (const r of otherMachineRows) {
       navRows.push({ id: r.id, run: () => void choose(r.dir, r.machine) });
     }
+    // The fixed Browse button at the bottom is reachable past the last row.
+    navRows.push({
+      id: "browse",
+      run: () => startBrowse(browseStartDir, targetMachine),
+    });
   }
-  const activeFolderRow = navRows.some((r) => r.id === activeId) ? activeId : navRows[0]?.id ?? null;
+  const firstResultId = pathRow
+    ? pathRow.id
+    : recentRows[0]
+      ? recentRows[0].id
+      : projectRows[0]
+        ? projectRows[0].id
+        : diskRows[0]
+          ? diskRows[0].id
+          : otherMachineRows[0]
+            ? otherMachineRows[0].id
+            : "browse";
+  const defaultFolderRow = navRows.some((r) => r.id === firstResultId)
+    ? firstResultId
+    : navRows[0]?.id ?? null;
+  const activeFolderRow = navRows.some((r) => r.id === activeId)
+    ? activeId
+    : defaultFolderRow;
   const activeBrowse =
     browseChildren.find((c) => `child:${c.entry.path}` === activeId) ?? browseChildren[0] ?? null;
 
@@ -874,6 +927,12 @@ export function FolderPicker({
 
   function onInputKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
     if (view === "folders") {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        e.stopPropagation();
+        startBrowse(browseStartDir, targetMachine);
+        return;
+      }
       if (e.key === "ArrowDown") {
         e.preventDefault();
         moveFolderActive(1);
@@ -926,6 +985,16 @@ export function FolderPicker({
 
   function onDialogKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
     if (e.defaultPrevented) return;
+    if (
+      view === "folders" &&
+      (e.ctrlKey || e.metaKey) &&
+      !e.altKey &&
+      e.key.toLowerCase() === "b"
+    ) {
+      e.preventDefault();
+      startBrowse(browseStartDir, targetMachine);
+      return;
+    }
     if (view === "browse" && e.altKey && e.key === "ArrowUp") {
       e.preventDefault();
       goUp();
@@ -948,14 +1017,11 @@ export function FolderPicker({
 
   const nameFor = (dir: string | null | undefined, h?: string) => {
     if (!dir) return "";
-    const norm = normalizePath(dir);
-    if (h && norm === normalizePath(h)) return "~";
-    return lastSegment(norm) || norm;
+    return folderTitle(dir, h);
   };
 
   const offlineReason = selectedTab.offlineText || "machine not reachable";
   const browseParts = browseDir ? breadcrumbParts(browseDir, home) : [];
-  const browseStartDir = pathRow?.dir ?? startDirectory ?? home ?? undefined;
 
   const machineTabs = paired ? (
     <div data-oc-folder-machines className="flex flex-wrap items-center gap-1">
@@ -1027,6 +1093,7 @@ export function FolderPicker({
             <ArrowUp className="size-4" />
           </FinderIconButton>
           <div
+            ref={breadcrumbRef}
             data-oc-folder-breadcrumb
             className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto whitespace-nowrap [scrollbar-width:none]"
           >
@@ -1054,16 +1121,33 @@ export function FolderPicker({
               </span>
             )}
           </div>
-          <label className="flex shrink-0 cursor-pointer items-center gap-1.5 pl-1 text-[11px] text-[var(--text-weaker)]">
-            <Switch
-              size="sm"
-              checked={showHidden}
-              onCheckedChange={setShowHidden}
-              aria-label="Show hidden folders"
-              data-oc-folder-hidden-toggle
-            />
+          <button
+            type="button"
+            role="switch"
+            aria-checked={showHidden}
+            aria-label="Show hidden folders"
+            title="Show hidden folders"
+            data-oc-folder-hidden-toggle
+            onClick={() => setShowHidden((v) => !v)}
+            className="flex min-h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-1 text-[11px] text-[var(--text-weaker)] transition-colors hover:text-[var(--text-strong)] max-sm:min-h-10"
+          >
+            <span
+              className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full border transition-colors ${
+                showHidden
+                  ? "border-transparent bg-[var(--surface-brand-base)]"
+                  : "border-[var(--border-base)] bg-[var(--surface-weak)]"
+              }`}
+            >
+              <span
+                className={`block size-3 rounded-full transition-transform ${
+                  showHidden
+                    ? "translate-x-[12px] bg-[var(--background-strong)]"
+                    : "translate-x-0.5 bg-[var(--text-weak)]"
+                }`}
+              />
+            </span>
             <span>Hidden</span>
-          </label>
+          </button>
         </div>
       </div>
     ) : (
@@ -1073,7 +1157,7 @@ export function FolderPicker({
   const hints =
     view === "browse"
       ? ["↑↓ move", "↵ open", "⌫ up", "esc close"]
-      : ["↑↓ move", "↵ choose", "esc close"];
+      : ["↑↓ move", "↵ choose", "⌃B browse", "esc close"];
 
   const bottom =
     view === "browse" && browseDir ? (
@@ -1092,6 +1176,27 @@ export function FolderPicker({
         </span>
         <span className="hidden shrink-0 font-mono text-[10px] opacity-70 [@media(hover:hover)]:inline">
           Ctrl/Cmd+↵
+        </span>
+      </Button>
+    ) : view === "folders" && machineUsable ? (
+      <Button
+        type="button"
+        variant="outline"
+        data-oc-folder-browse
+        onMouseMove={() => setActiveId("browse")}
+        onClick={() => startBrowse(browseStartDir, targetMachine)}
+        className={`h-9 w-full justify-between gap-2 max-sm:h-11 ${
+          activeFolderRow === "browse"
+            ? "border-[var(--border-selected)] bg-[var(--surface-raised-base-active)] text-[var(--text-strong)]"
+            : ""
+        }`}
+      >
+        <span className="flex min-w-0 items-center gap-2">
+          <FolderOpen className="size-3.5 shrink-0" />
+          <span className="truncate">Browse folders</span>
+        </span>
+        <span className="hidden shrink-0 font-mono text-[10px] opacity-60 [@media(hover:hover)]:inline">
+          Ctrl/Cmd+B
         </span>
       </Button>
     ) : undefined;
@@ -1162,22 +1267,6 @@ export function FolderPicker({
             />
           ) : null}
 
-          {/* Always-visible Browse row (keyboard + mouse). */}
-          <FinderRow
-            dataOc="folder-browse"
-            selected={activeFolderRow === "browse"}
-            onHover={() => setActiveId("browse")}
-            onSelect={() => startBrowse(browseStartDir, targetMachine)}
-            icon={<FolderOpen className="size-4" />}
-            title="Browse folders"
-            subtitle={
-              browseStartDir
-                ? `Look inside folders, starting at ${contractHome(browseStartDir, home)}`
-                : "Look inside folders on this machine"
-            }
-            trailing={<ChevronRight className="size-3.5" />}
-          />
-
           {recentRows.length > 0 ? (
             <FinderSection label="Recent">
               {recentRows.map((r) => (
@@ -1192,13 +1281,9 @@ export function FolderPicker({
                   subtitle={<Highlight text={contractHome(r.directory, home)} query={query} />}
                   titleAttr={r.directory}
                   trailing={
-                    <span className="flex flex-col items-end leading-tight">
-                      <span>
-                        {r.count} {r.count === 1 ? "chat" : "chats"}
-                      </span>
-                      <span className="text-[10px] text-[var(--text-weaker)]">
-                        {r.lastUsed ? timeAgo(r.lastUsed) : ""}
-                      </span>
+                    <span className="whitespace-nowrap">
+                      {r.count} {r.count === 1 ? "chat" : "chats"}
+                      {r.lastUsed ? ` · ${timeAgo(r.lastUsed)}` : ""}
                     </span>
                   }
                   actions={browseHereButton(r.directory, targetMachine, r.name)}
@@ -1332,13 +1417,9 @@ export function FolderPicker({
                       }
                       titleAttr={r.dir}
                       trailing={
-                        <span className="flex flex-col items-end leading-tight">
-                          <span>
-                            {r.count} {r.count === 1 ? "chat" : "chats"}
-                          </span>
-                          <span className="text-[10px] text-[var(--text-weaker)]">
-                            {r.lastUsed ? timeAgo(r.lastUsed) : ""}
-                          </span>
+                        <span className="whitespace-nowrap">
+                          {r.count} {r.count === 1 ? "chat" : "chats"}
+                          {r.lastUsed ? ` · ${timeAgo(r.lastUsed)}` : ""}
                         </span>
                       }
                       actions={browseHereButton(r.dir, r.machine, r.name)}
@@ -1398,6 +1479,8 @@ export function FolderPicker({
                 <FinderRow
                   key={id}
                   dataOc="folder-child"
+                  align="center"
+                  className="py-1 max-sm:py-1.5"
                   selected={activeBrowse?.entry.path === c.entry.path}
                   onHover={() => setActiveId(id)}
                   onSelect={() => enterFolder(c.entry.path)}
@@ -1405,7 +1488,6 @@ export function FolderPicker({
                     isGit ? <GitBranch className="size-3.5" /> : <Folder className="size-4" />
                   }
                   title={<Highlight text={c.name} query={query} />}
-                  subtitle={<Highlight text={contractHome(c.entry.path, home)} query={query} />}
                   titleAttr={c.entry.path}
                   trailing={
                     <span className="flex items-center gap-1.5">

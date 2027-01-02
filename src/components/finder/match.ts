@@ -22,7 +22,7 @@ function isSubsequence(needle: string, haystack: string): boolean {
 }
 
 /** Score one word against one field. 0 = no match. */
-export function fieldScore(word: string, field: string): number {
+export function fieldScore(word: string, field: string, allowSubsequence = true): number {
   const w = word.toLowerCase();
   const f = (field ?? "").toLowerCase();
   if (!w || !f) return 0;
@@ -31,21 +31,23 @@ export function fieldScore(word: string, field: string): number {
   if (f.includes(`/${w}`)) return 550;
   if (f.includes(w)) return 380;
   if (f.includes(` ${w}`)) return 350;
-  if (w.length >= 2 && isSubsequence(w, f)) return 120;
+  if (allowSubsequence && w.length >= 2 && isSubsequence(w, f)) return 120;
   return 0;
 }
 
 /**
  * Score a query against a primary name (weighted higher) and a secondary path.
- * Every word must match in at least one field. 0 = no match.
+ * Every word must match in at least one field. 0 = no match. Subsequence
+ * matching is only allowed on the short folder name — on a long path it
+ * matched unrelated cache trees.
  */
 export function matchScore(query: string, name: string, path?: string): number {
   const words = queryWords(query);
   if (words.length === 0) return 1;
   let total = 0;
   for (const word of words) {
-    const n = fieldScore(word, name);
-    const p = path ? fieldScore(word, path) : 0;
+    const n = fieldScore(word, name, true);
+    const p = path ? fieldScore(word, path, false) : 0;
     if (n === 0 && p === 0) return 0;
     total += n * 2 + p;
   }
