@@ -12,9 +12,10 @@
 
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir, networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { isFinalIntroductionDecline } from "../../server/machines/mesh";
 import { checkPeerUrl } from "../../server/machines/transport";
 import { createReadState } from "../../server/readState";
 
@@ -1692,6 +1693,297 @@ async function run(): Promise<void> {
       "unpair: offline peer is removed and forgets the pair when it next connects",
       cOffline && delOffline.status === 200 && !findMachine(cOnA, idC) && forgot && !findMachine(cStay, idA) && !findMachine(aStay, idC),
       `offline=${cOffline} forgot=${forgot}`,
+    );
+  }
+
+  // ---- 12. mesh: who decides, encrypted only, kept address, replay, one-sided
+  {
+    check(
+      "mesh intro retry: only declined and unpaired are final; busy, unavailable and already keep the backoff",
+      isFinalIntroductionDecline("introduction declined: declined") &&
+        isFinalIntroductionDecline("introduction declined: unpaired") &&
+        !isFinalIntroductionDecline("introduction declined: busy") &&
+        !isFinalIntroductionDecline("introduction declined: unavailable") &&
+        !isFinalIntroductionDecline("introduction declined: already") &&
+        !isFinalIntroductionDecline("introduction timed out") &&
+        !isFinalIntroductionDecline(undefined),
+      "declined/unpaired final; busy/unavailable/already/timeout retry",
+    );
+    const engX = new FakeEngine("engine-X");
+    const engY = new FakeEngine("engine-Y");
+    const engZ = new FakeEngine("engine-Z");
+    enginesList.push(engX, engY, engZ);
+    const portX = freePort();
+    const portY = freePort();
+    const portZ = freePort();
+    let X = await startProxy("X", portX, engX.url);
+    let Y = await startProxy("Y", portY, engY.url);
+    let Z = await startProxy("Z", portZ, engZ.url);
+    const idX = (await machines(X.base)).self.id;
+    const idY = (await machines(Y.base)).self.id;
+    const idZ = (await machines(Z.base)).self.id;
+    const readStateFile = (h: ProxyHandle): Record<string, any> =>
+      JSON.parse(readFileSync(h.stateFile, "utf8")) as Record<string, any>;
+    const ownApprovals = async (h: ProxyHandle, selfId: string, kind: string): Promise<Record<string, any>[]> => {
+      const r = await jsonGet<{ pending?: Record<string, any>[]; recent?: Record<string, any>[] }>(`${h.base}/api/webui/approvals`);
+      if (r.status !== 200) return [];
+      const all = [...(r.body.pending ?? []), ...(r.body.recent ?? [])];
+      return all.filter((p) => p.kind === kind && p.decidingMachineId === selfId);
+    };
+    const ownPending = async (h: ProxyHandle, selfId: string, kind: string): Promise<Record<string, any>[]> =>
+      (await ownApprovals(h, selfId, kind)).filter((p) => p.status === "pending");
+    const pairFresh = async (a: ProxyHandle, b: ProxyHandle): Promise<boolean> => {
+      const inv = await jsonGet<{ invite?: string }>(`${a.base}/api/webui/machines/invite`, { method: "POST" });
+      if (inv.status !== 200 || !inv.body.invite) return false;
+      const joined = await jsonGet<{ ok?: boolean }>(`${b.base}/api/webui/machines/join`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ invite: inv.body.invite }),
+      });
+      return joined.status === 200 && joined.body.ok === true;
+    };
+
+    // 5. Receivers decide (ask = one approval there), introducer asks nothing.
+    const pairedXY = await pairFresh(X, Y);
+    const pairedYZ = await pairFresh(Y, Z);
+    const pendingX = await pollUntil(async () => (await ownPending(X, idX, "machine_introduce")).length === 1, 12_000, 120);
+    const pendingZ = await pollUntil(async () => (await ownPending(Z, idZ, "machine_introduce")).length === 1, 12_000, 120);
+    const introPendingX = await ownPending(X, idX, "machine_introduce");
+    const introPendingZ = await ownPending(Z, idZ, "machine_introduce");
+    const introducerApprovals = await ownApprovals(Y, idY, "machine_introduce");
+    const beforeDirect = findMachine(await machines(X.base), idZ);
+    check(
+      "mesh intro: each receiving machine on ask gets one approval; introducer gets none; nothing paired before approval",
+      pairedXY && pairedYZ && pendingX && pendingZ &&
+        introPendingX.length === 1 && introPendingZ.length === 1 &&
+        introducerApprovals.length === 0 &&
+        (!beforeDirect || beforeDirect.via === idY || beforeDirect.online === false),
+      `pending X=${introPendingX.length} Z=${introPendingZ.length} Y=${introducerApprovals.length} before=${JSON.stringify(beforeDirect ?? null)}`,
+    );
+    const approveIntro = async (h: ProxyHandle, id: string): Promise<number> => {
+      const r = await jsonGet<{ ok?: boolean; status?: string }>(`${h.base}/api/webui/approvals/${encodeURIComponent(id)}/decide`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ decision: "approve" }),
+      });
+      return r.status;
+    };
+    const ax = introPendingX[0] ? await approveIntro(X, String(introPendingX[0].id)) : 0;
+    await sleep(700);
+    const xzBeforeZ = findMachine(await machines(X.base), idZ);
+    const zxBeforeZ = findMachine(await machines(Z.base), idX);
+    const stillNotDirect = (!xzBeforeZ || xzBeforeZ.via !== null || xzBeforeZ.online === false) &&
+      (!zxBeforeZ || zxBeforeZ.via !== null || zxBeforeZ.online === false);
+    const az = introPendingZ[0] ? await approveIntro(Z, String(introPendingZ[0].id)) : 0;
+    const directMesh = await pollUntil(async () => {
+      const rx = findMachine(await machines(X.base), idZ);
+      const rz = findMachine(await machines(Z.base), idX);
+      return !!rx && !!rz && rx.via === null && rz.via === null && rx.online === true && rz.online === true && rx.encrypted === true && rz.encrypted === true;
+    }, 15_000, 120);
+    const recapX = await ownApprovals(X, idX, "machine_introduce");
+    const recapZ = await ownApprovals(Z, idZ, "machine_introduce");
+    const recapY = await ownApprovals(Y, idY, "machine_introduce");
+    check(
+      "mesh intro: approving one side waits; approving the other lets the remembered introduction run; one approval each, none on introducer",
+      ax === 200 && az === 200 && stillNotDirect && directMesh &&
+        recapX.length === 1 && recapZ.length === 1 && recapY.length === 0,
+      `ax=${ax} az=${az} notBefore=${stillNotDirect} direct=${directMesh} approvals X=${recapX.length} Z=${recapZ.length} Y=${recapY.length}`,
+    );
+
+    // 2. Announced addresses no longer overwrite the working dial address.
+    const stX0 = readStateFile(X);
+    const origDial = typeof stX0.peers?.[idZ]?.dialUrl === "string" ? (stX0.peers[idZ].dialUrl as string) : "";
+    const zRawBeforeFake = readFileSync(Z.stateFile, "utf8");
+    await stopProxy("Z");
+    const fakeTailscale = `http://100.64.9.9:${portZ}`;
+    const stZFake = JSON.parse(zRawBeforeFake) as Record<string, any>;
+    stZFake.self.observedUrls = [fakeTailscale];
+    writeFileSync(Z.stateFile, JSON.stringify(stZFake, null, 2) + "\n");
+    Z = await restartProxy(Z);
+    const addressesUpdated = await pollUntil(async () => {
+      const st = readStateFile(X);
+      const addrs = st.peers?.[idZ]?.addresses ?? [];
+      return addrs.some((a: any) => a.url === fakeTailscale);
+    }, 12_000, 120);
+    const stXAfter = readStateFile(X);
+    const xPeerZ = stXAfter.peers?.[idZ] ?? {};
+    const keptDial = xPeerZ.dialUrl === origDial && origDial.length > 0 && origDial !== fakeTailscale;
+    check(
+      "mesh addresses: announced list updates (a better-ranked address appears) but the paired/working address stays the dial candidate",
+      addressesUpdated && keptDial &&
+        (xPeerZ.addresses ?? []).some((a: any) => a.url === fakeTailscale) &&
+        (xPeerZ.addresses ?? []).some((a: any) => a.url === origDial),
+      `dialUrl=${String(xPeerZ.dialUrl)} orig=${origDial} addrs=${JSON.stringify(xPeerZ.addresses)}`,
+    );
+    await stopProxy("Z");
+    writeFileSync(Z.stateFile, zRawBeforeFake);
+    Z = await restartProxy(Z);
+    await pollUntil(async () => {
+      const rx = findMachine(await machines(X.base), idZ);
+      const rz = findMachine(await machines(Z.base), idX);
+      return rx?.online === true && rz?.online === true;
+    }, 12_000, 120);
+
+    // 1. An introduced peer never dials a plain address, even when it ranks higher.
+    const lanIp = Object.values(networkInterfaces())
+      .flat()
+      .find((e) => e && !e.internal && e.family === "IPv4")?.address;
+    let stubHits = 0;
+    let stub: ReturnType<typeof Bun.serve> | null = null;
+    if (lanIp) {
+      stub = Bun.serve({
+        hostname: "0.0.0.0",
+        port: 0,
+        fetch(req, srv) {
+          stubHits++;
+          if ((req.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
+            srv.upgrade(req, { data: {} });
+            return;
+          }
+          return new Response("plain");
+        },
+        websocket: {
+          message() {
+            /* nothing */
+          },
+        },
+      });
+    }
+    try {
+      const xRawBeforePlain = readFileSync(X.stateFile, "utf8");
+      const zRawBeforePlain = readFileSync(Z.stateFile, "utf8");
+      await stopProxy("X");
+      await stopProxy("Z");
+      if (lanIp && stub) {
+        const plainUrl = `http://${lanIp}:${stub.port}`;
+        const stXPlain = JSON.parse(xRawBeforePlain) as Record<string, any>;
+        stXPlain.peers[idZ].addresses = [
+          { url: plainUrl, kind: "local" },
+          { url: Z.base, kind: "loopback" },
+        ];
+        stXPlain.peers[idZ].dialUrl = plainUrl;
+        stXPlain.peers[idZ].encrypted = false;
+        writeFileSync(X.stateFile, JSON.stringify(stXPlain, null, 2) + "\n");
+        X = await restartProxy(X);
+        await sleep(1800);
+        const rowZ = findMachine(await machines(X.base), idZ);
+        check(
+          "mesh encrypted: an introduced peer never connects over a plain http address (encrypted candidates first)",
+          stubHits === 0 && (!rowZ || rowZ.online === false),
+          `plain=${plainUrl} stubHits=${stubHits} row=${JSON.stringify(rowZ ?? null)}`,
+        );
+      }
+      await stopProxy("X");
+      writeFileSync(X.stateFile, xRawBeforePlain);
+      writeFileSync(Z.stateFile, zRawBeforePlain);
+      X = await restartProxy(X);
+      Z = await restartProxy(Z);
+      await pollUntil(async () => {
+        const rx = findMachine(await machines(X.base), idZ);
+        const rz = findMachine(await machines(Z.base), idX);
+        return rx?.online === true && rz?.online === true && rx.encrypted === true && rz.encrypted === true;
+      }, 12_000, 120);
+    } finally {
+      try {
+        stub?.stop(true);
+      } catch {
+        /* ignore */
+      }
+    }
+
+    // 6 (one-sided). One side stored the introduced peer and never connected,
+    // the other side has no peer: retry re-introduces with a fresh secret.
+    const xRawBeforeOneSided = readFileSync(X.stateFile, "utf8");
+    const stXOne = JSON.parse(xRawBeforeOneSided) as Record<string, any>;
+    const oldSecret = String(stXOne.peers[idZ]?.secret ?? "");
+    await stopProxy("X");
+    await stopProxy("Y");
+    await stopProxy("Z");
+    stXOne.peers[idZ].lastSeen = null;
+    stXOne.peers[idZ].encrypted = false;
+    stXOne.peers[idZ].dialUrl = null;
+    stXOne.peers[idZ].addresses = [];
+    const stZOne = readStateFile(Z);
+    delete stZOne.peers[idX];
+    writeFileSync(X.stateFile, JSON.stringify(stXOne, null, 2) + "\n");
+    writeFileSync(Z.stateFile, JSON.stringify(stZOne, null, 2) + "\n");
+    X = await restartProxy(X);
+    Y = await restartProxy(Y);
+    Z = await restartProxy(Z);
+    const oneSidedDone = await pollUntil(async () => {
+      const rx = findMachine(await machines(X.base), idZ);
+      const rz = findMachine(await machines(Z.base), idX);
+      if (!rx || !rz || rx.via !== null || rz.via !== null || rx.online !== true || rz.online !== true) return false;
+      const sx = readStateFile(X);
+      const sz = readStateFile(Z);
+      const newSecret = String(sx.peers?.[idZ]?.secret ?? "");
+      return newSecret.length >= 16 && newSecret !== oldSecret && newSecret === String(sz.peers?.[idX]?.secret ?? "");
+    }, 20_000, 150);
+    const stXAfterOne = readStateFile(X);
+    const stZAfterOne = readStateFile(Z);
+    check(
+      "mesh one-sided: an introduced peer that never connected is introduced again with a fresh secret and both sides end paired",
+      oneSidedDone && !!oldSecret &&
+        String(stXAfterOne.peers?.[idZ]?.secret ?? "") !== oldSecret &&
+        String(stXAfterOne.peers?.[idZ]?.secret ?? "") === String(stZAfterOne.peers?.[idX]?.secret ?? "") &&
+        stXAfterOne.peers?.[idZ]?.origin === "introduced",
+      `old=${oldSecret.slice(0, 6)} new=${String(stXAfterOne.peers?.[idZ]?.secret ?? "").slice(0, 6)}`,
+    );
+
+    // 5b. Losing a pair through mesh/unpair is decided on that machine: ask waits.
+    const delAll = await jsonGet<{ ok?: boolean; scope?: string }>(`${X.base}/api/webui/machines/${idZ}?scope=all`, {
+      method: "DELETE",
+    });
+    const unpairPending = await pollUntil(async () => (await ownPending(Y, idY, "machine_unpair")).length === 1, 10_000, 120);
+    const pendingUnpairY = await ownPending(Y, idY, "machine_unpair");
+    const yStillHasZ = findMachine(await machines(Y.base), idZ)?.online === true;
+    const xGoneZ = !findMachine(await machines(X.base), idZ);
+    const zGoneX = !findMachine(await machines(Z.base), idX);
+    check(
+      "mesh unpair: the machine losing the pair on ask keeps it until one approval there",
+      delAll.status === 200 && unpairPending && pendingUnpairY.length === 1 && yStillHasZ && xGoneZ && zGoneX,
+      `del=${delAll.status} pending=${pendingUnpairY.length} yHasZ=${yStillHasZ} xGone=${xGoneZ} zGone=${zGoneX}`,
+    );
+    const approveUnpairStatus = pendingUnpairY[0] ? await approveIntro(Y, String(pendingUnpairY[0].id)) : 0;
+    const yLostZ = await pollUntil(async () => {
+      const ly = await machines(Y.base);
+      const lz = await machines(Z.base);
+      return !findMachine(ly, idZ) && !findMachine(lz, idY);
+    }, 10_000, 120);
+    const yStateAfterUnpair = readStateFile(Y);
+    const yGlobalAfterUnpair = yStateAfterUnpair.globalUnpairs?.[idZ];
+    const unpairAt = typeof yGlobalAfterUnpair?.at === "number" ? (yGlobalAfterUnpair.at as number) : 0;
+    check(
+      "mesh unpair: approving on that machine removes the pair there and tells the target",
+      approveUnpairStatus === 200 && yLostZ && unpairAt > 0 && findMachine(await machines(Y.base), idX)?.online === true,
+      `approve=${approveUnpairStatus} lost=${yLostZ} at=${unpairAt}`,
+    );
+
+    // 4. Unpair replay ignores a pair added later and stops after confirmation.
+    const rePairedXZ = await pairFresh(X, Z);
+    const freshXZ = await pollUntil(async () => {
+      const rx = findMachine(await machines(X.base), idZ);
+      const rz = findMachine(await machines(Z.base), idX);
+      return rePairedXZ && !!rx && !!rz && rx.online === true && rz.online === true && rx.via === null && rz.via === null;
+    }, 12_000, 120);
+    const stXRepair = readStateFile(X);
+    const addedAt = Number(stXRepair.peers?.[idZ]?.addedAt ?? 0);
+    const yHoldsOld = !!readStateFile(Y).globalUnpairs?.[idZ];
+    Y = await restartProxy(Y);
+    const yLinkBack = await pollUntil(async () => findMachine(await machines(Y.base), idX)?.online === true, 12_000, 120);
+    const replayIgnored = await pollUntil(async () => {
+      const stY = readStateFile(Y);
+      return !stY.globalUnpairs?.[idZ];
+    }, 10_000, 120);
+    const stXFinal = readStateFile(X);
+    const rxFinal = findMachine(await machines(X.base), idZ);
+    const rzFinal = findMachine(await machines(Z.base), idX);
+    check(
+      "mesh unpair replay: unpair sent with its time ignores a newer pair; confirmation stops replaying",
+      freshXZ && addedAt > unpairAt && yHoldsOld && yLinkBack && replayIgnored &&
+        !!stXFinal.peers?.[idZ] && rxFinal?.online === true && rzFinal?.online === true &&
+        !readStateFile(Y).globalUnpairs?.[idZ],
+      `fresh=${freshXZ} addedAt>unpairAt=${addedAt > unpairAt} yHeldOld=${yHoldsOld} link=${yLinkBack} stopped=${replayIgnored} XhasZ=${!!stXFinal.peers?.[idZ]}`,
     );
   }
 }

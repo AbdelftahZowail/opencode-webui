@@ -55,6 +55,7 @@ export const APPROVAL_KIND_LABELS: Record<string, string> = {
   machine_join: "Join a machine",
   machine_rename: "Rename this machine",
   machine_unpair: "Unpair a machine",
+  machine_introduce: "Connect two machines directly",
   shell: "Run a command",
   fetch_files: "Fetch files",
   move_chat: "Move a chat",

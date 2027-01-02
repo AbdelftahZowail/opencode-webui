@@ -27,6 +27,24 @@ export interface NetworkCutPeer {
   relayed?: boolean;
 }
 
+export interface MachineAddress {
+  url: string;
+  kind: string;
+}
+
+export interface MachineRoute {
+  url: string;
+  kind: string;
+  at?: number;
+}
+
+export interface MachineOffline {
+  code: string;
+  text: string;
+  since: number;
+  detail?: string;
+}
+
 export type Machine = {
   id: string;
   name: string;
@@ -40,6 +58,13 @@ export type Machine = {
   self: boolean;
   /** Per-machine connection mode (only on self). */
   networkMode?: MachineNetworkMode;
+  addresses?: MachineAddress[];
+  route?: MachineRoute | null;
+  offline?: MachineOffline | null;
+  engineOk?: boolean | null;
+  direct?: boolean;
+  viaName?: string | null;
+  viaReason?: string | null;
 };
 
 export type MoveStep =
@@ -116,7 +141,10 @@ export interface OlderCopyInfo {
 
 export type MovedMark = { movedTo?: string; movedFrom?: string; at: number };
 
-export type ConnectNoticeBy = { kind: "you" } | { kind: "agent"; chatTitle: string | null };
+export type ConnectNoticeBy =
+  | { kind: "you" }
+  | { kind: "agent"; chatTitle: string | null }
+  | { kind: "introduced"; machineName: string | null };
 
 export interface ConnectNotice {
   id: string;
@@ -154,6 +182,13 @@ interface WireMachine {
   platform?: string | null;
   home?: string | null;
   lastSeen?: number | null;
+  addresses?: unknown;
+  route?: unknown;
+  offline?: unknown;
+  engineOk?: unknown;
+  direct?: unknown;
+  viaName?: unknown;
+  viaReason?: unknown;
 }
 interface WireConnectNotice {
   id?: unknown;
@@ -209,8 +244,10 @@ function emit(): void {
 }
 
 function sameNotice(a: ConnectNotice, b: ConnectNotice): boolean {
-  const aTitle = a.by?.kind === "agent" ? a.by.chatTitle : null;
-  const bTitle = b.by?.kind === "agent" ? b.by.chatTitle : null;
+  const aDetail =
+    a.by?.kind === "agent" ? a.by.chatTitle : a.by?.kind === "introduced" ? a.by.machineName : null;
+  const bDetail =
+    b.by?.kind === "agent" ? b.by.chatTitle : b.by?.kind === "introduced" ? b.by.machineName : null;
   return (
     a.id === b.id &&
     a.machineId === b.machineId &&
@@ -218,7 +255,7 @@ function sameNotice(a: ConnectNotice, b: ConnectNotice): boolean {
     a.at === b.at &&
     a.encrypted === b.encrypted &&
     a.by?.kind === b.by?.kind &&
-    aTitle === bTitle
+    aDetail === bDetail
   );
 }
 
@@ -237,6 +274,8 @@ function toConnectNotice(raw: WireConnectNotice): ConnectNotice | null {
     if (b.kind === "you") by = { kind: "you" };
     else if (b.kind === "agent") {
       by = { kind: "agent", chatTitle: typeof b.chatTitle === "string" ? b.chatTitle : null };
+    } else if (b.kind === "introduced") {
+      by = { kind: "introduced", machineName: typeof b.machineName === "string" ? b.machineName : null };
     }
   }
   return {
@@ -264,11 +303,21 @@ function setMachines(next: MachinesSnapshot): void {
         m.name === n.name &&
         m.online === n.online &&
         m.via === n.via &&
+        m.viaName === n.viaName &&
+        m.viaReason === n.viaReason &&
         m.encrypted === n.encrypted &&
         m.version === n.version &&
         m.platform === n.platform &&
         m.home === n.home &&
-        m.lastSeen === n.lastSeen
+        m.lastSeen === n.lastSeen &&
+        m.route?.url === n.route?.url &&
+        m.engineOk === n.engineOk &&
+        m.offline?.code === n.offline?.code &&
+        m.offline?.text === n.offline?.text &&
+        m.offline?.since === n.offline?.since &&
+        m.offline?.detail === n.offline?.detail &&
+        (m.addresses?.length ?? 0) === (n.addresses?.length ?? 0) &&
+        (m.addresses ?? []).every((a, j) => a.url === n.addresses?.[j]?.url && a.kind === n.addresses?.[j]?.kind)
       );
     }) &&
     snapshot.connectNotices.length === next.connectNotices.length &&
@@ -282,7 +331,35 @@ function setMachines(next: MachinesSnapshot): void {
   notifyFocusedMachineChanged();
 }
 
+function toOffline(raw: unknown): MachineOffline | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.code !== "string" || typeof o.text !== "string") return null;
+  return {
+    code: o.code,
+    text: o.text,
+    since: typeof o.since === "number" ? o.since : 0,
+    ...(typeof o.detail === "string" && o.detail ? { detail: o.detail } : {}),
+  };
+}
+
 function toMachine(m: WireMachine): Machine {
+  const addresses: MachineAddress[] = [];
+  if (Array.isArray(m.addresses)) {
+    for (const raw of m.addresses) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const a = raw as Record<string, unknown>;
+      if (typeof a.url !== "string" || typeof a.kind !== "string") continue;
+      addresses.push({ url: a.url, kind: a.kind });
+    }
+  }
+  let route: MachineRoute | null = null;
+  if (m.route && typeof m.route === "object" && !Array.isArray(m.route)) {
+    const r = m.route as Record<string, unknown>;
+    if (typeof r.url === "string" && typeof r.kind === "string") {
+      route = { url: r.url, kind: r.kind, ...(typeof r.at === "number" ? { at: r.at } : {}) };
+    }
+  }
   return {
     id: m.id,
     name: m.name,
@@ -294,6 +371,13 @@ function toMachine(m: WireMachine): Machine {
     home: m.home ?? null,
     lastSeen: typeof m.lastSeen === "number" ? m.lastSeen : null,
     self: false,
+    addresses,
+    route,
+    offline: toOffline(m.offline),
+    engineOk: typeof m.engineOk === "boolean" ? m.engineOk : null,
+    ...(typeof m.direct === "boolean" ? { direct: m.direct } : {}),
+    ...(typeof m.viaName === "string" ? { viaName: m.viaName } : {}),
+    ...(typeof m.viaReason === "string" ? { viaReason: m.viaReason } : {}),
   };
 }
 
@@ -511,11 +595,62 @@ export function clearSessionMachines(): void {
   learnedSessionMachines.clear();
 }
 
+export function machineOfflineInfo(m: Machine | null | undefined): MachineOffline | null {
+  if (!m) return null;
+  if (m.offline) return m.offline;
+  if (!m.online) {
+    return {
+      code: "machine-unreachable",
+      text: m.viaName ? `machine not reachable through ${m.viaName}` : "machine not reachable",
+      since: m.lastSeen ?? 0,
+    };
+  }
+  return null;
+}
+
+export function isMachineUsable(m: Machine | null | undefined): boolean {
+  if (!m) return false;
+  if (!m.online) return false;
+  if (m.offline?.code === "opencode-not-running") return false;
+  return true;
+}
+
+export function formatSince(ms: number | null | undefined): string {
+  if (!ms || !Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  return d.toLocaleString(undefined, sameDay ? { timeStyle: "short" } : { dateStyle: "medium", timeStyle: "short" });
+}
+
 export function isSessionOffline(sessionID: string | null | undefined): boolean {
   const mid = machineOfSession(sessionID);
   if (!mid) return false;
   const m = getMachine(mid);
-  return !m || !m.online;
+  return !isMachineUsable(m);
+}
+
+export function sessionOfflineInfo(sessionID: string | null | undefined): {
+  offline: boolean;
+  text: string;
+  since: number | null;
+  machineName: string | null;
+} {
+  const mid = machineOfSession(sessionID);
+  if (!mid) return { offline: false, text: "", since: null, machineName: null };
+  const m = getMachine(mid);
+  if (!m) return { offline: true, text: "machine not reachable", since: null, machineName: null };
+  if (!isMachineUsable(m)) {
+    const info = machineOfflineInfo(m);
+    return {
+      offline: true,
+      text: info?.text ?? (m.viaName ? `machine not reachable through ${m.viaName}` : "machine not reachable"),
+      since: info?.since ?? null,
+      machineName: m.name,
+    };
+  }
+  return { offline: false, text: "", since: null, machineName: m.name };
 }
 
 // ---- focused machine (for location-less calls) ----------------------------
@@ -738,6 +873,60 @@ export function setNewSessionMachine(id: string | null): void {
 
 // ---- pairing actions ------------------------------------------------------
 
+export type ConnectAddressKind = "tailscale" | "local" | "public" | "loopback" | "unknown";
+
+export interface ConnectAddress {
+  url: string;
+  kind: ConnectAddressKind;
+  kindLabel: string;
+  reachable: boolean;
+  encrypted: boolean;
+}
+
+export interface ConnectInfo {
+  self: { id: string; name: string };
+  mode: MachineNetworkMode;
+  addresses: ConnectAddress[];
+  hiddenCount: number;
+}
+
+export async function fetchConnectInfo(): Promise<ConnectInfo> {
+  const body = await localJson<{
+    self?: { id?: unknown; name?: unknown };
+    mode?: unknown;
+    addresses?: unknown;
+    hiddenCount?: unknown;
+  }>("/api/webui/machines/connect");
+  const addresses: ConnectAddress[] = [];
+  if (Array.isArray(body.addresses)) {
+    for (const raw of body.addresses) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const a = raw as Record<string, unknown>;
+      if (typeof a.url !== "string" || a.url.length === 0) continue;
+      const kind: ConnectAddressKind =
+        a.kind === "tailscale" || a.kind === "local" || a.kind === "public" || a.kind === "loopback"
+          ? a.kind
+          : "unknown";
+      addresses.push({
+        url: a.url,
+        kind,
+        kindLabel: typeof a.kindLabel === "string" && a.kindLabel ? a.kindLabel : kind,
+        reachable: a.reachable === true,
+        encrypted: a.encrypted === true,
+      });
+    }
+  }
+  return {
+    self: {
+      id: typeof body.self?.id === "string" ? body.self.id : "",
+      name: typeof body.self?.name === "string" ? body.self.name : "",
+    },
+    mode: body.mode === "tailscale" || body.mode === "local" ? body.mode : "all",
+    addresses,
+    hiddenCount: typeof body.hiddenCount === "number" ? body.hiddenCount : 0,
+  };
+}
+
 export async function createInvite(): Promise<{ invite: string; expiresAt: number }> {
   return localPost<{ invite: string; expiresAt: number }>("/api/webui/machines/invite");
 }
@@ -821,17 +1010,21 @@ export async function setNetworkMode(mode: MachineNetworkMode): Promise<{
   };
 }
 
-export async function unpairMachine(id: string): Promise<{ notified: boolean }> {
+export async function unpairMachine(
+  id: string,
+  scope: "here" | "all" = "here",
+): Promise<{ notified: boolean; scope: "here" | "all" }> {
   const affected = new Set<string>();
   for (const [sid, mid] of sessionMachines) if (mid === id) affected.add(sid);
   for (const [sid, mid] of learnedSessionMachines) if (mid === id) affected.add(sid);
-  const res = await localJson<{ ok?: boolean; notified?: boolean }>(
-    `/api/webui/machines/${encodeURIComponent(id)}`,
+  const query = scope === "all" ? "?scope=all" : "";
+  const res = await localJson<{ ok?: boolean; notified?: boolean; scope?: string }>(
+    `/api/webui/machines/${encodeURIComponent(id)}${query}`,
     { method: "DELETE" },
   );
   await refreshMachines();
   await pruneMachineCachesAfterUnpair(id, affected);
-  return { notified: res?.notified === true };
+  return { notified: res?.notified === true, scope: res?.scope === "all" ? "all" : scope };
 }
 
 // Prune hook the store registers so an unpaired machine's cached rows vanish.

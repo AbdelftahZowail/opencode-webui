@@ -89,7 +89,57 @@ encrypted statement in the pair body and both sides refresh the open notice
 from the authenticated link bit. Unpairing removes any open notice for that
 machine. Reconnecting after being offline or a rename never creates a notice;
 only a new pair (a peer that was not already paired) does. The list is capped
-at 20 stored; the browser stacks at most 3.
+at 20 stored; the browser stacks at most 3. An automatic direct pairing made by
+the mesh introduction also writes the same notice on both machines, with
+`by: { kind: "introduced", machineName }` naming the middle machine.
+
+### Mesh: direct links through a common machine
+
+When A is paired with B and B is paired with C (both links encrypted), B
+introduces A and C so they get their **own** direct encrypted pairing, which
+keeps working after B is off or unpaired. This also happens for machines paired
+before this version: as soon as both links are upgraded and connected they
+exchange identity keys and B introduces them. B needs no approval of its own:
+the machines that get the new trusted machine decide by their own mode — A and
+C each accept at once in **Full autonomy**, or each asks one approval
+(`machine_introduce`, "Add <machine> as a trusted machine") in **Ask me
+first**. An accepted introduction is remembered, so if approval takes minutes
+the introduction runs as soon as both sides have approved. Failed or timed-out
+introductions retry with backoff (1, 5, 15 minutes) until both sides announce
+each other; an introduced peer that never connected may be introduced again
+with a fresh secret. Introduced peers only ever connect over an encrypted
+address; a plain address is never dialed for them.
+
+Cryptography and identity: each machine has a long-term Ed25519 identity key
+pair in its 0600 state file (`self.identityPrivateKey` / `identityPublicKey`).
+Peers exchange public keys in the authenticated handshake and pin the first key
+seen for a peer id (a later different key is rejected). For an introduction
+both sides create fresh one-time X25519 keys and sign their contribution with
+their identity key; the new shared secret is derived from X25519 plus a hash of
+the transcript (intro id, introducer id, both machine ids, both identity keys,
+both ephemeral keys and nonces). B forwards only public values and signatures:
+it never sees a private key and cannot derive the new secret, cannot read the
+new direct link, and cannot pose as either side afterward. **Trust in B that
+remains:** B chooses whether/when to introduce (it can withhold or delay), B
+delivers each side's identity key at introduction time, so a malicious B could
+have introduced a different identity key at that moment before A and C had ever
+met; after an honest introduction it has no key material for the new pair. B
+also still has its own separate links to A and C. The pair records
+`origin: "introduced"`, `introducedBy`, and both identities are bound into every
+later link proof. A machine the user unpaired is stored in `unpaired` and is
+never reintroduced; only a fresh manual invite clears that block.
+
+Unpairing asks **Only here** or **From all my machines**:
+`DELETE /api/webui/machines/<id>` defaults to `here`; `?scope=all` removes the
+pairing locally and asks every other directly paired machine to remove that
+machine too (peers propagate it over the existing links, skipping the target and
+already-visited machines, so it reaches relayed machines as well). Each machine
+that would lose a pair through this decides by its own mode (full removes at
+once, ask shows one approval there). The unpair carries its time; a machine
+ignores it when its local pair was added later (for example after pairing the
+machine again), and a peer that confirmed an unpair is not sent it again. A
+machine reached only through a relay can be unpaired with `scope=all`; `here`
+still answers 409 because there is no local pairing record.
 
 ### Transport rules
 
@@ -155,6 +205,63 @@ machines reached through them) that are no longer allowed and names them;
 `PATCH /api/webui/machines/network { mode, preview?: true }` returns the
 `cut` list before applying, or `{ ok, mode, changed, dropped }` when applied.
 
+### Several addresses per machine
+
+Each machine keeps a list of its own addresses by kind — **Tailscale**
+(`100.64/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`), **local** (private LAN,
+link-local, `.local`) and **public** (everything else, typically the configured
+`publicUrl`): the configured `publicUrl`, the origin the browser last used for
+this WebUI (kept per kind, so moving to a new Tailscale/reverse-proxy URL
+replaces the old one), and the non-loopback interface addresses when the proxy
+is bound to them. Loopback is kept as a fallback for isolated/local checks and
+is not announced to peers (only with the test loopback switch), because the
+receiver would dial itself. The kinds are only Tailscale, local and public; no
+tunnel option is offered.
+
+Addresses are exchanged over **encrypted** links only (`addresses { list }`
+control, sent on link open and whenever the local list changes, checked every
+3 s). A peer's list is stored on its peer record. The address the user paired
+with, and the last address that actually worked, stay on `dialUrl` and remain
+dial candidates even when a new announced list no longer includes them. On dial
+the machine tries the allowed candidates with encrypted addresses before
+unencrypted ones, then in kind order Tailscale → local → public, skipping any
+address the local network mode forbids and falling through to the next when a
+candidate cannot be reached. The best **reachable** allowed address is used;
+introduced peers only consider encrypted candidates. Once a peer has
+authenticated an encrypted link, only encrypted candidates are eligible and an
+unencrypted incoming link is refused, so encryption never drops (and an
+encrypted link is never replaced by a plain one).
+
+When the peer's address list changes, or a better candidate appears, the dialing
+side establishes the new link **first** (same peer id and shared secret, so
+identity stays pinned), switches new requests to it, and lets the old link drain
+its in-flight HTTP/WebSocket streams before closing it — a running request is
+neither lost nor replayed. The old route is closed when its last stream ends.
+Probing an unreachable better address backs off from 5 s up to 10 minutes; it
+starts fresh when this machine's own addresses change.
+When both sides of an introduced pair can dial, the lexicographically smaller
+machine id is the preferred client role, so simultaneous dials settle on one
+link. If no direct address is reachable, the one-hop relay through the middle
+machine stays available (the UI says "through <machine>" and why).
+
+### Offline reasons
+
+An offline machine says why, in plain words, and since when:
+`offline: { code, text, since, detail? }` is stored on the peer record and in
+the machine list. Codes: **machine not reachable** (DNS/timeout/no route/TCP
+failure or a closed link), **WebUI is not running** (connection refused on the
+machine's port), **OpenCode is not running on <name>** (the link is up and the
+remote proxy reports via the `engine { ok }` control that its engine is not
+answering — each proxy probes its engine's `/api/info` every 4 s and on link
+open), **certificate check failed** (TLS/certificate error), **refused by
+network mode** (the network mode forbids every candidate route), and
+`machine not reachable through <relay>` for a relayed machine whose relay is up
+but reports it offline. `since` is kept while the machine stays continuously
+offline and cleared on a successful authenticated link. A relayed machine that
+is online shows **through <relay>** plus why it is not direct yet (no direct
+connection yet: introduction awaiting approval or no reachable direct address).
+The offline line appears on the machine row and in the chat's offline banner.
+
 ## Link authentication and protocol
 
 The joining side is the WebSocket client (stream ids odd), the accepting side
@@ -219,6 +326,13 @@ Control messages:
 | `note { note, facts, guidance, guidanceReceivedAt }` | owner's machine note snapshot, hourly facts and current fixed guidance-file text — sent only over encrypted links (pushed on change, on link open, and after a note edit; ignored from unencrypted links) |
 | `unpair` | tell the other side to forget this pair now |
 | `unpair.ack { id }` | confirmation that the peer forgot the pair (sent before it closes) |
+| `addresses { list: [{ url, kind }] }` | this machine's current addresses (sent only over encrypted links) |
+| `engine { ok }` | whether this machine's OpenCode engine is running |
+| `intro.offer { introId, introducer, peer }` | ask a peer to accept a mesh introduction (the receiving machine decides by its own approval mode) |
+| `intro.ready { peerId }` | an approved receiving machine asks the introducer to run the introduction |
+| `intro.reply { introId, from, identityKey, ephemeralKey, nonce, signature, addresses }` | one side's signed contribution, relayed by the introducer |
+| `intro.result { introId, introducer, peer, ephemeralKey, nonce, signature }` | the other side's contribution and addresses |
+| `intro.decline { introId, reason }` | already paired / unpaired / busy |
 
 ## Trust model — paired means fully trusted
 
@@ -300,6 +414,14 @@ encrypted); only the notes feature reads it.
 
 Other browser-facing routes (cookie auth):
 
+- `GET /api/webui/machines/connect` → `{ self: { id, name }, mode,
+  addresses: [{ url, kind, kindLabel, reachable, encrypted }], hiddenCount }`
+  — the Connect screen data for this machine: every known Tailscale, local,
+  public or loopback address, with reachability (interface still present /
+  configured public URL / observed origin), the transport encryption bit from
+  `checkPeerUrl`, and a `kindLabel`. Addresses forbidden by the local network
+  mode are not in `addresses` (only counted in `hiddenCount`). Settings ›
+  Machines shows them with a QR code for the chosen one and a copy button.
 - `PATCH /api/webui/machines/network { mode, preview? }` → `{ ok, mode,
   changed, dropped }` (set the local network mode; `preview: true` returns
   `{ ok, preview: true, mode, cut }` without applying)
@@ -308,8 +430,9 @@ Other browser-facing routes (cookie auth):
 - `DELETE /api/webui/machines/connect-notices/<noticeId>` → `{ ok, dismissed }`
   (dismisses that notice on all open browsers of this machine; idempotent)
 - `PATCH /api/webui/machines/self { name }` → `{ ok, self }`
-- `DELETE /api/webui/machines/<id>` → unpairs a direct peer
-  (`{ ok: true, notified: boolean }`). `notified` says whether the other side
+- `DELETE /api/webui/machines/<id>[?scope=here|all]` → unpairs a direct peer
+  (`{ ok: true, notified: boolean, scope }`). `scope=all` also removes it on
+  every other paired machine; default `here`; see Mesh above. `notified` says whether the other side
   acknowledged the unpair. Local trust and access are cut at once (the peer
   record and current-link entry are removed, new requests on that link get
   403, and a revocation entry is kept immediately). When online, the server

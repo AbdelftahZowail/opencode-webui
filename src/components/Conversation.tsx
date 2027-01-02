@@ -57,7 +57,7 @@ import { renderMermaidCached, warmMermaidChunk } from "./markdown/mermaidRuntime
 import { highlightCached, warmShikiChunk } from "./markdown/shikiCache";
 import { prewarmMarkdown } from "./markdown";
 import { notify } from "../lib/notify";
-import { isSessionOffline, machineOfSession, newSessionMachine, useMachines } from "../lib/machines";
+import { formatSince, machineOfSession, newSessionMachine, sessionOfflineInfo, useMachines } from "../lib/machines";
 // Side-effect: self-register the machine badge + moved banner targets.
 import "./machines/MachineBadge";
 import "./machines/MoveBanner";
@@ -163,7 +163,8 @@ export function Conversation({
   const go: NavigateFn = (sid) => (onNavigate ? onNavigate(sid) : void selectSession(sid));
   // Subscribe to the machine list so offline state flips live.
   useMachines();
-  const offline = isSessionOffline(sessionID);
+  const offlineState = sessionOfflineInfo(sessionID);
+  const offline = offlineState.offline;
   // Pane root: scopes DOM lookups so split panes (which can hold the same
   // session) never resolve each other's elements.
   const rootRef = useRef<HTMLDivElement>(null);
@@ -441,7 +442,8 @@ export function Conversation({
               className="mb-1.5 flex items-center gap-1.5 text-[11px] text-[var(--surface-warning-strong)]"
             >
               <span className="size-1.5 shrink-0 rounded-full bg-[var(--surface-warning-strong)]" aria-hidden />
-              Machine is offline — this session cannot be reached right now.
+              Machine is offline — {offlineState.text}
+              {offlineState.since ? ` since ${formatSince(offlineState.since)}` : ""}. This session cannot be reached right now.
             </p>
             <div className="flex items-end gap-2 rounded-lg border border-[var(--border-weak-base)] bg-[var(--surface-base)] p-2 opacity-60">
               <textarea

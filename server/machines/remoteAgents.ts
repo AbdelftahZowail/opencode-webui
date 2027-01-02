@@ -67,6 +67,15 @@ export interface RemoteAgentsManager {
   sync: () => void;
   replayPendingConfirmation: () => void;
   gateAgentAction: (path: string, body: Record<string, unknown>, signal?: AbortSignal) => Promise<Response | null>;
+  requestMeshApproval: (input: {
+    kind: "machine_introduce" | "machine_unpair";
+    summary: string;
+    detail?: string;
+    params: Record<string, string>;
+    requesterMachineId: string;
+    requesterMachineName: string;
+    requestId: string;
+  }) => Promise<{ pending: boolean; approved: boolean; denied: boolean; error?: string }>;
   onPeerRemoved: (peerId: string) => void;
   dispose: () => void;
 }
@@ -98,6 +107,7 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     configJoin: deps.configJoin,
     configRename: deps.configRename,
     configUnpair: deps.configUnpair,
+    ...(deps.configIntroduce ? { configIntroduce: deps.configIntroduce } : {}),
   });
   const peerCore: PeerCore = createRemoteAgentPeer({
     deps,
@@ -1434,6 +1444,50 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     return deps.self();
   }
 
+  async function requestMeshApproval(input: {
+    kind: "machine_introduce" | "machine_unpair";
+    summary: string;
+    detail?: string;
+    params: Record<string, string>;
+    requesterMachineId: string;
+    requesterMachineName: string;
+    requestId: string;
+  }): Promise<{ pending: boolean; approved: boolean; denied: boolean; error?: string }> {
+    const self = approvalSelf();
+    const ask = (requestId: string) =>
+      approvals.request({
+        kind: input.kind,
+        summary: input.summary,
+        ...(input.detail ? { detail: input.detail } : {}),
+        params: input.params,
+        requesterMachineId: input.requesterMachineId,
+        requesterMachineName: input.requesterMachineName,
+        sessionID: "mesh",
+        chatTitle: "Machines",
+        chatMachineId: self.id,
+        chatMachineName: self.name,
+        requestId,
+      });
+    try {
+      let res = await ask(input.requestId);
+      if (!res.pending && res.record.status === "expired") {
+        res = await ask(input.requestId + ":" + Date.now().toString(36));
+      }
+      if (res.pending) return { pending: true, approved: false, denied: false };
+      const rec = res.record;
+      if (rec.status === "pending" || rec.executing === true) return { pending: true, approved: false, denied: false };
+      if (rec.status === "approved" && rec.ok !== false) return { pending: false, approved: true, denied: false };
+      return { pending: false, approved: false, denied: true, error: rec.error || rec.status };
+    } catch (err) {
+      return {
+        pending: false,
+        approved: false,
+        denied: true,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
   function peerRecordView(rec: ApprovalRecord): Record<string, unknown> {
     return {
       ...approvals.publicOf(rec),
@@ -2626,6 +2680,7 @@ export function createRemoteAgents(deps: RemoteAgentsDeps): RemoteAgentsManager 
     handlePeerRoute,
     handleBrowserRoute,
     gateAgentAction,
+    requestMeshApproval,
     start,
     sync,
     replayPendingConfirmation,

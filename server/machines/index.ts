@@ -49,6 +49,7 @@ import { createNotesManager, remoteChangedBy, type NotesManager } from "./notes"
 import { createChatReader } from "./chatRead";
 import {
   checkOutgoingUrl,
+  classifyAddress,
   incomingAllowed,
   loadNetworkMode,
   networkModeLabel,
@@ -59,6 +60,17 @@ import {
   type LinkOrigin,
   type NetworkMode,
 } from "./network";
+import {
+  deriveIntroductionSecret,
+  ensureSelfIdentity,
+  introContributionPayload,
+  introSecretTranscript,
+  isFinalIntroductionDecline,
+  newIntroductionEphemeral,
+  newNonce,
+  signIdentity,
+  verifyIdentity,
+} from "./mesh";
 import {
   Link,
   type IncomingHttpRequest,
@@ -75,6 +87,8 @@ import {
   type MachineState,
   type PeerRecord,
   type RevocationRecord,
+  type StoredAddress,
+  type StoredAddressKind,
 } from "./state";
 import {
   checkPeerUrl,
@@ -123,6 +137,8 @@ export interface MachinesDeps {
   emitEvent: (event: { type: string; data?: unknown }) => void;
   forwardRemoteEvent: (machineId: string, event: Record<string, unknown>) => void;
   hasBrowserClients: () => boolean;
+  /** Whether this proxy's OpenCode engine answers right now. Defaults to true. */
+  engineHealthy?: () => Promise<boolean>;
   onPeerLink?: (peerId: string) => void;
   onPeerClose?: (peerId: string) => void;
   onPeerRemoved?: (peerId: string) => void;
@@ -162,6 +178,7 @@ interface PeerInfo {
   version: string | null;
   platform: string | null;
   home: string | null;
+  identityKey?: string | null;
 }
 
 interface IncomingConn {
@@ -188,7 +205,77 @@ interface RelayedPeer {
   encrypted: boolean;
 }
 
-type ConnectNoticeBy = { kind: "you" } | { kind: "agent"; chatTitle: string | null };
+interface LinkRoute {
+  url: string;
+  kind: StoredAddressKind;
+  at: number;
+}
+
+interface DialCandidate {
+  url: string;
+  kind: StoredAddressKind;
+  encrypted: boolean;
+  addresses: string[];
+}
+
+interface DialAttempt {
+  link: Link | null;
+  error?: string;
+  code?:
+    | "machine-unreachable"
+    | "webui-not-running"
+    | "opencode-not-running"
+    | "certificate"
+    | "network-mode"
+    | "unknown";
+  detail?: string;
+  stopLoop?: boolean;
+}
+
+interface IntroSide {
+  id: string;
+  name: string;
+}
+
+interface IntroReply {
+  from: string;
+  name: string;
+  identityKey: string;
+  ephemeralKey: string;
+  nonce: string;
+  signature: string;
+  addresses: StoredAddress[];
+}
+
+interface IntroSession {
+  introId: string;
+  a: IntroSide;
+  c: IntroSide;
+  replies: Map<string, IntroReply>;
+  settled: boolean;
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (ok: boolean, error?: string) => void;
+}
+
+interface PendingIntroOffer {
+  introId: string;
+  introducerId: string;
+  introducerName: string;
+  peerId: string;
+  peerName: string;
+  peerIdentityKey: string;
+  peerAddresses: StoredAddress[];
+  privateKey: string;
+  publicKey: string;
+  nonce: string;
+  expiresAt: number;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+type ConnectNoticeBy =
+  | { kind: "you" }
+  | { kind: "agent"; chatTitle: string | null }
+  | { kind: "introduced"; machineName: string | null };
 
 interface ConnectNoticeRecord {
   id: string;
@@ -211,6 +298,10 @@ function parseConnectNoticeBy(raw: unknown): ConnectNoticeBy | null {
   if (r.kind === "agent") {
     const title = typeof r.chatTitle === "string" ? r.chatTitle.trim().slice(0, 200) : "";
     return { kind: "agent", chatTitle: title || null };
+  }
+  if (r.kind === "introduced") {
+    const name = typeof r.machineName === "string" ? r.machineName.trim().slice(0, 100) : "";
+    return { kind: "introduced", machineName: name || null };
   }
   return null;
 }
@@ -321,6 +412,7 @@ function parsePeerInfo(raw: Record<string, unknown>): PeerInfo {
     version: str(raw.appVersion ?? raw.version, 100),
     platform: str(raw.platform, 100),
     home: str(raw.home, 512),
+    identityKey: str(raw.identityKey, 400),
   };
 }
 
@@ -342,7 +434,49 @@ function applyPeerInfo(peer: PeerRecord, info: PeerInfo): boolean {
     peer.home = info.home;
     changed = true;
   }
+  if (info.identityKey && !peer.identityKey) {
+    peer.identityKey = info.identityKey;
+    changed = true;
+  }
   return changed;
+}
+
+function addressKindForUrl(raw: string): StoredAddressKind {
+  try {
+    const u = new URL(raw);
+    const kind = classifyAddress(u.hostname);
+    if (kind === "unknown") return "public";
+    return kind;
+  } catch {
+    return "unknown";
+  }
+}
+
+function cleanAddressList(raw: unknown, allowLoopback = false): StoredAddress[] {
+  if (!Array.isArray(raw)) return [];
+  const out: StoredAddress[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const a = item as Record<string, unknown>;
+    if (typeof a.url !== "string") continue;
+    const trimmed = a.url.trim().replace(/\/+$/, "");
+    if (!trimmed || trimmed.length > 2048) continue;
+    try {
+      const u = new URL(trimmed);
+      if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+      if (u.username || u.password) continue;
+    } catch {
+      continue;
+    }
+    if (out.some((x) => x.url === trimmed)) continue;
+    const kind = addressKindForUrl(trimmed);
+    // A loopback address means nothing to another machine: it would dial itself.
+    // Only test instances (loopback transport, flagged as encrypted) exchange them.
+    if (kind === "loopback" && !allowLoopback) continue;
+    out.push({ url: trimmed, kind });
+    if (out.length >= 24) break;
+  }
+  return out;
 }
 
 function wrapServerWs(ws: BunWs): LinkSocket {
@@ -395,6 +529,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     isLoopbackHostname(bindName);
   const checkDialUrl = (raw: string) => checkPeerUrl(raw, { testLoopbackEncrypted });
 
+  const identity = ensureSelfIdentity(state.self.identityPrivateKey);
+  if (state.self.identityPrivateKey !== identity.privateKey || state.self.identityPublicKey !== identity.publicKey) {
+    state.self.identityPrivateKey = identity.privateKey;
+    state.self.identityPublicKey = identity.publicKey;
+    saveMachineState(deps.stateFile, state);
+  }
+
   let networkMode: NetworkMode = loadNetworkMode(deps.stateFile);
 
   // Never keep a stored "encrypted: true" that this connection cannot prove:
@@ -408,6 +549,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       peer.encrypted = encrypted;
       encryptionNormalized = true;
     }
+    if (!testLoopbackEncrypted && peer.addresses.some((a) => a.kind === "loopback")) {
+      peer.addresses = peer.addresses.filter((a) => a.kind !== "loopback");
+      encryptionNormalized = true;
+    }
   }
   if (encryptionNormalized) saveMachineState(deps.stateFile, state);
 
@@ -416,7 +561,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   const invites = new Map<string, InviteEntry>();
   const linksByPeer = new Map<string, Link>();
   const linkOrigins = new Map<string, LinkOrigin>();
+  const linkRoutes = new Map<string, LinkRoute>();
+  const routeProbes = new Set<string>();
+  const routeProbeAfter = new Map<string, number>();
+  const routeProbeFailures = new Map<string, number>();
+  let lastAdvertisedJson = "";
   const relayedVia = new Map<string, Map<string, RelayedPeer>>();
+  const announcedPeers = new Map<string, Set<string>>();
   const incomingConns = new Map<object, IncomingConn>();
   const dialLoops = new Set<string>();
   const revocationLoops = new Set<string>();
@@ -427,11 +578,25 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   const peerReservations = new Map<string, LoadReservation[]>();
   const sessionParents = new Map<string, string | null>();
   const browserWs = new Map<object, BrowserWsBridge>();
+  const introSessions = new Map<string, IntroSession>();
+  const pendingIntroOffers = new Map<string, PendingIntroOffer>();
+  const meshIntroAttempts = new Map<
+    string,
+    { state: "inflight" | "done" | "failed" | "declined"; at: number; failures: number; nextAt: number }
+  >();
+  let introRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  const INTRO_RETRY_DELAYS = [60_000, 300_000, 900_000];
+  const peerEngineOk = new Map<string, boolean>();
+  const relayedOfflineSince = new Map<string, number>();
+  const localUnpaired = new Map<string, string>();
+  let localEngineOk = true;
+  let engineProbeBusy = false;
   let server: BunServer | null = null;
   let disposed = false;
   let lastMachinesJSON = "";
   let moves: MovesManager | null = null;
   let remoteAgents: RemoteAgentsManager | null = null;
+  for (const [id, u] of Object.entries(state.unpaired)) localUnpaired.set(id, u.name);
 
   const selfInfo = () => {
     return {
@@ -445,6 +610,187 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function save(): void {
     saveMachineState(deps.stateFile, state);
+  }
+
+  function markUnpaired(id: string, name: string): void {
+    if (!MACHINE_ID_RE.test(id)) return;
+    localUnpaired.set(id, name || id);
+    state.unpaired[id] = { at: Date.now(), name: (name || id).slice(0, 100) };
+  }
+
+  function clearUnpaired(id: string): boolean {
+    if (!state.unpaired[id] && !localUnpaired.has(id)) return false;
+    delete state.unpaired[id];
+    localUnpaired.delete(id);
+    return true;
+  }
+
+  function rememberOrigin(origin: string | null | undefined): void {
+    if (!origin) return;
+    let normalized = origin.trim().replace(/\/+$/, "");
+    try {
+      const u = new URL(normalized);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return;
+      normalized = u.origin;
+    } catch {
+      return;
+    }
+    if (!normalized) return;
+    const prev = state.self.observedUrls ?? [];
+    if (prev.includes(normalized)) return;
+    const newKind = addressKindForUrl(normalized);
+    const kept = newKind === "loopback"
+      ? prev.filter((u) => addressKindForUrl(u) !== "loopback")
+      : prev;
+    const next = [normalized, ...kept].slice(0, 12);
+    state.self.observedUrls = next;
+    save();
+    broadcastAdvertisedAddresses();
+  }
+
+  /** Local addresses this machine can advertise to peers, classified by kind. */
+  function collectLocalAddresses(extraOrigins: string[] = []): StoredAddress[] {
+    const urls: string[] = [];
+    const add = (u: string | null | undefined): void => {
+      if (!u) return;
+      const normalized = u.trim().replace(/\/+$/, "");
+      if (normalized && !urls.includes(normalized)) urls.push(normalized);
+    };
+    add(deps.publicUrl);
+    for (const o of extraOrigins) add(o);
+    for (const o of state.self.observedUrls ?? []) add(o);
+    const bind = hostnameOf(deps.bindHost);
+    const wildcard = isWildcardHostname(deps.bindHost) || isWildcardHostname(bind);
+    const loopbackBind = isLoopbackHostname(bind);
+    if (!loopbackBind || wildcard) {
+      const ifaces = networkInterfaces();
+      for (const entries of Object.values(ifaces)) {
+        if (!entries) continue;
+        for (const entry of entries) {
+          if (entry.internal) continue;
+          const addr = entry.address;
+          if (addr === "127.0.0.1" || addr === "::1" || addr.startsWith("127.")) continue;
+          if (!wildcard && addr.toLowerCase() !== bind.toLowerCase()) continue;
+          if (entry.family === "IPv6") {
+            if (wildcard && bind === "0.0.0.0") continue;
+            add(`http://[${addr}]:${deps.port}`);
+          } else {
+            add(`http://${addr}:${deps.port}`);
+          }
+        }
+      }
+    }
+    const out: StoredAddress[] = [];
+    for (const url of urls) {
+      try {
+        const u = new URL(url);
+        if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+        const kind = addressKindForUrl(url);
+        if (kind === "unknown") continue;
+        if (kind === "loopback" && !testLoopbackEncrypted) continue;
+        if (out.some((a) => a.url === url)) continue;
+        out.push({ url, kind });
+      } catch {
+        /* ignore malformed */
+      }
+    }
+    return out;
+  }
+
+  function connectAddresses(req: Request, url: URL): {
+    self: { id: string; name: string };
+    mode: NetworkMode;
+    addresses: Array<{
+      url: string;
+      kind: StoredAddressKind;
+      kindLabel: string;
+      reachable: boolean;
+      encrypted: boolean;
+    }>;
+    hiddenCount: number;
+  } {
+    const kindLabel = (kind: StoredAddressKind): string => {
+      if (kind === "tailscale") return "Tailscale";
+      if (kind === "local") return "This network";
+      if (kind === "public") return "Public";
+      if (kind === "loopback") return "This machine";
+      return "Other";
+    };
+    const kindOffered = (kind: StoredAddressKind): boolean => {
+      if (kind === "loopback") return true;
+      if (networkMode === "all") return true;
+      if (networkMode === "tailscale") return kind === "tailscale";
+      return kind === "local";
+    };
+    const origin = requestOrigin(req, url);
+    const entries = new Map<string, { url: string; kind: StoredAddressKind; reachable: boolean }>();
+    const add = (raw: string | null | undefined, reachable: boolean): void => {
+      if (!raw) return;
+      const normalized = raw.trim().replace(/\/+$/, "");
+      if (!normalized) return;
+      try {
+        const u = new URL(normalized);
+        if (u.protocol !== "http:" && u.protocol !== "https:") return;
+        if (u.username || u.password) return;
+      } catch {
+        return;
+      }
+      if (entries.has(normalized)) return;
+      entries.set(normalized, { url: normalized, kind: addressKindForUrl(normalized), reachable });
+    };
+    add(deps.publicUrl, true);
+    add(origin, true);
+    for (const observed of state.self.observedUrls ?? []) add(observed, true);
+    const bind = hostnameOf(deps.bindHost);
+    const wildcard = isWildcardHostname(deps.bindHost) || isWildcardHostname(bind);
+    const loopbackBind = isLoopbackHostname(bind);
+    const ifaces = networkInterfaces();
+    for (const ifEntries of Object.values(ifaces)) {
+      if (!ifEntries) continue;
+      for (const entry of ifEntries) {
+        if (entry.internal) continue;
+        const addr = entry.address;
+        if (addr === "127.0.0.1" || addr === "::1" || addr.startsWith("127.")) continue;
+        const hostPort = entry.family === "IPv6" && !addr.startsWith("::ffff:") ? `[${addr}]` : addr;
+        const reachable =
+          wildcard || (!loopbackBind && addr.toLowerCase() === bind.toLowerCase());
+        add(`http://${hostPort}:${deps.port}`, reachable);
+      }
+    }
+    let hiddenCount = 0;
+    const addresses: Array<{
+      url: string;
+      kind: StoredAddressKind;
+      kindLabel: string;
+      reachable: boolean;
+      encrypted: boolean;
+    }> = [];
+    for (const entry of entries.values()) {
+      if (!kindOffered(entry.kind)) {
+        hiddenCount++;
+        continue;
+      }
+      const check = checkPeerUrl(entry.url, { testLoopbackEncrypted });
+      addresses.push({
+        url: entry.url,
+        kind: entry.kind,
+        kindLabel: kindLabel(entry.kind),
+        reachable: entry.reachable,
+        encrypted: check.ok === true && check.encrypted === true,
+      });
+    }
+    addresses.sort((a, b) => {
+      const rank = addressRank(a.kind) - addressRank(b.kind);
+      if (rank !== 0) return rank;
+      if (a.reachable !== b.reachable) return a.reachable ? -1 : 1;
+      return a.url.localeCompare(b.url);
+    });
+    return {
+      self: { id: state.self.id, name: state.self.name },
+      mode: networkMode,
+      addresses,
+      hiddenCount,
+    };
   }
 
   function notifyChanged(): void {
@@ -540,7 +886,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       const viaLink = linksByPeer.get(via);
       if (!viaLink) continue;
       for (const [id, p] of map) {
-        if (id === state.self.id || state.peers[id]) continue;
+        if (id === state.self.id || state.peers[id] || localUnpaired.has(id)) continue;
         const entry = { ...p, via, everyHopEncrypted: viaLink.encrypted === true && p.encrypted === true };
         const prev = out.get(id);
         if (!prev) out.set(id, entry);
@@ -555,6 +901,14 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     for (const peer of Object.values(state.peers)) {
       const link = linksByPeer.get(peer.id);
       const online = !!link && isLinkAllowed(link);
+      const offline = online
+        ? peer.offline
+        : peer.offline ?? {
+            code: "machine-unreachable",
+            text: "machine not reachable",
+            since: peer.lastSeen ?? peer.addressesAt ?? Date.now(),
+          };
+      const engineOk = online ? peerEngineOk.get(peer.id) ?? null : null;
       machines.push({
         id: peer.id,
         name: peer.name,
@@ -566,13 +920,29 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         platform: peer.platform,
         home: peer.home,
         lastSeen: peer.lastSeen,
+        addresses: peer.addresses,
+        route: linkRoutes.get(peer.id) ?? null,
+        offline,
+        engineOk,
+        direct: true,
       });
     }
     for (const p of relayedMachines().values()) {
+      const viaName = state.peers[p.via]?.name ?? p.via;
+      const online = p.online;
+      if (online) relayedOfflineSince.delete(p.id);
+      else if (!relayedOfflineSince.has(p.id)) relayedOfflineSince.set(p.id, Date.now());
+      const offline = online
+        ? null
+        : {
+            code: "machine-unreachable",
+            text: `machine not reachable through ${viaName}`,
+            since: relayedOfflineSince.get(p.id) ?? Date.now(),
+          };
       machines.push({
         id: p.id,
         name: p.name,
-        online: p.online,
+        online,
         via: p.via,
         encrypted: false,
         everyHopEncrypted: p.everyHopEncrypted,
@@ -580,6 +950,15 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         platform: null,
         home: null,
         lastSeen: null,
+        addresses: [],
+        route: null,
+        offline,
+        engineOk: null,
+        direct: false,
+        viaName,
+        viaReason: online
+          ? "no direct connection yet (waiting for introduction approval or no direct address reachable)"
+          : undefined,
       });
     }
     machines.sort((a, b) => String(a.id).localeCompare(String(b.id)));
@@ -626,18 +1005,24 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       networkMode = mode;
       saveNetworkMode(deps.stateFile, mode);
     }
+    const cutIds: string[] = [];
     for (const peer of Object.values(state.peers)) {
       const link = linksByPeer.get(peer.id);
       if (!link) continue;
       if (!originAllowed(mode, linkOrigins.get(peer.id))) {
+        cutIds.push(peer.id);
         link.close(4003, "not allowed by network mode");
       }
     }
+    for (const id of cutIds) notePeerOffline(id, "network-mode");
     if (changed) {
       for (const peer of Object.values(state.peers)) {
-        if (!peer.dialUrl) continue;
-        const check = await checkOutgoingUrl(peer.dialUrl, networkMode, { testLoopbackEncrypted });
-        if (check.ok || check.reason === "lookup") startDial(peer.id);
+        if (!canDialPeer(peer)) continue;
+        const { candidates, failures } = await getDialCandidates(peer, peer.encrypted === true);
+        if (candidates.length > 0) startDial(peer.id);
+        else if (failures.length > 0 && failures.every((f) => f.reason === "network-mode")) {
+          notePeerOffline(peer.id, "network-mode");
+        }
       }
       for (const rev of Object.values(state.revocations)) {
         if (!rev.dialUrl) continue;
@@ -722,8 +1107,796 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       appVersion: deps.selfInfo.version,
       platform: deps.selfInfo.platform,
       home: deps.selfInfo.home,
+      identityKey: state.self.identityPublicKey,
     };
     for (const link of linksByPeer.values()) link.sendControl(msg);
+  }
+
+  function sendAddressesToLink(link: Link): void {
+    if (link.encrypted !== true) return;
+    const list = collectLocalAddresses();
+    lastAdvertisedJson = JSON.stringify(list);
+    link.sendControl({ t: "addresses", list });
+  }
+
+  function broadcastAdvertisedAddresses(): void {
+    const list = collectLocalAddresses();
+    const json = JSON.stringify(list);
+    if (json === lastAdvertisedJson) return;
+    lastAdvertisedJson = json;
+    for (const link of linksByPeer.values()) {
+      if (link.encrypted === true) link.sendControl({ t: "addresses", list });
+    }
+    // Own addresses changed: start route probing fresh.
+    routeProbeAfter.clear();
+    routeProbeFailures.clear();
+    for (const peer of Object.values(state.peers)) evaluatePeerRoute(peer.id);
+    notifyChanged();
+  }
+
+  function addressRank(kind: StoredAddressKind): number {
+    if (kind === "tailscale") return 0;
+    if (kind === "local") return 1;
+    if (kind === "public") return 2;
+    return 3;
+  }
+
+  function isEncryptedAddress(url: string): boolean {
+    const check = checkDialUrl(url);
+    return check.ok === true && check.encrypted === true;
+  }
+
+  // Encrypted routes always sort before plain ones, then by address kind.
+  function compareCandidate(
+    a: { url: string; kind: StoredAddressKind; encrypted: boolean },
+    b: { url: string; kind: StoredAddressKind; encrypted: boolean },
+  ): number {
+    if (a.encrypted !== b.encrypted) return a.encrypted ? -1 : 1;
+    const rank = addressRank(a.kind) - addressRank(b.kind);
+    if (rank !== 0) return rank;
+    return a.url.localeCompare(b.url);
+  }
+
+  function pickBestDialUrl(addresses: StoredAddress[], encryptedOnly = false): string | null {
+    let best: { url: string; kind: StoredAddressKind; encrypted: boolean } | null = null;
+    for (const a of addresses) {
+      const encrypted = isEncryptedAddress(a.url);
+      if (encryptedOnly && !encrypted) continue;
+      const cand = { url: a.url, kind: a.kind, encrypted };
+      if (!best || compareCandidate(cand, best) < 0) best = cand;
+    }
+    return best?.url ?? null;
+  }
+
+  function validateIntroReply(raw: Record<string, unknown>, expectedFrom: string): IntroReply | null {
+    if (raw.from !== expectedFrom) return null;
+    const name = typeof raw.name === "string" ? raw.name.trim().slice(0, 100) : "";
+    const identityKey = typeof raw.identityKey === "string" ? raw.identityKey : "";
+    const ephemeralKey = typeof raw.ephemeralKey === "string" ? raw.ephemeralKey : "";
+    const nonce = typeof raw.nonce === "string" ? raw.nonce : "";
+    const signature = typeof raw.signature === "string" ? raw.signature : "";
+    if (!name || !identityKey || !ephemeralKey || !nonce || !signature) return null;
+    if (ephemeralKey.length > 300 || signature.length > 400) return null;
+    const addresses = cleanAddressList(raw.addresses, testLoopbackEncrypted);
+    return { from: expectedFrom, name, identityKey, ephemeralKey, nonce, signature, addresses };
+  }
+
+  function verifyIntroContribution(reply: IntroReply, ownId: string, ownKey: string, introId: string, introducerId: string): boolean {
+    const payload = introContributionPayload({
+      introId,
+      introducerId,
+      selfId: reply.from,
+      peerId: ownId,
+      selfIdentityKey: reply.identityKey,
+      peerIdentityKey: ownKey,
+      ephemeralKey: reply.ephemeralKey,
+      nonce: reply.nonce,
+    });
+    return verifyIdentity(reply.identityKey, payload, reply.signature);
+  }
+
+  async function refreshLocalEngineHealth(force = false): Promise<void> {
+    if (engineProbeBusy || disposed) return;
+    engineProbeBusy = true;
+    try {
+      const ok = deps.engineHealthy ? await deps.engineHealthy().catch(() => false) : true;
+      const changed = ok !== localEngineOk;
+      localEngineOk = ok;
+      if (changed || force) {
+        for (const link of linksByPeer.values()) link.sendControl({ t: "engine", ok });
+      }
+    } finally {
+      engineProbeBusy = false;
+    }
+  }
+
+  function introApprovalKey(introducerId: string, peerId: string): string {
+    return `${introducerId}|${peerId}`;
+  }
+
+  function isIntroApproved(introducerId: string, peerId: string, identityKey: string): boolean {
+    const rec = state.acceptedIntroductions[introApprovalKey(introducerId, peerId)];
+    return !!rec && rec.identityKey === identityKey;
+  }
+
+  function rememberApprovedIntroduction(introducerId: string, peerId: string, identityKey: string): void {
+    const keys = Object.keys(state.acceptedIntroductions);
+    if (keys.length >= 64 && !state.acceptedIntroductions[introApprovalKey(introducerId, peerId)]) {
+      keys.sort(
+        (a, b) => state.acceptedIntroductions[a]!.at - state.acceptedIntroductions[b]!.at,
+      );
+      delete state.acceptedIntroductions[keys[0]!];
+    }
+    state.acceptedIntroductions[introApprovalKey(introducerId, peerId)] = {
+      introducerId,
+      peerId,
+      identityKey,
+      at: Date.now(),
+    };
+  }
+
+  function clearAcceptedIntroductions(machineId: string): boolean {
+    let changed = false;
+    for (const [key, rec] of Object.entries(state.acceptedIntroductions)) {
+      if (rec.peerId === machineId || rec.introducerId === machineId) {
+        delete state.acceptedIntroductions[key];
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function pairAnnouncedEachOther(aId: string, cId: string): boolean {
+    return announcedPeers.get(aId)?.has(cId) === true && announcedPeers.get(cId)?.has(aId) === true;
+  }
+
+  function introBackoff(failures: number): number {
+    return INTRO_RETRY_DELAYS[Math.min(Math.max(failures - 1, 0), INTRO_RETRY_DELAYS.length - 1)]!;
+  }
+
+  function armIntroRetry(at: number): void {
+    if (introRetryTimer) clearTimeout(introRetryTimer);
+    introRetryTimer = setTimeout(() => {
+      introRetryTimer = null;
+      scheduleMeshIntroductions();
+    }, Math.max(250, at - Date.now()));
+    introRetryTimer.unref?.();
+  }
+
+  function scheduleMeshIntroductions(): void {
+    if (disposed) return;
+    const eligible = Object.values(state.peers).filter((p) => {
+      if (localUnpaired.has(p.id)) return false;
+      if (!p.identityKey) return false;
+      const link = linksByPeer.get(p.id);
+      return !!link && link.encrypted === true && isLinkAllowed(link);
+    });
+    let earliest: number | null = null;
+    for (let i = 0; i < eligible.length; i++) {
+      for (let j = i + 1; j < eligible.length; j++) {
+        const a = eligible[i]!;
+        const c = eligible[j]!;
+        const key = [a.id, c.id].sort().join("|");
+        if (pairAnnouncedEachOther(a.id, c.id)) {
+          meshIntroAttempts.delete(key);
+          continue;
+        }
+        const prev = meshIntroAttempts.get(key);
+        const now = Date.now();
+        if (prev) {
+          if (prev.state === "declined") continue;
+          if (prev.state === "inflight" && now - prev.at < 25_000) continue;
+          if (prev.nextAt > now) {
+            earliest = earliest === null ? prev.nextAt : Math.min(earliest, prev.nextAt);
+            continue;
+          }
+        }
+        const failures = prev?.failures ?? 0;
+        const first = a.id < c.id ? a : c;
+        const second = a.id < c.id ? c : a;
+        meshIntroAttempts.set(key, { state: "inflight", at: now, failures, nextAt: 0 });
+        void startIntroduction(first.id, second.id)
+          .then((res) => {
+            const count = failures + 1;
+            if (res.ok) {
+              meshIntroAttempts.set(key, {
+                state: "done",
+                at: Date.now(),
+                failures: count,
+                nextAt: Date.now() + introBackoff(count),
+              });
+            } else if (isFinalIntroductionDecline(res.error)) {
+              meshIntroAttempts.set(key, { state: "declined", at: Date.now(), failures: count, nextAt: Infinity });
+            } else {
+              meshIntroAttempts.set(key, {
+                state: "failed",
+                at: Date.now(),
+                failures: count,
+                nextAt: Date.now() + introBackoff(count),
+              });
+            }
+            scheduleMeshIntroductions();
+          })
+          .catch(() => {
+            const count = failures + 1;
+            meshIntroAttempts.set(key, {
+              state: "failed",
+              at: Date.now(),
+              failures: count,
+              nextAt: Date.now() + introBackoff(count),
+            });
+            scheduleMeshIntroductions();
+          });
+      }
+    }
+    if (earliest !== null) armIntroRetry(earliest);
+    else if (introRetryTimer) {
+      clearTimeout(introRetryTimer);
+      introRetryTimer = null;
+    }
+  }
+
+  function canDialPeer(peer: PeerRecord): boolean {
+    return peer.dialUrl !== null || (peer.origin === "introduced" && peer.addresses.length > 0);
+  }
+
+  function isRouteProber(peerId: string): boolean {
+    const peer = state.peers[peerId];
+    if (!peer || disposed) return false;
+    if (peer.origin === "introduced") return state.self.id < peerId;
+    return !!peer.dialUrl;
+  }
+
+  function peerAddressOptions(peer: PeerRecord): Array<{ url: string; kind: StoredAddressKind }> {
+    const out: Array<{ url: string; kind: StoredAddressKind }> = [];
+    const add = (url: string, kind?: StoredAddressKind): void => {
+      const normalized = url.trim().replace(/\/+$/, "");
+      if (!normalized) return;
+      if (out.some((a) => a.url === normalized)) return;
+      out.push({ url: normalized, kind: kind ?? addressKindForUrl(normalized) });
+    };
+    for (const a of peer.addresses) add(a.url, a.kind);
+    if (peer.dialUrl) add(peer.dialUrl);
+    return out;
+  }
+
+  async function getDialCandidates(
+    peer: PeerRecord,
+    requireEncrypted: boolean,
+  ): Promise<{
+    candidates: DialCandidate[];
+    failures: Array<{ url: string; reason?: string; error?: string }>;
+  }> {
+    const options = peerAddressOptions(peer);
+    const candidates: DialCandidate[] = [];
+    const failures: Array<{ url: string; reason?: string; error?: string }> = [];
+    for (const opt of options) {
+      const check = await checkOutgoingUrl(opt.url, networkMode, { testLoopbackEncrypted });
+      if (!check.ok || !check.url) {
+        failures.push({ url: opt.url, reason: check.reason, error: check.error });
+        continue;
+      }
+      if (requireEncrypted && check.encrypted !== true) {
+        failures.push({ url: check.url, reason: "encrypted", error: "that address is not encrypted" });
+        continue;
+      }
+      candidates.push({
+        url: check.url,
+        kind: opt.kind,
+        encrypted: check.encrypted === true,
+        addresses: check.addresses ?? [],
+      });
+    }
+    candidates.sort(compareCandidate);
+    return { candidates, failures };
+  }
+
+  async function classifyDialProbe(url: string): Promise<{ code: DialAttempt["code"]; detail?: string }> {
+    const check = checkPeerUrl(url, { testLoopbackEncrypted });
+    if (!check.ok) return { code: "unknown", detail: check.error };
+    try {
+      const res = await fetch(`${url}/api/webui/config`, {
+        method: "GET",
+        redirect: "manual",
+        signal: AbortSignal.timeout(2_500),
+      });
+      await res.body?.cancel().catch(() => undefined);
+      return { code: "unknown", detail: `WebUI answered HTTP ${res.status} but the machine link failed` };
+    } catch (err) {
+      const e = err as { message?: string; code?: string; cause?: { code?: string; message?: string } };
+      const text = [e?.message, e?.code, e?.cause?.code, e?.cause?.message].filter(Boolean).join(" ").toLowerCase();
+      if (/cert|tls|ssl|self.signed|unable to verify|x509|handshake/.test(text)) {
+        return { code: "certificate", detail: e?.message?.slice(0, 160) };
+      }
+      if (/econnrefused|connection refused|refused/.test(text)) {
+        return { code: "webui-not-running", detail: "connection refused" };
+      }
+      if (/enotfound|eai_again|dns|resolve/.test(text)) {
+        return { code: "machine-unreachable", detail: "name did not resolve" };
+      }
+      return { code: "machine-unreachable", detail: e?.message?.slice(0, 160) };
+    }
+  }
+
+  async function dialBest(
+    peerId: string,
+    peer: PeerRecord,
+    requireEncrypted: boolean,
+    timeoutMs = 6_000,
+  ): Promise<{ link: Link | null; candidate?: DialCandidate; code?: NonNullable<DialAttempt["code"]>; detail?: string; stopLoop?: boolean }> {
+    const { candidates, failures } = await getDialCandidates(peer, requireEncrypted);
+    if (candidates.length === 0) {
+      if (failures.length > 0 && failures.every((f) => f.reason === "network-mode")) {
+        return { link: null, code: "network-mode", detail: `not allowed by ${networkModeLabel(networkMode)}`, stopLoop: true };
+      }
+      if (failures.some((f) => f.reason === "lookup")) {
+        return { link: null, code: "machine-unreachable", detail: "name did not resolve" };
+      }
+      if (failures.length > 0 && failures.every((f) => f.reason === "encrypted")) {
+        return { link: null, code: "machine-unreachable", detail: "no encrypted route is reachable" };
+      }
+      if (failures.length > 0) {
+        return { link: null, code: "machine-unreachable", detail: failures[0]?.error };
+      }
+      return { link: null, code: "machine-unreachable", detail: "no known address" };
+    }
+    let lastError = "";
+    for (const cand of candidates) {
+      const attempt = await dialOnce(peerId, peer, cand, timeoutMs);
+      if (attempt.link) return { link: attempt.link, candidate: cand };
+      if (attempt.stopLoop) {
+        return { link: null, candidate: cand, code: attempt.code ?? "network-mode", detail: attempt.detail ?? attempt.error, stopLoop: true };
+      }
+      lastError = attempt.error || lastError;
+    }
+    const probes = await Promise.all(candidates.slice(0, 6).map((c) => classifyDialProbe(c.url)));
+    let code: NonNullable<DialAttempt["code"]> = "machine-unreachable";
+    let detail: string | undefined = lastError;
+    if (probes.some((p) => p.code === "certificate")) {
+      code = "certificate";
+      detail = probes.find((p) => p.code === "certificate")?.detail;
+    } else if (probes.some((p) => p.code === "webui-not-running")) {
+      code = "webui-not-running";
+      detail = probes.find((p) => p.code === "webui-not-running")?.detail;
+    } else {
+      code = "machine-unreachable";
+      detail = probes.find((p) => p.code === "machine-unreachable")?.detail ?? lastError;
+    }
+    return { link: null, code, detail };
+  }
+
+  function evaluatePeerRoute(peerId: string): void {
+    if (disposed) return;
+    const peer = state.peers[peerId];
+    if (!peer || !canDialPeer(peer) || !isRouteProber(peerId)) return;
+    const active = linksByPeer.get(peerId);
+    if (!active || !active.isOpen) {
+      startDial(peerId);
+      return;
+    }
+    if (routeProbes.has(peerId)) return;
+    if (Date.now() < (routeProbeAfter.get(peerId) ?? 0)) return;
+    routeProbes.add(peerId);
+    void (async () => {
+      try {
+        const requireEncrypted = active.encrypted === true || peer.encrypted === true || peer.origin === "introduced";
+        const { candidates } = await getDialCandidates(peer, requireEncrypted);
+        const currentLive = linksByPeer.get(peerId);
+        if (!currentLive || !currentLive.isOpen) return;
+        if (candidates.length === 0) return;
+        const route = linkRoutes.get(peerId);
+        let targets: DialCandidate[];
+        if (currentLive.role === "server") {
+          targets = [candidates[0]!];
+        } else {
+          const currentUrl = route?.url ?? null;
+          const idx = currentUrl ? candidates.findIndex((c) => c.url === currentUrl) : -1;
+          targets = idx < 0 ? candidates : candidates.slice(0, idx);
+        }
+        if (targets.length === 0) {
+          routeProbeAfter.delete(peerId);
+          routeProbeFailures.delete(peerId);
+          return;
+        }
+        for (const cand of targets) {
+          const res = await dialOnce(peerId, peer, cand, 6_000);
+          if (res.link) {
+            const liveNow = linksByPeer.get(peerId);
+            if (liveNow && linkRoutes.get(peerId)?.url === cand.url) {
+              routeProbeAfter.delete(peerId);
+              routeProbeFailures.delete(peerId);
+              return;
+            }
+          }
+        }
+        const fails = (routeProbeFailures.get(peerId) ?? 0) + 1;
+        routeProbeFailures.set(peerId, fails);
+        const delay = Math.min(600_000, 5_000 * 2 ** Math.min(fails - 1, 7));
+        routeProbeAfter.set(peerId, Date.now() + delay);
+      } finally {
+        routeProbes.delete(peerId);
+      }
+    })();
+  }
+
+  function offlineWords(code: NonNullable<DialAttempt["code"]>, peerName?: string): string {
+    if (code === "network-mode") return `refused by network mode (${networkModeLabel(networkMode)})`;
+    if (code === "certificate") return "certificate check failed";
+    if (code === "webui-not-running") return "WebUI is not running";
+    if (code === "opencode-not-running") return peerName ? `OpenCode is not running on ${peerName}` : "OpenCode is not running";
+    return "machine not reachable";
+  }
+
+  function notePeerOffline(
+    peerId: string,
+    code: NonNullable<DialAttempt["code"]>,
+    detail?: string,
+  ): void {
+    const peer = state.peers[peerId];
+    if (!peer) return;
+    const text = offlineWords(code, peer.name);
+    const since = peer.offline?.since ?? Date.now();
+    const cleanDetail = detail && detail.length > 0 ? detail.slice(0, 280) : undefined;
+    if (
+      peer.offline &&
+      peer.offline.code === code &&
+      peer.offline.text === text &&
+      peer.offline.since === since &&
+      peer.offline.detail === cleanDetail
+    ) {
+      return;
+    }
+    peer.offline = { code, text, since, ...(cleanDetail ? { detail: cleanDetail } : {}) };
+    save();
+    notifyChanged();
+  }
+
+  function updatePeerOfflineFromEngine(peerId: string): void {
+    const peer = state.peers[peerId];
+    if (!peer) return;
+    const ok = peerEngineOk.get(peerId);
+    if (ok === false) {
+      const link = linksByPeer.get(peerId);
+      if (!link || !isLinkAllowed(link)) return;
+      notePeerOffline(peer.id, "opencode-not-running");
+    } else if (ok === true && peer.offline?.code === "opencode-not-running") {
+      peer.offline = null;
+      save();
+      notifyChanged();
+    }
+  }
+
+  function startIntroduction(aId: string, cId: string): Promise<{ ok: boolean; error?: string }> {
+    return new Promise((resolve) => {
+      const a = state.peers[aId];
+      const c = state.peers[cId];
+      if (!a || !c || aId === cId) {
+        resolve({ ok: false, error: "machine is no longer paired" });
+        return;
+      }
+      const aLink = linksByPeer.get(aId);
+      const cLink = linksByPeer.get(cId);
+      if (!aLink || !cLink || aLink.encrypted !== true || cLink.encrypted !== true) {
+        resolve({ ok: false, error: "both machines must be online over encrypted links" });
+        return;
+      }
+      if (!a.identityKey || !c.identityKey) {
+        resolve({ ok: false, error: "both machines must have exchanged identity keys" });
+        return;
+      }
+      if (localUnpaired.has(aId) || localUnpaired.has(cId)) {
+        resolve({ ok: false, error: "a machine was unpaired by you" });
+        return;
+      }
+      const introId = randomBytes(16).toString("base64url");
+      const session: IntroSession = {
+        introId,
+        a: { id: a.id, name: a.name },
+        c: { id: c.id, name: c.name },
+        replies: new Map(),
+        settled: false,
+        timer: setTimeout(() => {
+          finishSession(introId, false, "introduction timed out");
+        }, 20_000),
+        resolve: (ok, error) => resolve({ ok, ...(error ? { error } : {}) }),
+      };
+      session.timer.unref?.();
+      introSessions.set(introId, session);
+      const offerTo = (other: PeerRecord, link: Link): void => {
+        link.sendControl({
+          t: "intro.offer",
+          v: 1,
+          introId,
+          introducer: { id: state.self.id, name: state.self.name },
+          peer: {
+            id: other.id,
+            name: other.name,
+            identityKey: other.identityKey,
+            addresses: other.addresses,
+          },
+        });
+      };
+      offerTo(c, aLink);
+      offerTo(a, cLink);
+    });
+  }
+
+  function finishSession(introId: string, ok: boolean, error?: string): void {
+    const session = introSessions.get(introId);
+    if (!session || session.settled) return;
+    session.settled = true;
+    clearTimeout(session.timer);
+    introSessions.delete(introId);
+    session.resolve(ok, error);
+  }
+
+  function handleIntroReply(link: Link, msg: Record<string, unknown>): void {
+    if (link.encrypted !== true) return;
+    const introId = typeof msg.introId === "string" ? msg.introId : "";
+    const session = introSessions.get(introId);
+    if (!session) return;
+    const from = link.peerId;
+    const isA = from === session.a.id;
+    const isC = from === session.c.id;
+    if (!isA && !isC) return;
+    const expectedKey = state.peers[from]?.identityKey ?? null;
+    if (!expectedKey) return;
+    const reply = validateIntroReply(msg, from);
+    if (!reply) return;
+    if (reply.identityKey !== expectedKey) return;
+    const other = isA ? session.c : session.a;
+    const otherKey = state.peers[other.id]?.identityKey ?? "";
+    if (!otherKey) return;
+    if (!verifyIntroContribution(reply, other.id, otherKey, introId, state.self.id)) return;
+    session.replies.set(from, reply);
+    if (session.replies.size < 2) return;
+    const aReply = session.replies.get(session.a.id);
+    const cReply = session.replies.get(session.c.id);
+    if (!aReply || !cReply) return;
+    const aLink = linksByPeer.get(session.a.id);
+    const cLink = linksByPeer.get(session.c.id);
+    const sendResult = (target: Link, other: IntroReply): void => {
+      target.sendControl({
+        t: "intro.result",
+        v: 1,
+        introId,
+        from: other.from,
+        name: other.name,
+        identityKey: other.identityKey,
+        ephemeralKey: other.ephemeralKey,
+        nonce: other.nonce,
+        signature: other.signature,
+        addresses: other.addresses,
+        introducer: { id: state.self.id, name: state.self.name },
+        peer: {
+          id: other.from,
+          name: other.name,
+          identityKey: other.identityKey,
+          addresses: other.addresses,
+        },
+      });
+    };
+    if (aLink) sendResult(aLink, cReply);
+    if (cLink) sendResult(cLink, aReply);
+    finishSession(introId, true);
+  }
+
+  function handleIntroDecline(link: Link, msg: Record<string, unknown>): void {
+    const introId = typeof msg.introId === "string" ? msg.introId : "";
+    const session = introSessions.get(introId);
+    if (!session) return;
+    if (link.peerId !== session.a.id && link.peerId !== session.c.id) return;
+    const reason = typeof msg.reason === "string" ? msg.reason.slice(0, 100) : "declined";
+    finishSession(introId, false, `introduction declined: ${reason}`);
+  }
+
+  async function handleIntroOffer(link: Link, msg: Record<string, unknown>): Promise<void> {
+    if (link.encrypted !== true) return;
+    const introducer = state.peers[link.peerId];
+    if (!introducer) return;
+    const introId = typeof msg.introId === "string" && msg.introId.length >= 8 && msg.introId.length <= 80 ? msg.introId : "";
+    if (!introId) return;
+    const peerRaw = msg.peer && typeof msg.peer === "object" && !Array.isArray(msg.peer) ? (msg.peer as Record<string, unknown>) : null;
+    if (!peerRaw) return;
+    const peerId = typeof peerRaw.id === "string" ? peerRaw.id : "";
+    const peerName = typeof peerRaw.name === "string" ? peerRaw.name.trim().slice(0, 100) : "";
+    const peerIdentityKey = typeof peerRaw.identityKey === "string" ? peerRaw.identityKey : "";
+    if (!MACHINE_ID_RE.test(peerId) || peerId === state.self.id || peerId === link.peerId || !peerName || !peerIdentityKey) return;
+    const decline = (reason: string): void => {
+      link.sendControl({ t: "intro.decline", introId, reason });
+    };
+    const existingPeer = state.peers[peerId];
+    if (existingPeer) {
+      // A peer that was introduced but never connected may be introduced again
+      // with a fresh secret (e.g. the other side never stored this pair).
+      const replaceable = existingPeer.origin === "introduced" && existingPeer.lastSeen === null;
+      if (!replaceable) {
+        decline("already");
+        return;
+      }
+    }
+    if (localUnpaired.has(peerId) || state.unpaired[peerId]) {
+      decline("unpaired");
+      return;
+    }
+    const existing = pendingIntroOffers.get(peerId);
+    if (existing) {
+      if (existing.expiresAt > Date.now() && existing.introducerId !== link.peerId && existing.introducerId < link.peerId) {
+        decline("busy");
+        return;
+      }
+      clearTimeout(existing.timer);
+      pendingIntroOffers.delete(peerId);
+    }
+    // The machine that gets the new trusted machine decides by its own mode.
+    if (!isIntroApproved(link.peerId, peerId, peerIdentityKey)) {
+      if (!remoteAgents) {
+        decline("unavailable");
+        return;
+      }
+      const res = await remoteAgents.requestMeshApproval({
+        kind: "machine_introduce",
+        summary: "Add " + peerName + " as a trusted machine",
+        detail:
+          introducer.name + " wants to introduce " + peerName + ". Approving pairs this machine with " + peerName +
+          " directly over its own encrypted link; " + introducer.name + " never learns the new key.",
+        params: {
+          introducerId: link.peerId,
+          introducerName: introducer.name,
+          peerId,
+          peerName,
+          identityKey: peerIdentityKey,
+        },
+        requesterMachineId: link.peerId,
+        requesterMachineName: introducer.name,
+        requestId: "intro:" + link.peerId + ":" + peerId,
+      });
+      if (!link.isOpen || linksByPeer.get(link.peerId) !== link) return;
+      if (res.pending) return;
+      if (!res.approved) {
+        decline("declined");
+        return;
+      }
+      if (!isIntroApproved(link.peerId, peerId, peerIdentityKey)) {
+        decline("declined");
+        return;
+      }
+    }
+    const ephemeral = newIntroductionEphemeral();
+    const nonce = newNonce();
+    const signature = signIdentity(
+      state.self.identityPrivateKey!,
+      introContributionPayload({
+        introId,
+        introducerId: link.peerId,
+        selfId: state.self.id,
+        peerId,
+        selfIdentityKey: state.self.identityPublicKey!,
+        peerIdentityKey,
+        ephemeralKey: ephemeral.publicKeyB64,
+        nonce,
+      }),
+    );
+    if (!signature) return;
+    const timer = setTimeout(() => {
+      const cur = pendingIntroOffers.get(peerId);
+      if (cur && cur.introId === introId) pendingIntroOffers.delete(peerId);
+    }, 120_000);
+    timer.unref?.();
+    pendingIntroOffers.set(peerId, {
+      introId,
+      introducerId: link.peerId,
+      introducerName: introducer.name,
+      peerId,
+      peerName,
+      peerIdentityKey,
+      peerAddresses: cleanAddressList(peerRaw.addresses, testLoopbackEncrypted),
+      privateKey: ephemeral.privateKeyB64,
+      publicKey: ephemeral.publicKeyB64,
+      nonce,
+      expiresAt: Date.now() + 120_000,
+      timer,
+    });
+    link.sendControl({
+      t: "intro.reply",
+      v: 1,
+      introId,
+      from: state.self.id,
+      name: state.self.name,
+      identityKey: state.self.identityPublicKey,
+      ephemeralKey: ephemeral.publicKeyB64,
+      nonce,
+      signature,
+      addresses: collectLocalAddresses(),
+    });
+  }
+
+  function handleIntroResult(link: Link, msg: Record<string, unknown>): void {
+    if (link.encrypted !== true) return;
+    const introId = typeof msg.introId === "string" ? msg.introId : "";
+    if (!introId) return;
+    let pending: PendingIntroOffer | null = null;
+    for (const item of pendingIntroOffers.values()) {
+      if (item.introId === introId && item.introducerId === link.peerId) {
+        pending = item;
+        break;
+      }
+    }
+    if (!pending) return;
+    const peerRaw = msg.peer && typeof msg.peer === "object" && !Array.isArray(msg.peer) ? (msg.peer as Record<string, unknown>) : null;
+    if (!peerRaw || peerRaw.id !== pending.peerId) return;
+    const identityKey = typeof peerRaw.identityKey === "string" ? peerRaw.identityKey : "";
+    if (identityKey !== pending.peerIdentityKey) return;
+    const reply = validateIntroReply(msg, pending.peerId);
+    if (!reply) return;
+    if (reply.identityKey !== pending.peerIdentityKey) return;
+    if (!verifyIntroContribution(reply, state.self.id, state.self.identityPublicKey!, introId, pending.introducerId)) return;
+    clearTimeout(pending.timer);
+    pendingIntroOffers.delete(pending.peerId);
+    const existingPeer = state.peers[reply.from];
+    if (existingPeer && !(existingPeer.origin === "introduced" && existingPeer.lastSeen === null)) return;
+    if (localUnpaired.has(reply.from) || state.unpaired[reply.from]) return;
+    const ownKey = state.self.identityPublicKey!;
+    const selfSide = {
+      id: state.self.id,
+      key: ownKey,
+      ephemeral: pending.publicKey,
+      nonce: pending.nonce,
+    };
+    const peerSide = {
+      id: reply.from,
+      key: reply.identityKey,
+      ephemeral: reply.ephemeralKey,
+      nonce: reply.nonce,
+    };
+    const low = selfSide.id < peerSide.id ? selfSide : peerSide;
+    const high = selfSide.id < peerSide.id ? peerSide : selfSide;
+    const transcript = introSecretTranscript({
+      introId,
+      introducerId: pending.introducerId,
+      lowId: low.id,
+      lowKey: low.key,
+      lowEphemeral: low.ephemeral,
+      lowNonce: low.nonce,
+      highId: high.id,
+      highKey: high.key,
+      highEphemeral: high.ephemeral,
+      highNonce: high.nonce,
+    });
+    const secret = deriveIntroductionSecret({
+      ownPrivateKeyB64: pending.privateKey,
+      peerPublicKeyB64: reply.ephemeralKey,
+      transcript,
+    });
+    if (!secret) return;
+    const addresses = reply.addresses.length > 0 ? reply.addresses : pending.peerAddresses;
+    const peer: PeerRecord = {
+      id: reply.from,
+      name: reply.name || pending.peerName,
+      secret,
+      dialUrl: pickBestDialUrl(addresses, true),
+      encrypted: false,
+      addedAt: Date.now(),
+      lastSeen: null,
+      version: null,
+      platform: null,
+      home: null,
+      identityKey: reply.identityKey,
+      origin: "introduced",
+      introducedBy: pending.introducerId,
+      addresses,
+      addressesAt: Date.now(),
+      offline: null,
+    };
+    state.peers[peer.id] = peer;
+    delete state.unpaired[peer.id];
+    localUnpaired.delete(peer.id);
+    save();
+    broadcastPeersToAll();
+    addConnectNotice(peer, false, { kind: "introduced", machineName: pending.introducerName });
+    notifyChanged();
+    startDial(peer.id);
+    scheduleMeshIntroductions();
   }
 
   function resolveLinkPeer(
@@ -778,6 +1951,32 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     onControl: (link, msg) => onAppControl(link, msg),
   };
 
+  function drainOldLink(old: Link): void {
+    if (!old.isOpen) return;
+    const closeNow = (): void => {
+      try {
+        old.close(4000, "replaced");
+      } catch {
+        /* already closed */
+      }
+    };
+    if (old.streamCount === 0) {
+      closeNow();
+      return;
+    }
+    const timer = setInterval(() => {
+      if (!old.isOpen) {
+        clearInterval(timer);
+        return;
+      }
+      if (old.streamCount === 0) {
+        clearInterval(timer);
+        closeNow();
+      }
+    }, 150);
+    timer.unref?.();
+  }
+
   function activateLink(
     peerId: string,
     role: "client" | "server",
@@ -785,9 +1984,31 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     info: PeerInfo,
     encrypted: boolean,
     origin?: LinkOrigin,
+    route?: LinkRoute,
   ): Link {
     const old = linksByPeer.get(peerId);
     const peer = state.peers[peerId];
+    if (old && old.isOpen) {
+      if ((old.encrypted === true || peer?.encrypted === true) && encrypted !== true) {
+        try {
+          socket.close(4000, "encrypted route required");
+        } catch {
+          /* ignore */
+        }
+        return old;
+      }
+      if (peer?.origin === "introduced") {
+        const preferredRole = state.self.id < peerId ? "client" : "server";
+        if (old.role === preferredRole && role !== preferredRole) {
+          try {
+            socket.close(4000, "preferred route already open");
+          } catch {
+            /* ignore */
+          }
+          return old;
+        }
+      }
+    }
     const link = new Link({
       role,
       peerId,
@@ -797,17 +2018,25 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       secretTag: peer?.secret ?? "",
     });
     linksByPeer.set(peerId, link);
+    if (route) linkRoutes.set(peerId, route);
+    else linkRoutes.delete(peerId);
     if (origin) linkOrigins.set(peerId, origin);
     else linkOrigins.delete(peerId);
     link.start();
-    if (old && old !== link) old.close(4000, "replaced");
+    if (old && old !== link) drainOldLink(old);
     if (peer) {
       applyPeerInfo(peer, info);
       peer.encrypted = encrypted;
       peer.lastSeen = Date.now();
+      // Remember the address that actually worked so it stays a candidate even
+      // when the peer's announced list no longer includes it.
+      if (route?.url && peer.dialUrl !== route.url) peer.dialUrl = route.url;
+      if (peer.offline) peer.offline = null;
       save();
       syncConnectNoticeEncryption(peerId, encrypted);
     }
+    routeProbeAfter.delete(peerId);
+    routeProbeFailures.delete(peerId);
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
@@ -815,6 +2044,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     sendLoadToLink(link);
     sendReservationsToLink(link);
     sendNoteToLink(link);
+    sendAddressesToLink(link);
+    link.sendControl({ t: "engine", ok: localEngineOk });
+    void refreshLocalEngineHealth(true);
+    if (Object.keys(state.globalUnpairs).length > 0) void replayGlobalUnpairsToLink(link);
+    scheduleMeshIntroductions();
     return link;
   }
 
@@ -822,12 +2056,17 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     if (linksByPeer.get(link.peerId) !== link) return;
     linksByPeer.delete(link.peerId);
     linkOrigins.delete(link.peerId);
+    linkRoutes.delete(link.peerId);
+    peerEngineOk.delete(link.peerId);
     const peer = state.peers[link.peerId];
     if (peer) {
       peer.lastSeen = Date.now();
+      const since = peer.offline?.since ?? Date.now();
+      peer.offline = { code: "machine-unreachable", text: "machine not reachable", since };
       save();
     }
     relayedVia.delete(link.peerId);
+    announcedPeers.delete(link.peerId);
     broadcastPeersToAll();
     notifyChanged();
     reconcileRemoteSubs();
@@ -873,18 +2112,65 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       notes.onPeerControl(link.peerId, msg);
       return;
     }
+    if (t === "addresses") {
+      if (link.encrypted !== true) return;
+      const peer = state.peers[link.peerId];
+      if (!peer) return;
+      const nextAddresses = cleanAddressList(msg.list, testLoopbackEncrypted);
+      peer.addresses = nextAddresses;
+      peer.addressesAt = Date.now();
+      // Keep peer.dialUrl (the address the user paired with / the last route that
+      // worked) as a candidate: it may not be in the announced list at all.
+      save();
+      notifyChanged();
+      evaluatePeerRoute(peer.id);
+      return;
+    }
+    if (t === "engine") {
+      peerEngineOk.set(link.peerId, msg.ok === true);
+      updatePeerOfflineFromEngine(link.peerId);
+      return;
+    }
+    if (t === "intro.reply") {
+      handleIntroReply(link, msg);
+      return;
+    }
+    if (t === "intro.offer") {
+      void handleIntroOffer(link, msg).catch(() => undefined);
+      return;
+    }
+    if (t === "intro.ready") {
+      if (link.encrypted !== true) return;
+      const peerId = typeof msg.peerId === "string" ? msg.peerId : "";
+      if (!MACHINE_ID_RE.test(peerId) || peerId === state.self.id || peerId === link.peerId) return;
+      if (!state.peers[peerId] || !state.peers[link.peerId]) return;
+      meshIntroAttempts.delete([link.peerId, peerId].sort().join("|"));
+      scheduleMeshIntroductions();
+      return;
+    }
+    if (t === "intro.result") {
+      handleIntroResult(link, msg);
+      return;
+    }
+    if (t === "intro.decline") {
+      handleIntroDecline(link, msg);
+      return;
+    }
     if (t === "peers") {
       if (!Array.isArray(msg.list)) return;
       const next = new Map<string, RelayedPeer>();
+      const linked = new Set<string>();
       for (const item of msg.list) {
         if (!item || typeof item !== "object") continue;
         const p = item as Record<string, unknown>;
         if (typeof p.id !== "string" || !MACHINE_ID_RE.test(p.id)) continue;
         if (typeof p.name !== "string" || p.name.trim().length === 0) continue;
+        if (p.id !== state.self.id && p.id !== link.peerId) linked.add(p.id);
         if (p.id === state.self.id || p.id === link.peerId || state.peers[p.id]) continue;
         if (next.has(p.id)) continue;
         next.set(p.id, { id: p.id, name: p.name.slice(0, 100), online: p.online === true, encrypted: p.encrypted === true });
       }
+      announcedPeers.set(link.peerId, linked);
       const prev = relayedVia.get(link.peerId);
       const nextJson = JSON.stringify([...next.values()].sort((a, b) => a.id.localeCompare(b.id)));
       const prevJson = prev
@@ -895,6 +2181,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         notifyChanged();
         reconcileRemoteSubs();
       }
+      scheduleMeshIntroductions();
       return;
     }
     if (t === "self") {
@@ -906,6 +2193,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         save();
         broadcastPeersToAll();
         notifyChanged();
+        scheduleMeshIntroductions();
       }
       return;
     }
@@ -916,19 +2204,23 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     if (link) {
       linksByPeer.delete(peerId);
       linkOrigins.delete(peerId);
+      linkRoutes.delete(peerId);
       link.close(4002, "unpaired");
     }
     let changed = false;
     if (state.peers[peerId]) {
+      markUnpaired(peerId, state.peers[peerId]!.name);
       delete state.peers[peerId];
       changed = true;
     }
+    if (clearAcceptedIntroductions(peerId)) changed = true;
     if (state.revocations[peerId]) {
       delete state.revocations[peerId];
       changed = true;
     }
     if (changed) save();
     relayedVia.delete(peerId);
+    announcedPeers.delete(peerId);
     peerLoads.delete(peerId);
     peerReservations.delete(peerId);
     notes.prunePeers(Object.keys(state.peers));
@@ -970,8 +2262,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     if (link) {
       linksByPeer.delete(peerId);
       linkOrigins.delete(peerId);
+      linkRoutes.delete(peerId);
     }
+    markUnpaired(peerId, peer.name);
     delete state.peers[peerId];
+    clearAcceptedIntroductions(peerId);
     let revocation: RevocationRecord | null = null;
     if (tell) {
       revocation = {
@@ -986,6 +2281,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     save();
     relayedVia.delete(peerId);
+    announcedPeers.delete(peerId);
     peerLoads.delete(peerId);
     peerReservations.delete(peerId);
     notes.prunePeers(Object.keys(state.peers));
@@ -1015,6 +2311,187 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     if (peer.dialUrl && revocation && state.revocations[peerId] === revocation) startRevocationLoop(peerId);
     return { removed: true, notified: false };
+  }
+
+  async function sendUnpairToLink(
+    link: Link,
+    targetId: string,
+    visited: string[],
+    at: number,
+  ): Promise<boolean> {
+    if (!link.isOpen || link.peerId === targetId) return false;
+    try {
+      const res = await link.openHttp({
+        method: "POST",
+        path: "/api/webui/mesh/unpair",
+        headers: { "content-type": "application/json" },
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                JSON.stringify({ v: 1, targetId, at, visited: [...visited, state.self.id] }),
+              ),
+            );
+            controller.close();
+          },
+        }),
+        signal: AbortSignal.timeout(4_000),
+      });
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          if (total + value.byteLength > 4096) {
+            void reader.cancel().catch(() => undefined);
+            break;
+          }
+          chunks.push(value);
+          total += value.byteLength;
+        }
+      } catch {
+        /* truncated body */
+      }
+      if (res.status < 200 || res.status >= 300) return false;
+      const text = Buffer.concat(chunks).toString("utf8");
+      try {
+        const data = JSON.parse(text) as { ok?: unknown };
+        return data?.ok === true;
+      } catch {
+        return false;
+      }
+    } catch {
+      /* offline or transient; replayed when the link opens again */
+      return false;
+    }
+  }
+
+  function noteUnpairConfirmed(targetId: string, peerId: string): void {
+    const entry = state.globalUnpairs[targetId];
+    if (!entry) return;
+    const confirmed = new Set(entry.confirmedBy ?? []);
+    if (confirmed.has(peerId)) return;
+    confirmed.add(peerId);
+    const others = Object.keys(state.peers).filter((id) => id !== targetId);
+    if (others.length > 0 && others.every((id) => confirmed.has(id))) {
+      delete state.globalUnpairs[targetId];
+    } else {
+      state.globalUnpairs[targetId] = { ...entry, confirmedBy: [...confirmed].slice(0, 64) };
+    }
+    save();
+  }
+
+  async function propagateUnpair(
+    targetId: string,
+    visited: string[],
+    excludeId?: string,
+    at?: number,
+  ): Promise<void> {
+    const unpairAt = at ?? state.globalUnpairs[targetId]?.at ?? Date.now();
+    const peers = Object.values(state.peers).filter(
+      (p) => p.id !== targetId && p.id !== excludeId && !visited.includes(p.id),
+    );
+    await Promise.allSettled(
+      peers.map(async (p) => {
+        const link = linksByPeer.get(p.id);
+        if (!link || !isLinkAllowed(link)) return;
+        const ok = await sendUnpairToLink(link, targetId, visited, unpairAt);
+        if (ok) noteUnpairConfirmed(targetId, p.id);
+      }),
+    );
+  }
+
+  async function replayGlobalUnpairsToLink(link: Link): Promise<void> {
+    for (const targetId of Object.keys(state.globalUnpairs)) {
+      const entry = state.globalUnpairs[targetId];
+      if (!entry) continue;
+      if (targetId === link.peerId || targetId === state.self.id) continue;
+      if (entry.confirmedBy?.includes(link.peerId)) continue;
+      if (linksByPeer.get(link.peerId) !== link) return;
+      const ok = await sendUnpairToLink(link, targetId, [state.self.id], entry.at);
+      if (ok) noteUnpairConfirmed(targetId, link.peerId);
+    }
+  }
+
+  async function unpairEverywhere(targetId: string): Promise<{ notified: boolean }> {
+    let notified = false;
+    const at = Date.now();
+    state.globalUnpairs[targetId] = { at };
+    if (state.peers[targetId]) {
+      const res = await removePeer(targetId, true);
+      notified = res.notified;
+    } else {
+      markUnpaired(targetId, targetId);
+      save();
+      notifyChanged();
+    }
+    await propagateUnpair(targetId, [state.self.id], undefined, at);
+    return { notified };
+  }
+
+  async function handleMeshUnpair(req: Request, peer: PeerIdentity | undefined): Promise<Response> {
+    if (!peer) return Response.json({ error: "peer identity is required" }, { status: 403 });
+    if (req.method.toUpperCase() !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+    const body = await readBodyLimited(req, 16 * 1024);
+    if (!body.ok) return Response.json({ error: "invalid request body" }, { status: 400 });
+    let parsed: Record<string, unknown>;
+    try {
+      const raw: unknown = JSON.parse(body.text || "{}");
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("shape");
+      parsed = raw as Record<string, unknown>;
+    } catch {
+      return Response.json({ error: "invalid JSON body" }, { status: 400 });
+    }
+    const targetId = typeof parsed.targetId === "string" ? parsed.targetId : "";
+    if (!MACHINE_ID_RE.test(targetId) || targetId === state.self.id) {
+      return Response.json({ error: "invalid target machine" }, { status: 400 });
+    }
+    if (targetId === peer.id) {
+      return Response.json({ error: "cannot ask a machine to unpair itself" }, { status: 400 });
+    }
+    const at =
+      typeof parsed.at === "number" && Number.isFinite(parsed.at) && parsed.at > 0 && parsed.at <= Date.now() + 60_000
+        ? parsed.at
+        : Date.now();
+    const visited = Array.isArray(parsed.visited)
+      ? parsed.visited.filter((v): v is string => typeof v === "string" && MACHINE_ID_RE.test(v)).slice(0, 64)
+      : [];
+    if (visited.includes(state.self.id)) return Response.json({ ok: true, skipped: true });
+    const localPeer = state.peers[targetId];
+    if (localPeer && localPeer.addedAt > at) {
+      // Paired again after the unpair time: keep the new pair.
+      return Response.json({ ok: true, ignored: "newer-pair" });
+    }
+    if (!localPeer) {
+      const prev = state.globalUnpairs[targetId];
+      if (!prev || at >= prev.at) state.globalUnpairs[targetId] = { at };
+      markUnpaired(targetId, targetId);
+      save();
+      notifyChanged();
+      await propagateUnpair(targetId, [...visited, state.self.id], peer.id, at);
+      return Response.json({ ok: true });
+    }
+    // The machine that loses a pair decides by its own approval mode.
+    if (!remoteAgents) return Response.json({ error: "approvals are not available" }, { status: 503 });
+    const senderName = state.peers[peer.id]?.name ?? peer.id;
+    const res = await remoteAgents.requestMeshApproval({
+      kind: "machine_unpair",
+      summary: "Unpair " + localPeer.name + " from this machine",
+      detail: senderName + " chose to unpair " + localPeer.name + " from all your machines. Approving removes the pair on this machine.",
+      params: {
+        machine: targetId,
+        meshAt: String(at),
+        meshVisited: JSON.stringify([...visited, state.self.id].slice(0, 64)),
+      },
+      requesterMachineId: peer.id,
+      requesterMachineName: senderName,
+      requestId: "mesh-unpair:" + targetId + ":" + at,
+    });
+    if (res.pending) return Response.json({ ok: true, pending: true });
+    return Response.json({ ok: true, ...(res.approved ? {} : { denied: true }) });
   }
 
   // ---- Handshake + dialing -------------------------------------------------
@@ -1053,6 +2530,11 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         return;
       }
       const peer = state.peers[clientId];
+      const helloIdentity = typeof msg.identityKey === "string" && msg.identityKey.length > 0 ? msg.identityKey : null;
+      if (peer?.identityKey && helloIdentity !== null && helloIdentity !== peer.identityKey) {
+        conn.socket.close(1008, "identity mismatch");
+        return;
+      }
       let revocation = peer ? undefined : state.revocations[clientId];
       if (revocation && Date.now() - revocation.revokedAt >= REVOCATION_TTL_MS) {
         delete state.revocations[clientId];
@@ -1100,6 +2582,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           name: state.self.name,
           platform: deps.selfInfo.platform,
           home: deps.selfInfo.home,
+          identityKey: state.self.identityPublicKey,
         }),
       );
       return;
@@ -1129,6 +2612,10 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       conn.socket.close(4002, "unpaired");
       return;
     }
+    if (peer.origin === "introduced" && conn.encrypted !== true) {
+      conn.socket.close(4000, "encrypted route required");
+      return;
+    }
     if (conn.timer) {
       clearTimeout(conn.timer);
       conn.timer = null;
@@ -1143,7 +2630,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       conn.peerId,
       "server",
       conn.socket,
-      conn.helloInfo ?? { name: null, version: null, platform: null, home: null },
+      conn.helloInfo ?? { name: null, version: null, platform: null, home: null, identityKey: null },
       conn.encrypted,
       origin,
     );
@@ -1193,6 +2680,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
             name: state.self.name,
             platform: deps.selfInfo.platform,
             home: deps.selfInfo.home,
+            identityKey: state.self.identityPublicKey,
           }),
         );
       });
@@ -1309,17 +2797,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   function dialOnce(
     peerId: string,
     peer: PeerRecord,
-    check: { url: string; encrypted: boolean; addresses: string[] },
-  ): Promise<Link | null> {
-    return new Promise<Link | null>((resolve) => {
-      const dialUrl = peer.dialUrl;
-      if (!dialUrl) {
-        resolve(null);
-        return;
-      }
+    check: DialCandidate,
+    timeoutMs = 12_000,
+  ): Promise<DialAttempt> {
+    return new Promise<DialAttempt>((resolve) => {
       const origin: LinkOrigin = { addresses: check.addresses };
       if (!originAllowed(networkMode, origin)) {
-        resolve(null);
+        resolve({ link: null, error: `not allowed by ${networkModeLabel(networkMode)}`, code: "network-mode", stopLoop: true });
         return;
       }
       let ws: WebSocket;
@@ -1327,7 +2811,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         ws = new WebSocket(toWsUrl(check.url) + "/api/webui/machines/link");
         ws.binaryType = "arraybuffer";
       } catch {
-        resolve(null);
+        resolve({ link: null, error: "invalid address" });
         return;
       }
       const socket = wrapClientWs(ws);
@@ -1335,9 +2819,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       let settled = false;
       let nonceC = "";
       const dialEncrypted = check.encrypted === true;
-      const serverInfo: PeerInfo = { name: null, version: null, platform: null, home: null };
+      const serverInfo: PeerInfo = { name: null, version: null, platform: null, home: null, identityKey: null };
 
-      const timer = setTimeout(() => fail("handshake timeout"), 12_000);
+      const timer = setTimeout(() => fail("handshake timeout"), timeoutMs);
       timer.unref?.();
 
       const fail = (reason: string): void => {
@@ -1351,7 +2835,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
             /* ignore */
           }
         }
-        resolve(null);
+        resolve({ link: null, error: reason });
       };
 
       ws.addEventListener("open", () => {
@@ -1369,6 +2853,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
             name: state.self.name,
             platform: deps.selfInfo.platform,
             home: deps.selfInfo.home,
+            identityKey: state.self.identityPublicKey,
           }),
         );
       });
@@ -1393,7 +2878,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           return;
         }
         const current = state.peers[peerId];
-        if (!current || current.dialUrl !== dialUrl) {
+        if (!current || current.secret !== peer.secret) {
           fail("peer gone");
           return;
         }
@@ -1427,10 +2912,15 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
             return;
           }
           const info = parsePeerInfo(msg);
+          if (current.identityKey && info.identityKey && info.identityKey !== current.identityKey) {
+            fail("identity mismatch");
+            return;
+          }
           serverInfo.name = info.name;
           serverInfo.version = info.version;
           serverInfo.platform = info.platform;
           serverInfo.home = info.home;
+          serverInfo.identityKey = info.identityKey ?? null;
           const proofC = linkProof(secret, "client", nonceC, nonceS, state.self.id, peerId, proofEnc);
           socket.send(JSON.stringify({ t: "auth", proof: proofC }));
           return;
@@ -1451,8 +2941,12 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           }
           clearTimeout(timer);
           settled = true;
-          link = activateLink(peerId, "client", socket, serverInfo, dialEncrypted, origin);
-          resolve(link);
+          link = activateLink(peerId, "client", socket, serverInfo, dialEncrypted, origin, {
+            url: check.url,
+            kind: check.kind,
+            at: Date.now(),
+          });
+          resolve({ link });
           return;
         }
         fail("unexpected handshake message");
@@ -1471,39 +2965,32 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function startDial(peerId: string): void {
     const peer = state.peers[peerId];
-    if (!peer?.dialUrl || dialLoops.has(peerId)) return;
+    if (!peer || !canDialPeer(peer) || dialLoops.has(peerId)) return;
     dialLoops.add(peerId);
     void (async () => {
       let failures = 0;
       while (!disposed) {
         const current = state.peers[peerId];
-        if (!current?.dialUrl) break;
+        if (!current || !canDialPeer(current)) break;
         const active = linksByPeer.get(peerId);
         if (active) {
           await active.whenClosed();
           failures = 0;
         } else {
-          const check = await checkOutgoingUrl(current.dialUrl, networkMode, { testLoopbackEncrypted });
-          if (!check.ok || !check.url) {
-            if (check.reason !== "lookup") break;
-            failures++;
+          const requireEncrypted = current.encrypted === true || current.origin === "introduced";
+          const res = await dialBest(peerId, current, requireEncrypted);
+          if (res.link) {
+            failures = 0;
+            await res.link.whenClosed();
           } else {
-            const link = await dialOnce(peerId, current, {
-              url: check.url,
-              encrypted: check.encrypted === true,
-              addresses: check.addresses ?? [],
-            });
-            if (link) {
-              failures = 0;
-              await link.whenClosed();
-            } else {
-              failures++;
-            }
+            failures++;
+            notePeerOffline(peerId, res.code ?? "machine-unreachable", res.detail);
+            if (res.stopLoop) break;
           }
         }
         if (disposed) break;
         const after = state.peers[peerId];
-        if (!after?.dialUrl) break;
+        if (!after || !canDialPeer(after)) break;
         const base = Math.min(60_000, 1_000 * 2 ** Math.min(failures, 6));
         const delay = Math.max(1_000, Math.min(60_000, base * (0.75 + Math.random() * 0.5)));
         await sleep(delay);
@@ -2070,6 +3557,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     invites.delete(match.key);
 
     const secret = randomBytes(32).toString("base64url");
+    const pairedAddresses = cleanAddressList(parsed.addresses, testLoopbackEncrypted);
     const peer: PeerRecord = {
       id,
       name: name.trim().slice(0, 100),
@@ -2081,6 +3569,12 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       version: null,
       platform: null,
       home: null,
+      identityKey: typeof parsed.identityKey === "string" && parsed.identityKey.length >= 16 ? parsed.identityKey : null,
+      origin: "manual",
+      introducedBy: null,
+      addresses: pairedAddresses,
+      addressesAt: pairedAddresses.length > 0 ? Date.now() : null,
+      offline: null,
     };
     const wasPaired = !!state.peers[id];
     const noticeEncrypted = parsed.encrypted === true;
@@ -2092,12 +3586,15 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     }
     state.peers[id] = peer;
     delete state.revocations[id];
+    delete state.globalUnpairs[id];
+    clearUnpaired(id);
+    clearAcceptedIntroductions(id);
     save();
     clearAuthFailures(ip, "pair");
     broadcastPeersToAll();
     if (!wasPaired) addConnectNotice(peer, noticeEncrypted, noticeBy);
     notifyChanged();
-    return Response.json({ id: state.self.id, name: state.self.name, secret });
+    return Response.json({ id: state.self.id, name: state.self.name, secret, identityKey: state.self.identityPublicKey });
   }
 
   function requestOrigin(req: Request, url: URL): string | null {
@@ -2160,6 +3657,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
 
   function handleInvite(req: Request, url: URL): Response {
     pruneInvites();
+    rememberOrigin(requestOrigin(req, url));
     const code = randomBytes(16).toString("hex");
     const hash = hashInviteCode(code);
     const key = hash.toString("hex");
@@ -2224,6 +3722,8 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
             name: state.self.name,
             encrypted: cand.encrypted,
             by: noticeBy,
+            identityKey: state.self.identityPublicKey,
+            addresses: collectLocalAddresses(),
           }),
           signal: AbortSignal.timeout(8_000),
           redirect: "manual",
@@ -2245,6 +3745,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         const existing = state.peers[invite.id];
         const wasPaired = !!existing;
         const oldLink = linksByPeer.get(invite.id);
+        const initialAddresses: StoredAddress[] = [{ url: cand.url, kind: addressKindForUrl(cand.url) }];
         const peer: PeerRecord = {
           id: invite.id,
           name: data.name.trim().slice(0, 100) || invite.name,
@@ -2256,6 +3757,15 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
           version: existing?.version ?? null,
           platform: existing?.platform ?? null,
           home: existing?.home ?? null,
+          identityKey:
+            typeof data.identityKey === "string" && data.identityKey.length >= 16
+              ? data.identityKey
+              : existing?.identityKey ?? null,
+          origin: existing?.origin ?? "manual",
+          introducedBy: existing?.introducedBy ?? null,
+          addresses: initialAddresses,
+          addressesAt: Date.now(),
+          offline: null,
         };
         if (oldLink) {
           linksByPeer.delete(peer.id);
@@ -2263,6 +3773,9 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         }
         state.peers[peer.id] = peer;
         delete state.revocations[peer.id];
+        delete state.globalUnpairs[peer.id];
+        clearUnpaired(peer.id);
+        clearAcceptedIntroductions(peer.id);
         save();
         if (!wasPaired) addConnectNotice(peer, cand.encrypted, noticeBy);
         notifyChanged();
@@ -3245,6 +4758,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   ): Promise<Response | undefined | null> {
     const trusted = opts.trusted === true;
     const peer = opts.peer;
+    if (!trusted && !peer) rememberOrigin(requestOrigin(req, url));
     const path = url.pathname;
     const method = req.method.toUpperCase();
     if (remoteAgents && path.startsWith("/api/webui/approvals")) {
@@ -3341,6 +4855,13 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
     if (moves && movePath) {
       const moveRes = await moves.handleAuthedRoute(req, url, srv, { trusted, ...(peer ? { peer } : {}) });
       if (moveRes !== null) return moveRes;
+    }
+    if (path === "/api/webui/mesh/unpair") {
+      return handleMeshUnpair(req, peer);
+    }
+    if (path === "/api/webui/machines/connect") {
+      if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
+      return Response.json(connectAddresses(req, url));
     }
     if (path === "/api/webui/machines") {
       if (method !== "GET") return Response.json({ error: "method not allowed" }, { status: 405 });
@@ -3494,13 +5015,20 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         }
         if (method !== "DELETE") return Response.json({ error: "method not allowed" }, { status: 405 });
         if (id === state.self.id) return Response.json({ error: "cannot unpair self" }, { status: 400 });
+        const scope = url.searchParams.get("scope") === "all" ? "all" : "here";
+        if (scope === "all") {
+          const known = !!state.peers[id] || relayedMachines().has(id) || !!state.revocations[id];
+          if (!known) return Response.json({ error: `unknown machine: ${id}` }, { status: 404 });
+          const result = await unpairEverywhere(id);
+          return Response.json({ ok: true, notified: result.notified, scope: "all" });
+        }
         if (state.peers[id]) {
           const result = await removePeer(id, true);
-          return Response.json({ ok: true, notified: result.notified });
+          return Response.json({ ok: true, notified: result.notified, scope: "here" });
         }
         if (relayedMachines().has(id)) {
           return Response.json(
-            { error: "machine is reached through a relay; unpair it on the relay machine" },
+            { error: "machine is reached through a relay; unpair it from all your machines or on the relay machine" },
             { status: 409 },
           );
         }
@@ -3691,7 +5219,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       });
       return handlePatchSelf(req);
     },
-    configUnpair: async (machine) => {
+    configUnpair: async (machine, params) => {
       const raw = machine.trim();
       const row = listPayload().machines.find(
         (m) => String(m.id) === raw || String(m.name ?? "").toLowerCase() === raw.toLowerCase(),
@@ -3701,6 +5229,27 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       if (id === state.self.id) return Response.json({ error: "cannot unpair self" }, { status: 400 });
       if (state.peers[id]) {
         const result = await removePeer(id, true);
+        if (params?.meshAt) {
+          const at = Number(params.meshAt);
+          if (Number.isFinite(at) && at > 0) {
+            state.globalUnpairs[id] = { at };
+            save();
+            let visited: string[] = [state.self.id];
+            try {
+              const rawVisited: unknown = JSON.parse(params.meshVisited || "[]");
+              if (Array.isArray(rawVisited)) {
+                const clean = rawVisited
+                  .filter((v): v is string => typeof v === "string" && MACHINE_ID_RE.test(v))
+                  .slice(0, 64);
+                if (clean.length > 0) visited = clean;
+              }
+            } catch {
+              /* keep default */
+            }
+            if (!visited.includes(state.self.id)) visited.push(state.self.id);
+            await propagateUnpair(id, visited, undefined, at);
+          }
+        }
         return Response.json({ ok: true, notified: result.notified });
       }
       if (relayedMachines().has(id)) {
@@ -3710,6 +5259,39 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
         );
       }
       return Response.json({ error: `unknown machine: ${raw}` }, { status: 404 });
+    },
+    configIntroduce: async (params) => {
+      const introducerId = params.introducerId || "";
+      const peerId = params.peerId || "";
+      const peerIdentityKey = params.identityKey || "";
+      if (
+        !MACHINE_ID_RE.test(introducerId) ||
+        !MACHINE_ID_RE.test(peerId) ||
+        introducerId === state.self.id ||
+        peerId === state.self.id ||
+        introducerId === peerId
+      ) {
+        return Response.json({ error: "invalid introduction" }, { status: 400 });
+      }
+      if (peerIdentityKey.length < 16 || peerIdentityKey.length > 400) {
+        return Response.json({ error: "invalid introduced identity" }, { status: 400 });
+      }
+      if (!state.peers[introducerId]) {
+        return Response.json({ error: "the introducing machine is no longer paired" }, { status: 409 });
+      }
+      if (localUnpaired.has(peerId) || state.unpaired[peerId]) {
+        return Response.json({ error: "that machine was unpaired by you" }, { status: 409 });
+      }
+      rememberApprovedIntroduction(introducerId, peerId, peerIdentityKey);
+      save();
+      const link = linksByPeer.get(introducerId);
+      if (link && link.encrypted === true && isLinkAllowed(link)) {
+        link.sendControl({ t: "intro.ready", peerId });
+      }
+      return Response.json({
+        ok: true,
+        output: `Accepted introduction of ${params.peerName || peerId} from ${params.introducerName || introducerId}.`,
+      });
     },
   });
 
@@ -3730,8 +5312,21 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
   // Initial announcements/state snapshot (no event until a real change).
   lastMachinesJSON = JSON.stringify(listPayload());
   for (const peer of Object.values(state.peers)) {
-    if (peer.dialUrl) startDial(peer.id);
+    if (canDialPeer(peer)) startDial(peer.id);
   }
+  const addressTicker = setInterval(() => {
+    if (disposed) return;
+    broadcastAdvertisedAddresses();
+    for (const peer of Object.values(state.peers)) evaluatePeerRoute(peer.id);
+  }, 3_000);
+  addressTicker.unref?.();
+  const engineTicker = setInterval(() => {
+    if (disposed) return;
+    if (Object.keys(state.peers).length === 0) return;
+    void refreshLocalEngineHealth();
+  }, 4_000);
+  engineTicker.unref?.();
+  if (Object.keys(state.peers).length > 0) void refreshLocalEngineHealth(true);
   for (const rev of Object.values(state.revocations)) {
     if (rev.dialUrl) startRevocationLoop(rev.id);
   }

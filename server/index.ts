@@ -2101,6 +2101,20 @@ machines = createMachines({
     broadcastBrowserLine(JSON.stringify({ ...event, machine: machineId }));
   },
   hasBrowserClients: hasBrowserEventClients,
+  engineHealthy: async () => {
+    const ep = resolveEngineOverride() ?? engineResolver.peek();
+    if (!ep) return false;
+    try {
+      const res = await fetch(`${ep.url}/api/info`, {
+        headers: Service.headers(ep),
+        signal: AbortSignal.timeout(1_500),
+      });
+      await res.body?.cancel().catch(() => undefined);
+      return true;
+    } catch {
+      return false;
+    }
+  },
   onPeerLink: (peerId) => {
     sharedSettings?.onPeerLink(peerId);
     accounts?.onPeerLink(peerId);
