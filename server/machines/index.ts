@@ -2279,7 +2279,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
       }
       const peer = state.peers[clientId];
       const helloIdentity = typeof msg.identityKey === "string" && msg.identityKey.length > 0 ? msg.identityKey : null;
-      if (peer?.identityKey && helloIdentity !== peer.identityKey) {
+      if (peer?.identityKey && helloIdentity !== null && helloIdentity !== peer.identityKey) {
         conn.socket.close(1008, "identity mismatch");
         return;
       }
@@ -2656,7 +2656,7 @@ export function createMachines(deps: MachinesDeps): MachinesManager {
             return;
           }
           const info = parsePeerInfo(msg);
-          if (current.identityKey && info.identityKey !== current.identityKey) {
+          if (current.identityKey && info.identityKey && info.identityKey !== current.identityKey) {
             fail("identity mismatch");
             return;
           }
